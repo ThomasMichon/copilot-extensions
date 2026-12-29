@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import runpy
 import shlex
 import shutil
@@ -85,6 +84,7 @@ def deployed(
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(boot, "_directory", lambda path: None)
     monkeypatch.setattr(boot, "_selected", lambda home: (root, home / ".local/bin/agent-vault"))
+    monkeypatch.setattr(boot, "_boot_entry", lambda _root: (Path(sys.executable).resolve(), b"# fixture boot\n"))
     monkeypatch.setattr(boot, "_native", native)
     monkeypatch.setattr(configuration, "runtime_activation", lambda: True)
     monkeypatch.setattr(configuration, "service_configuration_root", lambda cwd=None: "/example/config")
@@ -165,14 +165,6 @@ def test_rollback_and_reapply_preserve_both_boot_registrations(
     boot.enroll(dry_run=False, expect_sha256=expected)
     selected_content = selected.read_bytes()
     autostart = import_module("worktree_manager.footprint_posix_autostart")
-    launcher = tmp_path / ".local/bin/agent-vault"
-    launcher.parent.mkdir(parents=True)
-    renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
-    launcher.write_text(renderer["global_binstubs"](
-        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root,
-    )[launcher.name])
-    launcher.chmod(0o700)
-
     def status(args: Sequence[str]) -> tuple[int, str]:
         assert args[0] == "show" and selected.name in args and legacy.name in args
         return 0, "\n".join(
@@ -181,15 +173,15 @@ def test_rollback_and_reapply_preserve_both_boot_registrations(
             for fragment, state in ((selected, "enabled"), (legacy, "disabled"))
         )
 
-    def vault_boot_row(owner: Path) -> dict[str, str]:
+    def vault_boot_row(bootstrap: Path) -> dict[str, str]:
         summary = autostart.inspect(
             tmp_path, systemctl=status, read_unit=lambda fragment, _limit: fragment.read_bytes(),
-            qualified_frontdoors=frozenset({(launcher, owner)}),
+            vault_bootstrap=bootstrap,
         )
         return dict(next(row for row in summary["units"] if row["role"] == "agent-vault"))
 
     assert vault_boot_row(root.with_name("other-app"))["state"] == "launcher-unverified"
-    vault_row = vault_boot_row(root)
+    vault_row = vault_boot_row(Path(sys.executable).resolve())
     assert vault_row["unit"] == selected.name and vault_row["state"] == "verified"
     assert vault_row["legacy_unit"] == legacy.name and vault_row["legacy_unit_state"] == "disabled"
     assert set(registrations.read_ledger(tmp_path)) == {f"systemd-unit:{legacy.name}"}
@@ -254,12 +246,9 @@ def test_boot_preserves_the_qualified_nondefault_configuration_path(
     assert key == config.CONFIG_ENV and value == str(expected)
     monkeypatch.chdir(root)
     monkeypatch.setenv(key, value)
-    calls: list[list[str]] = []
-    monkeypatch.setattr(boot, "require_selected_slot", lambda: None)
-    monkeypatch.setattr(os, "execv", lambda _executable, args: calls.append(args))
-    boot.serve(source="/example/config", native_default=True)
     assert config._global_config_path() == expected
-    assert calls[0][-3:] == ["--configuration-root", "/example/config", "--native-default-owner"]
+    command = next(line.removeprefix("ExecStart=") for line in body.splitlines() if line.startswith("ExecStart="))
+    assert shlex.split(command)[-3:] == ["--configuration-root", "/example/config", "--native-default-owner"]
 
 
 def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
@@ -314,7 +303,75 @@ def test_short_vault_publication_qualifies_its_exact_launcher_and_reader(
         boot._selected(tmp_path)
 
 
-def test_cli_routes_preview_and_boot_entrypoint(
+def test_stable_boot_follows_ordinary_rollback_and_compact_reapply(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[3]
+    suite = tmp_path / ".copilot-extensions"
+    root = suite / "apps/agent-vault"
+    versions = root / "versions"
+    versions.mkdir(parents=True)
+    footprint = suite / "install-footprint"
+    footprint.write_text("new\n")
+    renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
+    reader = repo / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py"
+    entry = root / boot.BOOT_SCRIPT
+    entry.write_text(renderer["vault_foreground_boot"](reader.read_text()))
+    marker = root / "current-version"
+
+    def fixture_slot(version: str, label: str, short: bool) -> Path:
+        slot = versions / (short_runtime_name(version) if short else version)
+        slot.mkdir()
+        if short:
+            (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
+                "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+                "runtime": {"version": version, "root": str(slot)},
+            }))
+        (slot / "agent-vault.sh").write_text("#!/bin/sh\nexit 13\n")
+        runtime = slot / ".runtime-bootstrap"
+        shutil.copytree(repo / "libs/versioned-runtime", runtime, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(reader, runtime / reader.name)
+        (slot / ".install-complete.json").write_text(json.dumps({
+            "version": version, "completed_at": "fixture", "pid": 1, "payload_hash": "fixture",
+        }))
+        python = slot / ".venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" {label} "$AGENT_VAULT_HOME" "$@"\n',
+        )
+        python.chmod(0o700)
+        return slot
+
+    old = fixture_slot("1.0", "retained", False)
+    compact = fixture_slot("2.0", "current", True)
+    arguments = ["--configuration-root", "/example/config", "--native-default-owner"]
+
+    def boot_result() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(entry), *arguments],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    for version, label in [("2.0", "current"), ("1.0", "retained"), ("2.0", "current")]:
+        marker.write_text(version + "\n")
+        result = boot_result()
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [
+            label, str(root), "-I", "-B", "-m", "agent_vault.service",
+            "--foreground", "--persistent", *arguments,
+        ]
+    (compact / ".install-complete.json").unlink()
+    refused = boot_result()
+    assert refused.returncode == 1 and "completed selected application" in refused.stderr
+    marker.write_text("../1.0\n")
+    refused = boot_result()
+    assert refused.returncode == 1 and "Invalid current application version" in refused.stderr
+    marker.write_text("1.0\n")
+    footprint.write_text("legacy\n")
+    refused = boot_result()
+    assert refused.returncode == 1 and "selected application footprint" in refused.stderr
+    assert old.is_dir() and compact.is_dir()
+
+
+def test_cli_routes_preview(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls: list[dict[str, object]] = []
@@ -323,20 +380,10 @@ def test_cli_routes_preview_and_boot_entrypoint(
         calls.append(kwargs)
         return "preview\n"
 
-    def refuse_start(**kwargs: object) -> None:
-        calls.append(kwargs)
-        raise ValueError("fixture startup refused")
-
     monkeypatch.setattr(boot, "enroll", preview)
-    monkeypatch.setattr(boot, "serve", refuse_start)
     assert cli._main(["enroll-boot", "--dry-run", "--expect-sha256", "fixture"]) == 0
     assert capsys.readouterr().out == "preview\n"
-    assert cli._main(["__serve-boot", "--source", "/example/config", "--native-default-owner"]) == 1
-    assert "Vault boot startup refused: fixture startup refused" in capsys.readouterr().err
-    assert calls == [
-        {"dry_run": True, "expect_sha256": "fixture"},
-        {"source": "/example/config", "native_default": True},
-    ]
+    assert calls == [{"dry_run": True, "expect_sha256": "fixture"}]
 
 
 def test_cli_reports_native_timeout_as_an_enrollment_refusal(

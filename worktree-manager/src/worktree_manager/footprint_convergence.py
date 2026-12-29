@@ -223,7 +223,7 @@ def _frontdoor(path: Path, expected: bytes | None, app: Path, cache: Path) -> di
         return {**result, "state": "unknown", "reason": "frontdoor-unreadable"}
 
 
-def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str, str]] | None:
+def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., Any] | None:
     # Load code from the running Manager's own resources, not the diagnosed slot.
     packaged = _runtime_scripts() / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
     repo = Path(__file__).resolve().parents[3]
@@ -232,7 +232,7 @@ def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str,
     if path is not None:
         try:
             promoted._ordinary(path)
-            return cast(Callable[..., dict[str, str]], runpy.run_path(str(path))[name])
+            return cast(Callable[..., Any], runpy.run_path(str(path))[name])
         except (OSError, ValueError, ImportError, SyntaxError, KeyError):
             return None
     return None
@@ -292,6 +292,32 @@ def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
         and info.st_uid == getuid() and not info.st_mode & 0o022
         and (not executable or os.access(path, os.X_OK))
     )
+
+
+def _vault_bootstrap(home: Path) -> Path | None:
+    root = suite_root(home) / "apps/agent-vault"
+    try:
+        current = _selector(root / "current-version", _SLOT)
+        if current["state"] != "observed":
+            return None
+        version = current["value"]
+        versions = root / "versions"
+        slot = _short_runtime_slot.find_short_runtime_slot(versions, version) or versions / version
+        bootstrap = _short_bootstrap(slot, root)
+        entry = root / "vault-foreground-boot.py"
+        renderer = _launcher_renderer("vault_foreground_boot")
+        reader_file = _short_runtime_slot.__file__
+        if bootstrap is None or renderer is None or reader_file is None or not _owned_publication_file(entry):
+            return None
+        reader = _read_file(Path(reader_file), _MAX_FRONTDOOR_BYTES)
+        if reader is None:
+            return None
+        rendered = renderer(reader.decode("utf-8"))
+        if isinstance(rendered, str) and _read_file(entry, _MAX_FRONTDOOR_BYTES) == rendered.encode("utf-8"):
+            return bootstrap
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _expected_frontdoors(
@@ -637,7 +663,7 @@ def plan(
                 if door["state"] == "matches-application-frontdoor" and door.get("target") == app["root"]
             )
             autostart = footprint_posix_autostart.inspect(
-                home, read_unit=_read_file, qualified_frontdoors=qualified,
+                home, read_unit=_read_file, qualified_frontdoors=qualified, vault_bootstrap=_vault_bootstrap(home),
             )
     return {
         "schema": SCHEMA,

@@ -507,7 +507,7 @@ def test_vault_accepts_literal_configuration_root_escapes(tmp_path: Path) -> Non
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux compact boot publication")
-def test_vault_convergence_requires_the_exact_compact_companion(
+def test_vault_convergence_attests_the_stable_boot_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = Path(__file__).resolve().parents[2]
@@ -517,17 +517,10 @@ def test_vault_convergence_requires_the_exact_compact_companion(
         node for node in parsed.body
         if isinstance(node, ast.FunctionDef) and node.name in {"render_unit", "_literal", "_token"}
     ], type_ignores=[])
-    scope: dict[str, Any] = {"Path": Path}
+    scope: dict[str, Any] = {"Path": Path, "BOOT_SCRIPT": "vault-foreground-boot.py"}
     exec(compile(helpers, str(source), "exec"), scope)
     root = states.suite_root(tmp_path) / "apps/agent-vault"
-    launcher = tmp_path / ".local/bin/agent-vault"
     name = autostart._selected_unit("agent-vault", root)
-    fragment = _write(
-        tmp_path / ".config/systemd/user" / name,
-        scope["render_unit"](
-            root, launcher, "/example/project", "/example/settings.json", unit=name, native_default=True,
-        ),
-    )
     version = "1.0"
     slot = root / "versions" / _short_runtime_slot.short_runtime_name(version)
     _write(states.suite_root(tmp_path) / "install-footprint", "new\n")
@@ -548,6 +541,10 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     bootstrap.parent.mkdir(parents=True)
     shutil.copyfile(Path(sys.executable).resolve(strict=True), bootstrap)
     bootstrap.chmod(0o700)
+    text = scope["render_unit"](
+        root, bootstrap, "/example/project", "/example/settings.json", unit=name, native_default=True,
+    )
+    fragment = _write(tmp_path / ".config/systemd/user" / name, text)
     python = slot / ".venv/bin/python"
     python.parent.mkdir(parents=True)
     shutil.copyfile(bootstrap, python)
@@ -557,13 +554,8 @@ def test_vault_convergence_requires_the_exact_compact_companion(
         f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {bootstrap}\n",
     )
     metadata.chmod(0o600)
-    renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))["global_binstubs"]
-    publication = renderer(
-        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(bootstrap, reader),
-    )
-    _write(launcher, publication[launcher.name]).chmod(0o700)
-    companion = launcher.with_name("agent-vault-select-slot.py")
-    monkeypatch.setattr(convergence, "_launcher_renderer", lambda: renderer)
+    renderers = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
+    monkeypatch.setattr(convergence, "_launcher_renderer", lambda name="global_binstubs": renderers[name])
     monkeypatch.setattr(sys, "platform", "linux")
     inspect = autostart.inspect
 
@@ -583,29 +575,17 @@ def test_vault_convergence_requires_the_exact_compact_companion(
         return str(next(row["state"] for row in report["units"] if row["role"] == "agent-vault"))
 
     assert state() == "launcher-unverified"
-    _write(companion, "not the selected companion\n").chmod(0o600)
+    entry = root / "vault-foreground-boot.py"
+    _write(entry, "not the selected boot entry\n").chmod(0o600)
     assert state() == "launcher-unverified"
-    _write(companion, publication[companion.name]).chmod(0o600)
-    assert state() == "launcher-unverified"
-    entry = _write(slot / "agent-vault.sh", "#!/bin/sh\nexit 0\n")
-    entry.chmod(0o600)
-    assert state() == "launcher-unverified"
-    entry.chmod(0o700)
+    _write(entry, renderers["vault_foreground_boot"](reader)).chmod(0o600)
     assert state() == "verified"
     wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
     wrong.chmod(0o700)
-    wrong_publication = renderer(
-        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(wrong, reader),
-    )
-    assert wrong_publication[companion.name] == publication[companion.name]
-    _write(launcher, wrong_publication[launcher.name]).chmod(0o700)
+    _write(fragment, text.replace(str(bootstrap), str(wrong)))
     assert state() == "launcher-unverified"
-    _write(launcher, publication[launcher.name]).chmod(0o700)
-    original_metadata = metadata.read_text()
+    _write(fragment, text)
     metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {wrong}\n")
-    assert state() == "launcher-unverified"
-    metadata.write_text(original_metadata)
-    _write(launcher, publication[launcher.name] + "bootstrap=/bin/false\n").chmod(0o700)
     assert state() == "launcher-unverified"
 
 

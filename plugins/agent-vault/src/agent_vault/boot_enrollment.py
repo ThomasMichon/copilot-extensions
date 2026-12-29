@@ -15,13 +15,14 @@ from tempfile import TemporaryDirectory
 
 from agent_procutil.footprint import peer_root, read_install_footprint_selector
 from agent_procutil.owned_process import run_caller_owned
-from agent_procutil._short_runtime_slot import is_short_runtime_name
+from agent_procutil import _short_runtime_slot
 
 from . import config, configuration
 from ._peer_launch import _vault_service_suffix
 from .source_start import require_selected_slot
 
 UNIT = "agent-vault.service"
+BOOT_SCRIPT = "vault-foreground-boot.py"
 _SYSTEMD_TIMEOUT = 30
 _HISTORICAL_ENV = frozenset({
     "PYTHONUTF8", "AGENT_VAULT_HOME", "AGENT_VAULT_RUN_DIR", "AGENT_VAULT_CORE_RUN_DIR",
@@ -43,10 +44,13 @@ def _token(value: str, *, argument: bool = False) -> str:
 
 
 def render_unit(
-    root: Path, launcher: Path, source: str, config_path: str, *, unit: str, native_default: bool,
+    root: Path, bootstrap: Path, source: str, config_path: str, *, unit: str, native_default: bool,
 ) -> str:
     default_flag = " --native-default-owner" if native_default else ""
-    command = f"{_token(str(launcher))} __serve-boot --source {_token(source, argument=True)}"
+    command = (
+        f"{_token(str(bootstrap))} -I -S -B {_token(str(root / BOOT_SCRIPT), argument=True)} "
+        f"--configuration-root {_token(source, argument=True)}"
+    )
     return (
         "[Unit]\nDescription=Agent Vault (selected application)\n\n[Service]\nType=simple\n"
         f"WorkingDirectory={_literal(str(root))}/.\n"
@@ -108,7 +112,7 @@ def _selected(home: Path) -> tuple[Path, Path]:
     _directory(launcher.parent)
     selector: dict[str, tuple[Path, str]] = {}
     names = [launcher.name]
-    if is_short_runtime_name(slot.name):
+    if _short_runtime_slot.is_short_runtime_name(slot.name):
         base = getattr(sys, "_base_executable", None)
         if not isinstance(base, str) or not base:
             raise ValueError("Short Vault publication requires its fixed bootstrap")
@@ -124,6 +128,22 @@ def _selected(home: Path) -> tuple[Path, Path]:
     ):
         raise ValueError("Global Vault launcher does not match the selected application")
     return root, launcher
+
+
+def _boot_entry(root: Path) -> tuple[Path, bytes]:
+    base = getattr(sys, "_base_executable", None)
+    if not isinstance(base, str) or not Path(base).is_absolute():
+        raise ValueError("Vault boot requires the application base interpreter")
+    bootstrap = Path(base).resolve(strict=True)
+    if bootstrap.is_relative_to(root) or not bootstrap.is_file() or not os.access(bootstrap, os.X_OK):
+        raise ValueError("Vault boot requires a fixed external interpreter")
+    renderer = Path(sys.prefix).resolve().parent / "runtime_application_binstubs.py"
+    _read(renderer)
+    render_boot = runpy.run_path(str(renderer)).get("vault_foreground_boot")
+    reader = _short_runtime_slot.__file__
+    if not callable(render_boot) or reader is None:
+        raise ValueError("Selected Vault publication does not provide the stable boot renderer")
+    return bootstrap, str(render_boot(_read(Path(reader)).decode("utf-8"))).encode("utf-8")
 
 
 def _native(*argv: str) -> str:
@@ -246,12 +266,20 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Vault boot registration requires a Linux user systemd manager")
     home = Path.home().resolve()
     root, launcher = _selected(home)
+    bootstrap, entry_content = _boot_entry(root)
+    entry = root / BOOT_SCRIPT
+    try:
+        previous_entry = _read(entry)
+    except FileNotFoundError:
+        previous_entry = None
+    if previous_entry not in (None, entry_content):
+        raise ValueError("Same-name Vault boot entry is not owned by enrollment")
     if not configuration.runtime_activation():
         raise ValueError("Vault configuration does not opt in to a local service")
     snapshot = configuration.service_configuration_snapshot()
     name = f"agent-vault-{_vault_service_suffix(str(root))}.service"
     body = render_unit(
-        root, launcher, snapshot["root"], snapshot["config"], unit=name,
+        root, bootstrap, snapshot["root"], snapshot["config"], unit=name,
         native_default=snapshot.get("native_default_owner") == "1",
     )
     configured = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -280,6 +308,15 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
     if digest != expect_sha256:
         raise ValueError("Preview the legacy unit and pass its exact SHA-256 before enrollment")
 
+    if previous_entry is None:
+        _directory(root)
+        with TemporaryDirectory(prefix=".vault-boot-", dir=root) as stage:
+            candidate_entry = Path(stage) / BOOT_SCRIPT
+            candidate_entry.write_bytes(entry_content)
+            candidate_entry.chmod(0o600)
+            if _selected(home) != (root, launcher) or _boot_entry(root) != (bootstrap, entry_content):
+                raise ValueError("Vault publication changed before boot entry publication")
+            os.link(candidate_entry, entry, follow_symlinks=False)
     if before is None:
         directory.mkdir(parents=True, exist_ok=True)
         _directory(directory)
@@ -305,6 +342,8 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Legacy Vault unit changed before enablement")
     if _selected(home) != (root, launcher):
         raise ValueError("Selected Vault publication changed before enablement")
+    if _boot_entry(root) != (bootstrap, entry_content) or _read(entry) != entry_content:
+        raise ValueError("Vault boot entry changed before enablement")
     if properties["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)
     link = directory / "default.target.wants" / name
@@ -313,20 +352,3 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
     ):
         raise ValueError("Vault boot enrollment was not verified in default.target")
     return f"Enabled {name} for future startup (no daemon restart).\n"
-
-
-def serve(*, source: str, native_default: bool) -> None:
-    """Run the selected generation in the owning systemd service process."""
-    if sys.platform != "linux":
-        raise ValueError("Vault boot service requires Linux")
-    require_selected_slot()
-    if not Path(source).is_absolute():
-        raise ValueError("Vault boot service requires an absolute configuration source")
-    python = sys.executable
-    args = [
-        python, "-I", "-B", "-m", "agent_vault.service", "--foreground", "--persistent",
-        "--configuration-root", source,
-    ]
-    if native_default:
-        args.append("--native-default-owner")
-    os.execv(python, args)

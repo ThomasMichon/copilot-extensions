@@ -138,15 +138,18 @@ def _target_matches(text: str, role: str, name: str, root: Path) -> bool:
 
 
 def _selected_vault_target(fields: dict[str, list[str]], name: str, root: Path, argv: list[str]) -> bool:
-    launcher = _published_launcher("agent-vault", root)
+    launcher = root / "vault-foreground-boot.py"
     if (
-        launcher is None
+        _published_launcher("agent-vault", root) is None
         or name != _selected_unit("agent-vault", root)
-        or len(argv) not in (4, 5)
-        or argv[:3] != [str(launcher).replace("%", "%%"), "__serve-boot", "--source"]
-        or not Path(argv[3]).is_absolute()
-        or any(char in argv[3].replace("%%", "").replace("$$", "") for char in "%$\r\n")
-        or argv[4:] not in ([], ["--native-default-owner"])
+        or len(argv) not in (7, 8)
+        or not Path(argv[0]).is_absolute()
+        or argv[1:6] != [
+            "-I", "-S", "-B", str(launcher).replace("%", "%%").replace("$", "$$"), "--configuration-root",
+        ]
+        or not Path(argv[6]).is_absolute()
+        or any(char in argv[6].replace("%%", "").replace("$$", "") for char in "%$\r\n")
+        or argv[7:] not in ([], ["--native-default-owner"])
         or fields.get("UnsetEnvironment") != [
             "AGENT_VAULT_HOME AGENT_VAULT_RUN_DIR AGENT_VAULT_CACHE_DIR AGENT_VAULT_CORE_RUN_DIR "
             "AGENT_VAULT_SOCKET AGENT_VAULT_INSTALLATION_ID",
@@ -208,6 +211,7 @@ def _manager_rows(out: str) -> dict[str, dict[str, str]]:
 def _target_status(
     role: str, name: str, root: Path, fragment: Path, fields: dict[str, str], read_unit: UnitReader,
     *, qualified_frontdoors: frozenset[tuple[Path, Path]] = frozenset(),
+    vault_bootstrap: Path | None = None,
 ) -> str:
     if not fields:
         return "unobserved"
@@ -234,7 +238,11 @@ def _target_status(
         if not _startup_environment_observed(text, role, root):
             return "environment-unverified"
         launcher = _published_launcher(role, root)
-        argv = shlex.split(_service_fields(text)["ExecStart"][0])
+        service = _service_fields(text)
+        argv = shlex.split(service["ExecStart"][0])
+        if role == "agent-vault" and _selected_vault_target(service, name, root, argv):
+            if vault_bootstrap is None or argv[0] != str(vault_bootstrap).replace("%", "%%"):
+                return "launcher-unverified"
         if launcher is not None and argv[0] == str(launcher).replace("%", "%%"):
             if (launcher, root) not in qualified_frontdoors:
                 return "launcher-unverified"
@@ -249,6 +257,7 @@ def _target_status(
 def inspect(
     home: Path, *, systemctl: Systemctl = run_systemctl, read_unit: UnitReader,
     qualified_frontdoors: frozenset[tuple[Path, Path]] = frozenset(),
+    vault_bootstrap: Path | None = None,
 ) -> dict[str, Any]:
     """Verify default primary registrations, not named profiles or service readiness."""
     roots = suite_root(home) / "apps"
@@ -267,7 +276,7 @@ def inspect(
         selected_row, legacy_row = rows.get(name, {}), rows.get(legacy, {})
         state = _target_status(
             role, name, roots / _app(role), unit_dir / name, selected_row, read_unit,
-            qualified_frontdoors=qualified_frontdoors,
+            qualified_frontdoors=qualified_frontdoors, vault_bootstrap=vault_bootstrap,
         )
         report.append({"role": role, "unit": name, "state": state, "legacy_unit": legacy,
                        "unit_file_state": _enablement(selected_row), "legacy_unit_state": _enablement(legacy_row)})

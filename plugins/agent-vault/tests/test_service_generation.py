@@ -480,6 +480,24 @@ def test_generation_identity_follows_the_selected_build_not_version_order(
     })
 
 
+def test_selected_generation_uses_the_owned_compact_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil._short_runtime_slot import short_runtime_name
+
+    version = "1.2+fixture"
+    slot = tmp_path / "versions" / short_runtime_name(version)
+    (slot / ".runtime-bootstrap").mkdir(parents=True)
+    (slot / ".runtime-bootstrap" / "runtime-generation").write_text("c" * 32)
+    (slot / ".runtime-slot-ownership.json").write_text(json.dumps({
+        "schema": "copilot-extensions.runtime-slot-ownership", "version": 1,
+        "runtime": {"version": version, "root": str(slot)},
+    }))
+    (tmp_path / "current-version").write_text(version)
+    monkeypatch.setattr(generation, "home_dir", lambda: tmp_path)
+    assert generation.selected_generation() == "c" * 32
+    (tmp_path / "versions" / version).mkdir()
+    assert generation.selected_generation() is None
+
+
 @pytest.mark.parametrize("nested", (False, True), ids=("direct", "application"))
 @pytest.mark.parametrize("marker", (False, True), ids=("slot-name", "build-generation"))
 def test_imported_generation_preserves_installed_selection(

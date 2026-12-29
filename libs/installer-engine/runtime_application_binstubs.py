@@ -671,7 +671,7 @@ def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root:
     )
 
 
-_GLOBAL_SLOT_SELECTOR = r'''
+_GLOBAL_SLOT_SELECTION = r'''
 
 def _selected_application_leaf(root: Path, command: str) -> str:
     if not root.is_absolute() or ".." in root.parts:
@@ -709,7 +709,10 @@ def _selected_application_leaf(root: Path, command: str) -> str:
     if not _short_runtime_ordinary(_short_runtime_native(entry).lstat(), stat.S_IFREG):
         raise ValueError("Selected application command is not an ordinary file")
     return slot.name
+'''
 
+
+_GLOBAL_SLOT_SELECTOR = _GLOBAL_SLOT_SELECTION + r'''
 
 if __name__ == "__main__":
     import sys
@@ -722,6 +725,50 @@ if __name__ == "__main__":
         print(f"Application selection refused: {error}", file=sys.stderr)
         raise SystemExit(1) from None
     print(selected)
+'''
+
+
+def vault_foreground_boot(ownership_reader: str) -> str:
+    """Root-owned Linux boot entry; its service invocation predates enrollment."""
+    return ownership_reader.rstrip() + "\n" + _GLOBAL_SLOT_SELECTION + r'''
+if __name__ == "__main__":
+    import runpy
+    import sys
+
+    try:
+        if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+            raise ValueError("Vault boot requires an isolated bootstrap")
+        root = Path(__file__).parent
+        selector = root.parent.parent / "install-footprint"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(selector, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Vault boot footprint marker is not ordinary")
+            footprint = stream.read(16).strip()
+        if (root.name != "agent-vault" or root.parent.name != "apps"
+                or root.parent.parent.name != ".copilot-extensions" or footprint != b"new"):
+            raise ValueError("Vault boot requires the selected application footprint")
+        leaf = _selected_application_leaf(root, "agent-vault.sh")
+        slot = root / "versions" / leaf
+        helper = slot / ".runtime-bootstrap/versioned_runtime.py"
+        if helper.resolve(strict=True) != helper or not helper.is_file():
+            raise ValueError("Vault boot completion owner is unavailable")
+        runtime = runpy.run_path(str(helper))
+        short = is_short_runtime_name(leaf)
+        if not (runtime["_complete_at"](slot, read_short_runtime_version(slot))
+                if short else runtime["is_complete"](root, leaf)):
+            raise ValueError("Vault boot requires a completed selected application")
+        python = slot / ".venv/bin/python"
+        if python.resolve(strict=True) != python or not python.is_file() or not os.access(python, os.X_OK):
+            raise ValueError("Vault boot requires its physical selected interpreter")
+        if _selected_application_leaf(root, "agent-vault.sh") != leaf:
+            raise ValueError("Vault boot selection changed before launch")
+        os.environ["AGENT_VAULT_HOME"] = str(root)
+        os.execv(python, [str(python), "-I", "-B", "-m", "agent_vault.service",
+                          "--foreground", "--persistent", *sys.argv[1:]])
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        print(f"Vault boot refused: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
 '''
 
 
