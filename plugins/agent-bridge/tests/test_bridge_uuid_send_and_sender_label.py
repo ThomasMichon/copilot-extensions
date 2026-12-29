@@ -1497,7 +1497,7 @@ def test_legacy_fallback_detects_local_host_without_local_field_and_revalidates_
             return {
                 "protocol_version": HTTP_PROTOCOL_VERSION,
                 "min_protocol_version": 1,
-                "capabilities": {"bridge_inventory": 2, "bridge_fleet": 1},
+                "capabilities": {"bridge_inventory": 3, "bridge_fleet": 1},
             }
         if path == "/api/v1/machines":
             return {
@@ -1505,6 +1505,7 @@ def test_legacy_fallback_detects_local_host_without_local_field_and_revalidates_
                     {
                         "key": "local-box",
                         "is_local": True,
+                        "local_platform": "linux",
                         "ssh_environments": [{"name": "linux", "alias": "local-alias"}],
                     }
                 ],
@@ -1531,9 +1532,10 @@ def test_legacy_fallback_detects_local_host_without_local_field_and_revalidates_
                     "bridges": [_row(UUID_A, host="local-alias", machine="local-box")],
                 }
             if params.get("local_only") == "true":
+                ver = 3 if params.get("include_retained_managed") == "true" else 2
                 return {
                     "version": 1,
-                    "identity_version": 2,
+                    "identity_version": ver,
                     "host": "local-box",
                     "complete": True,
                     "complete_strict": True,
@@ -1789,6 +1791,194 @@ def test_keyed_managed_uuid_pins_caller_id_and_checks_custody_once_per_attempt(
     assert second_out["outcome"] == "duplicate"
     assert custody_calls == 2
     assert len(tmp_db.execute_read("SELECT * FROM pending_prompts")) == 1
+
+
+def test_remote_uuid_validates_expected_session_id_before_remote_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    client = SimpleNamespace(
+        resolve_uuid_bridge=lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, host="host-b", machine="host-b", project="remote-proj"),
+            "resolved_host": "host-b",
+            "local": False,
+            "complete": True,
+            "complete_strict": True,
+        },
+        submit_remote_exact_live_prompt=lambda *_a, **_k: pytest.fail("must refuse expected_mismatch before remote admission"),
+        submit_remote_native_prompt=lambda *_a, **_k: pytest.fail("must refuse expected_mismatch before remote admission"),
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main([
+            "--json", "send", UUID_A, "expect mismatch",
+            "--expected-session-id", UUID_B,
+        ])
+    assert exc.value.code == 69
+    out = json.loads(capsys.readouterr().out)
+    assert out["outcome"] == "refused_unavailable"
+    assert out["reason"] == "expected_mismatch"
+
+
+def test_legacy_fallback_distinguishes_multi_env_local_aliases_and_requires_retained_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fresh_snap() -> dict[str, Any]:
+        return {
+            "availability": "available",
+            "state": "within_budget",
+            "health": "healthy",
+            "age_seconds": 1.0,
+            "budget_s": 60.0,
+        }
+
+    def fresh_sources() -> dict[str, Any]:
+        return {
+            "managed": fresh_snap(),
+            "session_host": fresh_snap(),
+            "standalone_session_host": fresh_snap(),
+            "extension": fresh_snap(),
+            "worktrees": {
+                "completeness": "complete",
+                "freshness": "fresh",
+                "sources": {"demo": fresh_snap()},
+            },
+        }
+
+    client = BridgeClient("http://fixture", token="fixture")
+    queried_hosts: list[str] = []
+
+    def request_multi_env(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        params = kwargs.get("params") or {}
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_inventory": 3, "bridge_fleet": 1},
+            }
+        if path == "/api/v1/machines":
+            return {
+                "machines": [
+                    {
+                        "key": "dual-box",
+                        "is_local": True,
+                        "local_platform": "windows",
+                        "ssh_environments": [
+                            {"name": "windows", "alias": "dual-box-win"},
+                            {"name": "linux", "alias": "dual-box-wsl"},
+                        ],
+                    }
+                ],
+                "topology_errors": [],
+            }
+        if path == "/api/v1/bridges":
+            if params.get("local_only") == "true":
+                ver = 3 if params.get("include_retained_managed") == "true" else 2
+                return {
+                    "version": 1,
+                    "identity_version": ver,
+                    "host": "dual-box",
+                    "complete": True,
+                    "complete_strict": True,
+                    "source_freshness_version": 1,
+                    "freshness_sample_offset_s": 0.0,
+                    "sources": fresh_sources(),
+                    "bridges": [_row(UUID_A, machine="dual-box", worktree_id="wt-win")],
+                }
+            if params.get("fleet") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "dual-box-win": {"availability": "available", "complete": True},
+                            "dual-box-wsl": {"availability": "available", "complete": True},
+                        }
+                    },
+                    "bridges": [],
+                }
+            if params.get("hosts") == "dual-box-wsl":
+                queried_hosts.append("dual-box-wsl")
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "dual-box-wsl": {
+                                "availability": "available",
+                                "complete": True,
+                                "source_freshness_version": 1,
+                                "freshness_sample_offset_s": 0.0,
+                                "sources": fresh_sources(),
+                            }
+                        }
+                    },
+                    "bridges": [_row(UUID_A, host="dual-box-wsl", machine="dual-box-wsl", worktree_id="wt-wsl")],
+                }
+        raise AssertionError(f"unexpected request {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_request", request_multi_env)
+    # The WSL sibling environment on the same machine must NOT be skipped as local:
+    # querying it surfaces the duplicate UUID as 409 ambiguity!
+    with pytest.raises(BridgeClientError) as ambig:
+        client.resolve_uuid_bridge(UUID_A)
+    assert queried_hosts == ["dual-box-wsl"]
+    assert ambig.value.status == 409
+    assert isinstance(ambig.value.detail, dict)
+    assert ambig.value.detail["reason"] == "ambiguous_bridge_selector"
+
+    # When only v2 (no retained-anchor coverage) is available on an older peer,
+    # legacy fallback returns 503 bridge_inventory_incomplete rather than false uniqueness.
+    def request_v2_only(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        params = kwargs.get("params") or {}
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_inventory": 2, "bridge_fleet": 1},
+            }
+        if path == "/api/v1/machines":
+            return {"machines": [], "topology_errors": []}
+        if path == "/api/v1/bridges":
+            if params.get("local_only") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "host": "local-box",
+                    "complete": True,
+                    "complete_strict": True,
+                    "source_freshness_version": 1,
+                    "freshness_sample_offset_s": 0.0,
+                    "sources": fresh_sources(),
+                    "bridges": [_row(UUID_A, machine="local-box")],
+                }
+            if params.get("fleet") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {"local-box": {"availability": "available", "complete": True}}
+                    },
+                    "bridges": [_row(UUID_A, host="local-box", machine="local-box")],
+                }
+        raise AssertionError(f"unexpected request {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_request", request_v2_only)
+    with pytest.raises(BridgeClientError) as no_retained:
+        client.resolve_uuid_bridge(UUID_A)
+    assert no_retained.value.status == 503
+    assert isinstance(no_retained.value.detail, dict)
+    assert no_retained.value.detail["reason"] == "bridge_inventory_incomplete"
+
 
 
 

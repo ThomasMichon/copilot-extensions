@@ -153,6 +153,18 @@ def send_bare_uuid_specialized(
             target=target,
             error="selected bridge has no existing conversation",
         )
+    expected_session_id = getattr(args, "expected_session_id", None)
+    if expected_session_id and expected_session_id.lower() != native.lower():
+        raise SendRefused(
+            "refused_unavailable",
+            reason="expected_mismatch",
+            retryable=False,
+            target=target,
+            error=(
+                f"Target {target!r} resolves to session {native!r}, "
+                f"not expected session {expected_session_id!r}."
+            ),
+        )
     has_live_flags = (
         any(
             getattr(args, name, None)

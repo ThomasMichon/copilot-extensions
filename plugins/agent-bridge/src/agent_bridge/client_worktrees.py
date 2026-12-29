@@ -174,33 +174,92 @@ class InventoryClientMixin:
         complete_strict = True
         sources: dict[str, Any] = {}
 
-        def _local_aliases(local_host: str | None) -> set[str]:
-            names: set[str] = set()
-            if isinstance(local_host, str) and local_host:
-                names.add(local_host.casefold())
+        def _local_aliases(local_host: str | None) -> tuple[set[str], set[str]]:
+            """Return (confirmed_local_aliases, ambiguous_same_machine_aliases)."""
+            import sys
+
+            confirmed: set[str] = set()
+            ambiguous: set[str] = set()
+            local_platform = (
+                "windows" if sys.platform == "win32"
+                else ("macos" if sys.platform == "darwin" else "linux")
+            )
             try:
                 machines, _errors = self.list_machines_with_diagnostics()
             except Exception:
                 machines = []
+            matched_machine = False
             for entry in machines:
                 if not isinstance(entry, dict):
                     continue
                 key = entry.get("key") or entry.get("name")
                 key_cf = key.casefold() if isinstance(key, str) and key else None
                 is_self = entry.get("is_local") is True or entry.get("local") is True or (
-                    key_cf is not None and key_cf in names
+                    isinstance(local_host, str)
+                    and bool(local_host)
+                    and key_cf == local_host.casefold()
                 )
                 if not is_self:
                     continue
-                if key_cf:
-                    names.add(key_cf)
-                for env in entry.get("ssh_environments") or ():
-                    if isinstance(env, dict) and isinstance(env.get("alias"), str) and env["alias"]:
-                        names.add(env["alias"].casefold())
-                for alias in entry.get("aliases") or ():
-                    if isinstance(alias, str) and alias:
-                        names.add(alias.casefold())
-            return names
+                matched_machine = True
+                envs = [e for e in (entry.get("ssh_environments") or ()) if isinstance(e, dict)]
+                serving_platform = entry.get("local_platform") or entry.get("platform")
+                if not isinstance(serving_platform, str) or not serving_platform:
+                    serving_platform = local_platform if len(envs) <= 1 else None
+                if len(envs) <= 1:
+                    if key_cf:
+                        confirmed.add(key_cf)
+                    for env in envs:
+                        alias = env.get("alias")
+                        if isinstance(alias, str) and alias:
+                            if not serving_platform or env.get("name") in (None, serving_platform):
+                                confirmed.add(alias.casefold())
+                            else:
+                                ambiguous.add(alias.casefold())
+                else:
+                    # Multi-environment host (e.g. Windows + WSL/Linux): never treat
+                    # another environment's alias as local; if serving platform is
+                    # unknown on legacy metadata, mark all aliases ambiguous.
+                    if serving_platform:
+                        matching = [
+                            env for env in envs
+                            if env.get("name") == serving_platform
+                            and isinstance(env.get("alias"), str)
+                            and env["alias"]
+                        ]
+                        if len(matching) == 1:
+                            confirmed.add(matching[0]["alias"].casefold())
+                        else:
+                            for env in envs:
+                                if isinstance(env.get("alias"), str) and env["alias"]:
+                                    ambiguous.add(env["alias"].casefold())
+                    else:
+                        if key_cf:
+                            ambiguous.add(key_cf)
+                        for env in envs:
+                            if isinstance(env.get("alias"), str) and env["alias"]:
+                                ambiguous.add(env["alias"].casefold())
+            if not matched_machine and isinstance(local_host, str) and local_host:
+                confirmed.add(local_host.casefold())
+            return confirmed, ambiguous
+
+        def _read_local_retained() -> tuple[dict[str, Any], bool]:
+            try:
+                report = InventoryClientMixin._list_bridges(
+                    self,
+                    local_only=True,
+                    identity_version=3,
+                    include_retained_managed=True,
+                    **scope,
+                )
+                return report, True
+            except BridgeClientError as exc:
+                if exc.status != 426:
+                    raise
+                report = InventoryClientMixin._list_bridges(
+                    self, local_only=True, identity_version=2, **scope,
+                )
+                return report, False
 
         if host is not None:
             host_started = time.monotonic()
@@ -216,6 +275,7 @@ class InventoryClientMixin:
             host_evidence = (host_report.get("sources") or {}).get("hosts", {}).get(host, {})
             if isinstance(host_evidence, dict) and "local" in host_evidence:
                 is_local = host_evidence.get("local") is True
+                locality_ambiguous = False
             else:
                 local_host_name: str | None = None
                 try:
@@ -227,20 +287,49 @@ class InventoryClientMixin:
                         local_host_name = probe_host
                 except (BridgeClientError, BridgeConnectionError):
                     local_host_name = None
-                is_local = host.casefold() in _local_aliases(local_host_name)
-            observations.append((host, is_local, host_report))
-            complete_strict = bool(host_report.get("complete_strict", host_report.get("complete")))
-            if isinstance(host_evidence, dict):
-                freshness_snapshots.append((host, host_started, host_evidence))
+                confirmed_local, ambiguous_local = _local_aliases(local_host_name)
+                is_local = host.casefold() in confirmed_local
+                locality_ambiguous = not is_local and host.casefold() in ambiguous_local
+            if locality_ambiguous:
+                raise BridgeClientError(
+                    503,
+                    {"reason": "bridge_inventory_incomplete", "selector": session_uuid},
+                )
+            if is_local:
+                local_started = time.monotonic()
+                local_report, local_retained_ok = _read_local_retained()
+                observations.append((host, True, local_report))
+                complete_strict = bool(
+                    local_retained_ok
+                    and local_report.get("complete_strict", local_report.get("complete"))
+                )
+                freshness_snapshots.append((host, local_started, local_report))
+                sources = local_report.get("sources", {})
             else:
-                complete_strict = False
-            sources = host_report.get("sources", {})
+                observations.append((host, False, host_report))
+                retained_ok = (
+                    (isinstance(host_evidence, dict) and host_evidence.get("retained_complete") is True)
+                    or (
+                        type(host_report.get("identity_version")) is int
+                        and host_report["identity_version"] >= 3
+                    )
+                )
+                complete_strict = bool(
+                    retained_ok
+                    and host_report.get("complete_strict", host_report.get("complete"))
+                )
+                if isinstance(host_evidence, dict):
+                    freshness_snapshots.append((host, host_started, host_evidence))
+                else:
+                    complete_strict = False
+                sources = host_report.get("sources", {})
         else:
             local_started = time.monotonic()
-            local_report = InventoryClientMixin._list_bridges(
-                self, local_only=True, identity_version=2, **scope,
+            local_report, local_retained_ok = _read_local_retained()
+            local_strict = bool(
+                local_retained_ok
+                and local_report.get("complete_strict", local_report.get("complete"))
             )
-            local_strict = bool(local_report.get("complete_strict", local_report.get("complete")))
             local_host = local_report.get("host")
             local_key = local_host if isinstance(local_host, str) and local_host else "__local__"
             observations.append((local_host, True, local_report))
@@ -256,7 +345,9 @@ class InventoryClientMixin:
             if fleet_report is not None:
                 fleet_hosts = (fleet_report.get("sources") or {}).get("hosts", {})
                 sources["fleet"] = fleet_report.get("sources", {})
-                local_names = _local_aliases(local_host if isinstance(local_host, str) else None)
+                confirmed_local, _ambiguous_local = _local_aliases(
+                    local_host if isinstance(local_host, str) else None
+                )
                 fleet_strict = bool(
                     fleet_report.get("complete_strict", fleet_report.get("complete"))
                 )
@@ -269,7 +360,7 @@ class InventoryClientMixin:
                         continue
                     if isinstance(host_meta, dict) and host_meta.get("local") is True:
                         continue
-                    if remote_host.casefold() in local_names:
+                    if remote_host.casefold() in confirmed_local:
                         continue
                     if not isinstance(host_meta, dict) or host_meta.get("availability") != "available":
                         per_host_strict = False
@@ -287,11 +378,19 @@ class InventoryClientMixin:
                         per_host_strict = False
                         continue
                     observations.append((remote_host, False, host_report))
+                    remote_ev = (host_report.get("sources") or {}).get("hosts", {}).get(remote_host)
+                    retained_ok = (
+                        (isinstance(remote_ev, dict) and remote_ev.get("retained_complete") is True)
+                        or (
+                            type(host_report.get("identity_version")) is int
+                            and host_report["identity_version"] >= 3
+                        )
+                    )
                     host_ok = bool(
-                        host_report.get("complete_strict", host_report.get("complete"))
+                        retained_ok
+                        and host_report.get("complete_strict", host_report.get("complete"))
                     )
                     per_host_strict = per_host_strict and host_ok
-                    remote_ev = (host_report.get("sources") or {}).get("hosts", {}).get(remote_host)
                     if isinstance(remote_ev, dict):
                         freshness_snapshots.append((remote_host, remote_started, remote_ev))
                     else:
