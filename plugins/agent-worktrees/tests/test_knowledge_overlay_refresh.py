@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -80,8 +81,8 @@ def _setup_paired_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    harness_plugins: list[str] = ("core",),
-    knowledge_plugins: list[str] = ("active-tool",),
+    harness_plugins: Sequence[str] = ("core",),
+    knowledge_plugins: Sequence[str] = ("active-tool",),
     knowledge_enabled: dict[str, bool] | None = None,
 ) -> tuple[Path, Path, tracking.WorktreeRecord, tracking.WorktreeRecord, cfg.Config, cfg.Config]:
     """Create a paired harness + knowledge repo with tracked records and NO ambient project."""
@@ -370,7 +371,7 @@ def test_local_cache_worker_recomposes_and_flags_restart_only_for_changed_checko
 def test_update_integration_refreshes_paired_knowledge_overlays_even_if_promoted_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_worktrees import manager_recovery
+    from agent_worktrees import manager_recovery, output, update_events
 
     recorded: list[tuple[str, str, str]] = []
     calls: list[str] = []
@@ -387,19 +388,19 @@ def test_update_integration_refreshes_paired_knowledge_overlays_even_if_promoted
 
     monkeypatch.setattr(kor, "refresh_paired_overlays", fake_refresh)
     monkeypatch.setattr(
-        update_integration.update_events,
+        update_events,
         "enter",
         lambda *_a, **_k: None,
     )
     monkeypatch.setattr(
-        update_integration.update_events,
+        update_events,
         "record",
         lambda phase, step, detail, **_k: recorded.append((phase, step, detail)),
     )
-    monkeypatch.setattr(update_integration.output, "warn", lambda *_a, **_k: None)
+    monkeypatch.setattr(output, "warn", lambda *_a, **_k: None)
     monkeypatch.setattr(manager_recovery, "recover", lambda: {"status": "current"})
     monkeypatch.setattr(
-        update_integration.installer,
+        installer,
         "reconcile_binstubs",
         lambda: {"blocked": [], "preserved": [], "registered": []},
     )
