@@ -1462,7 +1462,7 @@ def test_mixed_v2_reconciler_honors_reject_labels_and_never_claims_recipe_review
 
     bridge = _SharedDbFakeBridge()
     workspaces = _FakeWorkspaces()
-    real_create = lane_runner.create_supervisor_v2
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
 
     def _patched_create(**kwargs: Any) -> Any:
         kwargs["bridge"] = bridge
@@ -1582,4 +1582,307 @@ def test_mixed_v2_reconciler_honors_reject_labels_and_never_claims_recipe_review
     assert store2.get_task(t_new_rejected.id).status is TaskStatusV2.QUEUED  # type: ignore[union-attr]
     store2.close()
     store.close()
+
+
+def test_mixed_v2_reconciler_overlapping_label_and_reject_label_restart(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Restarting with ``--label review --reject-label review`` must still reconcile owned work and enforce capacity."""
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.admission import has_retained_v2_work
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    db_path = tmp_path / "overlap.db"
+    TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+    sup_id = "declared:worker-pools:review-lane"
+
+    t_owned = store.create_task(repo=repo, prompt="Owned review", labels=["review"], now=100.0).task
+    t_fresh = store.create_task(repo=repo, prompt="Fresh review", labels=["review"], now=101.0).task
+    claimed = store.claim_next(sup_id, repo=repo, labels=["review"], now=102.0)
+    assert claimed is not None and claimed.id == t_owned.id
+    store.attach_session(t_owned.id, bridge_session_id="sid-ov-1", worktree_id="wt-ov-1", now=103.0)
+    store.start_task(t_owned.id, sup_id, now=104.0)
+
+    bridge = _SharedDbFakeBridge()
+    bridge.sessions["sid-ov-1"] = "running"
+    workspaces = _FakeWorkspaces()
+
+    def _patched_create(**kwargs: Any) -> Any:
+        kwargs["bridge"] = bridge
+        kwargs["workspaces"] = workspaces
+        return real_create(**kwargs)
+
+    monkeypatch.setattr(lane_runner, "create_supervisor_v2", _patched_create)
+
+    args = argparse.Namespace(
+        url=None,
+        shared=False,
+        local=True,
+        label=["review"],
+        reject_label=["review"],
+        idle_nudge_exempt_label=None,
+        wake_filter_command=None,
+        idle_nudge_interval=None,
+        supervisor_id=sup_id,
+        headless_agent="task-worker",
+        max_concurrent=1,
+        max_attempts=3,
+        no_heartbeat=False,
+        no_pair=False,
+        charter=None,
+        model=None,
+        reasoning_effort=None,
+        machine="host-1",
+    )
+
+    assert has_retained_v2_work(
+        db_path, repo=repo, labels=["review"], reject_labels=["review"], owner=sup_id, machine="host-1"
+    ) is True
+
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db_path, override_file=tmp_path / "ov.json", machine="host-1"
+    ) as (reconcile_fn, gate_fn):
+        # Capacity gate MUST account for the retained owned slot (1 >= max_concurrent=1).
+        assert gate_fn is not None
+        assert gate_fn(object()) is False
+        rep_live = reconcile_fn()
+        assert rep_live is not None
+        assert rep_live.dispatched == []
+        fresh_mid = store.get_task(t_fresh.id)
+        assert fresh_mid is not None and fresh_mid.status is TaskStatusV2.QUEUED
+
+    # After completion, the overlapping-label restart still tears down attachment & workspace cleanly.
+    store.complete_task(t_owned.id, worker=sup_id, result={"ok": True}, now=110.0)
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db_path, override_file=tmp_path / "ov.json", machine="host-1"
+    ) as (reconcile_done, _gate_done):
+        rep_done = reconcile_done()
+        assert rep_done is not None
+        assert rep_done.dispatched == []
+        assert rep_done.cleaned_attachments == [t_owned.id]
+
+    assert store.active_attachment(t_owned.id) is None
+    assert workspaces.released == ["wt-ov-1"]
+    fresh_after = store.get_task(t_fresh.id)
+    assert fresh_after is not None and fresh_after.status is TaskStatusV2.QUEUED
+    assert has_retained_v2_work(
+        db_path, repo=repo, labels=["review"], reject_labels=["review"], owner=sup_id, machine="host-1"
+    ) is False
+    store.close()
+
+
+def test_mixed_v2_reconciler_owner_cleared_retained_resources_after_reject_label_restart(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Adding ``--reject-label`` on restart must keep suspended attachments, yielded cleanups, and failed pre-STARTED launches visible to their original supervisor without admitting fresh rejected work."""
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.admission import has_retained_v2_work
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    repo = "forge.example/org/app"
+    sup_id = "declared:worker-pools:general-task-worker"
+
+    def _make_args() -> argparse.Namespace:
+        return argparse.Namespace(
+            url=None,
+            shared=False,
+            local=True,
+            label=None,
+            reject_label=["recipe:reviewer"],
+            idle_nudge_exempt_label=None,
+            wake_filter_command=None,
+            idle_nudge_interval=None,
+            supervisor_id=sup_id,
+            headless_agent="task-worker",
+            max_concurrent=2,
+            max_attempts=3,
+            no_heartbeat=False,
+            no_pair=False,
+            charter=None,
+            model=None,
+            reasoning_effort=None,
+            machine="host-1",
+        )
+
+    # 1. Suspended attachment (status='suspended', owner=None) is still discovered, counted, and parked.
+    db_susp = tmp_path / "susp.db"
+    TaskQueue(db_susp)
+    st_susp = TaskStoreV2(db_susp)
+    t_susp = st_susp.create_task(repo=repo, prompt="Suspended review", labels=["recipe:reviewer"], now=100.0).task
+    t_susp_fresh = st_susp.create_task(repo=repo, prompt="Fresh review", labels=["recipe:reviewer"], now=101.0).task
+    c_susp = st_susp.claim_next(sup_id, repo=repo, now=102.0)
+    assert c_susp is not None and c_susp.id == t_susp.id
+    st_susp.attach_session(t_susp.id, bridge_session_id="sid-susp-1", worktree_id="wt-susp-1", now=103.0)
+    st_susp.start_task(t_susp.id, sup_id, now=104.0)
+    st_susp.suspend_task(t_susp.id, sup_id, reason="waiting_ci", now=105.0)
+    susp_row = st_susp.get_task(t_susp.id)
+    assert susp_row is not None and susp_row.status is TaskStatusV2.SUSPENDED and susp_row.owner is None
+
+    assert has_retained_v2_work(
+        db_susp, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=sup_id, machine="host-1"
+    ) is True
+    assert st_susp.count_active_slots(
+        repo=repo, machine="host-1", reject_labels=["recipe:reviewer"], allow_owner=sup_id
+    ) == 1
+
+    br_susp = _SharedDbFakeBridge()
+    br_susp.sessions["sid-susp-1"] = "idle"
+    ws_susp = _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner,
+        "create_supervisor_v2",
+        lambda **kw: real_create(**{**kw, "bridge": br_susp, "workspaces": ws_susp}),
+    )
+    with lane_runner.mixed_v2_reconciler(
+        _make_args(), repo=repo, db_path=db_susp, override_file=tmp_path / "ov_s.json", machine="host-1"
+    ) as (reconcile_s, _gate_s):
+        rep_s = reconcile_s()
+        assert rep_s is not None
+        assert rep_s.parked_sessions == [t_susp.id]
+        assert rep_s.dispatched == []
+    assert br_susp.park_calls == ["sid-susp-1"]
+    susp_fresh_after = st_susp.get_task(t_susp_fresh.id)
+    assert susp_fresh_after is not None and susp_fresh_after.status is TaskStatusV2.QUEUED
+    st_susp.close()
+
+    # 2. Yielded cleanups (status='queued', owner=None) are drained without re-claiming the yielded or fresh task.
+    db_yld = tmp_path / "yield.db"
+    TaskQueue(db_yld)
+    st_yld = TaskStoreV2(db_yld)
+    t_yld = st_yld.create_task(repo=repo, prompt="Yielded review", labels=["recipe:reviewer"], now=200.0).task
+    t_yld_fresh = st_yld.create_task(repo=repo, prompt="Fresh review", labels=["recipe:reviewer"], now=201.0).task
+    c_yld = st_yld.claim_next(sup_id, repo=repo, now=202.0)
+    assert c_yld is not None and c_yld.id == t_yld.id
+    st_yld.attach_session(t_yld.id, bridge_session_id="sid-yld-1", worktree_id="wt-yld-1", now=203.0)
+    st_yld.start_task(t_yld.id, sup_id, now=204.0)
+    st_yld.yield_task(t_yld.id, sup_id, note="worker_yield", now=205.0)
+    yld_row = st_yld.get_task(t_yld.id)
+    assert yld_row is not None and yld_row.status is TaskStatusV2.QUEUED and yld_row.owner is None
+    assert len(st_yld.list_workspace_cleanups(repo=repo)) == 1
+
+    assert has_retained_v2_work(
+        db_yld, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=sup_id, machine="host-1"
+    ) is True
+
+    br_yld = _SharedDbFakeBridge()
+    br_yld.sessions["sid-yld-1"] = "running"
+    ws_yld = _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner,
+        "create_supervisor_v2",
+        lambda **kw: real_create(**{**kw, "bridge": br_yld, "workspaces": ws_yld}),
+    )
+    with lane_runner.mixed_v2_reconciler(
+        _make_args(), repo=repo, db_path=db_yld, override_file=tmp_path / "ov_y.json", machine="host-1"
+    ) as (reconcile_y, _gate_y):
+        rep_y = reconcile_y()
+        assert rep_y is not None
+        assert rep_y.dispatched == []
+        assert rep_y.cleaned_attachments == [t_yld.id]
+    assert br_yld.stop_calls == ["sid-yld-1"]
+    assert ws_yld.released == ["wt-yld-1"]
+    assert st_yld.list_workspace_cleanups(repo=repo) == []
+    # Yielded task & fresh task MUST remain QUEUED and once cleanups drain, no retained work remains.
+    yld_after = st_yld.get_task(t_yld.id)
+    yld_fresh_after = st_yld.get_task(t_yld_fresh.id)
+    assert yld_after is not None and yld_after.status is TaskStatusV2.QUEUED
+    assert yld_fresh_after is not None and yld_fresh_after.status is TaskStatusV2.QUEUED
+    assert has_retained_v2_work(
+        db_yld, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=sup_id, machine="host-1"
+    ) is False
+    st_yld.close()
+
+    # 3. Failed pre-STARTED launch (NO 'started' event; only 'claimed') keeps uncertain launch & cleanups visible.
+    db_pre = tmp_path / "prestart.db"
+    TaskQueue(db_pre)
+    st_pre = TaskStoreV2(db_pre)
+    t_uncertain = st_pre.create_task(repo=repo, prompt="Uncertain pre-start", labels=["recipe:reviewer"], now=300.0).task
+    t_pre_cleanup = st_pre.create_task(repo=repo, prompt="Pre-start cleanup", labels=["recipe:reviewer"], now=301.0).task
+    t_pre_fresh = st_pre.create_task(repo=repo, prompt="Fresh review", labels=["recipe:reviewer"], now=302.0).task
+
+    c_unc = st_pre.claim_next(sup_id, repo=repo, now=303.0)
+    assert c_unc is not None and c_unc.id == t_uncertain.id
+    st_pre.record_pending_workspace(
+        t_uncertain.id, sup_id, expected_attempt=c_unc.attempt, worktree_id="wt-unc-1", now=304.0
+    )
+    st_pre.record_pending_launch_attempted(t_uncertain.id, sup_id, expected_attempt=c_unc.attempt, now=305.0)
+    st_pre.yield_claimed_attempt(
+        t_uncertain.id,
+        sup_id,
+        expected_attempt=c_unc.attempt,
+        note="uncertain_bridge_timeout",
+        retry_after=10.0,
+        preserve_pending=True,
+        launch_attempted=True,
+        now=306.0,
+    )
+
+    c_cln = st_pre.claim_next(sup_id, repo=repo, now=307.0)
+    assert c_cln is not None and c_cln.id == t_pre_cleanup.id
+    st_pre.record_pending_workspace(
+        t_pre_cleanup.id, sup_id, expected_attempt=c_cln.attempt, worktree_id="wt-pre-cln-1", now=308.0
+    )
+    st_pre.yield_task(
+        t_pre_cleanup.id,
+        sup_id,
+        note="pre_started_failure",
+        now=309.0,
+    )
+
+    unc_row = st_pre.get_task(t_uncertain.id)
+    cln_row = st_pre.get_task(t_pre_cleanup.id)
+    assert unc_row is not None and unc_row.status is TaskStatusV2.QUEUED and unc_row.owner is None
+    assert cln_row is not None and cln_row.status is TaskStatusV2.QUEUED and cln_row.owner is None
+    # Verify neither pre-STARTED task has a 'started' event.
+    assert not any(ev.to_status == "started" for ev in st_pre.list_events(t_uncertain.id))
+    assert not any(ev.to_status == "started" for ev in st_pre.list_events(t_pre_cleanup.id))
+
+    assert has_retained_v2_work(
+        db_pre, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=sup_id, machine="host-1"
+    ) is True
+    assert [t.id for t in st_pre.list_pending_unattached_launches(
+        repo=repo, machine="host-1", reject_labels=["recipe:reviewer"], allow_owner=sup_id, now=310.0
+    )] == [t_uncertain.id]
+    assert st_pre.count_active_slots(
+        repo=repo, machine="host-1", reject_labels=["recipe:reviewer"], allow_owner=sup_id
+    ) == 1
+
+    br_pre = _SharedDbFakeBridge()
+    ws_pre = _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner,
+        "create_supervisor_v2",
+        lambda **kw: real_create(**{**kw, "bridge": br_pre, "workspaces": ws_pre}),
+    )
+    with lane_runner.mixed_v2_reconciler(
+        _make_args(), repo=repo, db_path=db_pre, override_file=tmp_path / "ov_p.json", machine="host-1"
+    ) as (reconcile_p, _gate_p):
+        rep_p = reconcile_p()
+        assert rep_p is not None
+        # Step 1 drains pre-STARTED failure cleanup and Step 2b reclaims the timed-out
+        # uncertain pre-STARTED launch (enqueuing its teardown), without claiming fresh work.
+        assert rep_p.dispatched == []
+        assert rep_p.cleaned_attachments == [t_pre_cleanup.id]
+        assert rep_p.timed_out_rounds == [t_uncertain.id]
+        # Next cycle drains the reclaimed uncertain launch's session & workspace cleanups too.
+        rep_p2 = reconcile_p()
+        assert rep_p2 is not None
+        assert rep_p2.dispatched == []
+        assert rep_p2.cleaned_attachments == [t_uncertain.id]
+
+    assert set(ws_pre.released) == {"wt-pre-cln-1", "wt-unc-1"}
+    assert st_pre.list_workspace_cleanups(repo=repo) == []
+    assert st_pre.list_session_cleanups(repo=repo) == []
+    pre_unc_after = st_pre.get_task(t_uncertain.id)
+    pre_cln_after = st_pre.get_task(t_pre_cleanup.id)
+    pre_fresh_after = st_pre.get_task(t_pre_fresh.id)
+    assert pre_unc_after is not None and pre_unc_after.status is TaskStatusV2.QUEUED
+    assert pre_cln_after is not None and pre_cln_after.status is TaskStatusV2.QUEUED
+    assert pre_fresh_after is not None and pre_fresh_after.status is TaskStatusV2.QUEUED
+    assert has_retained_v2_work(
+        db_pre, repo=repo, labels=None, reject_labels=["recipe:reviewer"], owner=sup_id, machine="host-1"
+    ) is False
+    st_pre.close()
 

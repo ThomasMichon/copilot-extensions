@@ -574,7 +574,6 @@ def mixed_v2_reconciler(
     raw_reject_labels = [
         label for label in (getattr(args, "reject_label", None) or []) if label
     ]
-    reject_set = set(raw_reject_labels)
     canonical_repo = canonicalize_remote(repo) if repo else None
     raw_db = env.get("AGENT_DISPATCH_DB")
     eff_db = (
@@ -596,7 +595,7 @@ def mixed_v2_reconciler(
         or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
     )
     candidate_scopes: list[list[str] | None] = (
-        [[lbl] for lbl in raw_labels if lbl not in reject_set] if raw_labels else [None]
+        [[lbl] for lbl in raw_labels] if raw_labels else [None]
     )
     active_scopes = [
         scope

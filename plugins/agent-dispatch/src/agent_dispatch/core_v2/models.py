@@ -344,9 +344,10 @@ def build_label_filter_sql(
     """Build parameterized SQL clauses matching tasks containing all (or any) labels and none of ``reject_labels``.
 
     When ``allow_owner`` is supplied alongside ``reject_labels``, tasks currently owned by
-    ``allow_owner`` (or concluded tasks whose latest ``started`` event belongs to ``allow_owner``)
-    remain visible so an already-owned task can finish reconciling and drain its cleanups even if
-    its label is later added to ``reject_labels`` across a restart.
+    ``allow_owner`` (or owner-cleared tasks whose latest ``claimed``/``started`` event belongs to
+    ``allow_owner``) remain visible so retained attachments, uncertain pre-STARTED launches,
+    suspended sessions, and deferred cleanups stay managed across restarts without admitting fresh
+    rejected work.
     """
     norm = normalize_labels(labels)
     norm_reject = normalize_labels(reject_labels)
@@ -379,9 +380,11 @@ def build_label_filter_sql(
         if allow_owner:
             clauses.append(
                 f"({table_alias}.owner = ? "
-                f"OR ({table_alias}.status IN ('completed', 'abandoned', 'dead_letter', 'submitted') "
+                f"OR (({table_alias}.owner IS NULL OR {table_alias}.owner = '') "
                 f"AND (SELECT te.worker FROM task_events te "
-                f"WHERE te.task_id = {table_alias}.id AND te.to_status = 'started' "
+                f"WHERE te.task_id = {table_alias}.id "
+                f"AND te.to_status IN ('claimed', 'started') "
+                f"AND te.worker IS NOT NULL "
                 f"ORDER BY te.id DESC LIMIT 1) = ?) "
                 f"OR {reject_check})"
             )

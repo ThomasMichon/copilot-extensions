@@ -143,8 +143,8 @@ def has_retained_v2_work(
         if "core_v2_managed" not in task_cols:
             return False
         eff_owner = owner if (owner and has_table(conn, "task_events")) else None
-        label_sql, label_params = build_label_filter_sql(
-            labels, reject_labels=reject_labels, allow_owner=eff_owner, table_alias="tasks"
+        eligible_label_sql, eligible_label_params = build_label_filter_sql(
+            labels, reject_labels=reject_labels, allow_owner=None, table_alias="tasks"
         )
         has_tm = "target_machine" in task_cols
         tm_col = ", target_machine" if has_tm else ""
@@ -153,12 +153,32 @@ def has_retained_v2_work(
             "WHERE core_v2_managed = 1 "
             "AND status IN ('queued', 'claimed', 'started', 'suspended', 'submitted') "
             "AND (? IS NULL OR repo = ?) "
-            f"{label_sql}",
-            (repo, repo, *label_params),
+            f"{eligible_label_sql}",
+            (repo, repo, *eligible_label_params),
         ).fetchall()
         for row in rows:
             if not has_tm or row_machine_matches(row["target_machine"], machine):
                 return True
+        if eff_owner and reject_labels:
+            owner_label_sql, owner_label_params = build_label_filter_sql(
+                labels, reject_labels=reject_labels, allow_owner=eff_owner, table_alias="tasks"
+            )
+            pending_sql = (
+                " OR (status = 'queued' AND (pending_dedup_key IS NOT NULL OR pending_worktree_id IS NOT NULL))"
+                if ("pending_dedup_key" in task_cols and "pending_worktree_id" in task_cols)
+                else ""
+            )
+            owner_rows = conn.execute(
+                f"SELECT id{tm_col} FROM tasks "  # noqa: S608
+                "WHERE core_v2_managed = 1 "
+                f"AND (status IN ('claimed', 'started', 'suspended', 'submitted'){pending_sql}) "
+                "AND (? IS NULL OR repo = ?) "
+                f"{owner_label_sql}",
+                (repo, repo, *owner_label_params),
+            ).fetchall()
+            for row in owner_rows:
+                if not has_tm or row_machine_matches(row["target_machine"], machine):
+                    return True
         if has_table(conn, "task_attachments"):
             att_label_sql, att_label_params = build_label_filter_sql(
                 labels,
