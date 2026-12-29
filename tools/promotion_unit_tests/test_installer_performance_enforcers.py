@@ -198,6 +198,16 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
             return self._inner.hexdigest()
 
     monkeypatch.setattr(_hashlib, "sha256", lambda data=b"": _CountingHash(data))
+    snapshot_mod = sys.modules["installer_wheel_snapshot"]
+    real_file_sig = snapshot_mod._file_sig
+
+    # 1. Normal path (POSIX st_ctime_ns or Windows ChangeTime available): must stay
+    #    strictly within the 2-pass ceiling for both wrapper calls and actual SHA-256 bytes.
+    def _available_sig(src: Path, native: Callable[[Path], str]) -> tuple[int, int, int, int, int, int | None]:
+        st = Path(native(src)).lstat()
+        return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, 1)
+
+    monkeypatch.setattr(snapshot_mod, "_file_sig", _available_sig)
     dest = tmp_path / "frozen"
     frozen = engine.freeze_inputs(plugin, dest, closed_wheel_source=True)
     assert frozen.closed_wheel_source is True
@@ -205,11 +215,11 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
     max_passes = _budget_ceiling("io", "closed_wheel_freeze_hash_passes")
     assert hash_passes <= max_passes, (
         f"closed_wheel freeze_inputs performed {hash_passes} full hash passes "
-        f"(budget ceiling: {max_passes}, target: 1)"
+        f"(budget ceiling: {max_passes}, target: 2)"
     )
     total_input_bytes = sum(p.stat().st_size for p in hashed_paths_per_pass[0])
-    # Single canonical pass hashes each file's bytes once plus small manifest framing
-    # (relative paths + hex digests), well below 2x payload bytes for larger inputs.
+    # Two canonical passes hash each file's bytes at most twice plus small manifest
+    # framing (relative paths + hex digests), well below 3x payload bytes.
     assert hashed_payload_bytes <= total_input_bytes * max_passes + 2048, (
         f"closed_wheel freeze_inputs hashed {hashed_payload_bytes} bytes for "
         f"{total_input_bytes} bytes of input (max passes={max_passes})"
@@ -225,6 +235,22 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
         )
     else:
         assert generated_hashed <= 1
+
+    # 2. Windows ChangeTime-unavailable fallback: when ChangeTime is None on Windows
+    #    (e.g. non-NTFS volume), freeze_inputs falls back to 3 passes and still succeeds.
+    def _unavailable_win_sig(src: Path, native: Callable[[Path], str]) -> tuple[int, int, int, int, int, int | None]:
+        st = Path(native(src)).lstat()
+        return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, None)
+
+    hash_passes = 0
+    hashed_payload_bytes = 0
+    monkeypatch.setattr(snapshot_mod, "_file_sig", _unavailable_win_sig)
+    monkeypatch.setattr(snapshot_mod.os, "name", "nt")
+    dest_fallback = tmp_path / "frozen-fallback"
+    frozen_fallback = engine.freeze_inputs(plugin, dest_fallback, closed_wheel_source=True)
+    assert frozen_fallback.closed_wheel_source is True
+    assert hash_passes == 3
+    assert real_file_sig is not None
 
 
 def test_enforcer2_closed_wheel_freeze_retains_dist_and_build_and_detects_mid_freeze_mutation(
@@ -456,20 +482,20 @@ def test_enforcer2_closed_wheel_freeze_rejects_equal_length_dest_and_mtime_prese
                 return self._inner.__exit__(*args)
 
             def tell(self) -> int:
-                return self._inner.tell()
+                return int(self._inner.tell())
 
             def rollover(self) -> None:
                 self._inner.rollover()
 
             def seek(self, pos: int) -> int:
-                return self._inner.seek(pos)
+                return int(self._inner.seek(pos))
 
             def write(self, data: bytes) -> int:
                 tampered = data.replace(b"VALUE = 1", b"VALUE = 9")
-                return self._inner.write(tampered)
+                return int(self._inner.write(tampered))
 
             def read(self, size: int = -1) -> bytes:
-                return self._inner.read(size)
+                return bytes(self._inner.read(size))
 
         monkeypatch.setattr(engine.tempfile, "SpooledTemporaryFile", _CorruptingSpool)
         dest_buf = tmp_path / f"frozen-buf-corrupt-{rolled_to_disk}"
