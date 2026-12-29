@@ -481,6 +481,32 @@ def test_queue_rejects_scope_bound_to_prepublication_revision_when_replacing_han
     assert queue.get_reservation(reservation.key) == reservation
 
 
+@pytest.mark.parametrize("explicit_handle", [False, True])
+def test_queue_cannot_reopen_scoped_startup_with_the_prior_revision(
+    tmp_path: Path, explicit_handle: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    revision = reservation.startup_revision
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-fixture", 0, None, scope={
+            "worker": "script-fixture", "task": task.id, "reservation": reservation.key,
+            "revision": revision,
+        },
+    )
+    queue.record_spawn(reservation.key, session_handle=handle, startup_revision=revision)
+    completed = queue.record_spawn(
+        reservation.key, session_handle=handle, startup_revision=revision, startup_complete=True,
+    )
+    with pytest.raises(TaskError, match="exact unpublished startup revision"):
+        queue.record_spawn(
+            reservation.key, startup_revision=revision, startup_complete=False,
+            session_handle=handle if explicit_handle else None,
+        )
+    assert queue.get_reservation(reservation.key) == completed
+
+
 @pytest.mark.parametrize(("publication", "interruption"), [
     ("committed", None), ("readback-unavailable", None), ("uncommitted", "payload"),
     ("uncommitted", "directory"), ("uncommitted", "parent-sync"),

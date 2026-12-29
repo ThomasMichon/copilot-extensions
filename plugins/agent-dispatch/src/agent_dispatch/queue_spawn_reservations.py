@@ -797,11 +797,11 @@ class SpawnReservationMixin(SpawnDeferralMixin, SpawnCompletionMixin, SpawnRelea
             ):
                 advance_pool_startup(conn, key, self._now(now))
                 revision += 1
-            if changed_handle:
+            if changed_handle or revision != row["startup_revision"]:
                 from .spawn_script_body import require_script_scope_revision
-
+                effective = row["session_handle"] if session_handle is None else session_handle
                 require_script_scope_revision(
-                    session_handle, key, row["task_id"], revision, startup_complete,
+                    effective, key, row["task_id"], revision, startup_complete,
                 )
             try:
                 conn.execute(
