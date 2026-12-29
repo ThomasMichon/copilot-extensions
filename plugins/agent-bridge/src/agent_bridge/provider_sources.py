@@ -360,10 +360,11 @@ def _is_own_standalone_fallback(
     fallback_path = Path(fallback.source_path)
     if normalized_path(fallback_path.parent) != normalized_path(registry_root):
         return False
-    if fallback_path.name.casefold() != f"{plugin_name}.standalone.json".casefold():
+    expected_name = f"{plugin_name}.standalone.json"
+    if os.path.normcase(fallback_path.name) != os.path.normcase(expected_name):
         return False
-    expected_cmd = (f"{plugin_name}.cmd" if os.name == "nt" else plugin_name).casefold()
-    return Path(fallback.command[0]).name.casefold() == expected_cmd
+    expected_cmd = f"{plugin_name}.cmd" if os.name == "nt" else plugin_name
+    return os.path.normcase(Path(fallback.command[0]).name) == os.path.normcase(expected_cmd)
 
 
 def _classify_manifest(

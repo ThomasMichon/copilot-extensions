@@ -119,9 +119,18 @@ def test_active_plugin_supersedes_own_standalone_fallback_without_findings(
     provider_sources.clear_provider_discovery_cache()
 
 
+@pytest.mark.parametrize(
+    ("cmd_name", "fallback_restricted"),
+    [
+        ("custom-wrapper", False),
+        ("agent-codespaces", True),
+    ],
+)
 def test_standalone_fallback_with_foreign_command_or_restricted_mismatch_still_flags_duplicate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    cmd_name: str,
+    fallback_restricted: bool,
 ) -> None:
     provider_sources.clear_provider_discovery_cache()
     bridge_cfg = tmp_path / "a-bridge"
@@ -129,8 +138,8 @@ def test_standalone_fallback_with_foreign_command_or_restricted_mismatch_still_f
     source, _ = _make_plugin(
         plugin_root, name="agent-codespaces", namespace="codespace", restricted=False,
     )
-    foreign_bin = _make_shim(
-        tmp_path / "local-bin" / ("custom-wrapper.cmd" if os.name == "nt" else "custom-wrapper")
+    fallback_bin = _make_shim(
+        tmp_path / "local-bin" / (f"{cmd_name}.cmd" if os.name == "nt" else cmd_name)
     )
     providers_dir = bridge_cfg / "providers.d"
     providers_dir.mkdir(parents=True, exist_ok=True)
@@ -138,9 +147,9 @@ def test_standalone_fallback_with_foreign_command_or_restricted_mismatch_still_f
         json.dumps({
             "schema_version": 0,
             "namespace": "codespace",
-            "restricted": False,
+            "restricted": fallback_restricted,
             "description": "Custom wrapper",
-            "command": [str(foreign_bin)],
+            "command": [str(fallback_bin)],
         }),
         encoding="utf-8",
     )
