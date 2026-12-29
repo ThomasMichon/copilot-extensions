@@ -1419,7 +1419,7 @@ def test_mixed_v2_reconciler_honors_reject_labels_and_never_claims_recipe_review
     from agent_dispatch.core_v2.admission import has_retained_v2_work
 
     db_path = tmp_path / "tasks.db"
-    queue = TaskQueue(db_path)
+    TaskQueue(db_path)
     store = TaskStoreV2(db_path)
     repo = "forge.example/org/app"
 
