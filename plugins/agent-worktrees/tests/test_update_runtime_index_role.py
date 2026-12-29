@@ -279,3 +279,116 @@ def test_preflight_inprocess_isolates_colliding_payloads_and_restores_state_on_f
         environment={},
         deadline_s=0.0,
     ) is False
+
+
+def test_preflight_inprocess_enforces_positive_deadlines_during_reader_hashing_and_completion(
+    tmp_path: Path,
+) -> None:
+    import json
+    import time
+    from agent_worktrees import _preflight_inprocess
+
+    # 1. Slow activation reader exceeding timeout_s fails closed promptly without stalling.
+    slow_script = tmp_path / "slow_reader.py"
+    slow_script.write_text("import time\ntime.sleep(10.0)\nprint('host')\n", encoding="utf-8")
+    started = time.monotonic()
+    rc, out = _preflight_inprocess.run_preflight_script(
+        slow_script, [], cwd=tmp_path, environment={}, timeout_s=0.05,
+    )
+    elapsed = time.monotonic() - started
+    assert rc == 1 and out == ""
+    assert elapsed < 2.0
+
+    # 2. Positive deadline expiring mid-assembly_hash stops further file work via on_progress.
+    hash_scripts = tmp_path / "hash-scripts"
+    hash_scripts.mkdir()
+    hash_log = tmp_path / "hash-steps.log"
+    (hash_scripts / "versioned_runtime.py").write_text(
+        "SLOT_PYTHON_SUBPATHS = ()\n"
+        "def is_complete(*_a, **_kw): return True\n"
+        "def slot_python(*_a, **_kw): return 'ok'\n",
+        encoding="utf-8",
+    )
+    (hash_scripts / "versioned_runtime_readiness.py").write_text(
+        "def deployment_runtime_version(*_a, **_kw): return '1.0.0'\n", encoding="utf-8",
+    )
+    (hash_scripts / "versioned_runtime_source.py").write_text(
+        "import time\n"
+        "def assembly_hash(_payload, *, on_progress=None):\n"
+        f"    log = open({str(hash_log)!r}, 'a', encoding='utf-8')\n"
+        "    try:\n"
+        "        for i in range(10):\n"
+        "            log.write(f'{i}\\n'); log.flush()\n"
+        "            time.sleep(0.15)\n"
+        "            if on_progress is not None:\n"
+        "                on_progress()\n"
+        "    finally:\n"
+        "        log.close()\n"
+        "    return 'a' * 64\n"
+        "def runtime_version(pkg, commit, digest): return f'{pkg}+source.{commit}.{digest[:16]}'\n",
+        encoding="utf-8",
+    )
+    hash_root = tmp_path / "hash-root"
+    hash_root.mkdir()
+    (hash_root / "deploy-manifest.json").write_text(
+        json.dumps({
+            "runtime_version": "1.0.0+source." + "a" * 40 + "." + "a" * 16,
+            "runtime_source": {
+                "plugin": "agent-example",
+                "package_version": "1.0.0",
+                "source_commit": "a" * 40,
+                "assembly_hash": "a" * 64,
+                "runtime_version": "1.0.0+source." + "a" * 40 + "." + "a" * 16,
+            },
+        }),
+        encoding="utf-8",
+    )
+    (hash_root / "current-version").write_text(
+        "1.0.0+source." + "a" * 40 + "." + "a" * 16 + "\n", encoding="utf-8",
+    )
+    assert _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=hash_scripts,
+        payload=tmp_path,
+        root=hash_root,
+        package="1.0.0",
+        plugin="agent-example",
+        prepared=False,
+        promoted_commit="a" * 40,
+        environment={},
+        deadline_s=0.45,
+    ) is False
+    steps_run = hash_log.read_text(encoding="utf-8").splitlines()
+    assert 1 <= len(steps_run) < 10
+
+    # 3. Positive deadline expiring during is_complete() must NOT return True.
+    slow_comp_scripts = tmp_path / "slow-complete-scripts"
+    slow_comp_scripts.mkdir()
+    (slow_comp_scripts / "versioned_runtime.py").write_text(
+        "import time\n"
+        "SLOT_PYTHON_SUBPATHS = ()\n"
+        "def is_complete(*_a, **_kw):\n"
+        "    time.sleep(0.45)\n"
+        "    return True\n"
+        "def slot_python(*_a, **_kw): return 'ok'\n",
+        encoding="utf-8",
+    )
+    (slow_comp_scripts / "versioned_runtime_readiness.py").write_text(
+        "def deployment_runtime_version(*_a, **_kw): return '1.0.0'\n", encoding="utf-8",
+    )
+    comp_root = tmp_path / "comp-root"
+    comp_root.mkdir()
+    (comp_root / "deploy-manifest.json").write_text(
+        json.dumps({"runtime_version": "1.0.0"}), encoding="utf-8",
+    )
+    (comp_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    assert _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=slow_comp_scripts,
+        payload=tmp_path,
+        root=comp_root,
+        package="1.0.0",
+        plugin="agent-example",
+        prepared=False,
+        promoted_commit="",
+        environment={},
+        deadline_s=0.30,
+    ) is False

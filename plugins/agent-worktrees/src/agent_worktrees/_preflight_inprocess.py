@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import io
 import json
 import os
 import re
 import runpy
 import stat
+import subprocess as _subprocess_mod
 import sys
 import sysconfig
 import time
@@ -24,6 +26,7 @@ from typing import Any
 
 _MAX_METADATA_BYTES = 1_048_576
 _DEFAULT_FOOTPRINT_DEADLINE_S = 15.0
+_DEFAULT_SCRIPT_TIMEOUT_S = 60.0
 
 _ISOLATED_PREFIXES = (
     "versioned_runtime",
@@ -164,16 +167,53 @@ def isolated_preflight_context(
                 sys.modules[mod_name] = module
 
 
+@contextlib.contextmanager
+def _bounded_blocking_operations(deadline: float) -> Iterator[None]:
+    """Clamp nested subprocess timeouts and sleeps inside a preflight script to ``deadline``."""
+    orig_run = getattr(_subprocess_mod, "run")
+    orig_sleep = time.sleep
+
+    def _clamped_run(*args: Any, **kwargs: Any) -> Any:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            cmd = args[0] if args else kwargs.get("args", ())
+            raise _subprocess_mod.TimeoutExpired(cmd, 0)
+        requested = kwargs.get("timeout")
+        if requested is None:
+            kwargs["timeout"] = remaining
+        else:
+            kwargs["timeout"] = min(float(requested), remaining)
+        return orig_run(*args, **kwargs)
+
+    def _clamped_sleep(seconds: float) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or seconds > remaining:
+            if remaining > 0:
+                orig_sleep(remaining)
+            raise TimeoutError("preflight script deadline expired")
+        orig_sleep(seconds)
+
+    setattr(_subprocess_mod, "run", _clamped_run)
+    setattr(time, "sleep", _clamped_sleep)
+    try:
+        yield
+    finally:
+        setattr(_subprocess_mod, "run", orig_run)
+        setattr(time, "sleep", orig_sleep)
+
+
 def run_preflight_script(
     script: Path,
     argv: Sequence[str],
     *,
     cwd: Path,
     environment: Mapping[str, str],
+    timeout_s: float = _DEFAULT_SCRIPT_TIMEOUT_S,
 ) -> tuple[int, str]:
-    """Execute a payload preflight helper script in-process without spawning Python."""
-    if not script.is_file():
+    """Execute a payload preflight helper script in-process with a finite deadline."""
+    if not script.is_file() or timeout_s <= 0:
         return 1, ""
+    deadline = time.monotonic() + timeout_s
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     saved_argv = list(sys.argv)
@@ -181,6 +221,7 @@ def run_preflight_script(
     try:
         with (
             isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
+            _bounded_blocking_operations(deadline),
             contextlib.redirect_stdout(stdout_buf),
             contextlib.redirect_stderr(stderr_buf),
         ):
@@ -198,6 +239,8 @@ def run_preflight_script(
                 returncode = 1
     finally:
         sys.argv = saved_argv
+    if time.monotonic() > deadline:
+        return 1, ""
     return returncode, stdout_buf.getvalue()
 
 
@@ -221,6 +264,10 @@ def runtime_footprint_current(
     def _expired() -> bool:
         return time.monotonic() > deadline
 
+    def _check_deadline() -> None:
+        if _expired():
+            raise TimeoutError("preflight footprint probe deadline expired")
+
     if (
         not (scripts_dir / "versioned_runtime.py").is_file()
         or not (scripts_dir / "versioned_runtime_readiness.py").is_file()
@@ -228,15 +275,14 @@ def runtime_footprint_current(
         return False
     if not prepared and plugin == "agent-containers" and not (scripts_dir / "runtime_profile.py").is_file():
         return False
+    ready = False
     try:
         deployment = json.loads(_read_ordinary_text(root / "deploy-manifest.json"))
-        if _expired():
-            return False
+        _check_deadline()
         with isolated_preflight_context((scripts_dir,), environment=environment):
             runtime = importlib.import_module("versioned_runtime")
             readiness = importlib.import_module("versioned_runtime_readiness")
-            if _expired():
-                return False
+            _check_deadline()
             if prepared:
                 expected = deployment.get("runtime_version")
             elif plugin == "agent-containers":
@@ -262,9 +308,11 @@ def runtime_footprint_current(
                     and isinstance(rv, str)
                 ):
                     vrs = importlib.import_module("versioned_runtime_source")
-                    digest = vrs.assembly_hash(payload)
-                    if _expired():
-                        return False
+                    if "on_progress" in inspect.signature(vrs.assembly_hash).parameters:
+                        digest = vrs.assembly_hash(payload, on_progress=_check_deadline)
+                    else:
+                        digest = vrs.assembly_hash(payload)
+                    _check_deadline()
                     expected_base = vrs.runtime_version(package, promoted_commit, digest)
                     rv_ok = (
                         rs.get("assembly_hash") == digest
@@ -286,28 +334,28 @@ def runtime_footprint_current(
                     expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
             else:
                 expected = readiness.deployment_runtime_version(payload, package, plugin, deployment)
-            if _expired():
-                return False
+            _check_deadline()
             marker = root / "current-version"
             if marker.exists() or marker.is_symlink():
                 current_text = _read_ordinary_text(marker).strip()
-                if _expired():
-                    return False
-                return bool(
+                _check_deadline()
+                ready = bool(
                     current_text == expected
                     and runtime.is_complete(root, expected)
                     and runtime.slot_python(root, expected) is not None
                 )
-            return bool(
-                not prepared
-                and expected == package
-                and any(
-                    not runtime._is_link(root / name) and (root / name / sub).is_file()
-                    for name in (".venv", "venv")
-                    for sub in runtime.SLOT_PYTHON_SUBPATHS
+            else:
+                ready = bool(
+                    not prepared
+                    and expected == package
+                    and any(
+                        not runtime._is_link(root / name) and (root / name / sub).is_file()
+                        for name in (".venv", "venv")
+                        for sub in runtime.SLOT_PYTHON_SUBPATHS
+                    )
                 )
-            )
     except (
         OSError, ValueError, KeyError, TypeError, ImportError, AttributeError, RuntimeError, SyntaxError,
     ):
         return False
+    return ready and not _expired()

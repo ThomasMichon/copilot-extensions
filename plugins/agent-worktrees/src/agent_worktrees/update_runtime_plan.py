@@ -124,6 +124,7 @@ def _index_repository(
             ["--repo", str(candidate), "--machine", machine],
             cwd=payload,
             environment=environment,
+            timeout_s=INDEX_ROLE_RESOLVER_TIMEOUT_S,
         )
         role = stdout.strip()
         if returncode or role not in {"host", "client", "unconfigured"}:
@@ -149,6 +150,7 @@ def _vault_inactive(payload: Path, project: Path, environment: Mapping[str, str]
         ["--cwd", str(project), "--invocation-cwd", str(payload)],
         cwd=payload,
         environment=environment,
+        timeout_s=60.0,
     )
     try:
         evidence = json.loads(stdout, object_pairs_hook=strict_json_object)
