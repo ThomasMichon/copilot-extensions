@@ -675,6 +675,7 @@ def _emitter_entitled_to_local_control_command(
             return False
         idx = mod_idx + 2
     # Walk top-level options before subcommand; refuse shared/explicit-URL/explicit-token invocations.
+    explicit_local_cli = False
     while idx < len(tokens) and tokens[idx].startswith("-"):
         flag = tokens[idx]
         opt, has_eq, _val = flag.partition("=")
@@ -684,6 +685,7 @@ def _emitter_entitled_to_local_control_command(
             idx += 1 if has_eq else 2
             continue
         if opt in {"--local"} and not has_eq:
+            explicit_local_cli = True
             idx += 1
             continue
         return False
@@ -708,6 +710,12 @@ def _emitter_entitled_to_local_control_command(
         return False
     authority = (_get_env_key(env, "AGENT_DISPATCH_TASK_AUTHORITY") or "").strip().lower()
     if authority not in {"", "local"}:
+        return False
+    pinned_local = explicit_local_cli or authority == "local"
+    if not pinned_local and (
+        (_get_env_key(env, "AGENT_DISPATCH_FAILOVER_MACHINE") or "").strip()
+        or (_get_env_key(env, "AGENT_DISPATCH_SHARED_URL") or "").strip()
+    ):
         return False
     if (_get_env_key(env, "AGENT_DISPATCH_URL") or "").strip():
         return False

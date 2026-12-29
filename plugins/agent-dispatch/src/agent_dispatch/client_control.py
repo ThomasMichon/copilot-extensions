@@ -271,10 +271,229 @@ def _verify_routing_instance(
     return numeric_url, resolved_host, ep.port
 
 
+def _windows_established_peer_pid(
+    peer_host: str, peer_port: int, client_host: str, client_port: int,
+) -> int | None:
+    """Attribute the server-side socket for an exact established TCP 4-tuple on Windows."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+    import ipaddress
+    import socket
+    import struct
+
+    peer_ip = ipaddress.ip_address(peer_host.strip("[]"))
+    client_ip = ipaddress.ip_address(client_host.strip("[]"))
+    if peer_ip.version != client_ip.version:
+        return None
+    ipv4 = peer_ip.version == 4
+    family = socket.AF_INET if ipv4 else socket.AF_INET6
+    query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    query.argtypes = [w.LPVOID, ctypes.POINTER(w.DWORD), w.BOOL, w.ULONG, w.ULONG, w.ULONG]
+    query.restype = w.DWORD
+    size = w.DWORD()
+    for _ in range(4):
+        if size.value > 16 * 1024 * 1024:
+            break
+        buf = ctypes.create_string_buffer(size.value) if size.value else None
+        # TCP_TABLE_OWNER_PID_CONNECTIONS = 4
+        result = query(buf, ctypes.byref(size), False, family, 4, 0)
+        if result == 122:
+            continue
+        if result or buf is None or not 4 <= size.value <= len(buf):
+            break
+        raw = buf.raw
+        count, = struct.unpack_from("<I", raw)
+        stride = 24 if ipv4 else 56
+        if count > (size.value - 4) // stride:
+            break
+        owners: list[int] = []
+        for i in range(count):
+            offset = 4 + stride * i
+            if ipv4:
+                state, = struct.unpack_from("<I", raw, offset)
+                if state != 5:  # MIB_TCP_STATE_ESTAB
+                    continue
+                l_addr = raw[offset + 4 : offset + 8]
+                l_port, = struct.unpack_from("!H", raw, offset + 8)
+                r_addr = raw[offset + 12 : offset + 16]
+                r_port, = struct.unpack_from("!H", raw, offset + 16)
+                owning_pid, = struct.unpack_from("<I", raw, offset + 20)
+            else:
+                state, = struct.unpack_from("<I", raw, offset + 48)
+                if state != 5:
+                    continue
+                l_addr = raw[offset : offset + 16]
+                l_port, = struct.unpack_from("!H", raw, offset + 20)
+                r_addr = raw[offset + 24 : offset + 40]
+                r_port, = struct.unpack_from("!H", raw, offset + 44)
+                owning_pid, = struct.unpack_from("<I", raw, offset + 52)
+            if (
+                l_addr == peer_ip.packed
+                and l_port == peer_port
+                and r_addr == client_ip.packed
+                and r_port == client_port
+            ):
+                owners.append(owning_pid)
+        if len(owners) == 1 and owners[0] > 0:
+            return owners[0]
+        return None
+    return None
+
+
+def _linux_established_peer_inodes(
+    peer_host: str, peer_port: int, client_host: str, client_port: int,
+) -> set[int] | None:
+    """Query the server-side established TCP socket inode for an exact 4-tuple on Linux."""
+    import ipaddress
+    import socket
+    import struct
+
+    peer_ip = ipaddress.ip_address(peer_host.strip("[]"))
+    client_ip = ipaddress.ip_address(client_host.strip("[]"))
+    if peer_ip.version != client_ip.version:
+        return None
+    af_netlink = getattr(socket, "AF_NETLINK", None)
+    if af_netlink is not None:
+        family = socket.AF_INET if peer_ip.version == 4 else socket.AF_INET6
+        src_bytes = peer_ip.packed.ljust(16, b"\x00")
+        dst_bytes = client_ip.packed.ljust(16, b"\x00")
+        try:
+            with socket.socket(af_netlink, socket.SOCK_DGRAM, 4) as nl:
+                nl.settimeout(0.5)
+                nl.bind((0, 0))
+                # Direct single-socket lookup (NLM_F_REQUEST=0x0001) for server-side ESTAB 4-tuple.
+                req = struct.pack(
+                    "=BBBBIHH16s16sIII",
+                    family, 6, 0, 0, 1 << 1, socket.htons(peer_port), socket.htons(client_port),
+                    src_bytes, dst_bytes, 0, 0, 0,
+                )
+                hdr = struct.pack("=IHHII", 16 + len(req), 20, 0x0001, 1, 0)
+                nl.send(hdr + req)
+                packet = nl.recv(65536)
+                if len(packet) >= 16 + 72:
+                    msg_len, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", packet, 0)
+                    if msg_type == 20 and msg_len >= 16 + 72:
+                        inode = struct.unpack_from("=I", packet, 16 + 68)[0]
+                        if inode > 0:
+                            return {inode}
+        except OSError:
+            pass
+    # Fallback: scan /proc/net/tcp{,6} for exact ESTAB (01) server-side 4-tuple.
+    is_v6 = peer_ip.version == 6
+    table_paths = (
+        ((Path("/proc/net/tcp"), False), (Path("/proc/net/tcp6"), True))
+        if not is_v6
+        else ((Path("/proc/net/tcp6"), True),)
+    )
+    port_token = f":{peer_port:04X} "
+    remote_port_token = f":{client_port:04X} 01 "
+    inodes: set[int] = set()
+    for table_path, table_v6 in table_paths:
+        try:
+            lines = table_path.read_text(encoding="ascii", errors="ignore").splitlines()
+        except FileNotFoundError:
+            if table_v6 and not is_v6:
+                continue
+            return None
+        except OSError:
+            return None
+        for line in lines[1:]:
+            if port_token not in line or remote_port_token not in line:
+                continue
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "01":
+                continue
+            l_hex, _, l_phex = parts[1].partition(":")
+            r_hex, _, r_phex = parts[2].partition(":")
+            try:
+                if int(l_phex, 16) != peer_port or int(r_phex, 16) != client_port:
+                    continue
+                if table_v6:
+                    if len(l_hex) != 32 or len(r_hex) != 32:
+                        continue
+                    l_v6 = ipaddress.IPv6Address(b"".join(int(l_hex[i : i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, 32, 8)))
+                    r_v6 = ipaddress.IPv6Address(b"".join(int(r_hex[i : i + 8], 16).to_bytes(4, sys.byteorder) for i in range(0, 32, 8)))
+                    l_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+                        l_v6.ipv4_mapped if (not is_v6 and l_v6.ipv4_mapped is not None) else l_v6
+                    )
+                    r_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+                        r_v6.ipv4_mapped if (not is_v6 and r_v6.ipv4_mapped is not None) else r_v6
+                    )
+                else:
+                    if len(l_hex) != 8 or len(r_hex) != 8:
+                        continue
+                    l_ip = ipaddress.IPv4Address(int(l_hex, 16).to_bytes(4, sys.byteorder))
+                    r_ip = ipaddress.IPv4Address(int(r_hex, 16).to_bytes(4, sys.byteorder))
+            except ValueError:
+                continue
+            if l_ip == peer_ip and r_ip == client_ip and parts[9].isdecimal():
+                inode = int(parts[9])
+                if inode > 0:
+                    inodes.add(inode)
+    return inodes or None
+
+
+def _pid_owns_linux_inodes(pid: int, inodes: set[int]) -> bool:
+    import stat
+
+    if not inodes:
+        return False
+    remaining = set(inodes)
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        with os.scandir(fd_dir) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(info.st_mode) and info.st_ino in remaining:
+                    remaining.discard(info.st_ino)
+                    if not remaining:
+                        return True
+    except OSError:
+        return False
+    return not remaining
+
+
+def _verify_established_peer(
+    stream: Any, *, expected_host: str, expected_port: int, expected_pid: int,
+) -> bool:
+    """Verify the server-side socket of ``stream``'s exact established TCP 4-tuple belongs to ``expected_pid``."""
+    sock = stream.get_extra_info("socket")
+    if sock is None:
+        return False
+    try:
+        local_addr = sock.getsockname()
+        peer_addr = sock.getpeername()
+        client_host, client_port = str(local_addr[0]), int(local_addr[1])
+        peer_host, peer_port = str(peer_addr[0]), int(peer_addr[1])
+    except (OSError, IndexError, TypeError, ValueError):
+        return False
+    import ipaddress
+
+    try:
+        if ipaddress.ip_address(peer_host.strip("[]")) != ipaddress.ip_address(expected_host.strip("[]")):
+            return False
+    except ValueError:
+        return False
+    if peer_port != expected_port:
+        return False
+    if sys.platform == "win32":
+        return _windows_established_peer_pid(peer_host, peer_port, client_host, client_port) == expected_pid
+    if sys.platform.startswith("linux"):
+        inodes = _linux_established_peer_inodes(peer_host, peer_port, client_host, client_port)
+        return bool(inodes and _pid_owns_linux_inodes(expected_pid, inodes))
+    return False
+
+
 def _make_verified_local_transport(
     *,
     expected_host: str,
     expected_port: int,
+    expected_pid: int,
     verify_peer: Callable[[], bool],
 ) -> Any:
     """Build an ``httpx.HTTPTransport(trust_env=False)`` that verifies peer ownership on every connect."""
@@ -319,9 +538,22 @@ def _make_verified_local_transport(
             stream = self._inner.connect_tcp(
                 host, port, timeout=eff, local_address=local_address, socket_options=socket_options,
             )
-            if not _safe_verify():
+            established_ok = False
+            try:
+                established_ok = (
+                    _verify_established_peer(
+                        stream,
+                        expected_host=expected_host,
+                        expected_port=expected_port,
+                        expected_pid=expected_pid,
+                    )
+                    and _safe_verify()
+                )
+            except Exception:
+                established_ok = False
+            if not established_ok:
                 stream.close()
-                raise httpcore.ConnectError("forwarded coordinator peer changed during connect")
+                raise httpcore.ConnectError("forwarded coordinator established peer ownership could not be verified")
             rem = self._remaining()
             if rem is not None and rem <= 0:
                 stream.close()
@@ -471,7 +703,10 @@ def _resolve_local_verified_target(
             )
 
         transport = _make_verified_local_transport(
-            expected_host=host, expected_port=port, verify_peer=_verify_app_peer,
+            expected_host=host,
+            expected_port=port,
+            expected_pid=int(app_ep.pid or 0),
+            verify_peer=_verify_app_peer,
         )
         return url, transport
     cfg = cfg_mod.load_config()
@@ -511,6 +746,7 @@ def _resolve_local_verified_target(
                         transport = _make_verified_local_transport(
                             expected_host=expected_host,
                             expected_port=expected_port,
+                            expected_pid=int(ep.pid or 0),
                             verify_peer=_verify_route_peer,
                         )
                         return numeric_url, transport

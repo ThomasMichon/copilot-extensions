@@ -228,7 +228,7 @@ def apply_service_env_overlay(
         parsed_map = _parse_env_file(env_file, strict=True, content=parse_bytes)
         cmd_values = (
             resolve_control_command_occurrences(
-                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
+                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
             )
             if raw_bytes is not None
             else []
@@ -239,6 +239,10 @@ def apply_service_env_overlay(
             if norm_key == CONTROL_TOKEN_COMMAND_ENV:
                 if final_cmd is not None:
                     env[norm_key] = final_cmd
+                else:
+                    # Preserve existing coordinator configuration capture when forwarding
+                    # declines a legacy quoted command (e.g. quoted executable + args on Linux).
+                    env[norm_key] = _expand_service_env_value(value, env)
                 continue
             env[norm_key] = _expand_service_env_value(value, env)
         return env

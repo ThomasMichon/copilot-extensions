@@ -176,7 +176,8 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         install_paths.apply_service_env_overlay(overlay_bs, tmp_path, strict=strict_mode)
         assert overlay_bs["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == resolved_uq_bs
 
-    # Ambiguous multi-segment POSIX quotes, multiline quoted values, and line continuations fail closed.
+    # Ambiguous multi-segment POSIX quotes, multiline quoted values, and line continuations fail closed
+    # for emitter forwarding, while strict coordinator capture preserves quoted-executable legacy commands.
     for bad_posix in (
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper" get "Inert/Entry"\n',
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/helper \\\n  get\n",
@@ -184,6 +185,12 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     ):
         _write_service_env(tmp_path, bad_posix)
         assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+    _write_service_env(
+        tmp_path,
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper" get "Inert/Entry"\n',
+    )
+    handoff_coord = install_paths.coordinator_service_environment({}, tmp_path, strict=True)
+    assert handoff_coord["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"/opt/sentinel/helper" get "Inert/Entry"'
 
     # 3. Windows coordinator.ps1 parity: UTF-8 BOM stripped, %VAR% expansion only (no $VAR),
     #    quotes preserved, overwritten earlier assignments skipped, unencodable paths fail closed.
@@ -512,6 +519,8 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_URL",
         "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_FAILOVER_MACHINE",
+        "AGENT_DISPATCH_SHARED_URL",
         "AGENT_DISPATCH_ROUTING_DIR",
         "AGENT_DISPATCH_RUN_DIR",
         "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
@@ -746,6 +755,28 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         assert launched[-1][1].get("env") is None, f"unexpected injection when {env_key}={env_val}"
         monkeypatch.delenv(env_key)
 
+    # 4b. Legacy failover configured without explicit --local / local authority -> preserve failover routing!
+    for failover_key, failover_val in (
+        ("AGENT_DISPATCH_FAILOVER_MACHINE", "peer-box"),
+        ("AGENT_DISPATCH_SHARED_URL", "https://shared.example"),
+    ):
+        monkeypatch.setenv(failover_key, failover_val)
+        launcher.launch(pr_reg, pr_cmd)
+        fo_cmd, fo_kw = launched[-1]
+        assert fo_kw.get("env") is None, f"unexpected injection with legacy failover {failover_key}"
+        assert "--local" not in fo_cmd, f"unexpected --local pin breaking {failover_key} failover"
+        # Explicit --local in argv still opts in to local forwarding even when failover vars exist.
+        pr_local_cmd = supervisor_registration.build_command(
+            pr_reg,
+            python="python",
+            materialize=lambda _k, _s: str(tmp_path / "pr-local.emitter.json"),
+            target_args=("--local",),
+        )
+        launcher.launch(pr_reg, pr_local_cmd)
+        assert isinstance(launched[-1][1].get("env"), dict)
+        assert launched[-1][1]["env"]["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
+        monkeypatch.delenv(failover_key)
+
     # 5. Explicit ambient operator override is preserved (never overwritten by service.env).
     monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "explicit-operator-sentinel")
     launcher.launch(pr_reg, pr_cmd)
@@ -817,6 +848,8 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_URL",
         "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_FAILOVER_MACHINE",
+        "AGENT_DISPATCH_SHARED_URL",
         "AGENT_DISPATCH_ROUTING_DIR",
         "AGENT_DISPATCH_RUN_DIR",
         "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
@@ -1027,6 +1060,25 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
             )
             relevance_auth = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
             assert relevance_auth and all(auth == "Bearer sentinel-control-bearer" for auth in relevance_auth)
+            # Simulated port-steal-and-restore during connect: listener check stays true, but established
+            # 4-tuple peer check returns False -> MUST close socket and raise ConnectError before sending bearer!
+            orig_estab = client_control._verify_established_peer
+            monkeypatch.setattr(client_control, "_verify_established_peer", lambda *_a, **_kw: False)
+            try:
+                pool = getattr(getattr(client._http, "_transport", None), "_pool", None)
+                if pool is not None:
+                    for conn in list(getattr(pool, "_connections", [])):
+                        conn.close()
+                seen_auth.clear()
+                with pytest.raises(httpx.ConnectError):
+                    client._http.post(
+                        f"{RELEVANCE_PATH}/reports",
+                        json={"reports": []},
+                        headers=client._control_headers(),
+                    )
+                assert seen_auth == []
+            finally:
+                monkeypatch.setattr(client_control, "_verify_established_peer", orig_estab)
             # Reconnect after route mutation must fail closed BEFORE sending any bearer bytes!
             seen_auth.clear()
             (tmp_path / "active.json").write_text(
