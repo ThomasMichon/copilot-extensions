@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -25,7 +26,9 @@ from agent_bridge.session_host.host_index import HostIndexFenceError, HostRecord
 from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
-from agent_bridge.session_manager import RemoteHostRecoveryPendingError, SessionManager
+from agent_bridge.session_manager import RemoteHostRecoveryPendingError, Session, SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
 
 SID = "fixture-session"
 NONCE = "fixture-launch"
@@ -604,3 +607,67 @@ async def test_explicit_end_can_settle_absent_exact_holder_without_stopping(
         assert _UNSETTLED[SID] is holder and holder.reaped is None
         if outcome == "replacement":
             assert index.get(SID) == replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retiring", [False, True])
+async def test_resume_admission_refuses_a_pending_holder_before_touching_indexed_launch(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retiring: bool,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    holder = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, holder)
+    assert manager._host_index is not None
+    if retiring:
+        record = replace(record, extra={**record.extra, "retiring": True})
+        await asyncio.to_thread(manager._host_index.register, record)
+    retire = AsyncMock(side_effect=AssertionError("resume admission does not own retirement"))
+    reattach = AsyncMock(side_effect=AssertionError("resume must not reattach a holder's launch"))
+    monkeypatch.setattr(manager, "_finish_retirement", retire)
+    monkeypatch.setattr(manager, "_try_reattach_live_host", reattach)
+    target = SpawnTarget(type="local", cwd=str(tmp_path), project="example")
+    manager.db.create_session(SID, "retained", None, str(tmp_path), "local", "stopped",
+                              time.time(), target_json=target.to_json())
+    manager.db.update_session_acp_id(SID, "original-native")
+    session = Session(SID, "retained", target)
+    session.status = SessionStatus.STOPPED
+    session.acp_session_id = "original-native"
+    monkeypatch.setitem(manager._sessions, SID, session)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await manager.resume_session(SID)
+    retire.assert_not_awaited()
+    reattach.assert_not_awaited()
+    assert _UNSETTLED[SID] is holder and manager._host_index.get(SID) == record
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["absent-index", "missing-group", "false-group"])
+async def test_admission_persists_pinned_local_retirement_group_for_restart(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    holder = LocalRetirement(indexed_host(manager))
+    monkeypatch.setitem(_UNSETTLED, SID, holder)
+    assert manager._host_index is not None
+    if flag == "absent-index":
+        assert await asyncio.to_thread(manager._host_index.remove, SID)
+    else:
+        indexed_host(manager, group=False if flag == "false-group" else None)
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: False)
+    reap = AsyncMock(side_effect=AssertionError("admission cannot stop or settle the original holder"))
+    monkeypatch.setattr(holder, "reap", reap)
+
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    assert _UNSETTLED[SID] is holder and holder.retirement is None
+    reap.assert_not_awaited()
+    receipt = ledger._read(ledger._path(SID, NONCE))
+    assert receipt is not None and receipt["groups"] == [{"pgid": 123, "leader_start": "original-host"}]
+
+    monkeypatch.delitem(_UNSETTLED, SID)
+    restarted = manager_at(tmp_path)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await restarted._admit_relaunch(SimpleNamespace(session_id=SID))

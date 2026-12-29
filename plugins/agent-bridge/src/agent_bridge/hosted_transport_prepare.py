@@ -331,13 +331,14 @@ async def _settle_unsettled(
 async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> bool:
     """Require positive evidence; report if a cleared holder required an empty index."""
     from .hosted_relaunch import LocalRetirement
-    from .local_retirement_evidence import empty_slot_guard, keep_empty_slot_guard
+    from .local_retirement_evidence import LocalRetirementIdentity, empty_slot_guard, keep_empty_slot_guard
     from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
     from .session_host.pinned_host import PinnedSpawnedHost
     from .session_host_launch_fence import LaunchFencePendingError
 
     custody = _UNSETTLED.get(session_id)
     spawned = getattr(custody, "spawned", None)
+    original = custody.identity if isinstance(custody, LocalRetirement) else None
     observed_exit = False
 
     def verify_holder() -> None:
@@ -345,6 +346,25 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
         if current is not custody or getattr(current, "spawned", None) is not spawned:
             raise hosted_cleanup_pending.HostedCleanupPendingError()
 
+    async def read_or_record_pins() -> None:
+        if original is None:
+            return
+        try:
+            record = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError):
+            record = None
+        verify_holder()
+        if LocalRetirementIdentity.from_record(record) != original:
+            try:
+                await run_index_job(
+                    LedgerJob("incomplete-index", session_id, (original.nonce, original.host, original.child, original.group)),
+                    f"Retained local retirement evidence for {session_id}",
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+
+    if isinstance(custody, LocalRetirement) and not custody.settled_for_admission():
+        await read_or_record_pins()
     if isinstance(custody, HostedLaunchCustody) and custody.reaped is None:
         if (
             isinstance(spawned, PinnedSpawnedHost) and spawned.boundary == "local" and spawned.nonce

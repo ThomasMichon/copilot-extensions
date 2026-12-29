@@ -738,10 +738,15 @@ class _SessionHostLaunchFenceMixin:
         out first.
         """
         self = cast("SessionManager", self)
+        from .hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
+
         await self._await_hosted_reap(
             session.session_id, getattr(session, "_lifecycle_lock", None),
         )
+        await settle_local_launch_for_admission(self, session.session_id)
         rec = await self._admitted_record_off_loop(session.session_id)
+        if _UNSETTLED.get(session.session_id) is not None:
+            raise LaunchFencePendingError(session.session_id, "read")
         if rec is not None and empty_slot_guard(session.session_id) is not None:
             raise LaunchFencePendingError(session.session_id, "superseded", standing=rec)
         if rec is not None and is_retiring(rec):
@@ -800,8 +805,6 @@ class _SessionHostLaunchFenceMixin:
         stop and is retired at once (as :meth:`_reap_host_record` does).
         """
         self = cast("SessionManager", self)
-        from .hosted_transport_prepare import settle_local_launch_for_admission
-        await settle_local_launch_for_admission(self, session.session_id)
         rec = await self._admit_relaunch(session)
         if rec is None:
             return
