@@ -777,3 +777,227 @@ def test_compose_retirement_and_update_sweep_reject_parent_path_change_during_lo
     assert retire_res["action"] == "error"
     assert retire_res["changed"] is False
     assert not (outside / "settings.local.json").exists()
+
+
+def test_refresh_paired_overlays_checks_pair_state_before_git_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+
+    # Create an unpaired ordinary checkout with an unrelated settings.local.json
+    # under a non-stateless repo. It must be filtered by pair resolution BEFORE
+    # _assert_safe_automatic_target (which spawns git ls-files) runs.
+    ordinary = _init_git_repo(tmp_path / "ordinary-wt")
+    _write_settings(ordinary, {"extraKnownMarketplaces": {}}, local=True)
+    ordinary_dir = tmp_path / "state" / "ordinary"
+    (ordinary_dir / "worktrees").mkdir(parents=True)
+    platform_name = cfg.detect_platform()
+    machine_name = cfg.detect_machine()
+    ordinary_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        repo_name="ordinary",
+        platform=platform_name,
+        machine=machine_name,
+        repos={"ordinary": cfg.RepoConfig(anchor=str(ordinary), worktree_root=str(tmp_path), stateless=False)},
+    )
+    ordinary_rec = tracking.WorktreeRecord(
+        worktree_id="wt-ordinary",
+        repo="ordinary",
+        branch="worktree/wt-ordinary",
+        worktree_path=str(ordinary),
+        machine=machine_name,
+        platform=platform_name,
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Ordinary fixture",
+        completed_at=None,
+    )
+    project_dirs = {
+        "harness": tmp_path / "state" / "harness",
+        "knowledge": tmp_path / "state" / "knowledge",
+        "ordinary": ordinary_dir,
+    }
+    configs = {"harness": harness_cfg, "ordinary": ordinary_cfg}
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: project_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: project_dirs[name or "harness"] / "worktrees")
+    monkeypatch.setattr(
+        cfg,
+        "load_config",
+        lambda path=None, *, project=None, **_k: configs[project or Path(path).parent.name],
+    )
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {
+                "harness": {"anchor": str(harness)},
+                "ordinary": {"anchor": str(ordinary)},
+            }
+        },
+    )
+    tracking.save_record(ordinary_rec, ordinary_dir / "worktrees" / "wt-ordinary.yaml")
+
+    probed: list[Path] = []
+    real_assert = kor._assert_safe_automatic_target
+
+    def _spy_assert(checkout: Path) -> None:
+        probed.append(checkout.resolve())
+        real_assert(checkout)
+
+    monkeypatch.setattr(kor, "_assert_safe_automatic_target", _spy_assert)
+
+    report = kor.refresh_paired_overlays()
+    assert report["errors"] == []
+    assert report["processed"] == 1
+    assert probed == [harness.resolve()]
+    assert ordinary.resolve() not in probed
+
+
+def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_snapshot_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import inrepo_config_source
+
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+
+    second_harness = _init_git_repo(tmp_path / "harness2-wt")
+    _write_marketplace(second_harness, "harness-local", ["core"])
+    _write_settings(
+        second_harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+    second_dir = tmp_path / "state" / "harness2"
+    (second_dir / "worktrees").mkdir(parents=True)
+    platform_name = cfg.detect_platform()
+    machine_name = cfg.detect_machine()
+    second_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        repo_name="harness2",
+        platform=platform_name,
+        machine=machine_name,
+        knowledge_repo="knowledge",
+        repos={
+            "harness2": cfg.RepoConfig(
+                anchor=str(second_harness),
+                worktree_root=str(tmp_path),
+                stateless=True,
+                compose_knowledge_plugins=False,
+            ),
+        },
+    )
+    second_rec = tracking.WorktreeRecord(
+        worktree_id="wt-harness2",
+        repo="harness2",
+        branch="worktree/wt-harness2",
+        worktree_path=str(second_harness),
+        machine=machine_name,
+        platform=platform_name,
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Second harness",
+        completed_at=None,
+        pair_id="pair-2",
+        pair_role="harness",
+        pair_kind="worktree",
+        pair_ref=f"{machine_name}/knowledge/wt-knowledge",
+    )
+
+    project_dirs = {
+        "harness": tmp_path / "state" / "harness",
+        "harness2": second_dir,
+        "knowledge": tmp_path / "state" / "knowledge",
+    }
+    configs = {"harness": harness_cfg, "harness2": second_cfg}
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: project_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: project_dirs[name or "harness"] / "worktrees")
+    tracking.save_record(second_rec, second_dir / "worktrees" / "wt-harness2.yaml")
+
+    clock = [1000.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    # Count actual committed-config probes for a shared anchor across two projects
+    # entering real resolution_budget(reuse_snapshots=True) 500s apart.
+    shared_anchor = tmp_path / "shared-knowledge-anchor"
+    shared_anchor.mkdir()
+    probe_calls = 0
+    real_head_probe = inrepo_config_source._offline_remote_head_branch
+
+    def _counting_head_probe(anchor: Path, remote: str, deadline: float, *, strict: bool = False) -> str | None:
+        nonlocal probe_calls
+        assert deadline > clock[0]
+        probe_calls += 1
+        return "main"
+
+    def _fake_read_batch(
+        anchor: Path, remote: str, branch: str, candidates: tuple[Path, ...], deadline: float,
+        *, strict: bool = False,
+    ) -> dict[Path, str]:
+        assert deadline > clock[0]
+        return {candidates[0]: "default_branch: main\n"}
+
+    monkeypatch.setattr(inrepo_config_source, "_offline_remote_head_branch", _counting_head_probe)
+    monkeypatch.setattr(inrepo_config_source, "_offline_remote_branch_exists", lambda *_a, **_k: True)
+    monkeypatch.setattr(inrepo_config_source, "_read_committed_batch", _fake_read_batch)
+
+    observed_deadlines: list[tuple[str, float | None, int]] = []
+
+    def _spy_load_config(path: Path | None = None, *, project: str | None = None, **_k: object) -> cfg.Config:
+        name = project or (Path(path).parent.name if path else "harness")
+        with inrepo_config_source.resolution_budget(reuse_snapshots=True):
+            dl = inrepo_config_source._shared_deadline.get()
+            inrepo_config_source.load_inrepo_config_from_committed_ref(
+                shared_anchor, (Path(".agent-worktrees/config.yaml"),),
+            )
+            observed_deadlines.append((name, dl, probe_calls))
+            assert dl is not None and dl > clock[0]
+        return configs[name]
+
+    # Advance clock between project 1 and project 2 *before* load_config_cached runs
+    # so project 2 gets a fresh per-load deadline while reusing project 1's snapshot.
+    from agent_worktrees._promoted_overlay_discovery import load_config_cached as real_load_cached
+
+    def _clock_advancing_load_cached(
+        repo_name: str, cache: dict[str, cfg.Config | None],
+    ) -> cfg.Config | None:
+        if repo_name == "harness2":
+            clock[0] += 500.0
+        return real_load_cached(repo_name, cache)
+
+    monkeypatch.setattr(kor, "load_config_cached", _clock_advancing_load_cached)
+    monkeypatch.setattr(cfg, "load_config", _spy_load_config)
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {
+                "harness": {"anchor": str(harness)},
+                "harness2": {"anchor": str(second_harness)},
+            }
+        },
+    )
+
+    report = kor.refresh_paired_overlays()
+    assert report["errors"] == []
+    assert [name for name, _, _ in observed_deadlines] == ["harness", "harness2"]
+    # Second project received a fresh deadline relative to the advanced clock,
+    # AND reused project 1's cached committed-config snapshot (only 1 probe total!).
+    assert observed_deadlines[1][1] is not None and observed_deadlines[1][1] >= 1529.0
+    assert probe_calls == 1
+    assert real_head_probe is not None
+
+
