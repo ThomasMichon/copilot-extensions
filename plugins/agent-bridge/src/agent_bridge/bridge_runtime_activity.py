@@ -100,9 +100,12 @@ async def annotate_inventory_activity(
         if item.get("kind") == "worktree" and (key := _worktree_candidate(item, host)) is not None
     ]
     if activity_focus is not None:
+        from .bridge_inventory import _native
+
         aliases = {
-            item["session"].get("acp_session_id")
-            for item in targets if item.get("kind") == "managed" and item.get("handle") == activity_focus
+            sid for item in targets
+            if item.get("kind") == "managed" and item.get("handle") == activity_focus
+            and (sid := _native(item)) is not None
         }
         candidates = [(item, key) for item, key in candidates if activity_focus in key or key[0] in aliases]
         subjects = {

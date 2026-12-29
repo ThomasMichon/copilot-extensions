@@ -200,6 +200,33 @@ async def test_worktree_activity_requires_current_exact_owner_even_with_a_warm_p
     assert len(calls) == 1 and "mux_activity" not in cold
 
 
+@pytest.mark.asyncio
+async def test_cold_managed_alias_selects_only_its_durable_native_conversation(tmp_db: Database) -> None:
+    calls = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        calls.append([row["session_id"] for row in batch])
+        return _owner_rows(batch)
+
+    state = SimpleNamespace(
+        db=tmp_db, mux_activity_observer=_observer(read),
+        resolver=SimpleNamespace(_local_machine=SimpleNamespace(key="host-a")),
+    )
+    selected = workspace("wt-a")
+    other = workspace("wt-b")
+    for target, sid in ((selected, "native-a"), (other, "native-b")):
+        target["worktree"].update(session_lock_live=True, live_session_ids=[sid])
+        target["observation"] = {"observation_valid": True}
+    alias = {
+        "kind": "managed", "handle": "control-a",
+        "session": {"session_id": "control-a", "durable_session_id": "native-a"},
+    }
+    await annotate_inventory_activity(state, [selected, other, alias], {}, activity_focus="control-a")
+    assert calls == [["native-a"]]
+    assert selected["mux_activity"]["session_id"] == "native-a"
+    assert "mux_activity" not in other
+
+
 def test_live_reads_share_batch_and_report_only_the_registered_watcher(tmp_db: Database) -> None:
     now = time.time()
     for name in ("native-a", "native-b"):
