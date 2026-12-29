@@ -73,14 +73,14 @@ def _describe_warmup_stall(
 ) -> tuple[str, list[str], str]:
     """Classify an initial warm-up timeout into a bounded reason and namespaces."""
     if not getattr(roster_cache, "discovery_ever_ok", False):
+        if getattr(roster_cache, "discovery_in_flight", False):
+            return (
+                "discovery_in_flight",
+                [],
+                "provider discovery scan did not finish within 30s",
+            )
         last: DiscoveryResult | None = getattr(roster_cache, "last_discovery_result", None)
         if last is None:
-            if getattr(roster_cache, "discovery_in_flight", False):
-                return (
-                    "discovery_in_flight",
-                    [],
-                    "provider discovery scan did not finish within 30s",
-                )
             return (
                 "discovery_not_completed",
                 [],

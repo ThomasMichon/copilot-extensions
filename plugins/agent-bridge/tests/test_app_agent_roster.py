@@ -372,6 +372,58 @@ async def test_start_agent_roster_cache_reports_in_flight_discovery_stall(
 
 
 @pytest.mark.asyncio
+async def test_start_agent_roster_cache_reports_in_flight_over_stale_prior_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If an initial discovery attempt fails and a retry is still in flight
+    when warm-up times out, diagnostics report the current in-flight discovery
+    stall rather than the stale earlier failure."""
+    attempt = {"n": 0}
+    second_started = threading.Event()
+    release = threading.Event()
+
+    def _fail_then_hang(*, force: bool = False) -> DiscoveryResult:
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            return DiscoveryResult(ok=False, failed_namespaces=["containers"])
+        second_started.set()
+        release.wait(timeout=5)
+        return DiscoveryResult(ok=True)
+
+    real_wait = AgentRosterCache.wait_until_warm
+
+    async def _wait_for_second(
+        self: AgentRosterCache, *, timeout: float | None = None,
+    ) -> bool:
+        await asyncio.to_thread(second_started.wait, 3.0)
+        return await real_wait(self, timeout=0.05)
+
+    class _FastConfig:
+        agent_roster_cache_interval = 1.0
+
+    resolver = AgentResolver({}, {})
+    monkeypatch.setattr(resolver, "_scan_provider_report", _fail_then_hang)
+    monkeypatch.setattr(AgentRosterCache, "wait_until_warm", _wait_for_second)
+
+    app = _make_app()
+    try:
+        with pytest.raises(app_agent_roster.RosterWarmupError) as exc_info:
+            await app_agent_roster.start_agent_roster_cache(
+                app, resolver, _FastConfig(),
+            )
+    finally:
+        release.set()
+        await app_agent_roster.stop_agent_roster_cache(app)
+
+    assert second_started.is_set()
+    err = exc_info.value
+    assert err.reason == "discovery_in_flight"
+    assert err.namespaces == ()
+    assert "discovery_in_flight" in err.readiness_error
+    assert "containers" not in err.readiness_error
+
+
+@pytest.mark.asyncio
 async def test_start_agent_roster_cache_logs_stalled_namespace_when_discovery_ok(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
