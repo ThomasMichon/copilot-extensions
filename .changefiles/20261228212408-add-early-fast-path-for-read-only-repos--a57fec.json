@@ -1,5 +1,5 @@
 {
-  "comment": "Add early fast path for read-only repos account, repos account-for, and repos copilot-account-for queries without importing __main__ (#17724)",
+  "comment": "Add early fast path for read-only repos account and repos account-for queries without importing __main__ (#17724)",
   "changes": [
     {
       "plugin": "agent-worktrees",

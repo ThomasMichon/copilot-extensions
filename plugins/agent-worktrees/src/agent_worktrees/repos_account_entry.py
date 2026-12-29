@@ -1,10 +1,12 @@
 """Early lazy-import entry for read-only ``repos account`` and ``account-for`` queries.
 
 Keeps high-frequency registry account reads (``repos account [list [--json]
-[--with-resolutions] | default]``, explicit-target ``repos account-for``, and
-explicit-target ``repos copilot-account-for``) out of ``__main__.py`` so callers
-such as ``agent-codespaces`` skip the full lifecycle dispatcher while retaining
-strict registry resolution, ``--project`` diagnostics, and exit-code parity.
+[--with-resolutions] | default]`` and explicit-target ``repos account-for``)
+out of ``__main__.py`` so callers such as ``agent-codespaces`` skip the full
+lifecycle dispatcher while retaining strict registry resolution, ``--project``
+diagnostics, and exit-code parity. ``repos copilot-account-for`` is declined to
+the legacy dispatcher because its fallback consults the active project's
+``default_copilot_account``.
 """
 
 from __future__ import annotations
@@ -62,14 +64,14 @@ def select_repos_account_read(argv: list[str]) -> Callable[[], int] | None:
             return lambda: _run_account(rest, explicit_project)
         return None
 
-    if sub in ("account-for", "copilot-account-for"):
+    if sub == "account-for":
         if not rest or not rest[0] or rest[0].startswith("-"):
             return None
         if not all(tok == "--json" for tok in rest[1:]):
             return None
         target = rest[0]
         json_out = "--json" in rest[1:]
-        return lambda: _run_account_for(sub, target, json_out, explicit_project)
+        return lambda: _run_account_for(target, json_out, explicit_project)
 
     return None
 
@@ -100,7 +102,6 @@ def _run_account(rest: tuple[str, ...], explicit_project: str | None) -> int:
 
 
 def _run_account_for(
-    sub: str,
     target: str,
     json_out: bool,
     explicit_project: str | None,
@@ -109,14 +110,9 @@ def _run_account_for(
     from . import output, repos
 
     try:
-        if sub == "account-for":
-            login = repos.account_for_github_slug(target)
-            key = "account"
-        else:
-            login = repos.copilot_account_for(target)
-            key = "copilot_account"
+        login = repos.account_for_github_slug(target)
         if json_out:
-            output._json_output({"target": target, key: login})
+            output._json_output({"target": target, "account": login})
             return 0 if login else 1
         if login:
             print(login)

@@ -39,6 +39,10 @@ from agent_worktrees import repos_account_entry as entry
     ["repos", "copilot-account-for"],
     ["repos", "copilot-account-for", ""],
     ["repos", "copilot-account-for", "--json"],
+    ["repos", "copilot-account-for", "sample"],
+    ["repos", "copilot-account-for", "sample", "--json"],
+    ["-p", "caller", "repos", "copilot-account-for", "target"],
+    ["--project=caller", "repos", "copilot-account-for", "target", "--json"],
     ["repos", "copilot-account-for", "sample", "--help"],
     ["--project", "", "repos", "account", "list"],
     ["--project", "a", "--project", "b", "repos", "account", "list"],
@@ -73,8 +77,6 @@ def test_unselected_forms_decline_without_imports_or_cwd(
     ["repos", "account-for", "owner/repo"],
     ["repos", "account-for", "owner/repo", "--json"],
     ["-p", "sample", "repos", "account-for", "owner/repo"],
-    ["repos", "copilot-account-for", "sample"],
-    ["repos", "copilot-account-for", "sample", "--json"],
 ])
 def test_supported_forms_select_without_eager_effects(
     monkeypatch: pytest.MonkeyPatch, argv: list[str],
@@ -158,11 +160,9 @@ def test_repos_account_fast_path_skips_heavy_modules_and_preserves_outputs(
         "assert rc == 0 and out.strip() == 'fixture-login'\n"
         "rc, out = run(['repos', 'account-for', 'example/demo', '--json'])\n"
         "assert rc == 0 and json.loads(out) == {'version': 1, 'target': 'example/demo', 'account': 'fixture-login'}\n"
-        "rc, out = run(['repos', 'copilot-account-for', 'demo', '--json'])\n"
-        "assert rc == 0 and json.loads(out) == {'version': 1, 'target': 'demo', 'copilot_account': 'copilot-login'}\n"
-        "rc, out = run(['repos', 'copilot-account-for', 'missing-repo'])\n"
-        "assert rc == 1 and out == ''\n"
-        "assert stdio_calls == 6\n"
+        "rc, out = run(['repos', 'account-for', 'missing-repo'])\n"
+        "assert rc == 0 and out.strip() == 'default-login'\n"
+        "assert stdio_calls == 5\n"
         "forbidden = (\n"
         "    'agent_worktrees.__main__',\n"
         "    'agent_worktrees.worktree_creation',\n"
@@ -235,3 +235,27 @@ def test_repos_account_unknown_project_emits_guard_note(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "unknown-proj" in proc.stderr
     assert json.loads(proc.stdout) == {"version": 1, "account_map": {}, "default_account": None}
+
+
+def test_repos_account_for_unmapped_without_default_exits_one(tmp_path: Path) -> None:
+    state_dir = tmp_path / ".agent-worktrees"
+    state_dir.mkdir(parents=True)
+    (state_dir / "repos.yaml").write_text("schema_version: 1\n", encoding="utf-8")
+    code = (
+        "import sys\n"
+        "from agent_worktrees.current_roster_entry import select_repos_account_read\n"
+        "fn = select_repos_account_read(['repos', 'account-for', 'unmapped/repo', '--json'])\n"
+        "assert fn is not None\n"
+        "rc = fn()\n"
+        "assert 'agent_worktrees.__main__' not in sys.modules\n"
+        "sys.exit(rc)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=_subprocess_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == {"version": 1, "target": "unmapped/repo", "account": None}
