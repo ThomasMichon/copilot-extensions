@@ -206,6 +206,11 @@ fi
 [[ -z "$PROJECT" ]] && PROJECT="${PWD##*/}"
 export WORKTREE_MACHINE="$MACHINE"
 
+for _aw_retired_var in "${!AGENT_WORKTREES_IDENTITY_VAULT_@}"; do
+    unset "$_aw_retired_var"
+done
+unset _aw_retired_var
+
 # -- Repo setup hook (vault / MCP; repo-specific) -------------------------
 # Runs before launch, context passed by argument. Skipped in recovery so a
 # broken hook can never lock the operator out of a recovery session. A

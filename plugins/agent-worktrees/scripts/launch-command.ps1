@@ -248,6 +248,9 @@ if ($args.Count -gt ($offset + 1)) {
     $remainingArgs = $args[($offset + 1)..($args.Count - 1)]
 }
 
+Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
+
 $usesDefaultSetup = $false
 # The fast path below runs default-setup.ps1 IN THIS HOST PROCESS, so it is
 # only behavior-preserving when the requested invocation is actually

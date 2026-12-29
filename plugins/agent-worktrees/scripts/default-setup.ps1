@@ -293,6 +293,9 @@ if ($LaunchSeedPreparation) {
     Remove-Item Env:AGENT_WORKTREES_LAUNCH_EXECUTION -ErrorAction SilentlyContinue
 }
 
+Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
+
 try {
 # ── --stdio (ACP) mode: keep human output off the JSON-RPC channel ────────
 # In --stdio mode stdout is the ACP JSON-RPC stream (SSH merges Information into

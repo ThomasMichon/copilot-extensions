@@ -10,16 +10,50 @@ from pathlib import Path
 
 import pytest
 
-from agent_worktrees import identity_marker, identity_vault
+from agent_worktrees import config as cfg
+from agent_worktrees import identity_marker, identity_vault, identity_vault_settings
 
 
-def test_common_vault_key_decodes_multiple_machine_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+def _save_file_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    argv: list[str] | None = None,
+    entry: str = identity_vault.DEFAULT_ENTRY,
+) -> dict[str, object]:
+    install = tmp_path / ".agent-worktrees"
+    install.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cfg, "install_dir", lambda: install)
+    doc: dict[str, object] = {
+        "version": 1,
+        "argv": argv or [sys.executable, "vault-adapter"],
+        "entry": entry,
+        "env": {
+            "COPILOT_EXTENSIONS_CONTEXT": "",
+            "AGENT_VAULT_CACHE": "1",
+            "AGENT_VAULT_CACHE_DIR": str((tmp_path / "protected-cache").resolve()),
+            "AGENT_VAULT_PINNED_CONTEXT": json.dumps({
+                "version": 1,
+                "kpdb": str((tmp_path / "owner.kdbx").resolve()),
+                "group": "",
+                "vault_name": "",
+                "port": 19999,
+            }),
+        },
+    }
+    identity_vault_settings.save_settings(doc)
+    return doc
+
+
+def test_common_vault_key_decodes_multiple_machine_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     key = b"s" * 32
     monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
-    monkeypatch.setenv(identity_vault.ARGV_ENV, json.dumps([sys.executable, "vault-adapter"]))
+    _save_file_vault(tmp_path, monkeypatch)
     calls: list[list[str]] = []
 
-    def cached(argv: list[str]) -> bytes:
+    def cached(argv: list[str], **_kwargs: object) -> bytes:
         calls.append(argv)
         return base64.b64encode(key) + b"\n"
 
@@ -39,12 +73,22 @@ def test_common_vault_key_decodes_multiple_machine_tokens(monkeypatch: pytest.Mo
     assert all("--prompt" not in call for call in calls)
 
 
-@pytest.mark.parametrize("encoded", ["invalid", "[]", '["relative-vault"]', "{}", '[""]'])
-def test_invalid_vault_command_does_not_fall_back(
-    monkeypatch: pytest.MonkeyPatch, encoded: str, caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize("raw_doc", ["invalid", "{}", '{"version":1,"argv":["relative-vault"]}'])
+def test_invalid_vault_file_config_does_not_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    raw_doc: str,
 ) -> None:
+    install = tmp_path / ".agent-worktrees"
+    install.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(cfg, "install_dir", lambda: install)
+    identity_vault_settings.settings_path().write_text(raw_doc, encoding="utf-8")
     monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
-    monkeypatch.setenv(identity_vault.ARGV_ENV, encoded)
+    monkeypatch.setattr(
+        identity_marker, "default_identity_key_path",
+        lambda: pytest.fail("must not fall back to another identity"),
+    )
     assert identity_marker.load_identity_key() is None
     assert "shared vault key unavailable" in caplog.text
 
@@ -52,30 +96,37 @@ def test_invalid_vault_command_does_not_fall_back(
 def test_explicit_file_override_preserves_shared_key_compatibility(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    _save_file_vault(tmp_path, monkeypatch)
     path = tmp_path / "shared.key"
     path.write_bytes(base64.b64encode(b"s" * 32))
     monkeypatch.setenv(identity_marker.KEY_ENV_VAR, str(path))
-    monkeypatch.setenv(identity_vault.ARGV_ENV, "invalid")
     assert identity_marker.load_identity_key() == b"s" * 32
     with pytest.raises(identity_marker.IdentityMarkerError, match="shared owner key"):
         identity_marker.generate_identity_key(tmp_path / "different.key")
     assert not (tmp_path / "different.key").exists()
 
 
-def test_empty_file_override_still_uses_common_vault_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_empty_file_override_still_uses_common_vault_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.setenv(identity_marker.KEY_ENV_VAR, "")
-    monkeypatch.setenv(identity_vault.ARGV_ENV, json.dumps([sys.executable]))
-    monkeypatch.setattr(identity_vault, "_read_key_output", lambda argv: base64.b64encode(b"s"*32))
+    _save_file_vault(tmp_path, monkeypatch, argv=[sys.executable])
+    monkeypatch.setattr(
+        identity_vault, "_read_key_output",
+        lambda argv, **_kwargs: base64.b64encode(b"s" * 32),
+    )
     assert identity_marker.load_identity_key() == b"s" * 32
 
 
-def test_decode_reports_configured_vault_cache_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_decode_reports_configured_vault_cache_miss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
-    monkeypatch.setenv(identity_vault.ARGV_ENV, json.dumps([sys.executable]))
-    monkeypatch.setattr(identity_vault, "_read_key_output", lambda argv: b"")
+    _save_file_vault(tmp_path, monkeypatch, argv=[sys.executable])
+    monkeypatch.setattr(identity_vault, "_read_key_output", lambda argv, **_kwargs: b"")
     with pytest.raises(
         identity_marker.IdentityMarkerError,
-        match="cache-populate --entry .*AGENT_WORKTREES_IDENTITY_VAULT_ENTRY",
+        match="identity-vault setup to refresh its selected protected cache",
     ):
         identity_marker.decrypt_identity_payload("unused")
 
@@ -164,13 +215,13 @@ def test_posix_exit_observation_reserves_leader_identity(monkeypatch: pytest.Mon
 
 
 def test_missing_posix_observer_fails_closed_before_spawn(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     import os
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    monkeypatch.setenv(identity_vault.ARGV_ENV, json.dumps([sys.executable]))
+    _save_file_vault(tmp_path, monkeypatch, argv=[sys.executable])
     monkeypatch.setattr(
         identity_vault, "os", SimpleNamespace(name="posix", environ=os.environ, path=os.path),
     )
@@ -243,12 +294,12 @@ def test_cache_adapter_cannot_launch_breakaway_descendant(tmp_path: Path) -> Non
 
 
 def test_failed_cache_does_not_publish_secret_diagnostics(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
-    monkeypatch.setenv(identity_vault.ARGV_ENV, json.dumps([sys.executable]))
+    _save_file_vault(tmp_path, monkeypatch, argv=[sys.executable])
 
-    def failed(argv: list[str]) -> bytes:
+    def failed(argv: list[str], **_kwargs: object) -> bytes:
         raise ValueError("secret-value-from-backend")
 
     monkeypatch.setattr(identity_vault, "_read_key_output", failed)

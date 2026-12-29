@@ -10,6 +10,8 @@ from typing import Any
 
 from . import config as cfg
 
+RETIRED_VAULT_ENV_PREFIX = "AGENT_WORKTREES_IDENTITY_VAULT_"
+
 ENV_KEYS = frozenset({
     "COPILOT_EXTENSIONS_CONTEXT",
     "AGENT_VAULT_PINNED_CONTEXT", "AGENT_VAULT_CACHE", "AGENT_VAULT_CACHE_DIR",
@@ -188,8 +190,15 @@ def require_encrypted_configured() -> bool:
     return False
 
 
+def strip_retired_vault_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove retired ``AGENT_WORKTREES_IDENTITY_VAULT_*`` variables from *env* in place."""
+    for key in [k for k in env if k.upper().startswith(RETIRED_VAULT_ENV_PREFIX)]:
+        env.pop(key, None)
+    return env
+
+
 def source_environment(settings: dict[str, Any]) -> dict[str, str]:
-    env = os.environ.copy()
+    env = strip_retired_vault_env(os.environ.copy())
     for key in ENV_KEYS | {"COPILOT_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"}:
         env.pop(key, None)
     env.update(settings["env"])
@@ -199,7 +208,7 @@ def source_environment(settings: dict[str, Any]) -> dict[str, str]:
 
 def discovery_environment(context: str | None = None) -> dict[str, str]:
     """Let the selected payload resolve its owner, never inherit a peer receipt."""
-    env = os.environ.copy()
+    env = strip_retired_vault_env(os.environ.copy())
     for key in ("COPILOT_EXTENSIONS_CONTEXT", "COPILOT_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT"):
         env.pop(key, None)
     env["AGENT_VAULT_NO_SELFPROVISION"] = "1"
