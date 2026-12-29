@@ -48,6 +48,7 @@ from collections.abc import Callable
 
 from .events import EventLog, SseEvent
 from process_telemetry.emission import LEGACY
+from .live_producer_events import ProducerTurnEvidence
 from .live_turn_state import (
     derive_turn_state as derive_turn_state,
 )
@@ -487,8 +488,6 @@ class LiveEventStore:
     """
 
     def __init__(self, *, telemetry_legacy: bool = True) -> None:
-        from .live_producer_events import ProducerTurnEvidence
-
         self._telemetry_legacy = telemetry_legacy
         self.producer_turn_evidence = ProducerTurnEvidence()
         self._logs: dict[str, EventLog] = {}
@@ -743,9 +742,8 @@ class LiveEventStore:
         """Translate + append a batch of raw SDK events; return the count appended.
 
         Each item is a raw SDK event ``{"type": str, "data": dict, "id": str}``.
-        Events that translate to nothing (unknown/dropped types) are silently
-        skipped in the log. If requested, report raw events admitted by dedup
-        independently of whether they produced a display event.
+        `accepted_events` reports raw events admitted by dedup, including those
+        that translate to nothing.
 
         Defense-in-depth dedup: the extension already dedups the CLI runtime's
         per-subscription redelivery (one logical event arrives at its handler
