@@ -149,7 +149,7 @@ class ProducerTurnEvidence:
             return True
         return False
 
-    def rebind_alias(self, db: Database, fold: ProducerFold) -> None:
+    def rebind_alias(self, db: Database, fold: ProducerFold, *, held_activity: bool) -> None:
         pin = fold.destination
         with self._lock:
             row = db.get_live_session_exact(pin.session_id)
@@ -168,6 +168,11 @@ class ProducerTurnEvidence:
                 if incomplete:
                     self._record_skip(pin)
                     self._clear_idle(db, pin, row)
+                elif fold.withheld_idle and not held_activity and row["turn_state"] is None:
+                    # Preserve the durable idle selected by the fold without adding SDK evidence.
+                    self._reproject(db, pin, _TurnEvidence(
+                        projection=_Projection("idle", row["last_activity_at"], None),
+                    ))
                 return
             evidence = replace(histories[0], tools=histories[0].tools.copy())
             if len(histories) == 2:
@@ -188,7 +193,7 @@ class ProducerTurnEvidence:
             )
             if evidence.projection is None and (evidence.tools.incomplete or evidence.tools.open):
                 self._clear_idle(db, pin, row)
-            else:
+            elif not held_activity:
                 self._reproject(db, pin, evidence)
             self._remember(pin, evidence)
 

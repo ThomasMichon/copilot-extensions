@@ -237,8 +237,8 @@ async def _register_with_fold_receipt(
     if store is not None:
         for fold in producer_folds:
             if fold.destination.matches(row):
-                store.producer_turn_evidence.rebind_alias(db, fold)
-                bf.rebind_alias(fold)
+                held = bf.rebind_alias(fold)
+                store.producer_turn_evidence.rebind_alias(db, fold, held_activity=held)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])

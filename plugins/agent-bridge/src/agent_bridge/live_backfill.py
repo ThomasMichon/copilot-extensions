@@ -28,6 +28,8 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, cast
 from weakref import WeakValueDictionary
 
+from .live_turn_state import derive_turn_state
+
 if TYPE_CHECKING:
     from .live_producer_events import ProducerFold, ProducerPin
 
@@ -133,7 +135,7 @@ class HistoryBackfill:
                 del self._pending[sid]
                 self._bump(sid)
 
-    def rebind_alias(self, fold: ProducerFold) -> None:
+    def rebind_alias(self, fold: ProducerFold) -> bool:
         pin = fold.destination
         sid = pin.session_id
         with self._lock:
@@ -152,17 +154,19 @@ class HistoryBackfill:
                 ]
                 carried.append(pending)
             if not carried:
-                return
+                return False
+            held = sorted(
+                (batch for p in carried for batch in p["held"]),
+                key=lambda batch: batch.held_order,
+            )
             self._pending[sid] = {
                 "deadline": min(p["deadline"] for p in carried),
-                "held": sorted(
-                    (batch for p in carried for batch in p["held"]),
-                    key=lambda batch: batch.held_order,
-                ),
+                "held": held,
                 "registration": pin.parameters()[1:],
             }
             self._done.discard(sid)
             self._bump(sid)
+            return any(derive_turn_state(batch.raw)[1] for batch in held)
 
     def maybe_start(self, db: Any, store: Any, row: dict[str, Any], now: float) -> bool:
         """Ask *row*'s extension for its history when it predates this

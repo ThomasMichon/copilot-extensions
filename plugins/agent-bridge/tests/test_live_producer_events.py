@@ -320,6 +320,46 @@ def test_fold_does_not_publish_idle_before_exact_reconciliation(
     )
 
 
+def test_fold_does_not_restore_idle_with_an_exact_root_tool_still_held(tmp_db: Database) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.started_at = 0
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    _send(client, SID, producer, _event(
+        "tool.execution_start", "held-root", 100, data={"toolCallId": "root"},
+    ))
+    assert store.get(SID) is None
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    assert client.get(target).json()["turn_state"] == "idle"
+    assert _rename(client, tmp_db, producer) == successor
+    assert client.get(target).json()["turn_state"] is None
+    response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": []})
+    assert response.is_success and response.json()["replay_accepted"] is True
+    assert client.get(target).json()["turn_state"] == "running"
+
+
+def test_a_same_process_legacy_rename_carries_idle_without_qualifying_sdk_time(
+    tmp_db: Database,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    response = client.post(f"{ROOT}/events", json={
+        "events": [_event("assistant.idle", "legacy-idle", 100)],
+    })
+    assert response.is_success
+    old = client.get(ROOT).json()
+    assert old["turn_state"] == "idle"
+    successor = _rename(client, tmp_db, producer)
+    target = f"/api/v1/live-sessions/{successor}"
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("idle", old["last_activity_at"])
+    _send(client, successor, producer, _event("assistant.turn_start", "first-exact", 200))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
+
+
 def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db, cli=True)
     successor = "renamed-producer"
