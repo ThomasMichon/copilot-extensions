@@ -243,18 +243,11 @@ def resolve_bind_host(
     vEthernet IP it **fails loud** (raises :class:`RuntimeError`) so the launcher
     retries rather than silently binding the LAN.
     """
-    if probe_timeout is None:
-        mode = get_wsl_networking_mode(wslconfig_path) if env is None else get_wsl_networking_mode(wslconfig_path, env=env)
-        if mode == "mirrored":
-            return "127.0.0.1"
-        status, ip = _query_vethernet_wsl()
-        return _nat_bind_host(status, ip)
-
     path = wslconfig_path if wslconfig_path is not None else _default_wslconfig_path(env)
     configured_mode = _read_wslconfig_mode(path) if path is not None else None
     if configured_mode == "mirrored":
         return "127.0.0.1"
-    status, ip = _query_vethernet_wsl(timeout=probe_timeout)
+    status, ip = _query_vethernet_wsl() if probe_timeout is None else _query_vethernet_wsl(timeout=probe_timeout)
     if configured_mode != "nat" and status == "absent":
         return "127.0.0.1"
     return _nat_bind_host(status, ip)

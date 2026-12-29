@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import socket
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -67,13 +68,36 @@ def test_bind_fails_closed_when_matching_adapter_has_no_usable_ipv4(
     del address
 
 
+@pytest.mark.parametrize("winerror", [5, 232])
 def test_native_failure_is_not_treated_as_an_absent_adapter(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, winerror: int,
 ) -> None:
     monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(native, "_native_get_addresses", lambda: lambda *_args: 5)
-    with pytest.raises(native.WslAdapterError, match=r"GetAdaptersAddresses failed \(Win32 error 5\)"):
+    monkeypatch.setattr(native, "_native_get_addresses", lambda: lambda *_args: winerror)
+    with pytest.raises(native.WslAdapterError, match=rf"GetAdaptersAddresses failed \(Win32 error {winerror}\)"):
         netinfo.resolve_bind_host(tmp_path / ".wslconfig", probe_timeout=2.0)
+
+
+def test_unrecognized_wsl_alias_is_not_treated_as_absent() -> None:
+    adapter = native._Adapter(FriendlyName="vEthernet (WSL) 2")
+    with pytest.raises(native.WslAdapterError, match="unrecognized WSL virtual Ethernet adapter alias"):
+        native._find_wsl_ipv4(ctypes.pointer(adapter))
+
+
+def test_startup_passes_the_first_native_failure_to_its_retry_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls: list[float] = []
+
+    def observe(timeout: float) -> tuple[bool, str | None]:
+        calls.append(timeout)
+        raise native.WslAdapterError("first native observation timed out")
+
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", observe)
+    with pytest.raises(native.WslAdapterError, match="first native observation timed out"):
+        netinfo.resolve_coordinator_bind_host("127.0.0.1", None, env={"AGENT_DISPATCH_BIND_RETRIES": "1"})
+    assert calls == [20.0]
 
 
 def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pytest.MonkeyPatch) -> None:

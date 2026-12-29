@@ -16,7 +16,6 @@ _ADDRESS_FLAGS = 0x0100 | 0x0002 | 0x0004 | 0x0008  # All interfaces, unicast on
 _INITIAL_BUFFER_SIZE = 15 * 1024
 _MAX_BUFFER_SIZE = 1024 * 1024
 _ERROR_BUFFER_OVERFLOW = 111
-_ERROR_NO_DATA = 232
 _IP_DAD_STATE_PREFERRED = 4
 
 
@@ -98,8 +97,6 @@ def _read_adapters() -> tuple[bool, str | None]:
         buffer = ctypes.create_string_buffer(allocated)
         adapters = ctypes.cast(buffer, ctypes.POINTER(_Adapter))
         code = get_addresses(socket.AF_INET, _ADDRESS_FLAGS, None, adapters, ctypes.pointer(size))
-        if code == _ERROR_NO_DATA:
-            return False, None
         if code == 0:
             return _find_wsl_ipv4(adapters)
         if code != _ERROR_BUFFER_OVERFLOW:
@@ -111,10 +108,13 @@ def _read_adapters() -> tuple[bool, str | None]:
 
 def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | None]:
     seen = False
+    unrecognized = False
     while adapters:
         adapter = adapters.contents
         adapters = adapter.Next
-        if (adapter.FriendlyName or "").casefold() not in _WSL_ALIASES:
+        alias = (adapter.FriendlyName or "").casefold()
+        if alias not in _WSL_ALIASES:
+            unrecognized |= alias.startswith("vethernet (wsl")
             continue
         seen = True
         addresses = adapter.FirstUnicastAddress
@@ -132,6 +132,8 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
             ip = ipaddress.IPv4Address(bytes(sockaddr.IPv4))
             if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
                 return True, str(ip)
+    if not seen and unrecognized:
+        raise WslAdapterError("unrecognized WSL virtual Ethernet adapter alias")
     return seen, None
 
 
