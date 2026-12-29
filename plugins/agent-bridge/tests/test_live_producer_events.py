@@ -327,9 +327,9 @@ def test_fold_does_not_publish_idle_before_exact_reconciliation(
     ("completion", "held_tool", "expected"),
     [
         ("replay", True, "running"),
-        ("expire", True, "running"),
+        ("expire", True, None),
         ("replay", False, "idle"),
-        ("expire", False, "idle"),
+        ("expire", False, None),
         ("replay-newer", False, None),
         ("replay-untimed", False, None),
     ],
@@ -935,6 +935,56 @@ def test_incomplete_replay_cannot_assert_idle_with_an_unseen_open_tool(
     )
     _send(client, SID, producer, _event("assistant.idle", "later-idle", 210))
     assert client.get(ROOT).json()["turn_state"] is None
+
+
+@pytest.mark.parametrize("held_before_timeout", [True, False])
+def test_expired_replay_cannot_assert_idle_without_a_tool_census(
+    tmp_db: Database, held_before_timeout: bool,
+) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    idle = _event("assistant.idle", "asserted-idle", 200)
+    if held_before_timeout:
+        _send(client, SID, producer, idle)
+        assert store.get(SID) is None
+    app.state.history_backfill.release_expired(store, float("inf"))
+    if not held_before_timeout:
+        _send(client, SID, producer, idle)
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (None, 200)
+    _send(client, SID, producer, _event("assistant.idle", "later-idle", 210))
+    assert client.get(ROOT).json()["turn_state"] is None
+
+
+def test_a_fold_retains_a_predecessors_timed_out_history_without_held_events(tmp_db: Database) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.release_expired(store, float("inf"))
+    app.state.history_backfill.started_at = 0
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    assert client.get(target).json()["turn_state"] == "idle"
+    assert _rename(client, tmp_db, producer) == successor
+    assert client.get(target).json()["turn_state"] is None
+    _send(client, successor, producer, _event("assistant.idle", "still-incomplete", 210))
+    assert client.get(target).json()["turn_state"] is None
+
+
+def test_expired_history_does_not_follow_a_reused_registration_id(tmp_db: Database) -> None:
+    client, store, original = _setup(tmp_db, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.release_expired(store, float("inf"))
+    app.state.history_backfill.started_at = 0
+    replacement = _Producer(pid=original["pid"] + 1, process_started_at=original["process_started_at"] + 1)
+    assert client.post("/api/v1/live-sessions", json={"session_id": SID, **replacement}).is_success
+    _send(client, SID, replacement, _event("assistant.idle", "replacement-idle", 200))
+    assert client.get(ROOT).json()["turn_state"] == "idle"
 
 
 @pytest.mark.parametrize(

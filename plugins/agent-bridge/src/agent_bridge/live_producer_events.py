@@ -150,14 +150,16 @@ class ProducerTurnEvidence:
             return True
         return False
 
-    def rebind_alias(self, db: Database, fold: ProducerFold, *, held_activity: bool) -> None:
+    def rebind_alias(
+        self, db: Database, fold: ProducerFold, *, held_activity: bool, history_missing: bool,
+    ) -> None:
         pin = fold.destination
         with self._lock:
             row = db.get_live_session_exact(pin.session_id)
             if row is None or not pin.matches(row):
                 return
             histories = []
-            incomplete = False
+            incomplete = history_missing
             for prior in (fold.successor, fold.predecessor):
                 entry = self._watermarks.get(prior.session_id)
                 if entry is not None and (entry[0] == prior or entry[0] == pin):
@@ -263,9 +265,9 @@ class ProducerTurnEvidence:
         folding: Callable[[str], bool],
         alias_only: bool = False,
         held_live: dict[str, dict[str, Any]] | None = None,
-        replay_complete: bool = False,
+        lost_history: bool = False,
     ) -> None:
-        lost_history = replay and not replay_complete
+        lost_history = lost_history and not alias_only
         if not accepted_events and not lost_history:
             return
         with self._lock:

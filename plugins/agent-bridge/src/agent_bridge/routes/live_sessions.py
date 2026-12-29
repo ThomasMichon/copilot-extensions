@@ -237,8 +237,8 @@ async def _register_with_fold_receipt(
         evidence = store.producer_turn_evidence
         for fold in producer_folds:
             if fold.destination.matches(row):
-                held = bf.rebind_alias(fold, settled=partial(evidence.settle_held, db, fold.destination))
-                evidence.rebind_alias(db, fold, held_activity=held)
+                held, missing = bf.rebind_alias(fold, settled=partial(evidence.settle_held, db, fold.destination))
+                evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
@@ -572,12 +572,13 @@ async def ingest_live_events(
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
-                held_live: dict[str, dict[str, Any]] | None) -> None:
+                held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
                 db, selected, accepted_events, replay=replay, folding=bf.folding, held_live=held_live,
-                alias_only=ingress_session_id != session_id, replay_complete=body.replay_complete is True,
+                alias_only=ingress_session_id != session_id, lost_history=(
+                    history_missing or (replay and body.replay_complete is not True)),
             )
 
     ingested, accepted = _backfill.ingest(
@@ -590,8 +591,7 @@ async def ingest_live_events(
     if pin is not None and not replay and raw and ingress_session_id == session_id:
         pin.renew_lease(db, time.time())
     record_consumption(db, ingress_session_id, raw)
-
-    if replay:  # an older history, replayed: never overwrites live state or latest_progress
+    if replay:
         if pin is None:
             apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
