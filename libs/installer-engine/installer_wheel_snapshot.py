@@ -1,7 +1,7 @@
 """Exact-set byte custody under the installer's existing temporary-input owner."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,6 +25,17 @@ from installer_wheel_inputs import (
 )
 
 _SnapshotRecord = tuple[os.stat_result, os.stat_result, str, int]
+_SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_WHL_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.whl")
+
+
+def _cjson(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _pos_ints(values: tuple[Any, ...], message: str) -> None:
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise WheelError(message)
 
 
 @contextmanager
@@ -36,10 +47,8 @@ def retain_wheel_inputs(
     """Own exact byte snapshots, not profile approval or an installation."""
     import installer_dependency_policy as policy
 
-    temporary_inputs: Callable[[None], AbstractContextManager[str]] = policy._temporary_inputs
-    private_root: Callable[[Path], Path] = policy._private_retained_root
-    with temporary_inputs(None) as temporary:
-        root = private_root(Path(temporary)).resolve()
+    with policy._temporary_inputs(None) as temporary:
+        root = policy._private_retained_root(Path(temporary)).resolve()
         with open_wheel_snapshot(
             root, archives, expected, max_wheels=max_wheels,
             max_archive_bytes=max_archive_bytes, max_total_bytes=max_total_bytes,
@@ -59,10 +68,8 @@ def retain_wheel_bundle(
     """Unpack an already selected transport into the existing snapshot owner."""
     import installer_dependency_policy as policy
 
-    temporary_inputs: Callable[[None], AbstractContextManager[str]] = policy._temporary_inputs
-    private_root: Callable[[Path], Path] = policy._private_retained_root
-    with temporary_inputs(None) as temporary:
-        root = private_root(Path(temporary)).resolve()
+    with policy._temporary_inputs(None) as temporary:
+        root = policy._private_retained_root(Path(temporary)).resolve()
         with open_wheel_bundle_snapshot(
             root, bundle, expected, bundle_sha256=bundle_sha256,
             max_bundle_bytes=max_bundle_bytes, max_wheels=max_wheels,
@@ -83,12 +90,12 @@ def _selected_hashes(
         _check_deadline(deadline)
         if (
             not isinstance(name, str)
-            or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.whl", name) is None
+            or _WHL_RE.fullmatch(name) is None
             or _unsafe_windows_component(name) or name.casefold() in names
         ):
             raise WheelError("unsafe or ambiguous wheel snapshot filename")
         names.add(name.casefold())
-        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
             raise WheelError("invalid wheel snapshot digest")
     return hashes
 
@@ -109,11 +116,11 @@ def open_wheel_bundle_snapshot(
     from installer_dependency_config import native_retained_path, private_retained_root
 
     _check_deadline(deadline)
-    if any(type(value) is not int or value <= 0 for value in (
-        max_bundle_bytes, max_wheels, max_archive_bytes, max_total_bytes, max_snapshot_bytes,
-    )):
-        raise WheelError("wheel bundle limits must be explicit positive integers")
-    if not isinstance(bundle_sha256, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", bundle_sha256):
+    _pos_ints(
+        (max_bundle_bytes, max_wheels, max_archive_bytes, max_total_bytes, max_snapshot_bytes),
+        "wheel bundle limits must be explicit positive integers",
+    )
+    if not isinstance(bundle_sha256, str) or not _SHA256_RE.fullmatch(bundle_sha256):
         raise WheelError("invalid wheel bundle digest")
     hashes = _selected_hashes(expected, max_wheels, deadline)
     retained_path: Callable[[Path], str] = native_retained_path
@@ -298,6 +305,16 @@ class WheelSnapshot:
             self._deadline,
         )
 
+    def extend_retention(self, deadline: float) -> float:
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+            raise WheelError("wheel snapshot retention deadline must be finite")
+        _check_deadline(self._deadline)
+        if deadline <= self._deadline:
+            return self._deadline
+        self.verify()
+        object.__setattr__(self, "_deadline", float(deadline))
+        return self._deadline
+
     def verify(self) -> None:
         """Recheck custody before a caller's construction/publication boundary."""
         for name, path in self.paths.items():
@@ -339,7 +356,7 @@ class WheelReuseInputs:
         _check_deadline(self.deadline)
         try:
             record = json.loads(self.canonical_json)
-            binding = json.dumps(record["binding"], sort_keys=True, separators=(",", ":"), allow_nan=False)
+            binding = _cjson(record["binding"])
             if (
                 not isinstance(self.generation, str) or not self.generation or self.generation == "dev"
                 or not isinstance(record, dict) or set(record) - {"acquisition"} != {
@@ -348,7 +365,7 @@ class WheelReuseInputs:
                 or record["construction"] != "closed-wheels"
                 or not isinstance(record["binding"], dict) or not record["binding"]
                 or record["lock_id"] != "sha256:" + hashlib.sha256(binding.encode("ascii")).hexdigest()
-                or self.canonical_json != json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                or self.canonical_json != _cjson(record)
                 or not isinstance(record["distributions"], dict) or not record["distributions"]
             ):
                 raise ValueError
@@ -360,11 +377,11 @@ class WheelReuseInputs:
                     or not isinstance(wheel, dict) or set(wheel) != {"version", "filename", "sha256"}
                     or not isinstance(wheel["version"], str) or not wheel["version"]
                     or not isinstance(wheel["filename"], str)
-                    or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*\.whl", wheel["filename"]) is None
+                    or _WHL_RE.fullmatch(wheel["filename"]) is None
                     or _unsafe_windows_component(wheel["filename"])
                     or wheel["filename"].casefold() in filenames
                     or not isinstance(wheel["sha256"], str)
-                    or re.fullmatch(r"sha256:[0-9a-f]{64}", wheel["sha256"]) is None
+                    or _SHA256_RE.fullmatch(wheel["sha256"]) is None
                 ):
                     raise ValueError
                 filenames.add(wheel["filename"].casefold())
@@ -421,8 +438,8 @@ class WheelInstallInputs:
                 or set(record) != counters | {"schema", "version", "policy_id", "files"}
                 or record["schema"] != "copilot-extensions.wheel-acquisition"
                 or type(record["version"]) is not int or record["version"] != 1
-                or self.acquisition_json != json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
-                or re.fullmatch(r"sha256:[0-9a-f]{64}", record["policy_id"]) is None
+                or self.acquisition_json != _cjson(record)
+                or _SHA256_RE.fullmatch(record["policy_id"]) is None
                 or any(type(record[key]) is not int or record[key] < 0 for key in counters)
                 or not isinstance(record["files"], list) or len(record["files"]) != len(self.snapshot.paths)
             ):
@@ -466,14 +483,15 @@ class WheelInstallInputs:
         except (ValueError, TypeError, KeyError):
             raise WheelError("wheel acquisition facts differ from retained construction inputs") from None
 
+    def extend_retention(self, deadline: float) -> float:
+        return self.snapshot.extend_retention(deadline)
+
     def verify(self) -> None:
         if not isinstance(self.snapshot, WheelSnapshot):
             raise WheelError("wheel construction requires retained input custody")
         _check_deadline(self.snapshot._deadline)
         binding = json.loads(self.binding_json)
-        if not isinstance(binding, dict) or not binding or self.binding_json != json.dumps(
-            binding, sort_keys=True, separators=(",", ":"), allow_nan=False,
-        ):
+        if not isinstance(binding, dict) or not binding or self.binding_json != _cjson(binding):
             raise WheelError("wheel construction binding must be canonical JSON")
         if (
             not isinstance(self.distributions, tuple) or not self.distributions
@@ -600,10 +618,10 @@ def open_wheel_snapshot(
         or not math.isfinite(retention_deadline) or retention_deadline < deadline
     ):
         raise WheelError("wheel snapshot retention deadline must be finite and not earlier than acquisition")
-    if any(type(value) is not int or value <= 0 for value in (
-        max_wheels, max_archive_bytes, max_total_bytes, max_snapshot_bytes,
-    )):
-        raise WheelError("wheel snapshot limits must be explicit positive integers")
+    _pos_ints(
+        (max_wheels, max_archive_bytes, max_total_bytes, max_snapshot_bytes),
+        "wheel snapshot limits must be explicit positive integers",
+    )
     if not archives or len(archives) > max_wheels or len(expected) > max_wheels:
         raise WheelError("wheel snapshot count limit exceeded or empty set")
     if set(archives) != set(expected):
@@ -706,10 +724,8 @@ def snapshot_regular_file_sigs(
 ) -> dict[Path, _FileSig]:
     out: dict[Path, _FileSig] = {}
     for s in files:
-        check_time()
-        out[s] = _file_sig(s, native_path)
-        if on_progress:
-            on_progress()
+        check_time(); out[s] = _file_sig(s, native_path)
+        if on_progress: on_progress()
     return out
 
 
@@ -718,17 +734,12 @@ def verify_closed_sources(
     *, np: Callable[[Path], str], check_time: Callable[[], None],
     on_progress: Callable[[], None] | None = None,
 ) -> bool:
-    """Return True if all closed-wheel source stat/ChangeTime signatures match; False if Windows ChangeTime is unavailable."""
-    needs_byte_recheck = False
+    recheck = False
     for s in files:
-        check_time()
-        bs, af = before[s], _file_sig(s, np)
-        if af != bs or offs[s][1] != af[0]:
-            raise RuntimeError(_MUTATED)
-        if _IS_WINDOWS and None in (bs[5], af[5]):
-            needs_byte_recheck = True
-        if on_progress:
-            on_progress()
-    return not needs_byte_recheck
+        check_time(); bs, af = before[s], _file_sig(s, np)
+        if af != bs or offs[s][1] != af[0]: raise RuntimeError(_MUTATED)
+        if _IS_WINDOWS and None in (bs[5], af[5]): recheck = True
+        if on_progress: on_progress()
+    return not recheck
 
 
