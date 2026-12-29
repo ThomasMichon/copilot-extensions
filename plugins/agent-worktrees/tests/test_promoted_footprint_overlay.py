@@ -1607,6 +1607,19 @@ def test_refuses_first_stamp_when_info_exclude_negates_or_has_leading_space_or_b
         pfo.sync_checkout_overlay(bom_repo, suite_root=suite_root, env={}, ensure_trust=False)
     assert not (bom_repo / ".github" / "copilot" / "settings.local.json").exists()
 
+    # 4. Adding a .gitignore negation after initial stamp must cause a metadata-only
+    #    source_commit refresh to fall back to _ensure_git_ignored and fail closed.
+    stamped_repo = _init_git_repo(tmp_path / "post-stamp-negation-repo")
+    const_fp = tmp_path / "const-fp"
+    _make_constant_promoted_footprint(const_fp, commit="a" * 40)
+    _write_override_config(suite_root, const_fp)
+    first = pfo.sync_checkout_overlay(stamped_repo, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped"
+    (stamped_repo / ".gitignore").write_text("!/.github/copilot/settings.local.json\n", encoding="utf-8")
+    _make_constant_promoted_footprint(const_fp, commit="b" * 40)
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="path remains unignored"):
+        pfo.sync_checkout_overlay(stamped_repo, suite_root=suite_root, env={}, ensure_trust=False)
+
 
 def test_refresh_managed_overlays_keeps_settings_and_ledger_consistent_on_concurrent_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

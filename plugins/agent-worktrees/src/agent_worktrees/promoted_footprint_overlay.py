@@ -527,6 +527,7 @@ def sync_checkout_overlay(
             and not transfer_from_knowledge
             and overlay.same_json_value(current, desired)
             and _git_exclude_already_present(checkout)
+            and not _gitignore_has_negation(checkout)
         ):
             # settings.local.json already matches desired and git exclude is present:
             # skip git probes and file writes; defer metadata-only ledger refresh to CAS batch.
