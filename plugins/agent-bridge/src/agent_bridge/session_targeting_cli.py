@@ -6,7 +6,6 @@ import json
 import argparse
 import os
 import shutil as shutil
-import socket
 import subprocess as subprocess
 import sys
 from pathlib import Path
@@ -242,8 +241,17 @@ def _send(args: argparse.Namespace) -> None:
         core._submit_and_stream(client, args, target, prompt, caller_id=core._caller_id_for(args))
         return
 
+    from .bridge_uuid_resolution import is_bare_uuid
     from .client import BridgeClientError
     from .live_peer_address import peer_target_after_lookup
+
+    if is_bare_uuid(target):
+        from .sender_label_cli import send_bare_uuid_specialized
+
+        send_bare_uuid_specialized(
+            client, args, target, prompt, core=core, deliver_live=_deliver_to_live_session,
+        )
+        return
 
     try:
         live = client.resolve_live_session(target)
@@ -321,33 +329,27 @@ def _send(args: argparse.Namespace) -> None:
 
 
 def _caller_worktree_handle() -> str | None:
-    wt_dir = _core()._worktrees_get("worktree-dir")
-    if not wt_dir:
-        return None
-    return os.path.basename(wt_dir.rstrip("/")) or None
+    from .sender_label_cli import caller_worktree_handle
+
+    return caller_worktree_handle(_core())
+
+
+def _cached_caller_worktree_handle(args: argparse.Namespace) -> str | None:
+    from .sender_label_cli import cached_caller_worktree_handle
+
+    return cached_caller_worktree_handle(args, _caller_worktree_handle)
 
 
 def _live_reply_to(args: argparse.Namespace) -> str | None:
-    from .live_peer_address import caller_reply_address
-    return caller_reply_address(args, lambda: _core()._get_client(), _caller_worktree_handle)
+    from .sender_label_cli import live_reply_to
+
+    return live_reply_to(args, core=_core(), handle_fn=_caller_worktree_handle)
 
 
 def _live_sender_label(args: argparse.Namespace) -> str:
-    explicit = getattr(args, "sender", None)
-    if explicit:
-        return cast(str, explicit)
-    # Reuse the SAME worktree-handle resolution as _live_reply_to(), not
-    # _get_caller_id() (which returns the raw `agent-worktrees get
-    # worktree-dir` path). A mismatch here is exactly the bug this guards
-    # against: the receiver's rendered envelope shows `from="<this value>"`,
-    # and without explicit reply-to guidance an agent naturally tries
-    # `send <from> ...` first. A raw directory path is never a valid send
-    # target (the bridge resolves handles against the short worktree_id,
-    # i.e. the basename) -- so sender and reply-to must agree.
-    handle = _caller_worktree_handle()
-    if handle:
-        return handle
-    return os.environ.get("USER") or socket.gethostname()
+    from .sender_label_cli import live_sender_label
+
+    return live_sender_label(args, handle_fn=_caller_worktree_handle)
 
 
 def _live_message_kind(args: argparse.Namespace) -> str:

@@ -62,7 +62,9 @@ async def list_bridges(
     from .bridge_fleet_inventory import declared_fleet_inventory, fleet_inventory
     from .remote_errors import RemoteBridgeError
 
-    scope = dict(project=project, machine=machine, namespace=namespace, status=status, live=live)
+    scope: dict[str, Any] = dict(
+        project=project, machine=machine, namespace=namespace, status=status, live=live,
+    )
     if active:
         scope["active"] = True
     if fleet and (hosts is not None or local_only) or excluded_hosts is not None and not fleet:
@@ -89,6 +91,37 @@ async def list_bridges(
         except (ValueError, RemoteBridgeError) as error:
             raise HTTPException(400, detail=str(error)) from error
     return await inventory(request, local_only=local_only, **scope)
+
+
+@router.get("/api/v1/bridges/resolve-uuid/{session_uuid}")
+async def resolve_uuid_bridge(
+    session_uuid: str,
+    request: Request,
+    project: str | None = None,
+    machine: str | None = None,
+    namespace: str | None = None,
+    host: str | None = None,
+) -> dict[str, Any]:
+    from .bridge_inventory import BridgeSelectionError
+    from .bridge_uuid_resolution import resolve_uuid_inventory
+    from .remote_errors import RemoteBridgeError
+
+    try:
+        return await resolve_uuid_inventory(
+            request,
+            session_uuid,
+            project=project,
+            machine=machine,
+            namespace=namespace,
+            host=host,
+        )
+    except BridgeSelectionError as error:
+        raise HTTPException(
+            error.status,
+            detail={"reason": error.reason, "selector": session_uuid},
+        ) from error
+    except (ValueError, RemoteBridgeError) as error:
+        raise HTTPException(400, detail=str(error)) from error
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/metadata", response_model=SessionInfo)
