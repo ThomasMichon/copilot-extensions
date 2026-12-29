@@ -1,0 +1,9 @@
+{
+  "comment": "Default repos gh repository-scoped commands to the selected repository and add a PowerShell comma-split --json quoting hint (#17697)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

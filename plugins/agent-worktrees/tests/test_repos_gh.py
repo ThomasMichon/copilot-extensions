@@ -9,7 +9,11 @@ the env-builder seam (the exec itself is a thin ``subprocess.run`` passthrough).
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -18,14 +22,14 @@ from agent_worktrees import git_ops, repos
 
 
 @pytest.fixture
-def home(tmp_path: Path, monkeypatch) -> Path:
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Redirect ~ so the registry reads/writes under a tmp dir."""
-    monkeypatch.setattr(repos.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("AGENT_HOME", str(tmp_path))
     return tmp_path
 
 
-def test_injects_token_when_account_and_token_resolve(monkeypatch):
+def test_injects_token_when_account_and_token_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repos, "account_for_github_slug", lambda t, **kwargs: "acct-x")
     monkeypatch.setattr(git_ops, "gh_token_for_account", lambda a: "tok-123")
 
@@ -35,13 +39,13 @@ def test_injects_token_when_account_and_token_resolve(monkeypatch):
     assert env["GH_TOKEN"] == "tok-123"
 
 
-def test_ambient_when_no_account(monkeypatch):
+def test_ambient_when_no_account(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(repos, "account_for_github_slug", lambda t, **kwargs: None)
 
     minted = {"n": 0}
 
-    def _tok(a):
+    def _tok(a: str) -> str:
         minted["n"] += 1
         return "should-not-be-used"
 
@@ -54,7 +58,7 @@ def test_ambient_when_no_account(monkeypatch):
     assert minted["n"] == 0, "must not mint a token when no account resolves"
 
 
-def test_no_inject_when_token_missing(monkeypatch):
+def test_no_inject_when_token_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(
         repos, "account_for_github_slug",
@@ -68,13 +72,12 @@ def test_no_inject_when_token_missing(monkeypatch):
     assert "GH_TOKEN" not in env, "no token means fall back to ambient auth"
 
 
-def test_never_switches_active_account(monkeypatch):
+def test_never_switches_active_account(monkeypatch: pytest.MonkeyPatch) -> None:
     """The builder must be side-effect-free: it never calls `gh auth switch`."""
     monkeypatch.setattr(repos, "account_for_github_slug", lambda t, **kwargs: "acct-x")
     monkeypatch.setattr(git_ops, "gh_token_for_account", lambda a: "tok")
 
     calls: list[list[str]] = []
-    import subprocess
 
     monkeypatch.setattr(
         subprocess, "run",
@@ -86,15 +89,15 @@ def test_never_switches_active_account(monkeypatch):
     assert not any("switch" in c for c in calls)
 
 
-def test_repos_gh_rejects_unresolved_registered_target(monkeypatch, capfd):
+def test_repos_gh_rejects_unresolved_registered_target(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     """`repos gh <registered-non-github-repo>` must hard-fail rather than run
     under ambient auth (#3032's fail-fast requirement) -- a registered repo
     with no derivable github owner is a known-but-unresolvable identity, not
     an ordinary "no preference" bare owner.
     """
-    import subprocess
-
-    monkeypatch.setattr(m.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
     monkeypatch.setattr(repos, "is_unresolved_registered_target", lambda t: True)
     calls: list[list[str]] = []
     monkeypatch.setattr(
@@ -109,23 +112,23 @@ def test_repos_gh_rejects_unresolved_registered_target(monkeypatch, capfd):
 
 
 @pytest.mark.parametrize("executable", ["gh", r"C:\fixture tools\gh.cmd"])
-def test_repos_gh_allows_unregistered_bare_owner(monkeypatch, executable):
+def test_repos_gh_allows_unregistered_bare_owner(
+    monkeypatch: pytest.MonkeyPatch, executable: str,
+) -> None:
     """An ordinary unregistered bare owner (no registry entry at all) keeps
     the existing ambient-auth fallback -- only a *registered* target with an
     unresolvable identity is rejected.
     """
-    import subprocess
-
-    monkeypatch.setattr(m.shutil, "which", lambda name: executable)
+    monkeypatch.setattr(shutil, "which", lambda name: executable)
     monkeypatch.setattr(repos, "is_unresolved_registered_target", lambda t: False)
     monkeypatch.setattr(repos, "account_for_github_slug", lambda t, **kwargs: None)
     calls: list[list[str]] = []
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *a, **k: calls.append(list(a[0]) if a else []) or type(
-            "R", (), {"returncode": 0},
-        )(),
-    )
+
+    def _run(*a: Any, **k: Any) -> SimpleNamespace:
+        calls.append(list(a[0]) if a else [])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _run)
 
     rc = m.cmd_repos_dispatch(["gh", "ThomasMichon", "--", "issue", "list"])
 
@@ -133,15 +136,14 @@ def test_repos_gh_allows_unregistered_bare_owner(monkeypatch, executable):
     assert calls == [[executable, "issue", "list"]]
 
 
-def test_named_token_read_uses_resolved_cli_shim_without_changing_arguments(monkeypatch):
-    import subprocess
-    from types import SimpleNamespace
-
+def test_named_token_read_uses_resolved_cli_shim_without_changing_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     executable = r"C:\fixture tools\gh.cmd"
-    monkeypatch.setattr(git_ops.shutil, "which", lambda name: executable)
-    calls = []
+    monkeypatch.setattr(shutil, "which", lambda name: executable)
+    calls: list[list[str]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         calls.append(argv)
         return SimpleNamespace(returncode=0, stdout="fixture-token\n")
 
@@ -159,8 +161,8 @@ def test_named_token_read_uses_resolved_cli_shim_without_changing_arguments(monk
 
 
 def test_repos_account_for_bare_dependency_prints_operator_preference(
-    home: Path, capfd,
-):
+    home: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     registry = repos.read_registry()
     registry.default_account = "consumer-work"
     repos.write_registry(registry)
@@ -178,7 +180,9 @@ def test_repos_account_for_bare_dependency_prints_operator_preference(
     assert capfd.readouterr().out.strip() == "consumer-work"
 
 
-def test_repos_account_for_bare_registered_repo_json(home: Path, capfd):
+def test_repos_account_for_bare_registered_repo_json(
+    home: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     registry = repos.read_registry()
     registry.default_account = "consumer-work"
     repos.write_registry(registry)
@@ -198,7 +202,9 @@ def test_repos_account_for_bare_registered_repo_json(home: Path, capfd):
     assert payload["account"] == "consumer-work"
 
 
-def test_repos_account_for_unresolved_registered_repo_fails(home: Path, capfd):
+def test_repos_account_for_unresolved_registered_repo_fails(
+    home: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     # A registered non-GitHub repo with no explicit account: override has no
     # resolvable identity -- must print nothing and exit 1, never echo the
     # bare name back as if it were a valid login (the original #3032 bug).
@@ -216,15 +222,17 @@ def test_repos_account_for_unresolved_registered_repo_fails(home: Path, capfd):
 
 
 def test_repos_account_for_unregistered_publisher_does_not_invent_an_account(
-    home: Path, capfd,
-):
+    home: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     rc = m.cmd_repos_dispatch(["account-for", "ThomasMichon"])
 
     assert rc == 1
     assert capfd.readouterr().out == ""
 
 
-def test_unavailable_preferred_credential_never_uses_an_ambient_token(home, monkeypatch):
+def test_unavailable_preferred_credential_never_uses_an_ambient_token(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     registry = repos.read_registry()
     registry.default_account = "consumer-work"
     repos.write_registry(registry)
@@ -242,12 +250,10 @@ def test_unavailable_preferred_credential_never_uses_an_ambient_token(home, monk
 # reverted to the provider-generic `_infer_active_repo_slug`.
 
 
-def test_repos_gh_omitted_target_infers_github_remote(monkeypatch):
-    import subprocess
-
+def test_repos_gh_omitted_target_infers_github_remote(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import config as cfg
 
-    monkeypatch.setattr(m.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
     monkeypatch.setattr(cfg, "load_config", lambda: object())
     monkeypatch.setattr(
         m, "_infer_active_github_slug", lambda cfg: "ThomasMichon/copilot-extensions",
@@ -256,29 +262,29 @@ def test_repos_gh_omitted_target_infers_github_remote(monkeypatch):
     monkeypatch.setattr(repos, "account_for_github_slug", lambda t, **kwargs: "ThomasMichon")
     monkeypatch.setattr(git_ops, "gh_token_for_account", lambda a: "tok")
     calls: list[list[str]] = []
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *a, **k: calls.append(list(a[0]) if a else []) or type(
-            "R", (), {"returncode": 0},
-        )(),
-    )
+
+    def _run(*a: Any, **k: Any) -> SimpleNamespace:
+        calls.append(list(a[0]) if a else [])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _run)
 
     rc = m.cmd_repos_dispatch(["gh", "--", "issue", "list"])
 
     assert rc == 0
-    assert calls == [["/usr/bin/gh", "issue", "list"]]
+    assert calls == [["/usr/bin/gh", "issue", "list", "-R", "ThomasMichon/copilot-extensions"]]
 
 
-def test_repos_gh_omitted_target_refuses_non_github_active_remote(monkeypatch):
+def test_repos_gh_omitted_target_refuses_non_github_active_remote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The active project's remote is non-GitHub (e.g. Azure DevOps) --
     # `_infer_active_github_slug` returns None, so with no explicit target the
     # command must refuse (never fall back to a provider-generic slug that
     # would mis-resolve as a bogus GitHub owner).
-    import subprocess
-
     from agent_worktrees import config as cfg
 
-    monkeypatch.setattr(m.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh")
     monkeypatch.setattr(cfg, "load_config", lambda: object())
     monkeypatch.setattr(m, "_infer_active_github_slug", lambda cfg: None)
     calls: list[list[str]] = []
@@ -293,8 +299,8 @@ def test_repos_gh_omitted_target_refuses_non_github_active_remote(monkeypatch):
 
 
 def test_repos_account_for_omitted_target_infers_github_remote(
-    monkeypatch, capfd,
-):
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     from agent_worktrees import config as cfg
 
     monkeypatch.setattr(cfg, "load_config", lambda: object())
@@ -310,8 +316,8 @@ def test_repos_account_for_omitted_target_infers_github_remote(
 
 
 def test_repos_account_for_omitted_target_refuses_non_github_active_remote(
-    monkeypatch, capfd,
-):
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     from agent_worktrees import config as cfg
 
     monkeypatch.setattr(cfg, "load_config", lambda: object())
