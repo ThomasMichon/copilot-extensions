@@ -1,0 +1,13 @@
+{
+  "comment": "Protect remaining snapshot query recovery capacity and report remaining slots",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    }
+  ]
+}
