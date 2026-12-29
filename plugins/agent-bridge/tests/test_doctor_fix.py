@@ -839,3 +839,72 @@ def test_doctor_fix_preserves_dropin_when_foreign_plugin_also_claims_target(
     assert result.cold_store_removed == ()
     assert own_prov_dropin.exists()
     assert own_cold_dropin.exists()
+
+
+@pytest.mark.parametrize(
+    ("cmd_name", "fallback_restricted"),
+    [
+        ("custom-wrapper", False),
+        ("agent-codespaces", True),
+    ],
+)
+def test_doctor_fix_preserves_dropin_when_standalone_has_foreign_command_or_restricted_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cmd_name: str,
+    fallback_restricted: bool,
+) -> None:
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "a-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    live_cs = tmp_path / "z-main-marketplace" / "plugins" / "agent-codespaces"
+    cs_source, _, cs_shim = _make_plugin(
+        live_cs,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    own_dropin = prov_dir / "agent-codespaces.json"
+    own_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(live_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+    fallback_bin = _make_shim(
+        tmp_path / "local-bin" / (f"{cmd_name}.cmd" if os.name == "nt" else cmd_name)
+    )
+    (prov_dir / "agent-codespaces.standalone.json").write_text(
+        json.dumps({
+            "schema_version": 0,
+            "namespace": "codespace",
+            "restricted": fallback_restricted,
+            "command": [str(fallback_bin)],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    activation = _activation([(cs_source, live_cs)])
+
+    result = prune_stale_provider_dropins(activation_resolver=lambda **_: activation)
+
+    assert result.providers_removed == ()
+    assert own_dropin.exists()

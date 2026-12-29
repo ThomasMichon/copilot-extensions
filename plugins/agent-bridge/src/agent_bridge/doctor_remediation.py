@@ -26,7 +26,9 @@ from .cold_store_sources import (
 )
 from .install_paths import normalized_path
 from .provider_sources import (
+    ProviderManifest,
     ProviderRegistryReport,
+    _is_own_standalone_fallback,
     clear_provider_discovery_cache,
     providers_dir,
     scan_provider_registry,
@@ -171,11 +173,11 @@ def _collect_stale_dropins(
     # template exists AND no foreign plugin or non-standalone unattributed entry
     # also claims that same target (so removing a superseded drop-in can never
     # hand ownership of the target to a foreign provider).
-    target_claimants: dict[str, list[tuple[str, str | None]]] = {}
-    for entry_key, manifest in report.entries.items():
+    target_claimants: dict[str, list[object]] = {}
+    for manifest in report.entries.values():
         target = getattr(manifest, target_field, None)
         if isinstance(target, str) and target:
-            target_claimants.setdefault(target, []).append((entry_key, manifest.plugin))
+            target_claimants.setdefault(target, []).append(manifest)
 
     active_plugin_targets: set[tuple[str, str]] = set()
     for entry_key, manifest in report.entries.items():
@@ -184,16 +186,15 @@ def _collect_stale_dropins(
         target = getattr(manifest, target_field, None)
         if not (isinstance(target, str) and target):
             continue
-        plugin_name = manifest.plugin.split("@", 1)[0].strip()
-        standalone_name = f"{plugin_name}.standalone.json"
         has_foreign = any(
-            other_plugin != manifest.plugin
+            getattr(other_manifest, "plugin", None) != manifest.plugin
             and not (
                 target_field == "namespace"
-                and other_plugin is None
-                and Path(other_key).name == standalone_name
+                and isinstance(other_manifest, ProviderManifest)
+                and isinstance(manifest, ProviderManifest)
+                and _is_own_standalone_fallback(other_manifest, manifest, registry_root)
             )
-            for other_key, other_plugin in target_claimants.get(target, ())
+            for other_manifest in target_claimants.get(target, ())
         )
         if not has_foreign:
             active_plugin_targets.add((manifest.plugin, target))
