@@ -1570,5 +1570,84 @@ def test_source_commit_only_metadata_refresh_skips_git_probes_and_batches_ledger
     assert all(entry["source_commit"] == "2" * 40 for entry in ledger_doc["entries"].values())
 
 
+def test_refuses_first_stamp_when_info_exclude_negates_settings_rule(tmp_path: Path) -> None:
+    suite_root = tmp_path / "suite-state"
+    footprint = tmp_path / "local-promoted"
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    checkout = _init_git_repo(tmp_path / "negated-exclude-repo")
+
+    exclude_file = checkout / ".git" / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.write_text(
+        "/.github/copilot/settings.local.json\n!/.github/copilot/settings.local.json\n",
+        encoding="utf-8",
+    )
+    assert pfo._git_exclude_already_present(checkout) is False
+
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="path remains unignored"):
+        pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)
+    assert not (checkout / ".github" / "copilot" / "settings.local.json").exists()
+
+
+def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    gen1_market = _make_promoted_footprint(footprint, gen_id="gen-1", commit="1" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    wt1 = _init_git_repo(tmp_path / "wt-1")
+    wt2 = _init_git_repo(tmp_path / "wt-2")
+    pfo.sync_checkout_overlay(wt1, suite_root=suite_root, env={}, ensure_trust=False)
+
+    # Simulate a concurrent writer advancing wt1 to gen-2 after wt1's checkout
+    # lock is released in the batch loop, right before the batch flush runs.
+    gen2_market: Path | None = None
+    real_sync = pfo.sync_checkout_overlay
+    real_resolve = pfo.resolve_promoted_marketplace_override
+    injected = {"done": False}
+
+    def _interleaving_sync(checkout_path: str | Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal gen2_market
+        result = real_sync(checkout_path, *args, **kwargs)
+        if not injected["done"] and Path(checkout_path).resolve() == wt1.resolve():
+            injected["done"] = True
+            gen2_market = _make_promoted_footprint(footprint, gen_id="gen-2", commit="2" * 40)
+            gen2_override = real_resolve(root=suite_root, env={})
+            assert gen2_override is not None
+            # Concurrent non-batched sync writes wt1's settings.local.json & ledger to gen-2.
+            real_sync(wt1, override=gen2_override, suite_root=suite_root, env={}, ensure_trust=False)
+        return result
+
+    monkeypatch.setattr(pfo, "sync_checkout_overlay", _interleaving_sync)
+    # Trigger a batch refresh carrying an updated gen-1 source_commit (queued for wt1).
+    _make_promoted_footprint(footprint, gen_id="gen-1", commit="3" * 40)
+    stale_batch_override = real_resolve(root=suite_root, env={})
+    assert stale_batch_override is not None
+    monkeypatch.setattr(pfo, "resolve_promoted_marketplace_override", lambda **_k: stale_batch_override)
+
+    report = pfo.refresh_managed_overlays(
+        checkouts=[wt1, wt2], suite_root=suite_root, env={}, ensure_trust=False,
+    )
+    assert report["errors"] == []
+    assert gen2_market is not None
+
+    ledger_doc = json.loads(pfo.ledger_path(suite_root).read_text(encoding="utf-8"))
+    wt1_key = pfo._normalize_key(wt1 / pfo._SETTINGS_REL)
+    wt2_key = pfo._normalize_key(wt2 / pfo._SETTINGS_REL)
+    # CAS must preserve the concurrent sync's newer gen-2 ownership record for wt1,
+    # while still committing wt2's newly stamped record.
+    assert ledger_doc["entries"][wt1_key]["source_commit"] == "2" * 40
+    assert ledger_doc["entries"][wt1_key]["value"]["source"]["path"] == gen2_market.as_posix()
+    assert wt2_key in ledger_doc["entries"]
+    assert gen1_market != gen2_market
+
+
+
 
 

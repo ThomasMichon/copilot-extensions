@@ -51,6 +51,7 @@ from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
 from . import promoted_footprint_ledger as _ledger
 from ._promoted_overlay_discovery import (
+    append_git_exclude_rule as _append_git_exclude_rule_impl,
     collect_managed_checkouts as _collect_managed_checkouts_impl,
     git_exclude_has_rule as _git_exclude_has_rule,
     gitignore_has_negation as _gitignore_has_negation,
@@ -206,24 +207,7 @@ def _assert_untracked(checkout: Path) -> bool:
 
 
 def _append_git_exclude_rule(common_dir: Path) -> None:
-    info_dir = common_dir / "info"
-    exclude_path = info_dir / "exclude"
-    for candidate in (common_dir, info_dir, exclude_path):
-        try:
-            info = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise PromotedFootprintOverlayError(
-                f"Refusing linked Git exclude path: {candidate}"
-            )
-    info_dir.mkdir(parents=True, exist_ok=True)
-    existing_text = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
-    lines = [line.strip() for line in existing_text.splitlines()]
-    if _GIT_EXCLUDE_RULE not in lines:
-        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
-        with exclude_path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(f"{prefix}{_GIT_EXCLUDE_RULE}\n")
+    _append_git_exclude_rule_impl(common_dir, _GIT_EXCLUDE_RULE, PromotedFootprintOverlayError)
 
 
 def _ensure_git_ignored(checkout: Path) -> None:
@@ -324,11 +308,13 @@ def _commit_or_queue_ledger(
     entry_key: str,
     record: dict[str, Any] | None,
     *,
+    expected_prior: dict[str, Any] | None = None,
     lock_timeout: float = 30.0,
-    pending: dict[str, dict[str, Any] | None] | None = None,
+    pending: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
 ) -> None:
     if pending is not None:
-        pending[entry_key] = record
+        base_prior = pending[entry_key][0] if entry_key in pending else expected_prior
+        pending[entry_key] = (base_prior, record)
         return
     _commit_ledger_entry(ledger_file, entry_key, record, lock_timeout=lock_timeout)
 
@@ -360,7 +346,7 @@ def sync_checkout_overlay(
     ensure_trust: bool = True,
     lock_timeout: float = 30.0,
     _ledger_snapshot: Mapping[str, dict[str, Any]] | None = None,
-    _pending_ledger_writes: dict[str, dict[str, Any] | None] | None = None,
+    _pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None,
 ) -> dict[str, Any]:
     """Apply, update, or retire the promoted-footprint marketplace overlay for one checkout."""
     checkout = Path(checkout_path).resolve()
@@ -421,7 +407,7 @@ def sync_checkout_overlay(
             if not settings_path.is_file():
                 _commit_or_queue_ledger(
                     ledger_file, entry_key, None,
-                    lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                    expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
                 )
                 return {
                     "action": "retired",
@@ -436,7 +422,7 @@ def sync_checkout_overlay(
             if current is not None and not overlay.same_json_value(current, prior_value):
                 _commit_or_queue_ledger(
                     ledger_file, entry_key, None,
-                    lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                    expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
                 )
                 return {
                     "action": "preserved_operator_edit",
@@ -456,7 +442,7 @@ def sync_checkout_overlay(
             changed = overlay._write_overlay(settings_path, result)
             _commit_or_queue_ledger(
                 ledger_file, entry_key, None,
-                lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
             )
             return {
                 "action": "retired",
@@ -512,7 +498,7 @@ def sync_checkout_overlay(
                     if prior is not None:
                         _commit_or_queue_ledger(
                             ledger_file, entry_key, None,
-                            lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                            expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
                         )
                     return {
                         "action": "preserved_operator_edit",
@@ -543,7 +529,7 @@ def sync_checkout_overlay(
             if prior != ledger_record:
                 _commit_or_queue_ledger(
                     ledger_file, entry_key, ledger_record,
-                    lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                    expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
                 )
         else:
             # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
@@ -561,7 +547,7 @@ def sync_checkout_overlay(
             changed = overlay._write_overlay(settings_path, result)
             _commit_or_queue_ledger(
                 ledger_file, entry_key, ledger_record,
-                lock_timeout=lock_timeout, pending=_pending_ledger_writes,
+                expected_prior=prior, lock_timeout=lock_timeout, pending=_pending_ledger_writes,
             )
 
     trusted = False
@@ -757,7 +743,7 @@ def refresh_managed_overlays(
         and resolved_override is not None
         and permissions.ensure_trusted_folder is permissions._DEFAULT_ENSURE_TRUSTED_FOLDER
     )
-    pending_ledger_writes: dict[str, dict[str, Any] | None] | None = (
+    pending_ledger_writes: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = (
         {} if ledger_snapshot is not None else None
     )
     results: list[dict[str, Any]] = []
@@ -810,7 +796,9 @@ def refresh_managed_overlays(
 
     pruned = 0
     if pending_ledger_writes or stale_keys:
-        has_writes = bool(pending_ledger_writes and any(v is not None for v in pending_ledger_writes.values()))
+        has_writes = bool(
+            pending_ledger_writes and any(rec is not None for _exp, rec in pending_ledger_writes.values())
+        )
         if has_writes or ledger_file.is_file():
             try:
                 if has_writes:
@@ -818,7 +806,10 @@ def refresh_managed_overlays(
                 with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
                     entries = _load_ledger_unlocked(ledger_file)
                     if pending_ledger_writes:
-                        for key, record in pending_ledger_writes.items():
+                        for key, (expected_prior, record) in pending_ledger_writes.items():
+                            # CAS guard: never overwrite newer state committed by a concurrent sync.
+                            if entries.get(key) != expected_prior:
+                                continue
                             if record is None:
                                 entries.pop(key, None)
                             else:

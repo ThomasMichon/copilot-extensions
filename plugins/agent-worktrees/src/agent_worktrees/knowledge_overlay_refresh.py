@@ -285,7 +285,7 @@ def refresh_paired_overlays(
     last_heartbeat = time.monotonic()
     checked = 0
 
-    with inrepo_config_source.resolution_budget(120.0, reuse_snapshots=True):
+    with inrepo_config_source.snapshot_reuse():
         for repo_name in _discover_tracked_repo_names():
             try:
                 records = tracking.list_records(

@@ -857,3 +857,110 @@ def test_refresh_paired_overlays_checks_pair_state_before_git_probe(
     assert probed == [harness.resolve()]
     assert ordinary.resolve() not in probed
 
+
+def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_snapshot_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import inrepo_config_source
+
+    harness, knowledge, _h_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+
+    second_harness = _init_git_repo(tmp_path / "harness2-wt")
+    _write_marketplace(second_harness, "harness-local", ["core"])
+    _write_settings(
+        second_harness,
+        {
+            "extraKnownMarketplaces": {
+                "harness-local": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {"core@harness-local": True},
+        },
+    )
+    second_dir = tmp_path / "state" / "harness2"
+    (second_dir / "worktrees").mkdir(parents=True)
+    platform_name = cfg.detect_platform()
+    machine_name = cfg.detect_machine()
+    second_cfg = cfg.Config(
+        srcroot=str(tmp_path),
+        repo_name="harness2",
+        platform=platform_name,
+        machine=machine_name,
+        knowledge_repo="knowledge",
+        repos={
+            "harness2": cfg.RepoConfig(
+                anchor=str(second_harness),
+                worktree_root=str(tmp_path),
+                stateless=True,
+                compose_knowledge_plugins=False,
+            ),
+        },
+    )
+    second_rec = tracking.WorktreeRecord(
+        worktree_id="wt-harness2",
+        repo="harness2",
+        branch="worktree/wt-harness2",
+        worktree_path=str(second_harness),
+        machine=machine_name,
+        platform=platform_name,
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="Second harness",
+        completed_at=None,
+        pair_id="pair-2",
+        pair_role="harness",
+        pair_kind="worktree",
+        pair_ref=f"{machine_name}/knowledge/wt-knowledge",
+    )
+
+    project_dirs = {
+        "harness": tmp_path / "state" / "harness",
+        "harness2": second_dir,
+        "knowledge": tmp_path / "state" / "knowledge",
+    }
+    configs = {"harness": harness_cfg, "harness2": second_cfg}
+    monkeypatch.setattr(cfg, "project_dir", lambda name=None: project_dirs[name or "harness"])
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: project_dirs[name or "harness"] / "worktrees")
+    tracking.save_record(second_rec, second_dir / "worktrees" / "wt-harness2.yaml")
+
+    clock = [1000.0]
+    monkeypatch.setattr(inrepo_config_source.time, "monotonic", lambda: clock[0])
+
+    observed_deadlines: list[tuple[str, float | None, bool]] = []
+
+    def _spy_load_config(path: Path | None = None, *, project: str | None = None, **_k: object) -> cfg.Config:
+        name = project or (Path(path).parent.name if path else "harness")
+        if name == "harness2":
+            # Advance clock well past any 120s shared budget before loading project 2.
+            clock[0] += 500.0
+        with inrepo_config_source.resolution_budget(reuse_snapshots=True):
+            dl = inrepo_config_source._shared_deadline.get()
+            snap_present = inrepo_config_source._shared_snapshots.get() is not None
+            observed_deadlines.append((name, dl, snap_present))
+            assert dl is not None and dl > clock[0]
+        return configs[name]
+
+    monkeypatch.setattr(cfg, "load_config", _spy_load_config)
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {
+                "harness": {"anchor": str(harness)},
+                "harness2": {"anchor": str(second_harness)},
+            }
+        },
+    )
+
+    report = kor.refresh_paired_overlays()
+    assert report["errors"] == []
+    assert [name for name, _, _ in observed_deadlines] == ["harness", "harness2"]
+    assert all(snap_present for _, _, snap_present in observed_deadlines)
+    # Second project received a fresh deadline relative to the advanced clock.
+    assert observed_deadlines[1][1] is not None and observed_deadlines[1][1] >= 1529.0
+
+

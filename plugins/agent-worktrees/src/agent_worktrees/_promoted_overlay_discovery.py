@@ -62,7 +62,11 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
 
 
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
-    """Fast pure-Python check whether ``rule`` is present in ``<common_dir>/info/exclude``."""
+    """Fast pure-Python check whether ``rule`` is effective in ``<common_dir>/info/exclude``.
+
+    Returns False if the exclude file carries any ``!`` negation line so callers
+    fall back to ``git check-ignore`` for authoritative evaluation.
+    """
     if not os.path.lexists(checkout / ".git"):
         return True
     common_dir = resolve_git_common_dir(checkout)
@@ -72,9 +76,32 @@ def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
         exclude_path = common_dir / "info" / "exclude"
         if not exclude_path.is_file() or _is_link_or_reparse(exclude_path):
             return False
-        return rule in [line.strip() for line in exclude_path.read_text(encoding="utf-8").splitlines()]
+        has_rule = False
+        for raw_line in exclude_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("!"):
+                return False
+            if stripped == rule:
+                has_rule = True
+        return has_rule
     except (OSError, UnicodeError):
         return False
+
+
+def append_git_exclude_rule(common_dir: Path, rule: str, error_cls: type[Exception]) -> None:
+    """Append ``rule`` to ``<common_dir>/info/exclude`` after symlink/reparse checks."""
+    info_dir = common_dir / "info"
+    exclude_path = info_dir / "exclude"
+    for candidate in (common_dir, info_dir, exclude_path):
+        if _is_link_or_reparse(candidate):
+            raise error_cls(f"Refusing linked Git exclude path: {candidate}")
+    info_dir.mkdir(parents=True, exist_ok=True)
+    existing_text = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    lines = [line.strip() for line in existing_text.splitlines()]
+    if rule not in lines:
+        prefix = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(f"{prefix}{rule}\n")
 
 
 def gitignore_has_negation(checkout: Path) -> bool:
@@ -354,7 +381,7 @@ def collect_managed_checkouts(
         project_anchors.setdefault(normalize_key(resolved), resolved)
 
     loaded_configs: dict[str, cfg.Config | None] = {}
-    with inrepo_config_source.resolution_budget(120.0, reuse_snapshots=True):
+    with inrepo_config_source.snapshot_reuse():
         for project_name, meta in project_entries.items():
             _record_repo_name(project_name)
             anchor = meta.get("anchor") if isinstance(meta, dict) else None
