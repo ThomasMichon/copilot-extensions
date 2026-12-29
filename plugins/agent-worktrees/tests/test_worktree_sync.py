@@ -881,3 +881,16 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     assert payload["ok"] is False
     assert payload["reason"] == "fetch-failed"
     assert "network unreachable" in str(payload["fetch_error"])
+
+    # When no remote is configured, unpaired sync MUST NOT emit fetch_verified=True.
+    captured.clear()
+    monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: False)
+    monkeypatch.setattr(
+        worktree_ops_cli,
+        "_sync_one_record",
+        lambda _rec, _repo, _active: {"worktree_id": "wt-unpaired", "updated": False, "reason": "up-to-date", "behind": 0},
+    )
+    rc_no_remote = worktree_sync.cmd_sync(args)
+    assert rc_no_remote == 0
+    assert len(captured) == 1
+    assert captured[0].get("fetch_verified") is not True

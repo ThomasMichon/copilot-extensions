@@ -1078,4 +1078,62 @@ def test_mixed_version_supervisor_without_refresh_capability_is_rejected_and_ord
     assert r_overwrite.status_code == 409
     cur = store.get_task(tid_old)
     assert cur is not None and cur.monitor_kind == "update"
+
+    # Simulate same-ID rollback: the supervisor_id advertised capability at t=1003,
+    # then rolled back to an older executable that starts a new task at t=2000 without
+    # refreshing v2_supervisor_capabilities.updated_at -> refresh MUST be rejected!
+    tid_rolled_back = store.create_task(repo="owner/repo", prompt="rolled back", now=1999.0).task.id
+    store.claim_next("legacy-sup-v0", repo="owner/repo", now=2000.0)
+    store.attach_session(
+        tid_rolled_back, bridge_session_id="sid-rb", worktree_id="wt-rb", now=2000.5
+    )
+    store.start_task(tid_rolled_back, "legacy-sup-v0", now=2001.0)
+    r_rb = client.post(f"/tasks/{tid_rolled_back}/refresh", json={"reason": "upgrade"})
+    assert r_rb.status_code == 409
+    assert "stale for the current task incarnation" in r_rb.json()["detail"]
+    store.close()
+
+
+def test_public_update_or_wake_and_wake_or_abandon_obsolete_respect_refresh_barrier(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "pub_wake.db"
+    store = TaskStoreV2(db_path)
+    bridge = _FakeRefreshBridge()
+    workspaces = _FakeRefreshWorkspaces()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, workspaces=workspaces,
+        supervisor_id="sup-pub", repo="owner/repo",
+    )
+    tid = store.create_task(
+        repo="owner/repo", dedup_key="pr:99", prompt="initial review", now=1000.0
+    ).task.id
+    sup.run_cycle(now=1001.0)
+    req = store.request_cooperative_refresh(tid, request_id="req-pub", now=1002.0)
+    store.acknowledge_refresh_update(tid, "w", refresh_id=req.request_id, now=1003.0)
+    store.mark_refresh_parked(tid, request_id=req.request_id, now=1004.0)
+
+    # Public update_or_wake_task() during syncing_worktree MUST preserve SUSPENDED/update.
+    out_head = store.update_or_wake_task(
+        repo="owner/repo",
+        dedup_key="pr:99",
+        prompt="new head sha",
+        steer_body="Head moved to deadbeef",
+        sender="emitter",
+        now=1005.0,
+    )
+    assert out_head is not None and out_head.action == "steered_active"
+    assert out_head.task.status is TaskStatusV2.SUSPENDED
+    assert out_head.task.monitor_kind == "update"
+
+    # Public wake_or_abandon_obsolete() during syncing_worktree MUST also stay behind barrier.
+    out_close = store.wake_or_abandon_obsolete(
+        tid, reason="pr_merged", sender="relevance", now=1006.0
+    )
+    assert out_close is not None and out_close.action == "steered_for_closeout"
+    assert out_close.task.status is TaskStatusV2.SUSPENDED
+    assert out_close.task.monitor_kind == "update"
+    # Both inbox entries are retained for delivery after refresh sync completes.
+    kinds = [e.kind for e in store.peek_unconsumed_inbox(tid)]
+    assert "head_update" in kinds and "closeout" in kinds
     store.close()

@@ -19,72 +19,17 @@ from .models import (
     TaskStoreError,
 )
 
+from .store_refresh_helpers import (
+    ACTIVE_REFRESH_PHASES as ACTIVE_REFRESH_PHASES,
+    DEFAULT_REFRESH_GRACE_SECONDS as DEFAULT_REFRESH_GRACE_SECONDS,
+    _row_to_refresh,
+    format_cooperative_refresh_nudge as format_cooperative_refresh_nudge,
+    has_update_refresh_barrier as has_update_refresh_barrier,
+    settle_refresh_on_resume_locked as settle_refresh_on_resume_locked,
+)
+
 if TYPE_CHECKING:
     from .store import TaskStoreV2
-
-ACTIVE_REFRESH_PHASES: frozenset[str] = frozenset(
-    {"nudge_pending", "nudge_sent", "awaiting_park", "syncing_worktree", "resuming"}
-)
-DEFAULT_REFRESH_GRACE_SECONDS: float = 300.0
-
-
-def _row_to_refresh(row: sqlite3.Row) -> RefreshRequestV2:
-    return RefreshRequestV2(
-        task_id=str(row["task_id"]),
-        request_id=str(row["request_id"]),
-        attachment_id=int(row["attachment_id"]),
-        bridge_session_id=str(row["bridge_session_id"]),
-        worktree_id=str(row["worktree_id"]) if row["worktree_id"] is not None else None,
-        attempt=int(row["attempt"]),
-        pass_num=int(row["pass_num"]),
-        phase=str(row["phase"]),
-        reason=str(row["reason"] or ""),
-        requested_at=float(row["requested_at"]),
-        grace_seconds=float(row["grace_seconds"]),
-        grace_deadline_at=(
-            float(row["grace_deadline_at"]) if row["grace_deadline_at"] is not None else None
-        ),
-        nudge_inbox_id=int(row["nudge_inbox_id"]) if row["nudge_inbox_id"] is not None else None,
-        nudge_delivered_at=(
-            float(row["nudge_delivered_at"]) if row["nudge_delivered_at"] is not None else None
-        ),
-        acked_at=float(row["acked_at"]) if row["acked_at"] is not None else None,
-        parked_at=float(row["parked_at"]) if row["parked_at"] is not None else None,
-        sync_result_json=(
-            str(row["sync_result_json"]) if row["sync_result_json"] is not None else None
-        ),
-        resume_inbox_id=(
-            int(row["resume_inbox_id"]) if row["resume_inbox_id"] is not None else None
-        ),
-        hold_detail=str(row["hold_detail"]) if row["hold_detail"] is not None else None,
-        updated_at=float(row["updated_at"]),
-    )
-
-
-def format_cooperative_refresh_nudge(
-    task_id: str,
-    *,
-    request_id: str,
-    reason: str,
-    grace_seconds: float,
-) -> str:
-    """Build the Pass-1 cooperative refresh nudge prompt delivered to a live worker."""
-    return (
-        f"Runtime and guidance refresh requested for task {task_id} "
-        f"(refresh_id={request_id}; reason: {reason}).\n\n"
-        "Please execute a cooperative pause-for-update within "
-        f"{int(round(grace_seconds))}s:\n"
-        "1. Reach a clean checkpoint and leave the worktree clean (commit any "
-        "in-progress work or avoid leaving uncommitted edits; do not run `git stash` "
-        "or rebase the branch manually — `agent-dispatch` delegates workspace sync to "
-        "`agent-worktrees` once your session is parked).\n"
-        "2. Explicitly acknowledge the refresh by running:\n"
-        f"   `agent-dispatch suspend {task_id} --for-update --refresh-id {request_id} "
-        '--reason "ready for runtime/guidance refresh"`\n'
-        "3. Immediately stop making tool calls and go idle so the supervisor can park "
-        "this session, sync the worktree, and restart you on the updated runtime and "
-        "guidance."
-    )
 
 
 class _StoreRefreshMixin:
@@ -128,11 +73,12 @@ class _StoreRefreshMixin:
                 raise
 
     @staticmethod
-    def _require_supervisor_refresh_support(conn: sqlite3.Connection, owner: str | None) -> None:
+    def _require_supervisor_refresh_support(conn: sqlite3.Connection, task: TaskRecordV2) -> None:
+        owner = task.owner
         if not owner:
             raise TaskStoreError("Task has no owning supervisor; refusing cooperative refresh")
         row = conn.execute(
-            "SELECT supports_cooperative_refresh FROM v2_supervisor_capabilities "
+            "SELECT supports_cooperative_refresh, updated_at FROM v2_supervisor_capabilities "
             "WHERE supervisor_id = ? LIMIT 1",
             (owner,),
         ).fetchone()
@@ -140,6 +86,21 @@ class _StoreRefreshMixin:
             raise TaskStoreError(
                 f"Owning supervisor {owner!r} does not advertise cooperative refresh support; "
                 "upgrade the resident supervisor before requesting refresh"
+            )
+        # Bind capability proof to the current supervisor incarnation: if a capable supervisor
+        # was rolled back to an older binary under the same supervisor_id, that older binary
+        # claims/starts/renews tasks without refreshing v2_supervisor_capabilities.updated_at,
+        # so the task's incarnation timestamps move ahead of the stale capability row.
+        cap_ts = float(row["updated_at"] or 0.0)
+        incarnation_floor = max(
+            float(task.claimed_at or 0.0),
+            float(task.round_started_at or 0.0),
+            float(task.updated_at or 0.0),
+        )
+        if cap_ts < incarnation_floor:
+            raise TaskStoreError(
+                f"Owning supervisor {owner!r} capability advertisement is stale for the current "
+                "task incarnation (possible same-ID rollback); refusing cooperative refresh"
             )
 
     def has_active_refresh(self, task_id: str) -> bool:
@@ -190,7 +151,7 @@ class _StoreRefreshMixin:
                 raise TaskStoreError(
                     f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                 )
-            self._require_supervisor_refresh_support(store._conn, task.owner)
+            self._require_supervisor_refresh_support(store._conn, task)
             att_row = store._conn.execute(
                 "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                 "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -268,7 +229,7 @@ class _StoreRefreshMixin:
                     raise TaskStoreError(
                         f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                     )
-                self._require_supervisor_refresh_support(store._conn, task.owner)
+                self._require_supervisor_refresh_support(store._conn, task)
                 att_row = store._conn.execute(
                     "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",

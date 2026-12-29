@@ -238,6 +238,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
 
     if progress is not None:
         progress.stage("Fetching repository")
+    fetch_verified = False
     fetch_error: str | None = None
     if git_ops.has_remote(repo.remote, cwd=repo.anchor):
         try:
@@ -245,6 +246,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
         except Exception as exc:
             fetch_error = str(exc) or type(exc).__name__
         else:
+            fetch_verified = True
             for synced_repo in {r.repo for r in records if r.repo}:
                 cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(synced_repo)
 
@@ -277,7 +279,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                 result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
                     rec, repo, active_paths,
                 )
-                if not result.get("fetch_error"):
+                if fetch_verified and not result.get("fetch_error"):
                     result["fetch_verified"] = True
         except Exception as error:
             if progress is None:
