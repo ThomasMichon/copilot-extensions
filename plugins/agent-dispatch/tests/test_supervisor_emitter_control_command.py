@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from agent_dispatch import (
@@ -634,6 +636,10 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     assert launched[-1][1].get("env") is None
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32" and not sys.platform.startswith("linux"),
+    reason="automatic supervisor-to-emitter forwarding requires Windows or Linux OS-backed listener verification",
+)
 def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -843,8 +849,8 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         emitter._append_receipts("cmd-emitter", [{"id": "t-1", "dedup_key": "dk-1", "status": "queued"}])
 
         # Case A: Verified coordinator instance with autostart enabled (ensure=True) and ambient
-        # HTTP_PROXY set -> bypasses proxy, skips redundant _ensure_local_coordinator probe, and
-        # attaches the control bearer on relevance!
+        # HTTP_PROXY set -> bypasses proxy, checks /health once on the verified connection, skips
+        # redundant _ensure_local_coordinator, and attaches the control bearer on relevance!
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
         monkeypatch.delenv("AGENT_DISPATCH_NO_AUTOSTART", raising=False)
@@ -854,7 +860,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         with main_cli._client(tick_args, ensure=True) as client:
             assert client._http._trust_env is False
             assert ensure_calls == []
-            assert len(health_calls) <= 1  # 0 on Windows (kernel listener PID), 1 on POSIX
+            assert len(health_calls) == 1  # single bounded /health readiness check on verified transport
             emitter.run_tick(
                 client,
                 cmd_reg["spec"],
@@ -862,13 +868,71 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
                 registration_id=cmd_reg["id"],
                 runner=_tick_runner,
             )
+            relevance_auth = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
+            assert relevance_auth and all(auth == "Bearer sentinel-control-bearer" for auth in relevance_auth)
+            # Reconnect after route mutation must fail closed BEFORE sending any bearer bytes!
+            seen_auth.clear()
+            (tmp_path / "active.json").write_text(
+                json.dumps({"schema_version": 1, "active": {**active_entry, "process_start_time": "rotated-birth"}}),
+                encoding="utf-8",
+            )
+            pool = getattr(getattr(client._http, "_transport", None), "_pool", None)
+            if pool is not None:
+                for conn in list(getattr(pool, "_connections", [])):
+                    conn.close()
+            with pytest.raises(httpx.ConnectError):
+                client._http.post(
+                    f"{RELEVANCE_PATH}/reports",
+                    json={"reports": []},
+                    headers=client._control_headers(),
+                )
+            assert seen_auth == []
+        # Restore active.json for subsequent cases.
+        (tmp_path / "active.json").write_text(
+            json.dumps({"schema_version": 1, "active": active_entry}),
+            encoding="utf-8",
+        )
         assert resolver_calls == [SENTINEL_CMD]
-        relevance_auth = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
-        assert relevance_auth and all(auth == "Bearer sentinel-control-bearer" for auth in relevance_auth)
 
-        # Case B: Unrelated process / mismatched birth on stale route port -> withheld without running resolver!
+        # Case A2: Owned but unresponsive listener (accepts TCP, never answers HTTP /health)
+        # MUST NOT skip _ensure_local_coordinator() startup/recovery!
         monkeypatch.delenv("HTTP_PROXY", raising=False)
         monkeypatch.delenv("ALL_PROXY", raising=False)
+        hung_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hung_sock.bind(("127.0.0.1", 0))
+        hung_sock.listen(1)
+        hung_port = hung_sock.getsockname()[1]
+        try:
+            hung_entry = {**active_entry, "port": hung_port}
+            (tmp_path / "active.json").write_text(
+                json.dumps({"schema_version": 1, "active": hung_entry}),
+                encoding="utf-8",
+            )
+            hung_ensure: list[int] = []
+            res_hung = client_control.ensure_or_resolve_forwarded_target(
+                argparse.Namespace(local=True, url=None, shared=False, token=None, control_token=None),
+                ensure_local=lambda _a: hung_ensure.append(1),
+            )
+            assert hung_ensure == [1]
+            if res_hung is not None and res_hung[2] is not None:
+                res_hung[2].close()
+        finally:
+            hung_sock.close()
+        (tmp_path / "active.json").write_text(
+            json.dumps({"schema_version": 1, "active": active_entry}),
+            encoding="utf-8",
+        )
+
+        # Case A3: Non-Linux POSIX (macOS/darwin) fails closed and withholds forwarded credentials.
+        orig_platform = sys.platform
+        monkeypatch.setattr(sys, "platform", "darwin")
+        from zdd import routing as zdd_routing
+        ep_obj = zdd_routing.Endpoint.from_dict(active_entry)
+        assert ep_obj is not None
+        assert client_control._verify_routing_instance(tmp_path, {"schema_version": 1, "active": active_entry}, ep_obj) is None
+        monkeypatch.setattr(sys, "platform", orig_platform)
+
+        # Case B: Unrelated process / mismatched birth on stale route port -> withheld without running resolver!
         resolver_calls.clear()
         seen_auth.clear()
         ensure_calls.clear()
@@ -940,7 +1004,11 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
             argparse.Namespace(local=True, url=None, shared=False, token=None, control_token=None),
             ensure_local=lambda _a: ensure_starting.append(1),
         )
-        assert res == (f"http://127.0.0.1:{port}", None, True)
+        assert res is not None
+        assert res[0] == f"http://127.0.0.1:{port}"
+        assert res[1] is None
+        assert res[2] is not None
+        res[2].close()
         assert ensure_starting == [1]
         assert len(starting_calls) == 2
         monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: False)

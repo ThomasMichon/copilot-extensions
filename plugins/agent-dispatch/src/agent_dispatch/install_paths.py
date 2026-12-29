@@ -13,19 +13,12 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .emitter_control_env import (
-    CONTROL_TOKEN_COMMAND_ENV as CONTROL_TOKEN_COMMAND_ENV,
-    CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV as CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
-    INSTALL_DIR_ENV as INSTALL_DIR_ENV,
-    resolve_emitter_control_token_command as _resolve_emitter_control_token_command,
-    resolve_overlay_control_command as _resolve_overlay_control_command,
-    strip_control_credential_env as _strip_control_credential_env,
-    windows_handle_owner_trusted as _windows_handle_owner_trusted,
-)
-
 if TYPE_CHECKING:
     from .windows_wsl_adapter import WslAdapterPoller
 
+INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
+CONTROL_TOKEN_COMMAND_ENV = "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"
+CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV = "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT"
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
 SCOPED_SERVICE_HASH_LENGTH = 12
 
@@ -237,7 +230,9 @@ def apply_service_env_overlay(
                 continue
             env[norm_key] = _expand_service_env_value(value, env)
         if raw_bytes is not None:
-            found, resolved_cmd = _resolve_overlay_control_command(
+            from .emitter_control_env import resolve_overlay_control_command
+
+            found, resolved_cmd = resolve_overlay_control_command(
                 raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
             )
             if found and resolved_cmd is not None:
@@ -258,7 +253,9 @@ def apply_service_env_overlay(
             if norm_key == CONTROL_TOKEN_COMMAND_ENV:
                 continue
             env[norm_key] = _expand_service_env_value(v.strip(), env)
-        found, resolved_cmd = _resolve_overlay_control_command(
+        from .emitter_control_env import resolve_overlay_control_command
+
+        found, resolved_cmd = resolve_overlay_control_command(
             raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
         )
         if found and resolved_cmd is not None:
@@ -623,8 +620,16 @@ def successor_supervisor_environment(
     )
 
 
+def _windows_handle_owner_trusted(fd: int) -> bool:
+    from .emitter_control_env import windows_handle_owner_trusted
+
+    return windows_handle_owner_trusted(fd)
+
+
 def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return a copy of ``env`` with Dispatch control-bearer variables removed."""
+    from .emitter_control_env import strip_control_credential_env as _strip_control_credential_env
+
     return _strip_control_credential_env(env, windows=os.name == "nt")
 
 
@@ -634,6 +639,10 @@ def resolve_emitter_control_token_command(
     base_env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Read and validate ONLY ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from ``<root>/service.env``."""
+    from .emitter_control_env import (
+        resolve_emitter_control_token_command as _resolve_emitter_control_token_command,
+    )
+
     return _resolve_emitter_control_token_command(
         root,
         base_env=base_env,

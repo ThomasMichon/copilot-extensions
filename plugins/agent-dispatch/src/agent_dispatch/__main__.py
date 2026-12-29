@@ -355,7 +355,7 @@ def _client(
             control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
-    url, token, verified = prefetched or resolve_forwarded_client_target(
+    url, token, verified_transport = prefetched or resolve_forwarded_client_target(
         args, resolve_default=_resolve_client_target, read_only=read_only)
     from .client_authority import client_authority
 
@@ -365,9 +365,9 @@ def _client(
     )
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
-        shared=use_shared_control, instance_verified=verified,
+        shared=use_shared_control, instance_verified=verified_transport is not None,
     )
-    extra: dict[str, Any] = {"transport": httpx.HTTPTransport(trust_env=False)} if verified else {}
+    extra: dict[str, Any] = {"transport": verified_transport} if verified_transport is not None else {}
     return DispatchClient(url, token=token, control_token=control, **extra)
 
 

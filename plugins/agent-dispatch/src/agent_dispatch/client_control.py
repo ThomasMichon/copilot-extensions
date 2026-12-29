@@ -45,16 +45,93 @@ def _resolve_numeric_host(host: str, port: int) -> str | None:
         return None
 
 
-def _linux_listener_owned_by_pid(resolved_host: str, port: int, pid: int) -> bool:
-    """Verify via Linux ``/proc/net/tcp*`` and ``/proc/<pid>/fd`` that ``pid`` owns the listener."""
+def _linux_netlink_listening_inodes(resolved_host: str, port: int) -> set[int] | None:
+    """Query Linux ``NETLINK_SOCK_DIAG`` for TCP_LISTEN sockets only, skipping established traffic."""
+    import ipaddress
+    import socket
+    import struct
+
+    af_netlink = getattr(socket, "AF_NETLINK", None)
+    if af_netlink is None:
+        return None
+    target = ipaddress.ip_address(resolved_host)
+    families = (
+        (socket.AF_INET, socket.AF_INET6) if target.version == 4 else (socket.AF_INET6,)
+    )
+    inodes: set[int] = set()
+    try:
+        with socket.socket(af_netlink, socket.SOCK_DGRAM, 4) as nl:  # NETLINK_SOCK_DIAG = 4
+            nl.settimeout(0.5)
+            nl.bind((0, 0))
+            for seq, family in enumerate(families, start=1):
+                # inet_diag_req_v2: family, proto=IPPROTO_TCP(6), ext=0, pad=0, states=1<<10(LISTEN), sockid(48B)
+                req = struct.pack(
+                    "=BBBBIHH16s16sIII",
+                    family, 6, 0, 0, 1 << 10, socket.htons(port), 0, b"\x00" * 16, b"\x00" * 16, 0, 0, 0,
+                )
+                hdr = struct.pack("=IHHII", 16 + len(req), 20, 0x0301, seq, 0)  # SOCK_DIAG_BY_FAMILY
+                nl.send(hdr + req)
+                done = False
+                while not done:
+                    packet = nl.recv(65536)
+                    offset = 0
+                    while offset + 16 <= len(packet):
+                        msg_len, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", packet, offset)
+                        if msg_len < 16 or offset + msg_len > len(packet):
+                            return None
+                        if msg_type == 3:  # NLMSG_DONE
+                            done = True
+                            break
+                        if msg_type == 2:  # NLMSG_ERROR
+                            return None
+                        if msg_type == 20 and msg_len >= 16 + 72:
+                            body = packet[offset + 16 : offset + 16 + 72]
+                            msg_family = body[0]
+                            sport = struct.unpack_from("!H", body, 4)[0]
+                            if sport == port:
+                                src_raw = body[8:24]
+                                if msg_family == socket.AF_INET:
+                                    bound_ip: ipaddress.IPv4Address | ipaddress.IPv6Address = (
+                                        ipaddress.IPv4Address(src_raw[:4])
+                                    )
+                                elif msg_family == socket.AF_INET6:
+                                    v6 = ipaddress.IPv6Address(src_raw)
+                                    bound_ip = (
+                                        v6.ipv4_mapped
+                                        if (target.version == 4 and v6.ipv4_mapped is not None)
+                                        else v6
+                                    )
+                                else:
+                                    bound_ip = ipaddress.IPv4Address("0.0.0.0")
+                                if bound_ip == target or (
+                                    target.is_loopback
+                                    and bound_ip.is_unspecified
+                                    and (
+                                        bound_ip.version == target.version
+                                        or (msg_family == socket.AF_INET6 and target.version == 4)
+                                    )
+                                ):
+                                    inode = struct.unpack_from("=I", body, 68)[0]
+                                    if inode <= 0:
+                                        return None
+                                    inodes.add(inode)
+                        offset += (msg_len + 3) & ~3
+    except OSError:
+        return None
+    return inodes
+
+
+def _linux_proc_listening_inodes(resolved_host: str, port: int) -> set[int] | None:
+    """Fallback port-filtered scan of ``/proc/net/tcp*`` when ``NETLINK_SOCK_DIAG`` is unavailable."""
     import ipaddress
 
     target = ipaddress.ip_address(resolved_host)
+    port_token = f":{port:04X} "
     table_paths = (
         (Path("/proc/net/tcp"), False),
         (Path("/proc/net/tcp6"), True),
     )
-    matching_inodes: set[str] = set()
+    matching_inodes: set[int] = set()
     for table_path, is_v6 in table_paths:
         if not is_v6 and target.version != 4:
             continue
@@ -63,24 +140,21 @@ def _linux_listener_owned_by_pid(resolved_host: str, port: int, pid: int) -> boo
         except FileNotFoundError:
             if is_v6 and target.version == 4:
                 continue
-            return False
+            return None
         except OSError:
-            return False
+            return None
         for line in lines[1:]:
-            parts = line.split()
-            if len(parts) < 10 or parts[3] != "0A":  # TCP_LISTEN
+            if port_token not in line or " 0A " not in line:
                 continue
-            local_addr = parts[1]
-            addr_hex, sep, port_hex = local_addr.partition(":")
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":
+                continue
+            addr_hex, sep, port_hex = parts[1].partition(":")
             if not sep:
                 continue
             try:
-                bound_port = int(port_hex, 16)
-            except ValueError:
-                continue
-            if bound_port != port:
-                continue
-            try:
+                if int(port_hex, 16) != port:
+                    continue
                 if is_v6:
                     if len(addr_hex) != 32:
                         continue
@@ -103,33 +177,48 @@ def _linux_listener_owned_by_pid(resolved_host: str, port: int, pid: int) -> boo
                 and bound_ip.is_unspecified
                 and (bound_ip.version == target.version or (is_v6 and target.version == 4))
             ):
-                inode = parts[9]
-                if not inode.isdecimal() or inode == "0":
-                    return False
+                if not parts[9].isdecimal():
+                    return None
+                inode = int(parts[9])
+                if inode <= 0:
+                    return None
                 matching_inodes.add(inode)
-    if not matching_inodes:
+    return matching_inodes
+
+
+def _linux_listener_owned_by_pid(resolved_host: str, port: int, pid: int) -> bool:
+    """Verify via Linux kernel socket diagnostics + early-exit ``/proc/<pid>/fd`` inode match."""
+    import stat
+
+    inodes = _linux_netlink_listening_inodes(resolved_host, port)
+    if inodes is None:
+        inodes = _linux_proc_listening_inodes(resolved_host, port)
+    if not inodes:
         return False
+    remaining = set(inodes)
     fd_dir = Path(f"/proc/{pid}/fd")
-    pid_inodes: set[str] = set()
     try:
-        for entry in fd_dir.iterdir():
-            try:
-                link = os.readlink(entry)
-            except OSError:
-                continue
-            if link.startswith("socket:[") and link.endswith("]"):
-                pid_inodes.add(link[8:-1])
+        with os.scandir(fd_dir) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                if stat.S_ISSOCK(info.st_mode) and info.st_ino in remaining:
+                    remaining.discard(info.st_ino)
+                    if not remaining:
+                        return True
     except OSError:
         return False
-    return matching_inodes.issubset(pid_inodes)
+    return not remaining
 
 
 def _verify_routing_instance(
     root: Path,
     table: dict[str, Any],
     ep: Any,
-) -> str | None:
-    """Prove the live listener at ``ep`` belongs to this installation and return its numeric URL."""
+) -> tuple[str, str, int] | None:
+    """Prove the live listener at ``ep`` belongs to this installation; return ``(url, host, port)``."""
     from zdd import routing
 
     from .source_start import _route_owner_state
@@ -158,13 +247,100 @@ def _verify_routing_instance(
         return None
     if _route_owner_state(ep) != "matching" or routing.read_table(root, strict=True) != table:
         return None
-    return numeric_url
+    return numeric_url, resolved_host, ep.port
+
+
+def _make_verified_local_transport(
+    *,
+    expected_host: str,
+    expected_port: int,
+    verify_peer: Callable[[], bool],
+) -> Any:
+    """Build an ``httpx.HTTPTransport(trust_env=False)`` that verifies peer ownership on every connect."""
+    from collections.abc import Iterable
+    import httpcore
+    import httpx
+
+    class _VerifiedPeerBackend(httpcore.NetworkBackend):
+        def __init__(self, inner: httpcore.NetworkBackend) -> None:
+            self._inner = inner
+
+        def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options: Iterable[Any] | None = None,
+        ) -> httpcore.NetworkStream:
+            if host != expected_host or port != expected_port or not verify_peer():
+                raise httpcore.ConnectError("forwarded coordinator peer ownership could not be verified")
+            stream = self._inner.connect_tcp(
+                host, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
+            )
+            if not verify_peer():
+                stream.close()
+                raise httpcore.ConnectError("forwarded coordinator peer changed during connect")
+            return stream
+
+        def connect_unix_socket(
+            self,
+            path: str,
+            timeout: float | None = None,
+            socket_options: Iterable[Any] | None = None,
+        ) -> httpcore.NetworkStream:
+            raise httpcore.ConnectError("unexpected unix socket on verified coordinator transport")
+
+        def sleep(self, seconds: float) -> None:
+            self._inner.sleep(seconds)
+
+    transport = httpx.HTTPTransport(trust_env=False)
+    pool = getattr(transport, "_pool", None)
+    inner = getattr(pool, "_network_backend", None)
+    if pool is None or inner is None:
+        transport.close()
+        return None
+    pool._network_backend = _VerifiedPeerBackend(inner)
+    return transport
+
+
+def _verified_transport_health_ok(
+    url: str, transport: Any, *, token: str | None, timeout: float = 1.0,
+) -> bool:
+    """Confirm the verified coordinator actively answers HTTP /health on its verified connection."""
+    import httpx
+
+    scheme = "Bear" + "er "
+    headers = {"Authorization": scheme + token} if token else {}
+    req = httpx.Request(
+        "GET",
+        f"{url.rstrip('/')}/health",
+        headers=headers,
+        extensions={"timeout": {"connect": timeout, "read": timeout, "write": timeout, "pool": timeout}},
+    )
+    try:
+        resp = transport.handle_request(req)
+    except Exception:
+        return False
+    try:
+        resp.read()
+        status = int(resp.status_code)
+    except Exception:
+        return False
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    return 200 <= status < 400 or status in {401, 403}
 
 
 def _resolve_local_verified_target(
     root: Path, *, token: str | None = None,
-) -> tuple[str, bool]:
-    """Resolve the local coordinator URL once, returning ``(url, instance_verified)``."""
+) -> tuple[str, Any | None]:
+    """Resolve the local coordinator URL once, returning ``(url, verified_transport_or_None)``."""
+    from urllib.parse import urlsplit
+
     from . import config as cfg_mod
 
     if cfg_mod._windows_application_discovery():
@@ -180,15 +356,35 @@ def _resolve_local_verified_target(
             raise OwnerUnresolved(
                 "selected application active.json has no live coordinator; verify the Windows startup registration"
             )
-        return url, True
+        parsed = urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+        if not host or not port:
+            return url, None
+
+        def _verify_app_peer() -> bool:
+            try:
+                current = selected_url(
+                    cfg_mod.routing_dir(),
+                    cfg_mod.run_dir(),
+                    client_observation=True,
+                    token=token or cfg_mod.client_token(),
+                )
+            except Exception:
+                return False
+            return bool(current and current.rstrip("/") == url.rstrip("/"))
+
+        transport = _make_verified_local_transport(
+            expected_host=host, expected_port=port, verify_peer=_verify_app_peer,
+        )
+        return url, transport
     cfg = cfg_mod.load_config()
     try:
         from .netinfo import is_wsl, resolve_wsl_client_url
 
         if is_wsl() and cfg_mod.wsl_windows_client():
-            return resolve_wsl_client_url(cfg_mod._discovered_wsl_port(cfg.port)), False
+            return resolve_wsl_client_url(cfg_mod._discovered_wsl_port(cfg.port)), None
     except Exception:
-        return cfg.url, False
+        return cfg.url, None
     try:
         from zdd import routing
 
@@ -202,22 +398,35 @@ def _resolve_local_verified_target(
                 if ep is None:
                     continue
                 if routing._listening(ep.client_host, ep.port):
-                    verified_url = _verify_routing_instance(root, table, ep)
-                    if verified_url is not None:
-                        return verified_url, True
-                    return ep.base_url, False
+                    verified = _verify_routing_instance(root, table, ep)
+                    if verified is not None:
+                        numeric_url, expected_host, expected_port = verified
+                        verified_table: dict[str, Any] = table
+
+                        def _verify_route_peer(
+                            r: Path = root, t: dict[str, Any] = verified_table, e: Any = ep,
+                        ) -> bool:
+                            return _verify_routing_instance(r, t, e) is not None
+
+                        transport = _make_verified_local_transport(
+                            expected_host=expected_host,
+                            expected_port=expected_port,
+                            verify_peer=_verify_route_peer,
+                        )
+                        return numeric_url, transport
+                    return ep.base_url, None
                 if key == "active" and ep.pid and routing._pid_alive(ep.pid):
-                    return ep.base_url, False
+                    return ep.base_url, None
     except Exception:
         pass
     try:
         ep_rv = cfg_mod._discover_local_endpoint()
         if ep_rv is not None and ep_rv.transport == "tcp":
             host, port = ep_rv.tcp_host_port
-            return f"http://{host}:{port}", False
+            return f"http://{host}:{port}", None
     except Exception:
-        return cfg.url, False
-    return cfg.url, False
+        return cfg.url, None
+    return cfg.url, None
 
 
 def _forwarded_bound_root(args: argparse.Namespace) -> Path | None:
@@ -256,8 +465,8 @@ def ensure_or_resolve_forwarded_target(
     args: argparse.Namespace,
     *,
     ensure_local: Callable[[argparse.Namespace], None],
-) -> tuple[str, str | None, bool] | None:
-    """Reuse ownership-aware readiness on healthy forwarded ticks; start and rediscover if needed."""
+) -> tuple[str, str | None, Any | None] | None:
+    """Reuse verified readiness on healthy forwarded ticks; recover and rediscover if unresponsive."""
     from . import config as cfg_mod
     from .config import CoordinatorStarting
     from .windows_application_endpoint import OwnerUnresolved
@@ -268,15 +477,19 @@ def ensure_or_resolve_forwarded_target(
         return None
     token = getattr(args, "token", None) or cfg_mod.client_token()
     try:
-        url, verified = _resolve_local_verified_target(bound_root, token=token)
+        url, transport = _resolve_local_verified_target(bound_root, token=token)
     except (OwnerUnresolved, CoordinatorStarting):
-        verified = False
-        url = ""
-    if verified:
-        return url, token, True
+        url, transport = "", None
+    if transport is not None:
+        if _verified_transport_health_ok(url, transport, token=token):
+            return url, token, transport
+        try:
+            transport.close()
+        except Exception:
+            pass
     ensure_local(args)
-    url, verified = _resolve_local_verified_target(bound_root, token=token)
-    return url, token, verified
+    url, transport = _resolve_local_verified_target(bound_root, token=token)
+    return url, token, transport
 
 
 def resolve_forwarded_client_target(
@@ -284,17 +497,17 @@ def resolve_forwarded_client_target(
     *,
     resolve_default: Callable[..., tuple[str, str | None]],
     read_only: bool = False,
-) -> tuple[str, str | None, bool]:
-    """Resolve ``(url, token, instance_verified)`` in one pass without duplicate probes."""
+) -> tuple[str, str | None, Any | None]:
+    """Resolve ``(url, token, verified_transport_or_None)`` in one pass without duplicate probes."""
     from . import config as cfg_mod
 
     bound_root = None if read_only else _forwarded_bound_root(args)
     if bound_root is None:
         url, tok = resolve_default(args, read_only=True) if read_only else resolve_default(args)
-        return url, tok, False
+        return url, tok, None
     token = getattr(args, "token", None) or cfg_mod.client_token()
-    url, verified = _resolve_local_verified_target(bound_root, token=token)
-    return url, token, verified
+    url, transport = _resolve_local_verified_target(bound_root, token=token)
+    return url, token, transport
 
 
 def control_token_source(
