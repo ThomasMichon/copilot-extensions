@@ -118,8 +118,10 @@ def failed_command_error_text(stdout: bytes, stderr_text: str) -> str:
         payload = json.loads(raw_out)
     except json.JSONDecodeError:
         return stderr_text
-    if isinstance(payload, dict) and isinstance(payload.get("error"), str) and payload["error"].strip():
-        return payload["error"][:4096]
+    if isinstance(payload, dict):
+        error_val = payload.get("error")
+        if isinstance(error_val, str) and error_val.strip():
+            return error_val[:4096]
     return stderr_text
 
 
