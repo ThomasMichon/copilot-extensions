@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import shlex
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,18 +16,25 @@ from typing import Any
 import pytest
 
 from agent_dispatch import (
-    client_control,
+    __main__ as main_cli,
     config as dispatch_config,
     install_paths,
     pr_service_client,
     procutil,
+    producers_cli,
     registrar_discovery,
     supervisor_registration,
 )
 from agent_dispatch.producers import emitter, emitter_managed, emitter_relevance
 from agent_dispatch.registrar import RegistrarError
 from agent_dispatch.registrations import RegistrationKind
-from agent_dispatch.task_relevance_contract import emitter_spec_revision
+from agent_dispatch.task_relevance_contract import (
+    RELEVANCE_EFFECTIVE_SCOPE,
+    RELEVANCE_PATH,
+    RELEVANCE_PROTOCOL,
+    RELEVANCE_SCOPE,
+    emitter_spec_revision,
+)
 
 SENTINEL_CMD = 'sentinel-helper --flag "Example/Inert Entry" --mode check'
 
@@ -131,6 +139,11 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     resolved_sq = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
     assert resolved_sq == '/opt/sentinel/helper get "Inert/Entry"'
     assert shlex.split(resolved_sq) == ["/opt/sentinel/helper", "get", "Inert/Entry"]
+    # Coordinator lazy-startup/cutover overlay parses the same declaration identically on POSIX.
+    for strict_mode in (False, True):
+        overlay_posix: dict[str, str] = {"SENTINEL_BIN": "/ignored"}
+        install_paths.apply_service_env_overlay(overlay_posix, tmp_path, strict=strict_mode)
+        assert overlay_posix["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == resolved_sq
 
     _write_service_env(
         tmp_path,
@@ -148,15 +161,16 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         _write_service_env(tmp_path, bad_posix)
         assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
 
-    # 3. Windows coordinator.ps1 parity: %VAR% expansion only (no $VAR), quotes preserved,
-    #    overwritten earlier assignments skipped, and unencodable paths fail closed.
+    # 3. Windows coordinator.ps1 parity: UTF-8 BOM stripped, %VAR% expansion only (no $VAR),
+    #    quotes preserved, overwritten earlier assignments skipped, unencodable paths fail closed.
     monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
-    _write_service_env(
-        tmp_path,
+    bom_service_env = (
+        "\ufeff# BOM-prefixed comment\n"
         "Helper=%AGENT_DISPATCH_CONTROL_TOKEN%\n"
         "HELPER=C:/Sentinel/Clean\n"
-        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" --dir "%HELPER%" --home "%USERPROFILE%/bin" --lit "$USERPROFILE"\n',
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" --dir "%HELPER%" --home "%USERPROFILE%/bin" --lit "$USERPROFILE"\n'
     )
+    (tmp_path / "service.env").write_bytes(bom_service_env.encode("utf-8"))
     resolved_win = install_paths.resolve_emitter_control_token_command(
         tmp_path,
         base_env={"SystemRoot": "C:/Windows", "UserProfile": "C:/Users/sentinel"},
@@ -165,6 +179,35 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     assert shlex.split(resolved_win) == [
         "C:/Windows/tool.exe", "--dir", "C:/Sentinel/Clean", "--home", "C:/Users/sentinel/bin", "--lit", "$USERPROFILE",
     ]
+    # Coordinator lazy-startup/cutover overlay produces identical argv on Windows (including BOM).
+    for strict_mode in (False, True):
+        overlay_win: dict[str, str] = {
+            "SYSTEMROOT": "C:/Windows",
+            "USERPROFILE": "C:/Users/sentinel",
+        }
+        install_paths.apply_service_env_overlay(overlay_win, tmp_path, strict=strict_mode)
+        assert shlex.split(overlay_win["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"]) == shlex.split(resolved_win)
+
+    # Stale supervisor-forwarded command is cleared if removed from service.env; unmarked override kept.
+    _write_service_env(tmp_path, "AGENT_DISPATCH_HOST=127.0.0.1\n")
+    cleared = install_paths.coordinator_service_environment(
+        {
+            "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": SENTINEL_CMD,
+            install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV: str(tmp_path),
+        },
+        tmp_path,
+        strict=False,
+    )
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in cleared
+    assert install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV not in cleared
+    preserved = install_paths.coordinator_service_environment(
+        {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "explicit-operator-sentinel"},
+        tmp_path,
+        strict=False,
+    )
+    assert preserved["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == "explicit-operator-sentinel"
+    # Rewrite BOM file before running live PowerShell coordinator.ps1 parity check.
+    (tmp_path / "service.env").write_bytes(bom_service_env.encode("utf-8"))
     if sys.platform == "win32":
         # Native PowerShell coordinator.ps1 service.env parser parity check.
         ps_host = procutil.powershell_host()
@@ -465,6 +508,52 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                 "--registration-id", "declared:test-plugin:bad-rel",
             ],
         ),
+        # Invalid relevance timeout causing OverflowError in math.isfinite
+        (
+            {
+                "id": "declared:test-plugin:overflow-rel",
+                "kind": RegistrationKind.EMITTER,
+                "spec": {
+                    "id": "overflow-rel",
+                    "interval_seconds": 60,
+                    "command": ["sentinel-producer"],
+                    "task_output": "json",
+                    "relevance": {
+                        "command": ["sentinel-check"],
+                        "batch_size": 5,
+                        "timeout_seconds": 10**400,
+                    },
+                },
+            },
+            [
+                "python", "-m", "agent_dispatch", "emitter", "serve",
+                str(tmp_path / "overflow.emitter.json"), "--holder", "sentinel-host",
+                "--registration-id", "declared:test-plugin:overflow-rel",
+            ],
+        ),
+        # Invalid relevance repository resource raising RegistrarError
+        (
+            {
+                "id": "declared:test-plugin:bad-repo-rel",
+                "kind": RegistrationKind.EMITTER,
+                "spec": {
+                    "id": "bad-repo-rel",
+                    "interval_seconds": 60,
+                    "command": ["sentinel-producer"],
+                    "task_output": "json",
+                    "relevance": {
+                        "command": ["repo:bad name!/script.py"],
+                        "batch_size": 5,
+                        "timeout_seconds": 30,
+                    },
+                },
+            },
+            [
+                "python", "-m", "agent_dispatch", "emitter", "serve",
+                str(tmp_path / "badrepo.emitter.json"), "--holder", "sentinel-host",
+                "--registration-id", "declared:test-plugin:bad-repo-rel",
+            ],
+        ),
     ]
     for reg, cmd in non_entitled:
         launcher.launch(reg, cmd)
@@ -491,69 +580,255 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     assert launched[-1][1].get("env") is None
 
 
-def test_forwarded_control_command_binds_strictly_to_discovered_installation_coordinator(
+def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A supervisor-forwarded control command is supplied ONLY when local discovery verifies
-    the bound installation's coordinator URL, never on fallback host:port or redirected dirs."""
-    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
-    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
-    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(tmp_path / "run"))
-    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", SENTINEL_CMD)
-    monkeypatch.setenv(install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV, str(tmp_path))
-    monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN", raising=False)
-    monkeypatch.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
-    monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: False)
+    """Exercise SubprocessLauncher -> emitter serve argv -> emitter tick -> _client() -> relevance
+    against a fixture-owned coordinator, verifying control-token attachment only for verified
+    coordinator instances and withholding without invoking the resolver on takeover or fallback."""
+    from zdd.diagnostics import process_start_time
 
-    def _resolver() -> str:
-        return "sentinel-token"
-
-    local_args = argparse.Namespace(local=True, url=None, shared=False, control_token=None)
-
-    # 1. Verified routing URL from the bound installation -> allowed!
-    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: "http://127.0.0.1:54321")
-    monkeypatch.setattr(dispatch_config, "_discover_local_endpoint", lambda: None)
-    assert (
-        client_control.control_token_source(
-            local_args, _resolver, target_url="http://127.0.0.1:54321",
-        )
-        is _resolver
+    _write_service_env(
+        tmp_path,
+        f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n",
     )
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(tmp_path))
+    for var in (
+        "AGENT_DISPATCH_CONTROL_TOKEN",
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+        "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_ROUTING_DIR",
+        "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+        "AGENT_DISPATCH_TASK_AUTHORITY",
+        install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
 
-    # 2. Target URL mismatches discovered URL -> withheld!
-    assert (
-        client_control.control_token_source(
-            local_args, _resolver, target_url="http://127.0.0.1:9847",
-        )
-        is None
-    )
+    launched: list[tuple[list[str], dict[str, Any]]] = []
 
-    # 3. Discovery falls back (neither routing nor rendezvous established) -> withheld!
-    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: None)
-    assert (
-        client_control.control_token_source(
-            local_args, _resolver, target_url="http://127.0.0.1:9847",
-        )
-        is None
-    )
+    def _fake_spawn(command: list[str], *, instance: Any, **kwargs: Any) -> Any:
+        _ = instance
+        launched.append((list(command), dict(kwargs)))
+        return SimpleNamespace(pid=4242)
 
-    # 4. Redirected ROUTING_DIR or RUN_DIR -> withheld even when routing_url answers!
-    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: "http://127.0.0.1:54321")
-    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path / "other"))
-    assert (
-        client_control.control_token_source(
-            local_args, _resolver, target_url="http://127.0.0.1:54321",
-        )
-        is None
+    monkeypatch.setattr(supervisor_registration, "spawn_instance", _fake_spawn)
+    cmd_reg = _command_emitter_reg(with_relevance=True)
+    spec_path = tmp_path / "cmd.emitter.json"
+    spec_path.write_text(json.dumps(cmd_reg["spec"]), encoding="utf-8")
+    serve_cmd = supervisor_registration.build_command(
+        cmd_reg, python="python", materialize=lambda _k, _s: str(spec_path),
     )
-    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
-    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(tmp_path / "other-run"))
-    assert (
-        client_control.control_token_source(
-            local_args, _resolver, target_url="http://127.0.0.1:54321",
+    supervisor_registration.SubprocessLauncher(cwd=str(tmp_path)).launch(cmd_reg, serve_cmd)
+    spawned_cmd, spawned_kw = launched[-1]
+    child_env = spawned_kw["env"]
+    assert isinstance(child_env, dict)
+
+    # Propagate emitter serve CLI flags -> emitter tick CLI args via producers_cli._reexec_argv.
+    parser = main_cli.build_parser()
+    serve_args = parser.parse_args(spawned_cmd[spawned_cmd.index("agent_dispatch") + 1 :])
+    tick_prefix = producers_cli._reexec_argv(serve_args)
+    assert "--local" in tick_prefix
+    tick_args = parser.parse_args([
+        *tick_prefix[tick_prefix.index("agent_dispatch") + 1 :],
+        "emitter", "tick", str(spec_path), "--holder", "sentinel-host",
+        "--registration-id", cmd_reg["id"],
+    ])
+
+    # Fixture-owned loopback coordinator server matching current process identity.
+    own_pid = os.getpid()
+    own_birth = process_start_time(own_pid)
+    assert own_birth
+    seen_auth: list[tuple[str, str | None]] = []
+    active_entry: dict[str, Any] = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def _send_json(self, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/health":
+                self._send_json({
+                    "status": "ok",
+                    "version": "0.1.0",
+                    "data_auth_required": False,
+                    "task_relevance": {
+                        "protocol": RELEVANCE_PROTOCOL,
+                        "supported_versions": [1],
+                        "registration_scopes": [RELEVANCE_SCOPE, RELEVANCE_EFFECTIVE_SCOPE],
+                        "control_authority_configured": True,
+                        "bounded_batches": True,
+                    },
+                    "slot": {
+                        "role": "active",
+                        "pid": own_pid,
+                        "process_start_time": own_birth,
+                        "active": active_entry,
+                    },
+                })
+                return
+            if path_only == f"{RELEVANCE_PATH}/snapshots":
+                seen_auth.append((path_only, self.headers.get("Authorization")))
+                self._send_json({
+                    "protocol": RELEVANCE_PROTOCOL,
+                    "version": 1,
+                    "result": {
+                        "items": [{
+                            "task_id": "t-1",
+                            "result": {
+                                "task_id": "t-1",
+                                "registration_id": cmd_reg["id"],
+                                "source": "emitter",
+                                "origin_ref": "cmd-emitter",
+                                "status": "queued",
+                                "closeout": False,
+                                "held": False,
+                                "generation": 1,
+                                "revision": 1,
+                                "registration_revision": 1,
+                                "effective_revision": "rev-1",
+                                "emitter_spec_revision": emitter_spec_revision(cmd_reg["spec"]),
+                            },
+                        }],
+                    },
+                })
+                return
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            path_only = self.path.split("?", 1)[0]
+            seen_auth.append((path_only, self.headers.get("Authorization")))
+            if path_only.startswith("/schedule-leases/") and path_only.endswith("/acquire"):
+                self._send_json({"granted": True, "lease": {"holder": "sentinel-host"}})
+            elif path_only == f"{RELEVANCE_PATH}/reports":
+                self._send_json({
+                    "protocol": RELEVANCE_PROTOCOL,
+                    "version": 1,
+                    "result": {
+                        "items": [
+                            {
+                                "task_id": r["task_id"],
+                                "request_id": r["request_id"],
+                                "result": {
+                                    "task_id": r["task_id"],
+                                    "request_id": r["request_id"],
+                                    "verdict": r["verdict"],
+                                },
+                            }
+                            for r in data.get("reports", [])
+                        ],
+                    },
+                })
+            else:
+                self.send_error(404)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        active_entry.update({
+            "bind": "127.0.0.1",
+            "port": port,
+            "pid": own_pid,
+            "version": "0.1.0",
+            "process_start_time": own_birth,
+        })
+        (tmp_path / "active.json").write_text(
+            json.dumps({"schema_version": 1, "active": active_entry}),
+            encoding="utf-8",
         )
-        is None
-    )
+        monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: False)
+        monkeypatch.setattr(dispatch_config, "client_url", lambda **_kw: pytest.fail("duplicate discovery probe"))
+
+        resolver_calls: list[str] = []
+
+        def _inert_token_runner(cmd: str) -> str:
+            resolver_calls.append(cmd)
+            return "sentinel-control-bearer"
+
+        monkeypatch.setattr(dispatch_config, "run_token_command", _inert_token_runner)
+        for key, val in child_env.items():
+            monkeypatch.setenv(key, val)
+        monkeypatch.setenv("AGENT_DISPATCH_PORT", str(port))
+
+        def _tick_runner(cmd: list[str], **_kw: Any) -> Any:
+            if "--reconcile" in cmd:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        "version": 1,
+                        "observations": [{
+                            "task_id": "t-1",
+                            "verdict": "needed",
+                            "reason": "still active",
+                            "observation_ref": "obs-1",
+                        }],
+                    }),
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+        emitter._append_receipts("cmd-emitter", [{"id": "t-1", "dedup_key": "dk-1", "status": "queued"}])
+
+        # Case A: Verified coordinator instance -> tick attaches the control bearer on relevance!
+        with main_cli._client(tick_args, ensure=False) as client:
+            emitter.run_tick(
+                client,
+                cmd_reg["spec"],
+                holder="sentinel-host",
+                registration_id=cmd_reg["id"],
+                runner=_tick_runner,
+            )
+        assert resolver_calls == [SENTINEL_CMD]
+        relevance_auth = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
+        assert relevance_auth and all(auth == "Bearer sentinel-control-bearer" for auth in relevance_auth)
+
+        # Case B: Unrelated process / mismatched birth on stale route port -> withheld without running resolver!
+        resolver_calls.clear()
+        seen_auth.clear()
+        stale_entry = {**active_entry, "process_start_time": "mismatch-birth-token"}
+        (tmp_path / "active.json").write_text(
+            json.dumps({"schema_version": 1, "active": stale_entry}),
+            encoding="utf-8",
+        )
+        with main_cli._client(tick_args, ensure=False) as client:
+            assert client._control_token_source is None
+            emitter.run_tick(
+                client,
+                cmd_reg["spec"],
+                holder="sentinel-host",
+                registration_id=cmd_reg["id"],
+                runner=_tick_runner,
+            )
+        assert resolver_calls == []
+        relevance_auth_stale = [auth for path, auth in seen_auth if path.startswith(RELEVANCE_PATH)]
+        assert relevance_auth_stale and all(auth is None for auth in relevance_auth_stale)
+
+        # Case C: Discovery falls back to default host:port (no active.json) -> withheld without running resolver!
+        resolver_calls.clear()
+        seen_auth.clear()
+        (tmp_path / "active.json").unlink()
+        with main_cli._client(tick_args, ensure=False) as client:
+            assert client._control_token_source is None
+        assert resolver_calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_emitter_external_subprocesses_strip_control_credentials(

@@ -28,7 +28,7 @@ import httpx
 
 from . import __version__
 from .client import DispatchClient, DispatchError
-from .client_control import control_token_source
+from .client_control import control_token_source, resolve_forwarded_client_target
 from .config import Config as Config  # noqa: F401 -- compatibility export for callers/tests
 from .config import producer_capability as producer_capability_value  # noqa: F401 -- compatibility export
 from .config import (
@@ -356,8 +356,8 @@ def _client(
             control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
-    url, token = (
-        _resolve_client_target(args, read_only=True) if read_only else _resolve_client_target(args)
+    url, token, verified = resolve_forwarded_client_target(
+        args, resolve_default=_resolve_client_target, read_only=read_only,
     )
     from .client_authority import client_authority
 
@@ -367,7 +367,7 @@ def _client(
     )
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
-        shared=use_shared_control, target_url=url, token=token,
+        shared=use_shared_control, instance_verified=verified,
     )
     return DispatchClient(url, token=token, control_token=control)
 

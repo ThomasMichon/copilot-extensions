@@ -212,6 +212,32 @@ def installation_suffix(path: Path | None = None) -> str:
     ]
 
 
+def _apply_service_env_entry(
+    env: dict[str, str], key: str, raw_value: str, *, strict: bool,
+) -> None:
+    windows = os.name == "nt"
+    norm_key = key.upper() if windows else key
+    if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+        if windows:
+            expanded = _expand_windows_percent_bounded(
+                raw_value, env, max_len=_MAX_EXPANDED_VALUE_LEN,
+            )
+            if expanded is None:
+                if strict:
+                    raise ValueError("control-token command exceeds expansion bounds in service.env")
+                return
+            env[norm_key] = expanded
+        else:
+            parsed = _parse_systemd_env_value(raw_value)
+            if parsed is None:
+                if strict:
+                    raise ValueError("unsupported control-token command quoting in service.env")
+                return
+            env[norm_key] = parsed
+        return
+    env[norm_key] = _expand_service_env_value(raw_value, env)
+
+
 def apply_service_env_overlay(
     env: dict[str, str], install_dir_path: Path, *, strict: bool = False,
 ) -> dict[str, str]:
@@ -238,6 +264,7 @@ def apply_service_env_overlay(
     Returns ``env`` for convenient chaining; mutates it in place.
     """
     env_file = install_dir_path / "service.env"
+    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
     if strict:
         try:
             env_file.lstat()
@@ -245,20 +272,20 @@ def apply_service_env_overlay(
             return env
         from .registrar_discovery import _parse_env_file
 
-        for key, value in _parse_env_file(env_file, strict=True).items():
-            env[key.upper() if os.name == "nt" else key] = _expand_service_env_value(value, env)
+        raw_bytes = env_file.read_bytes() if (os.name == "nt" and env_file.is_file()) else None
+        if raw_bytes is not None and raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw_bytes = raw_bytes[3:]
+        for key, value in _parse_env_file(env_file, strict=True, content=raw_bytes).items():
+            _apply_service_env_entry(env, key, value, strict=True)
         return env
     if env_file.is_file():
         try:
-            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in env_file.read_text(encoding=encoding, errors="replace").splitlines():
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
-                key = k.strip()
-                if os.name == "nt":
-                    key = key.upper()
-                env[key] = _expand_service_env_value(v.strip(), env)
+                _apply_service_env_entry(env, k.strip(), v.strip(), strict=False)
         except OSError:
             pass
     return env
@@ -269,7 +296,9 @@ def coordinator_service_environment(
 ) -> dict[str, str]:
     """Select the coordinator registrar independently of its initiating profile."""
     env = dict(inherited)
-    _del_env_key(env, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV)
+    if _get_env_key(env, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV):
+        _del_env_key(env, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV)
+        _del_env_key(env, CONTROL_TOKEN_COMMAND_ENV)
     key = "AGENT_DISPATCH_REGISTRAR_DIR"
     if os.name == "nt":
         env = {name: value for name, value in env.items() if name.upper() != key}
@@ -629,8 +658,9 @@ def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
 def _parse_service_env_assignments(
     raw_bytes: bytes, *, windows: bool,
 ) -> list[tuple[str, str]] | None:
+    encoding = "utf-8-sig" if windows else "utf-8"
     try:
-        text = raw_bytes.decode("utf-8", errors="strict")
+        text = raw_bytes.decode(encoding, errors="strict")
     except UnicodeDecodeError:
         return None
     lines = text.splitlines()

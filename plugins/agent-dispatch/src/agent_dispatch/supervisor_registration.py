@@ -656,10 +656,11 @@ def _emitter_entitled_to_local_control_command(
         return False
     from .producers.emitter import EmitterError
     from .producers.emitter_relevance import validate_config as validate_relevance
+    from .registrar import RegistrarError
 
     try:
         validate_relevance(spec)
-    except EmitterError:
+    except (EmitterError, RegistrarError, OverflowError, ValueError, TypeError):
         return False
     # Parse CLI arguments after ``-m agent_dispatch`` (or direct executable).
     tokens = list(cmd)
