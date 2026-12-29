@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import os
 from pathlib import Path
 import re
@@ -13,6 +13,10 @@ import sys
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 CONTROL_TOKEN_COMMAND_ENV = "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"
 CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV = "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT"
+FORWARDED_CONTROL_COMMAND_SAFEGUARDS = (
+    "verified_coordinator_peer",
+    "strip_helper_control_env",
+)
 CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
     "AGENT_DISPATCH_CONTROL_TOKEN",
     "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
@@ -251,6 +255,7 @@ def resolve_control_command_occurrences(
     *,
     windows: bool,
     strict: bool,
+    preserve_legacy_posix: bool = False,
 ) -> list[str | None]:
     """Compute file-order resolved values for each ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` line.
 
@@ -309,6 +314,18 @@ def resolve_control_command_occurrences(
                     results.append(expanded)
             else:
                 parsed = None if posix_poisoned else _parse_systemd_env_value(raw_value)
+                if (
+                    parsed is None
+                    and preserve_legacy_posix
+                    and not posix_poisoned
+                    and len(raw_value) <= _MAX_EXPANDED_VALUE_LEN
+                ):
+                    try:
+                        argv = shlex.split(raw_value)
+                    except ValueError:
+                        argv = []
+                    if argv and argv[0].strip():
+                        parsed = raw_value
                 if parsed is None:
                     if strict:
                         raise ValueError("unsupported control-token command quoting in service.env")
@@ -540,3 +557,147 @@ def resolve_emitter_control_token_command(
     except ValueError:
         return None
     return cleaned if (argv and argv[0].strip()) else None
+
+
+_MAX_RUNTIME_PROBE_BYTES = 256 * 1024
+_SAFE_INTERPRETER_FLAGS = frozenset({"-u", "-B", "-P"})
+
+
+def _is_physical_dir(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def _read_physical_source(path: Path) -> str | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not _ordinary_regular_file(info) or info.st_size > _MAX_RUNTIME_PROBE_BYTES:
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > _MAX_RUNTIME_PROBE_BYTES:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _slot_site_packages_dir(prefix: Path, bin_name: str) -> Path | None:
+    if not _is_physical_dir(prefix):
+        return None
+    if bin_name.lower() == "scripts":
+        lib_dir = prefix / "Lib"
+        site_dir = lib_dir / "site-packages"
+        return site_dir if (_is_physical_dir(lib_dir) and _is_physical_dir(site_dir)) else None
+    if bin_name == "bin":
+        for lib_name in ("lib", "lib64"):
+            lib_dir = prefix / lib_name
+            if not _is_physical_dir(lib_dir):
+                continue
+            try:
+                matches = [
+                    d / "site-packages"
+                    for d in lib_dir.iterdir()
+                    if d.name.startswith("python")
+                    and _is_physical_dir(d)
+                    and _is_physical_dir(d / "site-packages")
+                ]
+            except OSError:
+                return None
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+    return None
+
+
+def child_runtime_supports_forwarded_control_command(
+    cmd: Sequence[str], *, env: Mapping[str, str] | None = None,
+) -> bool:
+    """True only when ``cmd`` runs an ``agent_dispatch`` runtime supporting both forwarding safeguards.
+
+    During a mixed-version rollback, a newer supervisor can launch an older
+    emitter slot whose package ignores ``_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT``
+    and does not strip ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from helper
+    subprocesses. Fail closed unless the target interpreter is this exact
+    runtime or its own physical ``site-packages/agent_dispatch`` carries both
+    safeguard implementations.
+    """
+    tokens = list(cmd)
+    if not tokens or not isinstance(tokens[0], str) or not tokens[0].strip():
+        return False
+    idx = 1
+    while idx < len(tokens) and tokens[idx] != "-m":
+        tok = tokens[idx]
+        if tok == "-X":
+            if idx + 1 >= len(tokens):
+                return False
+            idx += 2
+            continue
+        if tok in _SAFE_INTERPRETER_FLAGS:
+            idx += 1
+            continue
+        return False
+    if idx + 1 >= len(tokens) or tokens[idx] != "-m" or tokens[idx + 1] != "agent_dispatch":
+        return False
+    exe = tokens[0].strip()
+    if os.path.sep not in exe and (not os.path.altsep or os.path.altsep not in exe):
+        return False
+    # Compare unfollowed normalized paths: two distinct POSIX venvs can symlink to
+    # the same base Python binary, so .resolve() would conflate distinct slots.
+    exe_abs = os.path.abspath(exe)
+    exe_path = Path(exe_abs)
+    exe_norm = os.path.normcase(exe_abs)
+    if exe_norm == os.path.normcase(os.path.abspath(sys.executable)):
+        return True
+    bin_name = exe_path.parent.name
+    prefix_path = exe_path.parent.parent
+    if (
+        os.path.normcase(str(prefix_path)) == os.path.normcase(os.path.abspath(sys.prefix))
+        and bin_name.lower() in {"scripts", "bin"}
+        and exe_path.name.lower() in {"python", "python3", "python.exe", "pythonw.exe"}
+    ):
+        return True
+    source_env = os.environ if env is None else env
+    is_win = os.name == "nt"
+    for key, val in source_env.items():
+        norm_key = key.upper() if is_win else key
+        if norm_key in {"PYTHONPATH", "PYTHONHOME"} and str(val).strip():
+            return False
+    try:
+        if not exe_path.is_file():
+            return False
+    except OSError:
+        return False
+    site_dir = _slot_site_packages_dir(prefix_path, bin_name)
+    if site_dir is None:
+        return False
+    pkg_dir = site_dir / "agent_dispatch"
+    if not _is_physical_dir(pkg_dir):
+        return False
+    env_src = _read_physical_source(pkg_dir / "emitter_control_env.py")
+    client_src = _read_physical_source(pkg_dir / "client_control.py")
+    if env_src is None or client_src is None:
+        return False
+    required_env = (
+        "FORWARDED_CONTROL_COMMAND_SAFEGUARDS",
+        *FORWARDED_CONTROL_COMMAND_SAFEGUARDS,
+        CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
+        "def strip_control_credential_env(",
+    )
+    required_client = (
+        "CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV",
+        "def _verify_established_peer(",
+    )
+    return all(m in env_src for m in required_env) and all(m in client_src for m in required_client)
+

@@ -255,7 +255,12 @@ def apply_service_env_overlay(
 
         cmd_iter = iter(
             resolve_control_command_occurrences(
-                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
+                raw_bytes,
+                pre_overlay,
+                install_dir_path,
+                windows=windows,
+                strict=False,
+                preserve_legacy_posix=True,
             )
         )
         text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")

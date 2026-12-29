@@ -764,6 +764,7 @@ def _registration_child_env(
     base_env: Mapping[str, str] | None = None,
 ) -> dict[str, str] | None:
     """Forward ONLY the declared local control-command reference to entitled relevance emitters."""
+    from .emitter_control_env import child_runtime_supports_forwarded_control_command
     from .install_paths import (
         CONTROL_TOKEN_COMMAND_ENV,
         CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
@@ -774,6 +775,8 @@ def _registration_child_env(
 
     source_env = os.environ if base_env is None else base_env
     if not _emitter_entitled_to_local_control_command(reg, cmd, source_env, root=root):
+        return None
+    if not child_runtime_supports_forwarded_control_command(cmd, env=source_env):
         return None
     command_ref = resolve_emitter_control_token_command(root, base_env=source_env)
     if not command_ref:

@@ -189,8 +189,9 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         tmp_path,
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper" get "Inert/Entry"\n',
     )
-    handoff_coord = install_paths.coordinator_service_environment({}, tmp_path, strict=True)
-    assert handoff_coord["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"/opt/sentinel/helper" get "Inert/Entry"'
+    for strict_mode in (False, True):
+        handoff_coord = install_paths.coordinator_service_environment({}, tmp_path, strict=strict_mode)
+        assert handoff_coord["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"/opt/sentinel/helper" get "Inert/Entry"'
 
     # 3. Windows coordinator.ps1 parity: UTF-8 BOM stripped, %VAR% expansion only (no $VAR),
     #    quotes preserved, overwritten earlier assignments skipped, unencodable paths fail closed.
@@ -543,7 +544,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
     emitter.validate_spec(pr_reg["spec"], resolve_resources=False)
     pr_cmd = supervisor_registration.build_command(
-        pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
+        pr_reg, python=sys.executable, materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
     )
     launcher.launch(pr_reg, pr_cmd)
     cmd1, kw1 = launched[-1]
@@ -565,7 +566,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     cmd_reg = _command_emitter_reg(with_relevance=True)
     emitter.validate_spec(cmd_reg["spec"], resolve_resources=False)
     cmd_argv = supervisor_registration.build_command(
-        cmd_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "cmd.emitter.json"),
+        cmd_reg, python=sys.executable, materialize=lambda _k, _s: str(tmp_path / "cmd.emitter.json"),
     )
     launcher.launch(cmd_reg, cmd_argv)
     cmd2, kw2 = launched[-1]
@@ -583,7 +584,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
             _pr_reviewer_emitter_reg(with_relevance=False),
             supervisor_registration.build_command(
                 _pr_reviewer_emitter_reg(with_relevance=False),
-                python="python",
+                python=sys.executable,
                 materialize=lambda _k, _s: str(tmp_path / "norel.emitter.json"),
             ),
         ),
@@ -604,7 +605,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                     "env": "default",
                     "spec": {"labels": ["review-lane"], "interval": 30},
                 },
-                python="python",
+                python=sys.executable,
             ),
         ),
         # Schedule producer
@@ -620,7 +621,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                     "kind": RegistrationKind.SCHEDULE,
                     "spec": {"id": "sched-1", "interval_seconds": 60, "title": "t"},
                 },
-                python="python",
+                python=sys.executable,
                 materialize=lambda _k, _s: str(tmp_path / "sched.json"),
             ),
         ),
@@ -637,7 +638,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                     "kind": RegistrationKind.EMITTER,
                     "spec": {"host": "127.0.0.1", "port": 9331},
                 },
-                python="python",
+                python=sys.executable,
                 materialize=lambda _k, _s: str(tmp_path / "hook.json"),
             ),
         ),
@@ -646,7 +647,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
             pr_reg,
             supervisor_registration.build_command(
                 pr_reg,
-                python="python",
+                python=sys.executable,
                 materialize=lambda _k, _s: str(tmp_path / "shared.emitter.json"),
                 target_args=("--shared",),
             ),
@@ -656,7 +657,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
             pr_reg,
             supervisor_registration.build_command(
                 pr_reg,
-                python="python",
+                python=sys.executable,
                 materialize=lambda _k, _s: str(tmp_path / "url.emitter.json"),
                 target_args=("--url", "http://127.0.0.1:9999"),
             ),
@@ -665,7 +666,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         (
             pr_reg,
             [
-                "python", "-m", "agent_dispatch", "emitter", "serve",
+                sys.executable, "-m", "agent_dispatch", "emitter", "serve",
                 str(tmp_path / "pr.emitter.json"), "--holder", "sentinel-host",
                 "--registration-id", "declared:other:foreign",
             ],
@@ -684,7 +685,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                 },
             },
             [
-                "python", "-m", "agent_dispatch", "emitter", "serve",
+                sys.executable, "-m", "agent_dispatch", "emitter", "serve",
                 str(tmp_path / "bad.emitter.json"), "--holder", "sentinel-host",
                 "--registration-id", "declared:test-plugin:bad-rel",
             ],
@@ -707,7 +708,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                 },
             },
             [
-                "python", "-m", "agent_dispatch", "emitter", "serve",
+                sys.executable, "-m", "agent_dispatch", "emitter", "serve",
                 str(tmp_path / "overflow.emitter.json"), "--holder", "sentinel-host",
                 "--registration-id", "declared:test-plugin:overflow-rel",
             ],
@@ -730,7 +731,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
                 },
             },
             [
-                "python", "-m", "agent_dispatch", "emitter", "serve",
+                sys.executable, "-m", "agent_dispatch", "emitter", "serve",
                 str(tmp_path / "badrepo.emitter.json"), "--holder", "sentinel-host",
                 "--registration-id", "declared:test-plugin:bad-repo-rel",
             ],
@@ -768,7 +769,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         # Explicit --local in argv still opts in to local forwarding even when failover vars exist.
         pr_local_cmd = supervisor_registration.build_command(
             pr_reg,
-            python="python",
+            python=sys.executable,
             materialize=lambda _k, _s: str(tmp_path / "pr-local.emitter.json"),
             target_args=("--local",),
         )
@@ -814,7 +815,7 @@ def test_subprocess_launcher_skips_forwarding_on_unsupported_macos(
     try:
         pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
         pr_cmd = supervisor_registration.build_command(
-            pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
+            pr_reg, python=sys.executable, materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
         )
         supervisor_registration.SubprocessLauncher(cwd=str(tmp_path)).launch(pr_reg, pr_cmd)
         mac_cmd, mac_kw = launched[-1]
@@ -822,6 +823,312 @@ def test_subprocess_launcher_skips_forwarding_on_unsupported_macos(
         assert "--local" not in mac_cmd
     finally:
         monkeypatch.setattr(sys, "platform", orig_plat)
+
+
+def test_mixed_version_rollback_blocks_forwarding_to_older_emitter_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During mixed-version rollback, a newer supervisor must NOT forward the control command
+    or pin --local to an older emitter slot lacking coordinator-verification and helper-stripping
+    safeguards; a sibling slot carrying both safeguards still receives forwarding."""
+    _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    for var in (
+        "AGENT_DISPATCH_CONTROL_TOKEN",
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+        "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_FAILOVER_MACHINE",
+        "AGENT_DISPATCH_SHARED_URL",
+        "AGENT_DISPATCH_ROUTING_DIR",
+        "AGENT_DISPATCH_RUN_DIR",
+        "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+        "AGENT_DISPATCH_TASK_AUTHORITY",
+        "PYTHONPATH",
+        "PYTHONHOME",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    launched: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_spawn(command: list[str], *, instance: Any, **kwargs: Any) -> Any:
+        _ = instance
+        launched.append((list(command), dict(kwargs)))
+        return SimpleNamespace(pid=5151)
+
+    monkeypatch.setattr(supervisor_registration, "spawn_instance", _fake_spawn)
+    launcher = supervisor_registration.SubprocessLauncher(cwd=str(tmp_path))
+    pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
+
+    # 1. Unqualified PATH command ("python") fails closed.
+    bare_cmd = supervisor_registration.build_command(
+        pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "bare.emitter.json"),
+    )
+    launcher.launch(pr_reg, bare_cmd)
+    assert launched[-1][1].get("env") is None
+    assert "--local" not in launched[-1][0]
+
+    # 2. Rolled-back older Windows slot lacking emitter_control_env.py fails closed.
+    old_win_prefix = tmp_path / "versions" / "0.9.0" / ".venv"
+    old_win_py = old_win_prefix / "Scripts" / "python.exe"
+    old_win_py.parent.mkdir(parents=True)
+    old_win_py.write_bytes(b"")
+    old_win_pkg = old_win_prefix / "Lib" / "site-packages" / "agent_dispatch"
+    old_win_pkg.mkdir(parents=True)
+    (old_win_pkg / "__init__.py").write_text("", encoding="utf-8")
+    old_win_cmd = supervisor_registration.build_command(
+        pr_reg, python=str(old_win_py), materialize=lambda _k, _s: str(tmp_path / "old-win.emitter.json"),
+    )
+    launcher.launch(pr_reg, old_win_cmd)
+    assert launched[-1][1].get("env") is None
+    assert "--local" not in launched[-1][0]
+
+    # 3. Rolled-back older POSIX slot lacking emitter_control_env.py fails closed.
+    old_posix_prefix = tmp_path / "versions" / "0.9.0-posix" / ".venv"
+    old_posix_py = old_posix_prefix / "bin" / "python"
+    old_posix_py.parent.mkdir(parents=True)
+    old_posix_py.write_bytes(b"")
+    old_posix_pkg = old_posix_prefix / "lib" / "python3.12" / "site-packages" / "agent_dispatch"
+    old_posix_pkg.mkdir(parents=True)
+    (old_posix_pkg / "__init__.py").write_text("", encoding="utf-8")
+    old_posix_cmd = supervisor_registration.build_command(
+        pr_reg, python=str(old_posix_py), materialize=lambda _k, _s: str(tmp_path / "old-posix.emitter.json"),
+    )
+    launcher.launch(pr_reg, old_posix_cmd)
+    assert launched[-1][1].get("env") is None
+    assert "--local" not in launched[-1][0]
+
+    # 4. Partial slot missing safeguard markers or client_control.py fails closed.
+    partial_prefix = tmp_path / "versions" / "0.9.5" / ".venv"
+    partial_py = partial_prefix / "Scripts" / "python.exe"
+    partial_py.parent.mkdir(parents=True)
+    partial_py.write_bytes(b"")
+    partial_pkg = partial_prefix / "Lib" / "site-packages" / "agent_dispatch"
+    partial_pkg.mkdir(parents=True)
+    (partial_pkg / "emitter_control_env.py").write_text("# incomplete\n", encoding="utf-8")
+    partial_cmd = supervisor_registration.build_command(
+        pr_reg, python=str(partial_py), materialize=lambda _k, _s: str(tmp_path / "partial.emitter.json"),
+    )
+    launcher.launch(pr_reg, partial_cmd)
+    assert launched[-1][1].get("env") is None
+    assert "--local" not in launched[-1][0]
+
+    # 5. Capable sibling slot carrying both safeguards receives forwarding + --local pin!
+    src_pkg = Path(emitter_control_env.__file__).resolve().parent
+    new_prefix = tmp_path / "versions" / "1.1.0" / ".venv"
+    new_py = (
+        new_prefix / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else new_prefix / "bin" / "python"
+    )
+    new_py.parent.mkdir(parents=True)
+    new_py.write_bytes(b"")
+    new_pkg = (
+        new_prefix / "Lib" / "site-packages" / "agent_dispatch"
+        if os.name == "nt"
+        else new_prefix / "lib" / "python3.12" / "site-packages" / "agent_dispatch"
+    )
+    new_pkg.mkdir(parents=True)
+    shutil.copy2(src_pkg / "emitter_control_env.py", new_pkg / "emitter_control_env.py")
+    shutil.copy2(src_pkg / "client_control.py", new_pkg / "client_control.py")
+    new_cmd = supervisor_registration.build_command(
+        pr_reg, python=str(new_py), materialize=lambda _k, _s: str(tmp_path / "new.emitter.json"),
+    )
+    launcher.launch(pr_reg, new_cmd)
+    assert isinstance(launched[-1][1].get("env"), dict)
+    assert launched[-1][1]["env"]["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
+    assert "--local" in launched[-1][0]
+
+    # 6. Capable sibling slot with PYTHONPATH override fails closed (ambiguous import target).
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "override"))
+    launcher.launch(pr_reg, new_cmd)
+    assert launched[-1][1].get("env") is None
+    assert "--local" not in launched[-1][0]
+    monkeypatch.delenv("PYTHONPATH")
+
+
+def test_linux_inet_diag_exact_lookup_uses_nocookie_and_avoids_proc_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_linux_established_peer_inodes sends INET_DIAG_NOCOOKIE (0xFFFFFFFF, 0xFFFFFFFF) in the
+    inet_diag_req_v2 cookie words and matches the verified reply without scanning /proc/net/tcp."""
+    import ipaddress
+    import struct
+
+    sent_packets: list[bytes] = []
+    expected_inode = 987654
+    peer_ip = ipaddress.IPv4Address("127.0.0.1")
+    client_ip = ipaddress.IPv4Address("127.0.0.1")
+    peer_port = 9847
+    client_port = 51234
+    sockid = struct.pack(
+        ">HH16s16s",
+        peer_port,
+        client_port,
+        peer_ip.packed.ljust(16, b"\x00"),
+        client_ip.packed.ljust(16, b"\x00"),
+    )
+
+    class _FakeNetlinkSocket:
+        def __enter__(self) -> _FakeNetlinkSocket:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            pass
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def bind(self, _addr: Any) -> None:
+            pass
+
+        def send(self, data: bytes) -> int:
+            sent_packets.append(data)
+            return len(data)
+
+        def recv(self, _bufsize: int) -> bytes:
+            # Build a valid nlmsghdr (16 bytes) + inet_diag_msg (72 bytes) reply.
+            msg = (
+                struct.pack("=BBBB", socket.AF_INET, 1, 0, 0)
+                + sockid
+                + struct.pack("=III", 0, 111, 222)  # if, cookie[2]
+                + struct.pack("=III", 0, 0, 0)      # expires, rqueue, wqueue
+                + struct.pack("=II", 1000, expected_inode)  # uid, inode
+            )
+            hdr = struct.pack("=IHHII", 16 + len(msg), 20, 0, 1, 0)
+            return hdr + msg
+
+    monkeypatch.setattr(socket, "AF_NETLINK", 16, raising=False)
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_kw: _FakeNetlinkSocket())
+    orig_read_text = Path.read_text
+
+    def _forbid_proc_tcp(self: Path, *args: Any, **kwargs: Any) -> str:
+        if str(self).startswith("/proc/net/tcp"):
+            raise AssertionError("exact inet_diag lookup must not fall back to /proc/net/tcp*")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _forbid_proc_tcp)
+    result = client_control._linux_established_peer_inodes("127.0.0.1", peer_port, "127.0.0.1", client_port)
+    assert result == {expected_inode}
+    assert len(sent_packets) == 1
+    # nlmsghdr (16) + sdiag_family/proto/ext/pad/states (8) + sockid (36) + if/cookie[2] (12) = 72 bytes.
+    assert len(sent_packets[0]) == 72
+    if_idx, cookie0, cookie1 = struct.unpack_from("=III", sent_packets[0], 16 + 8 + 36)
+    assert (if_idx, cookie0, cookie1) == (0, 0xFFFFFFFF, 0xFFFFFFFF)
+
+
+def test_verified_peer_waits_briefly_for_delayed_accept_and_fails_closed_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-connect established-peer verification waits briefly within the connect deadline for
+    a delayed accept() to attribute the socket, and closes without sending credentials if
+    ownership never appears before the deadline."""
+    import time
+
+    # Sub-case 1: Delayed accept() -> retries on the SAME socket, succeeds once accepted!
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    allow_accept = threading.Event()
+    accepted = threading.Event()
+    received_chunks: list[bytes] = []
+
+    def _delayed_server() -> None:
+        if not allow_accept.wait(timeout=5.0):
+            return
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        accepted.set()
+        try:
+            conn.settimeout(2.0)
+            data = conn.recv(4096)
+            received_chunks.append(data)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_delayed_server, daemon=True)
+    t.start()
+    orig_verify = client_control._verify_established_peer
+    attempts: list[bool] = []
+
+    def _delayed_verify(stream: Any, **kw: Any) -> bool:
+        if not accepted.is_set():
+            ok = orig_verify(stream, **kw) if sys.platform.startswith("linux") else False
+            attempts.append(ok)
+            if not ok:
+                allow_accept.set()
+            return ok
+        ok = orig_verify(stream, **kw)
+        attempts.append(ok)
+        return ok
+
+    monkeypatch.setattr(client_control, "_verify_established_peer", _delayed_verify)
+    transport = client_control._make_verified_local_transport(
+        expected_host="127.0.0.1",
+        expected_port=port,
+        expected_pid=os.getpid(),
+        verify_peer=lambda: True,
+    )
+    assert transport is not None
+    try:
+        with httpx.Client(transport=transport, timeout=httpx.Timeout(2.0, connect=1.0)) as hc:
+            resp = hc.get(
+                f"http://127.0.0.1:{port}/health",
+                headers={"Authorization": "Bear" + "er sentinel-delayed-bearer"},
+            )
+            assert resp.status_code == 200
+        assert len(attempts) >= 2 and attempts[0] is False and attempts[-1] is True
+        assert any(b"sentinel-delayed-bearer" in c for c in received_chunks)
+    finally:
+        transport.close()
+        allow_accept.set()
+        srv.close()
+        t.join(timeout=2.0)
+        monkeypatch.setattr(client_control, "_verify_established_peer", orig_verify)
+
+    # Sub-case 2: Ownership never appears before connect deadline -> closes without sending credentials!
+    srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv2.bind(("127.0.0.1", 0))
+    srv2.listen(4)
+    port2 = srv2.getsockname()[1]
+    monkeypatch.setattr(client_control, "_verify_established_peer", lambda *_a, **_kw: False)
+    transport2 = client_control._make_verified_local_transport(
+        expected_host="127.0.0.1",
+        expected_port=port2,
+        expected_pid=os.getpid(),
+        verify_peer=lambda: True,
+    )
+    assert transport2 is not None
+    try:
+        started = time.monotonic()
+        with httpx.Client(transport=transport2, timeout=httpx.Timeout(2.0, connect=0.15)) as hc2:
+            with pytest.raises(httpx.ConnectError):
+                hc2.get(
+                    f"http://127.0.0.1:{port2}/health",
+                    headers={"Authorization": "Bear" + "er sentinel-must-never-send"},
+                )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.45, f"post-connect ownership wait exceeded connect deadline: {elapsed:.2f}s"
+        # Drain the pending socket from kernel backlog and prove ZERO credential bytes were written.
+        srv2.settimeout(0.2)
+        try:
+            conn2, _ = srv2.accept()
+        except OSError:
+            conn2 = None
+        if conn2 is not None:
+            try:
+                conn2.settimeout(0.2)
+                assert conn2.recv(4096) == b""
+            finally:
+                conn2.close()
+    finally:
+        transport2.close()
+        srv2.close()
+        monkeypatch.setattr(client_control, "_verify_established_peer", orig_verify)
 
 
 @pytest.mark.skipif(
@@ -870,7 +1177,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
     spec_path = tmp_path / "cmd.emitter.json"
     spec_path.write_text(json.dumps(cmd_reg["spec"]), encoding="utf-8")
     serve_cmd = supervisor_registration.build_command(
-        cmd_reg, python="python", materialize=lambda _k, _s: str(spec_path),
+        cmd_reg, python=sys.executable, materialize=lambda _k, _s: str(spec_path),
     )
     supervisor_registration.SubprocessLauncher(cwd=str(tmp_path)).launch(cmd_reg, serve_cmd)
     spawned_cmd, spawned_kw = launched[-1]

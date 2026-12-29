@@ -356,28 +356,42 @@ def _linux_established_peer_inodes(
         return None
     af_netlink = getattr(socket, "AF_NETLINK", None)
     if af_netlink is not None:
-        family = socket.AF_INET if peer_ip.version == 4 else socket.AF_INET6
-        src_bytes = peer_ip.packed.ljust(16, b"\x00")
-        dst_bytes = client_ip.packed.ljust(16, b"\x00")
+        nocookie = 0xFFFFFFFF
+        probes: tuple[tuple[int, bytes, bytes], ...] = (
+            (
+                (socket.AF_INET, peer_ip.packed.ljust(16, b"\x00"), client_ip.packed.ljust(16, b"\x00")),
+                (socket.AF_INET6, b"\x00" * 10 + b"\xff\xff" + peer_ip.packed, b"\x00" * 10 + b"\xff\xff" + client_ip.packed),
+            )
+            if peer_ip.version == 4
+            else ((socket.AF_INET6, peer_ip.packed, client_ip.packed),)
+        )
         try:
             with socket.socket(af_netlink, socket.SOCK_DGRAM, 4) as nl:
                 nl.settimeout(0.5)
                 nl.bind((0, 0))
-                # Direct single-socket lookup (NLM_F_REQUEST=0x0001) for server-side ESTAB 4-tuple.
-                req = struct.pack(
-                    "=BBBBIHH16s16sIII",
-                    family, 6, 0, 0, 1 << 1, socket.htons(peer_port), socket.htons(client_port),
-                    src_bytes, dst_bytes, 0, 0, 0,
-                )
-                hdr = struct.pack("=IHHII", 16 + len(req), 20, 0x0001, 1, 0)
-                nl.send(hdr + req)
-                packet = nl.recv(65536)
-                if len(packet) >= 16 + 72:
-                    msg_len, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", packet, 0)
-                    if msg_type == 20 and msg_len >= 16 + 72:
-                        inode = struct.unpack_from("=I", packet, 16 + 68)[0]
-                        if inode > 0:
-                            return {inode}
+                for fam, src_bytes, dst_bytes in probes:
+                    # Direct single-socket lookup (NLM_F_REQUEST=0x0001) with INET_DIAG_NOCOOKIE.
+                    sockid = struct.pack(">HH16s16s", peer_port, client_port, src_bytes, dst_bytes)
+                    req = (
+                        struct.pack("=BBBBI", fam, 6, 0, 0, 1 << 1)
+                        + sockid
+                        + struct.pack("=III", 0, nocookie, nocookie)
+                    )
+                    hdr = struct.pack("=IHHII", 16 + len(req), 20, 0x0001, 1, 0)
+                    nl.send(hdr + req)
+                    packet = nl.recv(65536)
+                    if len(packet) >= 16 + 72:
+                        msg_len, msg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", packet, 0)
+                        if (
+                            msg_type == 20
+                            and 16 + 72 <= msg_len <= len(packet)
+                            and packet[16] == fam
+                            and packet[16 + 1] == 1
+                            and packet[16 + 4 : 16 + 40] == sockid
+                        ):
+                            inode = struct.unpack_from("=I", packet, 16 + 68)[0]
+                            if inode > 0:
+                                return {inode}
         except OSError:
             pass
     # Fallback: scan /proc/net/tcp{,6} for exact ESTAB (01) server-side 4-tuple.
@@ -535,22 +549,34 @@ def _make_verified_local_transport(
             if host != expected_host or port != expected_port or not _safe_verify():
                 raise httpcore.ConnectError("forwarded coordinator peer ownership could not be verified")
             eff = _clamp_stream_timeout(eff, self._remaining, httpcore.ConnectTimeout)
+            connect_started = time.monotonic()
             stream = self._inner.connect_tcp(
                 host, port, timeout=eff, local_address=local_address, socket_options=socket_options,
             )
+            deadlines = [d for d in (self._deadline, None if eff is None else connect_started + eff) if d is not None]
+            wait_deadline = min(time.monotonic() + 0.5, *deadlines) if deadlines else time.monotonic() + 0.5
+            delay = 0.005
             established_ok = False
-            try:
-                established_ok = (
-                    _verify_established_peer(
-                        stream,
-                        expected_host=expected_host,
-                        expected_port=expected_port,
-                        expected_pid=expected_pid,
+            while True:
+                try:
+                    established_ok = (
+                        _verify_established_peer(
+                            stream,
+                            expected_host=expected_host,
+                            expected_port=expected_port,
+                            expected_pid=expected_pid,
+                        )
+                        and _safe_verify()
                     )
-                    and _safe_verify()
-                )
-            except Exception:
-                established_ok = False
+                except Exception:
+                    established_ok = False
+                if established_ok or not _safe_verify():
+                    break
+                rem_wait = wait_deadline - time.monotonic()
+                if rem_wait <= 0:
+                    break
+                time.sleep(min(delay, rem_wait))
+                delay = min(delay * 2.0, 0.05)
             if not established_ok:
                 stream.close()
                 raise httpcore.ConnectError("forwarded coordinator established peer ownership could not be verified")
