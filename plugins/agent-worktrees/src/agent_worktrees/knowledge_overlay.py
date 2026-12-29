@@ -18,6 +18,7 @@ from plugin_resolve.conventions import (
 from plugin_resolve.marketplace import (
     Marketplace,
     load_marketplace,
+    marketplace_manifest_path,
 )
 
 from . import knowledge_plugin_committed as committed_settings
@@ -247,7 +248,7 @@ def _localized_marketplace(definition: dict[str, Any], knowledge_path: Path) -> 
     return localized
 
 
-def _harness_local_marketplace_catalog(
+def _local_marketplace_catalog(
     marketplace: str,
     harness: Path,
     harness_marketplaces: dict[str, dict[str, Any]],
@@ -255,13 +256,18 @@ def _harness_local_marketplace_catalog(
     ledger_owned_marketplaces: set[str],
     cache: dict[str, Marketplace | None],
 ) -> Marketplace | None:
-    """Load a harness-owned local directory marketplace catalog once per compose."""
+    """Load a harness- or knowledge-owned local directory marketplace catalog once per compose."""
     if marketplace in cache:
         return cache[marketplace]
-    if marketplace in managed_marketplaces or marketplace in ledger_owned_marketplaces:
+    if marketplace in ledger_owned_marketplaces:
         cache[marketplace] = None
         return None
-    definition = harness_marketplaces.get(marketplace)
+    knowledge_owned = marketplace in managed_marketplaces
+    definition = (
+        managed_marketplaces[marketplace]
+        if knowledge_owned
+        else harness_marketplaces.get(marketplace)
+    )
     if definition is None or not _is_local_marketplace(definition):
         cache[marketplace] = None
         return None
@@ -269,11 +275,17 @@ def _harness_local_marketplace_catalog(
     mp_dir = Path(raw_path)
     if not mp_dir.is_absolute():
         mp_dir = harness / mp_dir
+    if knowledge_owned and marketplace_manifest_path(mp_dir) is None:
+        cache[marketplace] = None
+        return None
     catalog = load_marketplace(mp_dir)
     if catalog is not None and not _has_valid_plugins_list(mp_dir):
         catalog = None
     cache[marketplace] = catalog
     return catalog
+
+
+_harness_local_marketplace_catalog = _local_marketplace_catalog
 
 
 def _dict_setting(data: dict[str, Any], key: str, path: Path) -> dict[str, Any]:
@@ -515,6 +527,9 @@ def _compose_locked(
         for name, value in marketplaces.items()
         if promoted_footprint_ledger.is_ledger_owned_marketplace(output_path, name, value)
     }
+    tool = existing.get(KEY, {})
+    tool_marketplaces = tool.get("extraKnownMarketplaces", {})
+    tool_enabled = tool.get("enabledPlugins", {})
     proven_legacy_names = (
         _legacy_local_marketplaces(
             existing=marketplaces,
@@ -524,6 +539,7 @@ def _compose_locked(
             legacy_knowledge_path=legacy_knowledge,
         )
         - ledger_owned_marketplaces
+        - set(tool_marketplaces)
         if markerless_legacy
         else set()
     )
@@ -532,6 +548,8 @@ def _compose_locked(
         for source in desired_local_enabled
         if split_source(source)[1] in proven_legacy_names
         and enabled.get(source) is True
+        and source not in tool_enabled
+        and split_source(source)[1] not in tool_marketplaces
     }
     native_local = {
         "extraKnownMarketplaces": marketplaces,
@@ -557,9 +575,6 @@ def _compose_locked(
         harness_settings.marketplaces, ledger_owned_marketplaces,
         origin_slug=origin_slug,
     )
-    tool = existing.get(KEY, {})
-    tool_marketplaces = tool.get("extraKnownMarketplaces", {})
-    tool_enabled = tool.get("enabledPlugins", {})
     aliases: dict[str, str] = {}
     alias_catalogs: dict[str, Marketplace] = {}
     for name, definition in sorted(desired_marketplaces.items()):
@@ -689,7 +704,7 @@ def _compose_locked(
 
     for source, origins in requests.items():
         plugin, marketplace = split_source(source)
-        catalog = _harness_local_marketplace_catalog(
+        catalog = _local_marketplace_catalog(
             marketplace,
             harness,
             harness_settings.marketplaces,
@@ -700,6 +715,8 @@ def _compose_locked(
         if catalog is not None and (
             plugin not in catalog.plugins or (marketplace in alias_catalogs and plugin in catalog.duplicates)
         ):
+            if source in proven_legacy_enabled and enabled.get(source) is True:
+                del enabled[source]
             excluded_enabled.extend(origins)
             continue
         if source in enabled and enabled[source] is not True:
