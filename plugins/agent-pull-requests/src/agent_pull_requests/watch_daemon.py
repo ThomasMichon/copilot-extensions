@@ -28,13 +28,10 @@ from work_coalescing_singleton import CoalescingServer
 from . import rotating_logs
 from .dynamic_subscriptions import DynamicSubscriptionStore
 from .dynamic_subscriptions_daemon import (
-    BoundFetch,
-    DYNAMIC_KINDS,
-    DYNAMIC_MUTATION_KINDS,
-    handle_dynamic_request,
-    has_dynamic_pr_demand,
-    poll_dynamic_key,
+    BoundFetch, DYNAMIC_KINDS, DYNAMIC_MUTATION_KINDS,
+    handle_dynamic_request, has_dynamic_pr_demand, poll_dynamic_key,
 )
+from .protocol_drivers import github_rest_budget_status
 from .watch_contract import ALL_TRANSITIONS, DEFAULT_UNTIL, Baseline, PRSnapshot
 from .watch_delivery import Deliveries
 from .watch_notification import (
@@ -450,6 +447,7 @@ class WatchDaemon:
                 "pending_delivery_count": len(self._registry.pending_events()),
                 "persistence_error": self._persistence_error,
                 "delivery_error": self._deliveries.start_error,
+                "github_rest_budget": github_rest_budget_status(),
             }
         if kind == "shutdown":
             with self._persist_lock:
@@ -989,6 +987,7 @@ class WatchDaemon:
             ],
             "in_flight": self._deliveries.running(),
             "observation_errors": dict(self._observation_errors),
+            "github_rest_budget": github_rest_budget_status(),
         }
 
 
