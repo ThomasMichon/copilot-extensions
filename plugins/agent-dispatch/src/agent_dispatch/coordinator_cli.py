@@ -580,7 +580,7 @@ def _cmd_cutover(
     pinned_host = coordinator_host_pin(effective_env)
     if source_bind_host is not None and pinned_host is not None and source_bind_host != pinned_host:
         return refusal("captured Source bind host disagrees with the configured host")
-    if not reconcile_existing:
+    if not reconcile_existing and not getattr(args, "recover", False):
         bind_host = (
             resolve_coordinator_bind_host(cfg.host, pinned_host, env=effective_env, retry=not source_replacement)
             if source_bind_host is None else source_bind_host

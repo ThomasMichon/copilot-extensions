@@ -319,17 +319,22 @@ def run_coordinator(
             return _route_owner_state(old) == "matching"
         return process_start_time(old.pid) == old.process_start_time
 
+    incumbent_identity = identity
+
+    def predecessor_probe(host: str, port: int) -> bool:
+        if old is None or old.version is None or (host, port) != (old.client_host, old.port) or not old_is_live():
+            return False
+        handle = SimpleNamespace(pid=old.pid, poll=lambda: None if old_is_live() else 0)
+        return accept_readiness(
+            read_health(host, port), handle=handle, version=old.version, config_identity=incumbent_identity,
+        )
+
     def probe(host: str, port: int, *, active: bool = False) -> bool:
-        payload = read_health(host, port)
         handle = handles.get(port)
         if handle is None:
-            if old is None or not old.process_start_time:
-                return False
-            handle = SimpleNamespace(
-                pid=old.pid, poll=lambda: None if old_is_live() else 0,
-            )
+            return not active and predecessor_probe(host, port)
         return accept_readiness(
-            payload, handle=handle, version=__version__, config_identity=identity, active=active,
+            read_health(host, port), handle=handle, version=__version__, config_identity=identity, active=active,
             expected_behavior=behavior,
             expected_data_auth=None if start_if_missing else token is not None,
         )
@@ -341,7 +346,6 @@ def run_coordinator(
         )
         if old.version is None:
             raise RuntimeError("incumbent coordinator version is unconfirmed")
-        incumbent_identity = identity
         if start_if_missing and allow_legacy_loopback_incumbent:
             from .config import DEFAULT_HOST
 
@@ -446,11 +450,7 @@ def run_coordinator(
                 return {"exit_confirmed": True, "reason": "already-exited"}
             if state != "matching":
                 raise RuntimeError("coordinator predecessor identity is unconfirmed")
-            previous = read_health(endpoint.client_host, endpoint.port)
-            handle = SimpleNamespace(pid=endpoint.pid, poll=lambda: None if old_is_live() else 0)
-            if not accept_readiness(
-                previous, handle=handle, version=endpoint.version, config_identity=identity,
-            ):
+            if not predecessor_probe(endpoint.client_host, endpoint.port):
                 raise RuntimeError("coordinator predecessor health is unconfirmed")
             successor(active)
             with selected_client(endpoint_url(endpoint.client_host, endpoint.port), remaining()) as client:
@@ -489,6 +489,7 @@ def run_coordinator(
     orchestrator = CutoverOrchestrator(
         routing_root, bind="::" if cfg.host == "[::]" else cfg.host,
         version=__version__, spawn_passive=spawn, health_check=probe,
+        predecessor_health_check=predecessor_probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
         preserve_raw_active=old is None,

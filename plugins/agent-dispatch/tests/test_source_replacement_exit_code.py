@@ -17,19 +17,20 @@ from agent_dispatch import config as dispatch_config, source_start
 from agent_dispatch.coordinator_cli import _cmd_cutover
 
 
-@pytest.mark.parametrize(("incumbent_host", "pin", "mismatch", "accepted"), [
-    ("192.0.2.17", None, None, True),
-    ("127.0.0.1", None, None, True),
-    ("192.0.2.17", "192.0.2.17", None, True),
-    ("127.0.0.1", "192.0.2.17", None, False),
-    ("127.0.0.1", None, "database", False),
-    ("192.0.2.17", None, "birth", False),
+@pytest.mark.parametrize(("incumbent_host", "pin", "mismatch", "accepted", "rollback"), [
+    ("192.0.2.17", None, None, True, False),
+    ("127.0.0.1", None, None, True, False),
+    ("192.0.2.17", "192.0.2.17", None, True, False),
+    ("127.0.0.1", "192.0.2.17", None, False, False),
+    ("127.0.0.1", None, "database", False, False),
+    ("192.0.2.17", None, "birth", False, False),
+    ("127.0.0.1", None, None, True, True),
 ])
 def test_windows_source_replacement_preserves_effective_bind_and_incumbent_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incumbent_host: str, pin: str | None,
-    mismatch: str | None, accepted: bool,
+    mismatch: str | None, accepted: bool, rollback: bool,
 ) -> None:
-    from agent_dispatch import client, coordinator_cli, install_paths, netinfo, source_coordinator_options
+    from agent_dispatch import client, coordinator_cli, install_paths, netinfo, publication_lease, source_coordinator_options
     from zdd import cutover, diagnostics, routing
 
     automatic_host = "192.0.2.17"
@@ -90,18 +91,62 @@ def test_windows_source_replacement_preserves_effective_bind_and_incumbent_check
     def orchestrator(_root: Path, *, bind: str, expected_old: routing.Endpoint, **_kwargs: Any) -> Any:
         assert expected_old == active
         calls.append(bind)
-        return SimpleNamespace(run=lambda **_kw: SimpleNamespace(to_dict=lambda: {"ok": True}))
+
+        def run(**_kw: object) -> SimpleNamespace:
+            if not rollback:
+                return SimpleNamespace(to_dict=lambda: {"ok": True})
+            # Simulate the rollback availability check after a failed published successor.
+            assert _kwargs["predecessor_health_check"](active.client_host, active.port)
+            assert _kwargs["health_check"](active.client_host, active.port)
+            assert not _kwargs["serving_health_check"](active.client_host, active.port)
+            return SimpleNamespace(to_dict=lambda: {"ok": False, "rolled_back": True})
+
+        return SimpleNamespace(run=run)
 
     monkeypatch.setattr(client, "DispatchClient", Health)
     monkeypatch.setattr(cutover, "CutoverOrchestrator", orchestrator)
+    if rollback:
+        monkeypatch.setattr(publication_lease, "confirm_rolled_back_exit_and_settle_breadcrumb", lambda *_a, **_kw: True)
     args = argparse.Namespace(json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0)
     if accepted:
-        assert _cmd_cutover(args, source_replacement=True, source_environment=env) == 0
+        assert _cmd_cutover(args, source_replacement=True, source_environment=env) == (78 if rollback else 0)
         assert calls == [expected_host]
     else:
         with pytest.raises(RuntimeError, match="incumbent effective configuration or native ownership"):
             _cmd_cutover(args, source_replacement=True, source_environment=env)
         assert calls == []
+
+
+def test_windows_recovery_does_not_require_a_new_bind_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import coordinator_cli, netinfo, source_coordinator_options
+    from zdd import breadcrumb
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(netinfo, "resolve_bind_host", lambda **_kw: pytest.fail("recovery needs no new bind"))
+    monkeypatch.setattr(coordinator_cli, "_resolve_cli_module", lambda **_kw: SimpleNamespace(
+        _reap_abandoned_passive=lambda _before: {}, _emit=lambda _result: None,
+    ))
+    monkeypatch.setattr(coordinator_cli, "_client_token_value", lambda: None)
+    monkeypatch.setattr(source_coordinator_options, "acquire_cutover_lock", lambda *_a, **_kw: (
+        SimpleNamespace(release=lambda: None)
+    ))
+    monkeypatch.setattr(source_coordinator_options, "admit_cutover_route", lambda *_a, **_kw: None)
+    calls: list[Path] = []
+
+    def recover(root: Path, *_a: object, **_kw: object) -> dict[str, bool]:
+        calls.append(root)
+        return {"recovered": True}
+
+    monkeypatch.setattr(breadcrumb, "recover_stale_cutover", recover)
+    assert _cmd_cutover(argparse.Namespace(
+        json=True, force=False, recover=True, health_timeout=1.0, drain_timeout=1.0,
+    )) == 0
+    assert calls == [tmp_path]
 
 
 def test_source_start_shares_one_resolved_bind_with_supervisor(
