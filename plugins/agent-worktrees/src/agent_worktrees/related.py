@@ -667,7 +667,13 @@ def _control_plane_project(anchor: str | Path) -> str | None:
         )), None)
         if path is None:
             return None
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        if observations is None:
+            data = yaml.safe_load(text)
+        else:
+            from .repos_configuration_sources import parse_mapping
+
+            data = parse_mapping(text)
     except Exception as exc:
         failed(observations, str(anchor), stage, "unreadable-source", type(exc).__name__)
         return None

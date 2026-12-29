@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from plugin_activation import ActivationReport
 
     from .config import Config
+    from .config_acquisition import StrictOptions
     from .related import RelatedConfig, RelatedEntry
 
 from dropin_registry import EntryStatus, ScanAuthority
@@ -23,7 +24,6 @@ from .acquisition_report import (
     observe,
     owner_findings,
 )
-from .config_acquisition import StrictOptions
 from .source_probes import probe_source
 
 

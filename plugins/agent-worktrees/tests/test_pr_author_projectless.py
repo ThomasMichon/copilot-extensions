@@ -160,6 +160,23 @@ def test_projectless_capabilities_refuse_duplicate_related_policy(
     assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
 
 
+def test_projectless_capabilities_refuse_duplicate_control_plane_binding(
+    layered_policy: tuple[Path, Path], tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
+    _, overlay = layered_policy
+    overlay.write_text("related: {widget: {pr: {enabled: false, provider: github}}}\n", "utf-8")
+    machines = tmp_path / "control" / "machines.yaml"
+
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["provider"] == "github" and result["operations"]["qualified-create"] is False
+
+    machines.write_text(machines.read_text("utf-8") + "control_plane: null\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
 @pytest.mark.parametrize("source", ["machine", "related"])
 def test_projectless_capabilities_preserve_explicit_checkout_free_binding(
     layered_policy: tuple[Path, Path], tmp_path: Path, capfd: pytest.CaptureFixture[str], source: str,
