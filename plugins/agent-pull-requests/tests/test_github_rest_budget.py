@@ -870,3 +870,129 @@ def test_deterministic_polling_work_count_with_etag_304() -> None:
     assert snap["cache_entries"] == 1
     assert len(budget._key_generations) == 1
 
+
+def test_delayed_quota_observation_preserves_newer_unreported_charges() -> None:
+    clock = _FakeClock()
+    budget = GitHubRestBudget(
+        RestBudgetConfig(max_requests=100, watch_reserve=2),
+        wall_clock=clock.wall_time,
+        monotonic_clock=clock.mono_time,
+    )
+    tok = ResolvedToken(value="tok-interleave", auth_kind="bearer", account="svc")
+    rest_base = "https://api.github.com"
+    url = f"{rest_base}/repos/octo/demo/pulls/55"
+    reset = str(int(clock.wall + 3600))
+
+    # Seed ETag + server_remaining=4 (with watch_reserve=2).
+    budget.request_json(
+        "GET", url, rest_base=rest_base, token=tok, headers={}, lane="read",
+        http_call=lambda m, u, headers, json_body: (
+            200, {"id": 55}, {
+                "etag": '"e55"',
+                "x-ratelimit-limit": "100",
+                "x-ratelimit-remaining": "4",
+                "x-ratelimit-reset": reset,
+            },
+        ),
+    )
+
+    # Start a conditional GET that will return a delayed 304 reporting remaining=4.
+    started = threading.Event()
+    release = threading.Event()
+
+    def _delayed_304(
+        m: str, u: str, headers: dict[str, str], json_body: Any,
+    ) -> tuple[int, Any, dict[str, str]]:
+        started.set()
+        release.wait(timeout=5.0)
+        return 304, None, {
+            "etag": '"e55"',
+            "x-ratelimit-limit": "100",
+            "x-ratelimit-remaining": "4",
+            "x-ratelimit-reset": reset,
+        }
+
+    t = threading.Thread(
+        target=lambda: budget.request_json(
+            "GET", url, rest_base=rest_base, token=tok, headers={},
+            lane="watch", http_call=_delayed_304,
+        ),
+    )
+    t.start()
+    assert started.wait(timeout=2.0)
+
+    # Complete a headerless charged GET while the older 304 is still in flight.
+    budget.request_json(
+        "GET", f"{rest_base}/repos/octo/demo/pulls/56",
+        rest_base=rest_base, token=tok, headers={}, lane="read",
+        http_call=lambda m, u, headers, json_body: (200, {"id": 56}, {}),
+    )
+    release.set()
+    t.join(timeout=5.0)
+
+    # The delayed 304 must NOT erase the newer headerless charge: effective_remaining stays 3.
+    ident = budget.status()["identities"][0]
+    assert ident["server_remaining"] == 4
+    assert ident["effective_remaining"] == 3
+
+
+def test_successful_last_quota_response_and_rate_limited_mutation_enforce_cooldown() -> None:
+    clock = _FakeClock()
+    phase = {"step": "last_quota_201"}
+
+    def _handler(
+        method: str, path: str, headers: dict[str, str], raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if phase["step"] == "last_quota_201" and method == "POST":
+            return _json_resp(
+                201,
+                {"id": 99, "html_url": "https://example.test/c/99"},
+                headers={
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "0",
+                    "X-RateLimit-Reset": str(int(clock.wall + 120)),
+                },
+            )
+        if phase["step"] == "rl_403_mutation" and method == "POST":
+            return _json_resp(
+                403,
+                {"message": "You have exceeded a secondary rate limit"},
+                headers={"Retry-After": "30"},
+            )
+        return _json_resp(200, {"ok": True})
+
+    srv = _LoopbackServer(_handler)
+    try:
+        budget = GitHubRestBudget(
+            RestBudgetConfig(max_requests=50, watch_reserve=5),
+            wall_clock=clock.wall_time,
+            monotonic_clock=clock.mono_time,
+        )
+        drv = GitHubProtocolDriver(rest_budget=budget)
+        cfg = ResolvedRepoConfig(
+            repo="octo/demo", protocol="github", perspective="author", api_base=srv.base_url,
+        )
+        tok1 = ResolvedToken(value="tok-last-q", auth_kind="bearer", account="a")
+        tok2 = ResolvedToken(value="tok-mut-403", auth_kind="bearer", account="b")
+
+        # 1. Successful 201 consuming last quota unit returns normally AND sets cooldown.
+        posted = drv.post_comment("octo/demo", 9, "last unit", config=cfg, token=tok1)
+        assert posted["comment_id"] == "99"
+        calls_before = len(srv.calls)
+        with pytest.raises(RestBudgetExceededError) as exc_cd:
+            drv.post_comment("octo/demo", 9, "after last unit", config=cfg, token=tok1)
+        assert exc_cd.value.reason == "rate_limit_cooldown"
+        assert exc_cd.value.retry_after_s == pytest.approx(120.0, abs=1.0)
+        assert len(srv.calls) == calls_before
+
+        # 2. Independent POST receiving rate-limit 403 raises transient RestBudgetExceededError.
+        phase["step"] = "rl_403_mutation"
+        with pytest.raises(RestBudgetExceededError) as exc_mut403:
+            drv.post_comment("octo/demo", 9, "hit 403 rl", config=cfg, token=tok2)
+        assert exc_mut403.value.transient is True
+        assert exc_mut403.value.http_status == 403
+        assert exc_mut403.value.retry_after_s == pytest.approx(30.0, abs=0.5)
+    finally:
+        srv.close()
+
+

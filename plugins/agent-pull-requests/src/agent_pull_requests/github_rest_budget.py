@@ -242,7 +242,8 @@ class _IdentityBucket:
     server_remaining: int | None = None
     server_reset_at: float | None = None
     server_remaining_expires_mono: float | None = None
-    charged_since_server_obs: int = 0
+    event_seq: int = 0
+    unobserved_charge_done_seqs: list[int] = field(default_factory=list)
     cooldown_until_mono: float | None = None
     requests_total: int = 0
     requests_charged: int = 0
@@ -308,14 +309,14 @@ class GitHubRestBudget:
             bucket.server_remaining = None
             bucket.server_reset_at = None
             bucket.server_remaining_expires_mono = None
-            bucket.charged_since_server_obs = 0
+            bucket.unobserved_charge_done_seqs.clear()
         elif (
             bucket.server_remaining_expires_mono is not None
             and mono_now >= bucket.server_remaining_expires_mono
         ):
             bucket.server_remaining = None
             bucket.server_remaining_expires_mono = None
-            bucket.charged_since_server_obs = 0
+            bucket.unobserved_charge_done_seqs.clear()
 
     def _cleanup_generation_locked(
         self, cache_key: tuple[tuple[str, str], str, str],
@@ -388,7 +389,7 @@ class GitHubRestBudget:
         local_remaining = max(0, self._config.max_requests - local_used)
         srv_rem = bucket.server_remaining
         if srv_rem is not None:
-            adjusted_srv = max(0, srv_rem - bucket.charged_since_server_obs)
+            adjusted_srv = max(0, srv_rem - len(bucket.unobserved_charge_done_seqs))
             base_remaining = min(local_remaining, adjusted_srv)
         else:
             base_remaining = local_remaining
@@ -462,6 +463,7 @@ class GitHubRestBudget:
         bucket: _IdentityBucket,
         resp_headers: dict[str, str],
         *,
+        req_start_seq: int,
         mono_now: float,
         wall_now: float,
     ) -> bool:
@@ -479,22 +481,29 @@ class GitHubRestBudget:
         if reset_at is not None and reset_at <= wall_now:
             # Already-expired reset window; do not pin future reads on stale headers.
             return False
+        # Only charges completed strictly before this request started are guaranteed
+        # to be reflected in its observed server_remaining header.
+        preserved = [s for s in bucket.unobserved_charge_done_seqs if s >= req_start_seq]
         if reset_at is not None:
             if bucket.server_reset_at is None or reset_at > bucket.server_reset_at:
                 bucket.server_reset_at = reset_at
                 bucket.server_remaining = remaining
                 bucket.server_remaining_expires_mono = None
-                bucket.charged_since_server_obs = 0
-                return True
-            if reset_at == bucket.server_reset_at:
+                bucket.unobserved_charge_done_seqs = preserved
+            elif reset_at == bucket.server_reset_at:
                 bucket.server_remaining = (
                     remaining
                     if bucket.server_remaining is None
                     else min(bucket.server_remaining, remaining)
                 )
-                bucket.charged_since_server_obs = 0
-                return True
-            return False
+                bucket.unobserved_charge_done_seqs = preserved
+            else:
+                return False
+            if remaining == 0:
+                deadline = mono_now + max(1.0, reset_at - wall_now)
+                if bucket.cooldown_until_mono is None or deadline > bucket.cooldown_until_mono:
+                    bucket.cooldown_until_mono = deadline
+            return True
         # No reset timestamp provided; bound validity so remaining=0 cannot block forever.
         bucket.server_remaining = (
             remaining
@@ -502,7 +511,7 @@ class GitHubRestBudget:
             else min(bucket.server_remaining, remaining)
         )
         bucket.server_remaining_expires_mono = mono_now + self._config.default_cooldown_seconds
-        bucket.charged_since_server_obs = 0
+        bucket.unobserved_charge_done_seqs = preserved
         return True
 
     def _apply_rate_limit_cooldown_locked(
@@ -597,6 +606,7 @@ class GitHubRestBudget:
         )
         cached_snapshot: _CacheEntry | None = None
         start_gen = 0
+        req_start_seq = 0
         tracked_in_flight = False
 
         with self._lock:
@@ -618,6 +628,8 @@ class GitHubRestBudget:
                     enforce_cooldown=should_enforce_cooldown,
                     mono_now=mono_now,
                 )
+                req_start_seq = bucket.event_seq
+                bucket.event_seq += 1
                 if is_get:
                     self._in_flight_keys[cache_key] = self._in_flight_keys.get(cache_key, 0) + 1
                     tracked_in_flight = True
@@ -663,7 +675,9 @@ class GitHubRestBudget:
                         b.requests_charged += 1
                         b.window_charges.append(mono_done)
                         if b.server_remaining is not None:
-                            b.charged_since_server_obs += 1
+                            done_seq = b.event_seq
+                            b.event_seq += 1
+                            b.unobserved_charge_done_seqs.append(done_seq)
                         if lane == "watch":
                             b.watch_requests += 1
                         else:
@@ -692,7 +706,8 @@ class GitHubRestBudget:
                 b.non_watch_requests += 1
             self._prune_bucket_locked(b, mono_done, wall_done)
             obs_updated = self._update_rate_limit_headers_locked(
-                b, resp_headers, mono_now=mono_done, wall_now=wall_done,
+                b, resp_headers, req_start_seq=req_start_seq,
+                mono_now=mono_done, wall_now=wall_done,
             )
 
             # 304 Not Modified never consumes primary quota (both budget- and caller-conditioned).
@@ -714,7 +729,9 @@ class GitHubRestBudget:
             b.requests_charged += 1
             b.window_charges.append(mono_done)
             if not obs_updated and b.server_remaining is not None:
-                b.charged_since_server_obs += 1
+                done_seq = b.event_seq
+                b.event_seq += 1
+                b.unobserved_charge_done_seqs.append(done_seq)
 
             if _is_rate_limit_response(status, resp_headers, payload):
                 b.rate_limited_responses += 1
@@ -723,7 +740,7 @@ class GitHubRestBudget:
                 )
                 _, _, _, eff_reserve = self._effective_state_locked(b)
                 self._cleanup_generation_locked(cache_key)
-                if should_enforce:
+                if should_enforce or should_enforce_cooldown:
                     msg = (
                         f"GitHub REST rate limit exceeded (HTTP {status}); "
                         f"cooldown {retry_after:.1f}s"
