@@ -194,6 +194,64 @@ def test_producer_helper_handles_first_patched_call_and_subsequent_restoration()
     assert sorted(parallel_calls) == ["wt-1", "wt-2"]
     assert out_restored["wt-1"].state == git_ops.WorktreeState.WIP
 
+    # Module-entry launch (`python -m agent_worktrees`) gives __module__ == "__main__".
+    import types
+
+    main_launched = types.FunctionType(
+        core._classify_records_live.__code__,
+        core._classify_records_live.__globals__,
+        name="_classify_records_live",
+    )
+    main_launched.__module__ = "__main__"
+    assert batch_classify._is_unpatched_classify_records_live(main_launched)
+
+
+def test_cleanup_handler_exception_still_drains_and_retains_remaining_cleanup_errors() -> None:
+    from agent_worktrees import push_timeout
+
+    def _make_err(label: str) -> push_timeout.ObservationCleanupError:
+        err = push_timeout.ObservationCleanupError(label)
+        err.job = None
+        err.process = None
+        err.cleanup_resources = ()
+        err.operation_error = None
+        err.cleanup_error = RuntimeError(label)
+        err.attachment_error = None
+        err.creation_root = None
+        err.creation_refused = False
+        err.observation_deadline = 0.0
+        err.observation_path = label
+        err._job_empty_confirmed = False
+        err._settled = False
+        return err
+
+    err_a = _make_err("drain-a")
+    err_b = _make_err("drain-b")
+    barrier = threading.Barrier(2, timeout=5.0)
+    seen: list[push_timeout.ObservationCleanupError] = []
+
+    def classify_two(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+        barrier.wait()
+        raise err_a if rec.worktree_id == "wt-0" else err_b
+
+    def raising_handler(err: push_timeout.ObservationCleanupError) -> None:
+        seen.append(err)
+        if len(seen) == 1:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        with batch_classify.cleanup_error_scope(raising_handler):
+            batch_classify.classify_records_bounded(
+                [_record("wt-0"), _record("wt-1")],
+                None,
+                repo=_repo(),
+                active_paths=set(),
+                classify_one=classify_two,
+                max_workers=2,
+            )
+
+    assert set(seen) == {err_a, err_b}
+
 
 def test_simultaneous_cleanup_errors_and_ordinary_error_retain_all_cleanup_ownership() -> None:
     from agent_worktrees import push_timeout

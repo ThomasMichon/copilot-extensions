@@ -7,6 +7,7 @@ import contextvars
 import os
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from . import config as cfg, git_ops, push_timeout, sessions, tracking
@@ -130,8 +131,6 @@ def classify_records_bounded(
                 results[rec.worktree_id] = done.result()
             except push_timeout.ObservationCleanupError as cleanup_exc:
                 cleanup_errors.append(cleanup_exc)
-                if cleanup_handler is not None:
-                    cleanup_handler(cleanup_exc)
                 if first_error is None:
                     first_error = cleanup_exc
                 _cancel_others(pending, done)
@@ -148,6 +147,16 @@ def classify_records_bounded(
                         _cancel_others(pending, done)
 
     if cleanup_errors:
+        handler_error: BaseException | None = None
+        if cleanup_handler is not None:
+            for err in cleanup_errors:
+                try:
+                    cleanup_handler(err)
+                except BaseException as exc:
+                    if handler_error is None:
+                        handler_error = exc
+        if handler_error is not None:
+            raise handler_error
         raise cleanup_errors[0]
     if first_error is not None:
         raise first_error
@@ -161,10 +170,14 @@ def classify_records_bounded(
 
 
 def _is_unpatched_classify_records_live(fn: object) -> bool:
+    code = getattr(fn, "__code__", None)
+    filename = getattr(code, "co_filename", "")
     return (
         callable(fn)
-        and getattr(fn, "__module__", None) == "agent_worktrees.__main__"
+        and getattr(fn, "__module__", None) in {"agent_worktrees.__main__", "__main__"}
         and getattr(fn, "__qualname__", None) == "_classify_records_live"
+        and isinstance(filename, str)
+        and Path(filename).name == "__main__.py"
     )
 
 
