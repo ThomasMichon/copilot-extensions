@@ -297,6 +297,10 @@ async def _settle_unsettled(
     manager: Any, session_id: str, *, allow_reap: bool = True,
 ) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
+    from .hosted_relaunch import LocalRetirement
+    from .local_retirement_evidence import keep_empty_slot_guard, observe_absent_retirement
+    from .session_host_launch_fence import LaunchFencePendingError
+
     custody = _UNSETTLED.get(session_id)
     if custody is None:
         return
@@ -305,11 +309,22 @@ async def _settle_unsettled(
     try:
         if custody.reaped is None:
             with contextlib.suppress(Exception):
-                await custody.reap(manager, session_id, "settling an earlier failed launch")
+                try:
+                    await custody.reap(manager, session_id, "settling an earlier failed launch")
+                except LaunchFencePendingError as exc:
+                    if (not isinstance(custody, LocalRetirement) or custody.identity is None
+                            or exc.reason != "superseded" or exc.standing is not None
+                            or _UNSETTLED.get(session_id) is not custody):
+                        raise
+                    result = await observe_absent_retirement(manager, session_id, custody.identity)
+                    if result is not None and _UNSETTLED.get(session_id) is custody:
+                        custody.accept_retirement(result)
     finally:
         if custody.reaped is not None and _UNSETTLED.get(session_id) is custody:
+            if isinstance(custody, LocalRetirement) and custody.settled_for_admission():
+                keep_empty_slot_guard(session_id)
             del _UNSETTLED[session_id]
-    if custody.reaped is None:
+    if custody.reaped is None or _UNSETTLED.get(session_id) is not None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
 
 

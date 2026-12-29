@@ -18,12 +18,14 @@ from agent_bridge import hosted_cleanup_pending as ledger, local_retirement_evid
 from agent_bridge.db import Database
 from agent_bridge.hosted_relaunch import LocalRetirement
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
-from agent_bridge.hosted_transport_prepare import _UNSETTLED, settle_local_launch_for_admission
+from agent_bridge.hosted_transport_prepare import (
+    _UNSETTLED, settle_local_launch_for_admission, settle_local_launch_for_session_end,
+)
 from agent_bridge.session_host.host_index import HostIndexFenceError, HostRecord
 from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_host_launch_fence import LaunchFencePendingError
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_manager import RemoteHostRecoveryPendingError, SessionManager
 
 SID = "fixture-session"
 NONCE = "fixture-launch"
@@ -551,8 +553,54 @@ async def test_hosted_admission_does_not_clear_holder_beside_indexed_replacement
         record = index.get(SID)
         assert record is not None and record.nonce == "new-launch"
         return
-    else:
-        with pytest.raises(ledger.HostedCleanupPendingError):
-            await settle_local_launch_for_admission(manager, SID)
-        assert _UNSETTLED[SID] is retained
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    assert _UNSETTLED[SID] is retained
     assert index.get(SID) == replacement
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["gone", "group-survives", "ledger-unreadable", "replacement"])
+async def test_explicit_end_can_settle_absent_exact_holder_without_stopping(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    record = indexed_host(manager)
+    holder = LocalRetirement(record)
+    monkeypatch.setitem(_UNSETTLED, SID, holder)
+    index = manager._host_index
+    assert index is not None and await asyncio.to_thread(index.remove, SID)
+    replacement = replace(record, nonce="replacement")
+    release = ledger.release
+
+    def observe_release(sid: str, nonce: str) -> bool:
+        if outcome == "replacement":
+            index.register(replacement)
+            assert index.get(sid) == replacement
+        return release(sid, nonce)
+
+    def forbid(*_: object, **__: object) -> None:
+        pytest.fail("explicit absent-index settlement cannot stop a Host")
+
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: outcome != "group-survives")
+    monkeypatch.setattr(ledger, "release", observe_release)
+    monkeypatch.setattr("agent_bridge.session_host_launch_fence.retire_hosted_record", forbid)
+    if outcome == "ledger-unreadable":
+        path = ledger._path(SID, NONCE)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("invalid ledger content", encoding="utf-8")
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(manager, SID)
+    if outcome == "gone":
+        await settle_local_launch_for_session_end(manager, SID, exact=False)
+        assert holder.retirement is not None and holder.retirement.settled
+        assert SID not in _UNSETTLED
+        assert local_retirement_evidence.empty_slot_guard(SID) is not None
+    else:
+        with pytest.raises(RemoteHostRecoveryPendingError):
+            await settle_local_launch_for_session_end(manager, SID, exact=False)
+        assert _UNSETTLED[SID] is holder and holder.reaped is None
+        if outcome == "replacement":
+            assert index.get(SID) == replacement

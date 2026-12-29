@@ -1428,8 +1428,10 @@ are unchanged.
   without durable index and ledger settlement keeps the holder pending.
   A changed holder, a replacement index record and empty rows without an
   exact completion cannot authorize admission.
-  The empty-slot requirement survives a refusal and its retries; only a
-  successful exact empty-slot Host registration consumes that guard.
+  The empty-slot requirement survives a refusal and its retries; a successful
+  exact empty-slot Host registration or committed session end consumes it.
+  With a strictly absent index, explicit end can verify the retained
+  original pins and settle its ledger without attempting another stop.
   A stopped index writer is incomplete evidence, not an admission failure
   that authorizes another launch or cleanup.
   A fresh frontend checks the receipt before launch, and

@@ -73,6 +73,30 @@ class LocalRetirementResult:
     settled: bool
 
 
+async def observe_absent_retirement(manager: Any, sid: str, identity: LocalRetirementIdentity) -> LocalRetirementResult | None:
+    """Only explicit retirement may settle the original from an absent index."""
+    from . import hosted_cleanup_pending as ledger
+
+    if manager._host_index is None or await manager._admitted_record_off_loop(sid) is not None:
+        return None
+
+    def observe() -> LocalRetirementResult | None:
+        if not (ledger.exited(*identity.host) and ledger.exited(*identity.child)
+                and (identity.group is None or ledger.group_gone(*identity.group))):
+            return None
+        return LocalRetirementResult(identity, settled=ledger.release(sid, identity.nonce))
+
+    work, interrupted = await held_wait(observe)
+    if interrupted:
+        raise asyncio.CancelledError
+    result = work.result()
+    if result is None or not result.settled:
+        return result
+    if await manager._admitted_record_off_loop(sid) is not None:
+        return LocalRetirementResult(identity, settled=False)
+    return result
+
+
 async def reap_and_publish(
     record: Any, reap: Callable[[], LocalRetirementResult | None],
 ) -> LocalRetirementResult | None:
