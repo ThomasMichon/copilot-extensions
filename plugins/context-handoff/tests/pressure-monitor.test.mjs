@@ -902,3 +902,108 @@ test("session.idle does not emit stale hard nudge while a newer low-usage candid
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("model switch while a different-limit candidate awaits validation blocks both committed and candidate limits", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    let holdSecond = false;
+    let enteredSecond;
+    let releaseSecond;
+    const secondEntered = new Promise((resolve) => { enteredSecond = resolve; });
+    const secondGate = new Promise((resolve) => { releaseSecond = resolve; });
+
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => {
+        if (holdSecond) {
+          holdSecond = false;
+          enteredSecond();
+          await secondGate;
+        }
+        return { modelId: "model-a", contextTier: "default" };
+      },
+    });
+
+    await emit("session.start", { selectedModel: "model-a" });
+    // Committed limit: 1000.
+    await emit("session.usage_info", { currentTokens: 300, tokenLimit: 1000, messagesLength: 2 });
+
+    // Start an in-flight candidate with a different limit (2000) and switch models before it commits.
+    holdSecond = true;
+    const inflight = emit("session.usage_info", { currentTokens: 1600, tokenLimit: 2000, messagesLength: 3 });
+    await secondEntered;
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+    releaseSecond();
+    await inflight;
+
+    // Delayed untagged samples with EITHER the committed limit (1000) OR the discarded candidate limit (2000) stay blocked.
+    await emit("session.usage_info", { currentTokens: 800, tokenLimit: 1000, messagesLength: 3 });
+    await emit("session.usage_info", { currentTokens: 1600, tokenLimit: 2000, messagesLength: 3 });
+    await emit("session.idle");
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("silent RPC tier or model switch rejects delayed samples carrying only the unchanged partial tag", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    let rpcModel = { modelId: "model-a", contextTier: "default" };
+    let forceTriggers = 0;
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      getCurrentModel: async () => rpcModel,
+      onTriggerHandoff: () => { forceTriggers++; },
+    });
+
+    await emit("session.start", { selectedModel: "model-a", contextTier: "default" });
+    await emit("session.usage_info", { currentTokens: 400, tokenLimit: 1000, messagesLength: 3 });
+
+    // Silent tier switch (default -> long_context) discovered only via live RPC.
+    rpcModel = { modelId: "model-a", contextTier: "long_context" };
+    // Delayed high-pressure sample tagged ONLY with unchanged model-a and old 1000 limit must be rejected.
+    await emit("session.usage_info", { currentTokens: 850, tokenLimit: 1000, messagesLength: 4, model: "model-a" });
+    await emit("session.idle");
+    assert.equal(forceTriggers, 0);
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+
+    // Establish fresh long_context accounting, then test silent model switch with tier-only delayed tag.
+    await emit("session.usage_info", { currentTokens: 400, tokenLimit: 2000, messagesLength: 5, model: "model-a", contextTier: "long_context" });
+    rpcModel = { modelId: "model-b", contextTier: "long_context" };
+    await emit("session.usage_info", { currentTokens: 1700, tokenLimit: 2000, messagesLength: 6, contextTier: "long_context" });
+    await emit("session.idle");
+    assert.equal(forceTriggers, 0);
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("session.resume with a different model invalidates previous accounting even without model RPC", async () => {
+  const { root } = makeRepo("mode: manual-only\nnative_pressure: nudge\n");
+  try {
+    const sessionDir = join(root, ".copilot-home", "session-state", "sess-pm-1");
+    mkdirSync(sessionDir, { recursive: true });
+    const { emit, state, sends } = makeHarness({ cwd: root, nativeTools: false });
+
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 5 });
+
+    await emit("session.resume", { selectedModel: "model-b" });
+    await emit("session.idle");
+
+    assert.equal(sends.length, 0, "resume onto different model must drop previous model's queued nudge");
+    assert.equal(state.tokenLimit, 0);
+    const sidecar = JSON.parse(readFileSync(join(sessionDir, "context.json"), "utf-8"));
+    assert.equal(sidecar.utilizationPct, null);
+    assert.equal(sidecar.tokenLimit, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

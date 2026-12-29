@@ -325,12 +325,10 @@ export function createPressureMonitor({
     const resolvedModelChanged = modelChanged ?? Boolean(nextModel && nextModel !== activeModel);
     const resolvedTierChanged = tierChanged ?? Boolean(nextTier && nextTier !== activeContextTier);
     const previousLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
-    const currentLimit = state.tokenLimit > 0
-      ? state.tokenLimit
-      : (latestCandidateSample?.event?.data?.tokenLimit > 0
-        ? latestCandidateSample.event.data.tokenLimit
-        : null);
-    if (currentLimit !== null) previousLimits.add(currentLimit);
+    if (state.tokenLimit > 0) previousLimits.add(state.tokenLimit);
+    if (latestCandidateSample?.event?.data?.tokenLimit > 0) {
+      previousLimits.add(latestCandidateSample.event.data.tokenLimit);
+    }
     const nextChangedModel = Boolean(awaitingPostSwitchAccounting?.changedModel || resolvedModelChanged);
     const nextChangedTier = Boolean(awaitingPostSwitchAccounting?.changedTier || resolvedTierChanged);
     if (nextModel) activeModel = nextModel;
@@ -829,12 +827,23 @@ export function createPressureMonitor({
       }
       const nextModel = sample.explicitModel ?? liveModel?.modelId ?? null;
       const nextTier = sample.explicitTier ?? liveModel?.contextTier ?? null;
+      const preTransitionLimits = new Set(awaitingPostSwitchAccounting?.previousTokenLimits ?? []);
+      if (state.tokenLimit > 0) preTransitionLimits.add(state.tokenLimit);
       const transitioned = applyModelTransition({
         nextModel,
         nextTier,
         explicitSwitch: false,
       });
       if (transitioned) {
+        const freshnessMatched = matchesPostSwitchFreshness(sample.explicitModel, sample.explicitTier);
+        const limitChanged =
+          preTransitionLimits.size > 0 &&
+          Number.isFinite(d.tokenLimit) &&
+          d.tokenLimit > 0 &&
+          !preTransitionLimits.has(d.tokenLimit);
+        if (!freshnessMatched && !limitChanged) {
+          return;
+        }
         revision = state.windowRevision;
         sample.id = ++nextSampleId;
         latestCandidateSample = sample;
@@ -1027,17 +1036,18 @@ export function createPressureMonitor({
       if (!activeContextTier && snapshot.contextTier) activeContextTier = snapshot.contextTier;
     });
 
-    const seedFromLifecycle = (event) => {
+    const reconcileLifecycleModel = (event) => {
       if (isSubagentEvent(event)) return;
       const d = event.data;
       if (!d || typeof d !== "object") return;
-      const model = extractEventModel(d);
-      const tier = extractEventContextTier(d);
-      if (model && !activeModel) activeModel = model;
-      if (tier && !activeContextTier) activeContextTier = tier;
+      applyModelTransition({
+        nextModel: extractEventModel(d),
+        nextTier: extractEventContextTier(d),
+        explicitSwitch: false,
+      });
     };
-    session.on("session.start", seedFromLifecycle);
-    session.on("session.resume", seedFromLifecycle);
+    session.on("session.start", reconcileLifecycleModel);
+    session.on("session.resume", reconcileLifecycleModel);
 
     session.on("session.model_change", (event) => {
       if (isSubagentEvent(event)) return;
