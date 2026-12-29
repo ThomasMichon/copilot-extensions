@@ -1296,6 +1296,27 @@ def test_a_fold_during_replay_preserves_the_held_tool_or_its_uncertainty(
     asyncio.run(race())
 
 
+@pytest.mark.parametrize("lost_custody", ["taken-over", "replacement"])
+def test_expiry_does_not_reschedule_a_batch_without_exact_fold_custody(
+    tmp_db: Database, lost_custody: str,
+) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True)
+    _send(client, SID, producer, _event("assistant.message", "held", 100, data={"content": "old"}))
+    assert store.get(SID) is None
+    if lost_custody == "taken-over":
+        tmp_db.execute_write("UPDATE live_sessions SET status='taken-over' WHERE session_id=?", (SID,))
+    else:
+        tmp_db.execute_write("UPDATE live_sessions SET registered_at=registered_at+1 WHERE session_id=?", (SID,))
+    app = client.app
+    assert isinstance(app, FastAPI)
+    bf = app.state.history_backfill
+    bf.release_expired(store, float("inf"))
+    settled = bf.snapshot_prune_candidates()
+    bf.release_expired(store, float("inf"))
+    assert bf.snapshot_prune_candidates() == settled
+    assert store.get(SID) is None
+
+
 @pytest.mark.parametrize("qualified", [True, False])
 def test_expiry_with_no_held_events_withholds_only_qualified_idle(
     tmp_db: Database, qualified: bool,

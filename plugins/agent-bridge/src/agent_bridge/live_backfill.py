@@ -326,11 +326,29 @@ class HistoryBackfill:
                 reporter(pending["producer_pin"])
             _, remaining = self._drain(store, sid, pending, worktree_of(sid), history_missing=True)
             if remaining:
-                self._restore_interrupted(sid, pending, remaining)
+                self._restore_interrupted(sid, pending, remaining, remaining[0].current)
 
-    def _restore_interrupted(self, sid: str, pending: dict[str, Any], remaining: list[_Batch]) -> None:
+    def _restore_interrupted(
+        self, sid: str, pending: dict[str, Any], remaining: list[_Batch],
+        current: _CurrentBatch | None,
+    ) -> None:
+        if current is None:
+            return
+        identity = (sid, *pending["registration"])
         with self._lock:
-            if sid not in self._pending:
+            folds = [
+                (ready, fold) for ready in self._folds.get(sid, ())
+                for fold in self._fold_events[ready]
+                if identity in (fold.predecessor.parameters(), fold.successor.parameters())
+            ]
+        confirmed = [
+            (ready, fold) for ready, fold in folds
+            if current(fold.destination, fold.destination.session_id)
+        ]
+        with self._lock:
+            if sid not in self._pending and any(
+                fold in self._fold_events.get(ready, ()) for ready, fold in confirmed
+            ):
                 pending.update(held=remaining, interrupted=True, deadline=time.time())
                 self._pending[sid] = pending
                 self._done.pop(sid, None)
@@ -417,11 +435,11 @@ class HistoryBackfill:
                         held_live.setdefault(event_id, event)
         count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id, held_live)
         if count is None:
-            self._restore_interrupted(session_id, pending, pending["held"])
+            self._restore_interrupted(session_id, pending, pending["held"], current)
             return 0, False
         drained, remaining = self._drain(store, session_id, pending, worktree_id)
         if remaining or (pin is not None and current is not None and not current(pin, session_id)):
-            self._restore_interrupted(session_id, pending, remaining)
+            self._restore_interrupted(session_id, pending, remaining, current)
             return count + drained, False
         return count + drained, True
 
