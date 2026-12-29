@@ -405,6 +405,9 @@ if ($EnvScript) {
                 if ($existingKey -and $existingKey -cne $name) {
                     [Environment]::SetEnvironmentVariable($existingKey, $null, 'Process')
                 }
+                if ($name.ToUpperInvariant().StartsWith('AGENT_WORKTREES_IDENTITY_VAULT_')) {
+                    continue
+                }
                 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
                 $existingKeys[$name] = $name
             }
@@ -413,6 +416,9 @@ if ($EnvScript) {
         Write-Warning "env_script not found: $EnvScript"
     }
 }
+
+Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue |
+    Remove-Item -ErrorAction SilentlyContinue
 
 # ── Environment ──────────────────────────────────────────────────────────
 # Resolve the project from CWD (git-like); fall back to the directory name if

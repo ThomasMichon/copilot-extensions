@@ -244,3 +244,71 @@ def test_launch_command_wrapper_unsets_retired_vault_env(tmp_path: Path) -> None
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert json.loads(proc.stdout.strip()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows default-setup.ps1 EnvScript import")
+def test_default_setup_ps1_rescrubs_retired_vault_env_exported_by_env_script(
+    tmp_path: Path,
+) -> None:
+    """A legacy -EnvScript exporting retired vault vars must not leak to hooks or Copilot."""
+    scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+    ps_host = shutil.which("pwsh") or shutil.which("powershell")
+    assert ps_host is not None
+
+    env_script = tmp_path / "legacy-env.cmd"
+    env_script.write_text(
+        "@echo off\r\n"
+        'set "KEEP_BUILD_VAR=preserved"\r\n'
+        'set "AGENT_WORKTREES_IDENTITY_VAULT_ARGV=[\\"/legacy/vault\\"]"\r\n'
+        'set "AGENT_WORKTREES_IDENTITY_VAULT_ENTRY=Legacy/Entry"\r\n',
+        encoding="utf-8",
+    )
+    hook_out = tmp_path / "hook-env.json"
+    setup_hook = tmp_path / "probe-hook.ps1"
+    setup_hook.write_text(
+        "$retired = @(Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* "
+        "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)\n"
+        "@{ keep = $env:KEEP_BUILD_VAR; retired = $retired } | "
+        f"ConvertTo-Json -Compress | Set-Content -Path '{hook_out}' -Encoding UTF8\n",
+        encoding="utf-8",
+    )
+    copilot_out = tmp_path / "copilot-env.json"
+    fake_copilot = tmp_path / "fake-copilot.cmd"
+    fake_copilot.write_text(
+        "@echo off\r\n"
+        f'"{sys.executable}" -c "import json, os, pathlib; '
+        "data = {'keep': os.environ.get('KEEP_BUILD_VAR'), "
+        "'retired': [k for k in os.environ "
+        "if k.upper().startswith('AGENT_WORKTREES_IDENTITY_VAULT_')]}; "
+        f"pathlib.Path(r'{copilot_out}').write_text(json.dumps(data), encoding='utf-8')\"\r\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        identity_vault.ARGV_ENV: '["/inherited/vault"]',
+        identity_vault.ENTRY_ENV: "",
+    }
+    proc = subprocess.run(
+        [
+            ps_host, "-NoProfile", "-NoLogo", "-ExecutionPolicy", "Bypass",
+            "-File", str(scripts_dir / "default-setup.ps1"),
+            "-Machine", "fixture-host",
+            "-EnvScript", str(env_script),
+            "-SetupHook", str(setup_hook),
+            "-ConfigRoot", str(tmp_path),
+            "-RuntimePython", sys.executable,
+            "-CopilotPath", str(fake_copilot),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    hook_data = json.loads(hook_out.read_text(encoding="utf-8-sig"))
+    copilot_data = json.loads(copilot_out.read_text(encoding="utf-8"))
+    assert hook_data["keep"] == "preserved"
+    assert hook_data["retired"] == []
+    assert copilot_data == {"keep": "preserved", "retired": []}
+

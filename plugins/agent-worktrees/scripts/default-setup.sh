@@ -179,6 +179,11 @@ if [[ -n "$SESSION_PATH" ]]; then
     export PATH="${SESSION_PATH}:${PATH}"
 fi
 
+for _aw_retired_var in "${!AGENT_WORKTREES_IDENTITY_VAULT_@}"; do
+    unset "$_aw_retired_var"
+done
+unset _aw_retired_var
+
 # -- Enlistment env priming (repo env_script) -----------------------------
 # Source the repo's env-priming script so the vars it exports reach the Copilot
 # exec below (UNLIKE the setup hook, which runs as a child and loses its env).
