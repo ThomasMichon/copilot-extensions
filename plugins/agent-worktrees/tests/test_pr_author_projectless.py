@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_worktrees import __main__ as cli, config, related, repos
+from agent_worktrees import __main__ as cli, config, invocation_project, related, repos
 from agent_worktrees.invocation_project import resolve_invocation_project
 from agent_worktrees.project_routing import _is_no_project_invocation
 
@@ -181,14 +181,12 @@ def test_projectless_capabilities_refuse_duplicate_control_plane_binding(
     assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
 
 
-@pytest.mark.parametrize("failure", ["stat", "read"])
-def test_projectless_capabilities_refuse_lost_active_contribution(
+@pytest.fixture
+def active_contribution(
     layered_policy: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str], failure: str,
-) -> None:
+) -> Path:
     from dropin_registry import EntryDecision, ScanAuthority
     from plugin_activation import ActivationReport, ActivePlugin
-    from test_related import _deny_source_stat_with_loop
 
     root = tmp_path / "plugin"
     contribution = related.legacy_related_path(root)
@@ -198,17 +196,27 @@ def test_projectless_capabilities_refuse_lost_active_contribution(
     active = ActivePlugin("example@sample", "example", "sample", root, ("global",))
     activation = ActivationReport(ScanAuthority.COMPLETE, {active.source: EntryDecision.active(active)})
     monkeypatch.setattr(related, "resolve_active_plugins", lambda **_: activation)
+    return contribution
+
+
+@pytest.mark.parametrize("failure", ["stat", "read"])
+def test_projectless_capabilities_refuse_lost_active_contribution(
+    active_contribution: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], failure: str,
+) -> None:
+    from test_related import _deny_source_stat_with_loop
+
     assert cli.main(_ARGS) == 0
     result = json.loads(capfd.readouterr().out)
     assert result["provider"] == "github" and result["operations"]["qualified-create"] is False
 
     if failure == "stat":
-        _deny_source_stat_with_loop(monkeypatch, contribution)
+        _deny_source_stat_with_loop(monkeypatch, active_contribution)
     else:
         original_read = Path.read_text
 
         def vanished(path: Path, *args: str, **kwargs: str) -> str:
-            if path == contribution:
+            if path == active_contribution:
                 raise FileNotFoundError(path)
             return original_read(path, *args, **kwargs)
 
@@ -218,9 +226,24 @@ def test_projectless_capabilities_refuse_lost_active_contribution(
     assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
 
 
+@pytest.mark.parametrize("policy", ["enabled: 'false'", "provider: invalid"])
+def test_projectless_capabilities_refuse_malformed_policy_hidden_by_a_later_graft(
+    layered_policy: tuple[Path, Path], active_contribution: Path,
+    capfd: pytest.CaptureFixture[str], policy: str,
+) -> None:
+    _, overlay = layered_policy
+    active_contribution.write_text(f"related: {{widget: {{pr: {{{policy}}}}}}}\n", "utf-8")
+    overlay.write_text("related: {widget: {pr: {provider: github}}}\n", "utf-8")
+
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
 @pytest.mark.parametrize("source", ["machine", "related"])
 def test_projectless_capabilities_preserve_explicit_checkout_free_binding(
-    layered_policy: tuple[Path, Path], tmp_path: Path, capfd: pytest.CaptureFixture[str], source: str,
+    layered_policy: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str], source: str,
 ) -> None:
     machine, overlay = layered_policy
     registry = tmp_path / "repos.yaml"
@@ -238,6 +261,13 @@ def test_projectless_capabilities_preserve_explicit_checkout_free_binding(
     result = json.loads(capfd.readouterr().out)
     assert result["provider"] == "github" and result["operations"]["qualified-create"] is True
     assert "policy_evidence" not in result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_resolve_active_project", invocation_project._resolve_active_project)
+        patch.setattr(config, "_ACTIVE_PROJECT", None)
+        assert cli.main(["--project", "widget", *_ARGS]) == 0
+        result = json.loads(capfd.readouterr().out)
+        assert result["provider"] == "github" and result["operations"]["qualified-create"] is True
 
     machine.write_text(
         json.dumps({"repos": {"widget": {
@@ -321,3 +351,23 @@ def test_explicit_unavailable_project_cannot_fall_back_to_target_only_discovery(
         resolve_invocation_project(
             _ARGS, "unavailable", lambda _: (None, None), lambda _: False, _is_no_project_invocation,
         )
+
+
+@pytest.mark.parametrize("use_config", [False, True])
+def test_explicit_unavailable_project_cannot_borrow_a_legacy_other_repository(
+    layered_policy: tuple[Path, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], use_config: bool,
+) -> None:
+    monkeypatch.setattr(cli, "_resolve_active_project", invocation_project._resolve_active_project)
+    legacy = config.project_dir("unavailable")
+    legacy.mkdir()
+    policy = legacy / "config.yaml"
+    policy.write_text(json.dumps({"repos": {"widget": {
+        "anchor": str(tmp_path / "anchor"),
+        "pr": {"enabled": True, "provider": "github", "repository": _TARGET},
+    }}}), "utf-8")
+
+    args = [*_ARGS, "--config", str(policy)] if use_config else _ARGS
+    assert cli.main(["--project", "unavailable", *args]) != 0
+    output = capfd.readouterr()
+    assert "Explicit project is unavailable" in output.out + output.err

@@ -8,6 +8,17 @@ if TYPE_CHECKING:
     from .config import Config, PRConfig, RepoConfig
 
 
+def validated_pr_block(layer: dict[str, Any]) -> dict[str, Any]:
+    policy = layer.get("pr", {})
+    if not isinstance(policy, dict):
+        raise ValueError("PR policy must be a mapping")
+    if any(field in policy and type(policy[field]) is not bool for field in ("enabled", "required")):
+        raise ValueError("PR enablement flags must be boolean")
+    if "provider" in policy and policy["provider"] not in ("azure-devops", "github", "gitea"):
+        raise ValueError("Unsupported PR policy provider")
+    return policy
+
+
 def parse_repository(value: object) -> str:
     if not isinstance(value, str):
         raise ValueError("pr.repository must be a provider repository slug")

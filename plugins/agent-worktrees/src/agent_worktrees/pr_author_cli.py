@@ -149,7 +149,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
     return _advertisement(resolution.repo_config.pr, repository)
 
 
-def _projectless_capabilities(repository: str) -> dict[str, Any]:
+def _projectless_capabilities(repository: str, *, explicit_project: str | None = None) -> dict[str, Any]:
     from . import pr_capability_policy
 
     try:
@@ -157,6 +157,10 @@ def _projectless_capabilities(repository: str) -> dict[str, Any]:
     except (OSError, ValueError, RuntimeError) as exc:
         raise ValueError("Repository registry unavailable for author capability discovery") from exc
     matches = [entry for entry in entries if git_ops.slug_from_url(entry.remote) == repository]
+    if explicit_project is not None:
+        matches = [entry for entry in matches if entry.name == explicit_project]
+        if not matches:
+            raise ValueError("Explicit project is unavailable for author capability discovery")
     if not matches:
         raise ValueError("Author capability discovery needs a registered PR target or explicit --config")
     if len(matches) != 1:
@@ -174,11 +178,18 @@ def _projectless_capabilities(repository: str) -> dict[str, Any]:
 
 
 def cmd_capabilities(args: argparse.Namespace) -> int:
+    from .invocation_project import take_unanchored_author_project
+
     try:
-        result = (
-            _projectless_capabilities(args.repo) if args.config is None and not cfg.active_project()
-            else capabilities(load_author_config(args.config, args.repo), args.repo)
-        )
+        project = take_unanchored_author_project()
+        if args.config is None and (project is not None or not cfg.active_project()):
+            result = _projectless_capabilities(args.repo, explicit_project=project)
+        else:
+            config = load_author_config(args.config, args.repo)
+            result = (
+                _unanchored_config_capabilities(config, project, args.repo) if project is not None
+                else capabilities(config, args.repo)
+            )
         output._json_output(result) if args.json else print(result)
         return 0
     except (ValueError, OSError, ProviderError) as exc:
@@ -187,6 +198,20 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         else:
             output.err(str(exc))
         return 1
+
+
+def _unanchored_config_capabilities(config: cfg.Config, project: str, repository: str) -> dict[str, Any]:
+    repo = config.repos.get(project)
+    if (repo is not None and repo.anchor and Path(repo.anchor).is_dir()) or (
+        project == "pr-worker" and config.explicit_pr_target is not None
+    ):
+        return capabilities(config, repository)
+    policy = config.checkout_free_pr.get(project)
+    if policy is not None and policy.repository == repository and (
+        policy.provider == "github" or (policy.provider in ("azure-devops", "gitea") and policy.api_base)
+    ):
+        return _advertisement(policy, repository)
+    raise ValueError("Explicit project is unavailable for author capability discovery")
 
 
 def cmd_ready(args: argparse.Namespace) -> int:

@@ -76,7 +76,15 @@ def parse_file(
                 failed(diagnostics, str(path), "related-file", "invalid-entry",
                        "related entry must be a mapping or null")
                 continue
-            if entry.get("pr") is not None and not isinstance(entry["pr"], dict):
+            if strict and entry.get("pr") is not None:
+                from .pr_related_binding import validated_pr_block
+
+                try:
+                    validated_pr_block(entry)
+                except ValueError as exc:
+                    failed(diagnostics, str(path), "related-file", "invalid-entry", str(exc))
+                    continue
+            elif entry.get("pr") is not None and not isinstance(entry["pr"], dict):
                 failed(diagnostics, str(path), "related-file", "invalid-entry",
                        "pr must be a mapping or null")
             if entry.get("plugins") is not None and not isinstance(entry["plugins"], list):

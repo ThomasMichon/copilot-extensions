@@ -9,7 +9,7 @@ from dropin_registry import ScanAuthority
 
 from . import config as cfg
 from . import config_acquisition, inrepo_config_source
-from .pr_related_binding import control_plane_pr_map
+from .pr_related_binding import control_plane_pr_map, validated_pr_block
 
 if TYPE_CHECKING:
     from .repos import RepoEntry
@@ -21,17 +21,6 @@ _POLICY_STAGES = frozenset({
     "installation-context", "plugin-activation", "activation-entry", "plugin-contribution",
     "plugin-directory", "plugin-manifest", "repository-registry",
 })
-
-
-def _pr_block(layer: dict[str, Any]) -> dict[str, Any]:
-    policy = layer.get("pr", {})
-    if not isinstance(policy, dict):
-        raise ValueError("PR policy must be a mapping")
-    if any(field in policy and type(policy[field]) is not bool for field in ("enabled", "required")):
-        raise ValueError("PR enablement flags must be boolean")
-    if "provider" in policy and policy["provider"] not in ("azure-devops", "github", "gitea"):
-        raise ValueError("Unsupported PR policy provider")
-    return policy
 
 
 def _selected_block(layer: dict[str, Any], name: str) -> dict[str, Any]:
@@ -52,7 +41,7 @@ def acquire(entry: RepoEntry) -> cfg.PRConfig | None:
         selected = _selected_block(layer, name)
         if "anchor" in selected and not isinstance(selected["anchor"], str):
             raise ValueError("Selected repository anchor must be text")
-        _pr_block(selected)
+        validated_pr_block(selected)
 
     try:
         with config_acquisition.capture_config_observations() as observations, \
@@ -70,10 +59,10 @@ def acquire(entry: RepoEntry) -> cfg.PRConfig | None:
             if anchor:
                 if not Path(anchor).is_dir():
                     return None
-                base = _pr_block(cfg._load_inrepo_config(anchor, strict=True))
+                base = validated_pr_block(cfg._load_inrepo_config(anchor, strict=True))
             overlays = control_plane_pr_map(strict=True)
-            related = _pr_block({"pr": overlays.get(name, {})})
-            effective = cfg._deep_merge(cfg._deep_merge(base, related), _pr_block(selected))
+            related = validated_pr_block({"pr": overlays.get(name, {})})
+            effective = cfg._deep_merge(cfg._deep_merge(base, related), validated_pr_block(selected))
             policy = cfg._parse_pr(effective)
             if not anchor and (
                 "provider" not in effective or not policy.repository
