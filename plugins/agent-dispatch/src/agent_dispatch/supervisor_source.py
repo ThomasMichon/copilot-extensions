@@ -174,7 +174,7 @@ class CandidateAdmission:
             t_pub - t0, t_gov - t0, t_decl - t_gov, t_probe - t_decl, t_pub - t_probe,
         )
 
-    def _publish(self, daemon: Any) -> None:
+    def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native_unit: str | None = None) -> None:
         from agent_procutil._daemon_instance_identity import birth_identity, path_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
@@ -189,17 +189,17 @@ class CandidateAdmission:
                 raise RuntimeError("supervisor preparation directory is redirected")
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (receipt.instance_id + ".json")
-        arguments = parse_supervisor_arguments(daemon._self_update_argv)
+        arguments = args if args is not None else parse_supervisor_arguments(daemon._self_update_argv)
         self.record = {
             "runtime_version": self.version, "scope": supervisor_lease_scope(daemon.machine, daemon.env),
             "generation": {"pid": os.getpid(), "start_token": process_start_token(os.getpid())},
             "progress": {"phase": "prepared"}, "cycle_id": 0, "updated_at": time.time(),
             "owner": {"pid": os.getpid(), "authority_target": supervisor_authority_target(arguments)},
             "instance_id": receipt.instance_id, "registry_root": str(receipt.registry_root),
-            "birth": birth_identity(os.getpid()),
-            "settings": effective_settings(arguments),
+            "birth": birth_identity(os.getpid()), "settings": effective_settings(arguments),
+            **({"native_unit": native_unit} if native_unit is not None else {}),
         }
-        binding = getattr(daemon, "_master_profile", None)
+        binding = binding if binding is not None else getattr(daemon, "_master_profile", None)
         if binding is not None:
             self.record["profile_binding"] = binding.preparation()
         if not self.record["generation"]["start_token"] or not self.record["birth"]:
