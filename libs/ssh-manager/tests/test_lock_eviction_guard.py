@@ -221,7 +221,7 @@ def test_session_host_acquire_writes_protected_flag(tmp_path: Path) -> None:
         lock.release()
 
 
-@pytest.mark.parametrize("pid_value", ["424242", 424242.0])
+@pytest.mark.parametrize("pid_value", ["424242", "+424242", 424242.0])
 def test_integral_numeric_and_string_pids_preserved_without_force(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -247,6 +247,11 @@ def test_integral_numeric_and_string_pids_preserved_without_force(
     assert lock.path.read_text(encoding="utf-8") == raw
 
 
+def test_non_ascii_digit_pid_returns_none_without_raising() -> None:
+    assert locks_mod.LockHolder.from_json(json.dumps({"pid": "²", "op": "session-host"})) is None
+    assert locks_mod.LockHolder.from_json(json.dumps({"pid": "-424242", "op": "session-host"})) is None
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_paused_legacy_empty_reservation_is_not_deleted(
     tmp_path: Path,
@@ -266,36 +271,45 @@ def test_paused_legacy_empty_reservation_is_not_deleted(
     assert lock.path.exists() and lock.path.read_text(encoding="utf-8") == ""
 
 
-def test_release_preserves_held_state_when_guard_fails_and_retry_releases(
+def test_release_succeeds_when_guard_fails_and_preserves_held_when_unlink_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from contextlib import contextmanager
 
     lock_dir = tmp_path / "locks"
-    lock = _make("cs-release-retry", lock_dir)
+    lock = _make("cs-release-fallback", lock_dir, op="session-host")
     lock.acquire()
     assert lock.path.exists()
 
-    original_guard = lock._mutation_guard
-    calls = 0
-
     @contextmanager
-    def flaky_guard(*, timeout: float = 5.0) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise OSError("temporary guard contention")
-        with original_guard(timeout=timeout):
-            yield
+    def failing_guard(*, timeout: float = 5.0) -> Any:
+        raise OSError("temporary guard contention")
+        yield  # pragma: no cover
 
-    monkeypatch.setattr(lock, "_mutation_guard", flaky_guard)
-    with pytest.raises(OSError, match="temporary guard contention"):
-        lock.release()
-    assert lock.path.exists()
-
+    monkeypatch.setattr(lock, "_mutation_guard", failing_guard)
+    # Even when guard fails (e.g. caller suppresses exceptions), owned lock is released.
     lock.release()
     assert not lock.path.exists()
+
+    # If unlinking itself fails transiently, _held stays True so a retry releases it.
+    lock2 = _make("cs-release-retry", lock_dir, op="session-host")
+    lock2.acquire()
+    original_unlink = lock2._force_unlink
+    fail_once = True
+
+    def flaky_unlink() -> None:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            return
+        original_unlink()
+
+    monkeypatch.setattr(lock2, "_force_unlink", flaky_unlink)
+    lock2.release()
+    assert lock2.path.exists()
+    lock2.release()
+    assert not lock2.path.exists()
 
 
 def test_first_time_guard_initialization_serializes_concurrent_contenders(tmp_path: Path) -> None:

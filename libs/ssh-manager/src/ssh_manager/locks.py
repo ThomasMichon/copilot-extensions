@@ -263,8 +263,11 @@ class LockHolder:
             pid = raw_pid
         elif isinstance(raw_pid, float) and math.isfinite(raw_pid) and raw_pid.is_integer():
             pid = int(raw_pid)
-        elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
-            pid = int(raw_pid.strip())
+        elif isinstance(raw_pid, str):
+            try:
+                pid = int(raw_pid)
+            except ValueError:
+                pid = None
         if pid is None or pid <= 0:
             return None
         raw_op = data.get("op")
@@ -528,11 +531,19 @@ class TargetLock:
         """Release the lock if this process holds it."""
         if not self._held:
             return
-        with self._mutation_guard():
+        def _release_owned() -> None:
             holder, holder_stat, _ = self._read_lock_state()
             if holder is not None and holder.pid == os.getpid():
                 self._unlink_if_same(holder_stat, holder)
-        self._held = False
+
+        try:
+            with self._mutation_guard():
+                _release_owned()
+        except OSError:
+            _release_owned()
+        remaining = self.read_holder()
+        if remaining is None or remaining.pid != os.getpid():
+            self._held = False
 
     def __enter__(self) -> TargetLock:
         return self.acquire()
