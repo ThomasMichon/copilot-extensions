@@ -373,8 +373,27 @@ function Read-BoundedTail {
     }
 }
 
+function Get-ChildLogPaths {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$AliasName,
+        [Parameter(Mandatory)][int]$ListenPort,
+        [Parameter(Mandatory)][int]$LauncherPid,
+        [Parameter(Mandatory)][int]$Sequence
+    )
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_').Trim('_')
+    if (-not $safe) { $safe = 'default' }
+    return [pscustomobject]@{
+        OutPath = Join-Path $Directory "dtssh-host-$safe-$ListenPort-$LauncherPid-$Sequence.out.log"
+        ErrPath = Join-Path $Directory "dtssh-host-$safe-$ListenPort-$LauncherPid-$Sequence.err.log"
+    }
+}
+
 $script:LauncherStatusPath = Get-LauncherStatusPath -Directory $logDir -AliasName $Alias -ListenPort $Port
 $script:LauncherStartTicks = Get-CurrentProcessStartTicks
+$script:LaunchSeq = 0
+$script:OwnedChildOutPath = $null
+$script:OwnedChildErrPath = $null
 
 if (-not (Test-Path $dtExe)) { Write-Log "ERROR: dtssh not found at $dtExe" 'ERROR'; exit 1 }
 
@@ -811,17 +830,29 @@ function Start-HostProc {
     }
     $childInstance = New-DaemonInstanceReservation -Service 'agent-ssh-dtssh-host' `
         -RuntimeRoot $PSScriptRoot -Source $PSCommandPath
+    $prevOut = $script:OwnedChildOutPath
+    $prevErr = $script:OwnedChildErrPath
+    $script:LaunchSeq++
+    $launchLogs = Get-ChildLogPaths -Directory $logDir -AliasName $Alias -ListenPort $Port `
+        -LauncherPid $PID -Sequence $script:LaunchSeq
     $proc = Start-Process -FilePath $dtExe -ArgumentList $dtArgs -NoNewWindow -PassThru `
-        -RedirectStandardOutput $childOut -RedirectStandardError $childErr -ErrorAction Stop
+        -RedirectStandardOutput $launchLogs.OutPath -RedirectStandardError $launchLogs.ErrPath -ErrorAction Stop
     try {
         $null = Set-DaemonInstanceProcess $childInstance $proc -Admitted
     } catch {
         try { $proc.Kill(); $null = $proc.WaitForExit(5000) } catch { }
         throw
     }
+    foreach ($oldLog in @($prevOut, $prevErr)) {
+        if ($oldLog -and (Test-Path -LiteralPath $oldLog -PathType Leaf)) {
+            Remove-Item -LiteralPath $oldLog -Force -ErrorAction SilentlyContinue
+        }
+    }
     $script:HostInstances[$proc.Id] = @{ Receipt=$childInstance; Process=$proc }
     $script:OwnedChildLaunched = $true
     $script:OwnedChildLogsConsumed = $false
+    $script:OwnedChildOutPath = $launchLogs.OutPath
+    $script:OwnedChildErrPath = $launchLogs.ErrPath
     Write-Log "dtssh host started hidden (pid $($proc.Id))"
     return $proc
 }
@@ -876,6 +907,189 @@ try {
     Write-Log "acquired abandoned mutex — previous launcher crashed" 'WARN'
 }
 
+function New-LauncherMonitorState {
+    param(
+        [Parameter(Mandatory)]$StartupAuth,
+        [Nullable[int]]$AdoptedHostPid = $null,
+        [int]$InitialBackoffSec = 60,
+        [int]$MaxBackoffSec = 300,
+        [datetime]$Now = (Get-Date)
+    )
+    $init = [Math]::Max(1, $InitialBackoffSec)
+    $max = [Math]::Max($init, $MaxBackoffSec)
+    $blocked = ($StartupAuth.State -ceq 'auth_required')
+    $reason = if ($blocked) { $StartupAuth.Detail } else { $null }
+    $nextRetry = if ($blocked -and $null -eq $AdoptedHostPid) { $Now.AddSeconds($init) } else { [datetime]::MinValue }
+    return [pscustomobject]@{
+        AuthBackoffInit      = $init
+        AuthBackoffMax       = $max
+        AuthBlocked          = $blocked
+        AuthLatchedRejection = $false
+        AuthReason           = $reason
+        AuthBackoffSec       = $init
+        AuthNextRetryAt      = $nextRetry
+        FailCount            = 0
+        OwnedChildLaunched   = $false
+        OwnedChildLogsConsumed = $false
+        OwnedChildOutPath    = $null
+        OwnedChildErrPath    = $null
+    }
+}
+
+function Invoke-LauncherChildExitTransition {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][int]$ExitCode,
+        [Parameter(Mandatory)][string]$DtsshPath,
+        [datetime]$Now = (Get-Date)
+    )
+    $childDiag = ''
+    if ($State.OwnedChildLaunched -and -not $State.OwnedChildLogsConsumed) {
+        $State.OwnedChildLogsConsumed = $true
+        $errTail = Read-BoundedTail -Path $State.OwnedChildErrPath -MaxBytes 4096
+        $outTail = Read-BoundedTail -Path $State.OwnedChildOutPath -MaxBytes 4096
+        $childDiag = "$errTail`n$outTail"
+    }
+    $childAuthError = ($ExitCode -ne 0) -and (Test-DevTunnelAuthError -Text $childDiag)
+    $liveAuth = if (-not $childAuthError) { Get-DevTunnelAuthState -DtsshPath $DtsshPath } else { $null }
+    if ($childAuthError -or ($liveAuth -and $liveAuth.State -ceq 'auth_required')) {
+        $wasBlocked = [bool]$State.AuthBlocked
+        $State.AuthBlocked = $true
+        if ($childAuthError) { $State.AuthLatchedRejection = $true }
+        $reason = if ($childAuthError) {
+            Format-SingleLineDiagnostic (($childDiag -split "`r?`n" | Where-Object { Test-DevTunnelAuthError -Text $_ } | Select-Object -Last 1))
+        } else {
+            $liveAuth.Detail
+        }
+        if (-not $reason) { $reason = 'Dev Tunnels sign-in required' }
+        $State.AuthReason = $reason
+        $State.AuthBackoffSec = if ($wasBlocked) {
+            [Math]::Min($State.AuthBackoffMax, $State.AuthBackoffSec * 2)
+        } else {
+            $State.AuthBackoffInit
+        }
+        $State.AuthNextRetryAt = $Now.AddSeconds($State.AuthBackoffSec)
+        return [pscustomobject]@{
+            Kind       = 'auth_required'
+            Reason     = $State.AuthReason
+            BackoffSec = $State.AuthBackoffSec
+            NextRetryAt = $State.AuthNextRetryAt
+        }
+    }
+    if ($State.AuthBlocked) {
+        if (-not $State.AuthLatchedRejection -and $liveAuth -and $liveAuth.State -ceq 'authenticated') {
+            $State.AuthBlocked = $false
+            $State.AuthReason = $null
+            $State.AuthBackoffSec = $State.AuthBackoffInit
+            $State.AuthNextRetryAt = [datetime]::MinValue
+            return [pscustomobject]@{ Kind = 'restart'; Reason = $null; BackoffSec = 0; NextRetryAt = $null }
+        }
+        # Preserve latched host/relay rejection (or unknown unlatched state) across
+        # non-auth exits until hosting/relay recovery is positively verified.
+        $State.AuthBackoffSec = [Math]::Min($State.AuthBackoffMax, $State.AuthBackoffSec * 2)
+        $State.AuthNextRetryAt = $Now.AddSeconds($State.AuthBackoffSec)
+        return [pscustomobject]@{
+            Kind        = 'auth_required'
+            Reason      = if ($State.AuthReason) { $State.AuthReason } else { 'Dev Tunnels sign-in required' }
+            BackoffSec  = $State.AuthBackoffSec
+            NextRetryAt = $State.AuthNextRetryAt
+        }
+    }
+    return [pscustomobject]@{ Kind = 'restart'; Reason = $null; BackoffSec = 0; NextRetryAt = $null }
+}
+
+function Invoke-LauncherAuthWaitStep {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$DtsshPath,
+        [int]$PollCapSec = 5,
+        [datetime]$Now = (Get-Date)
+    )
+    if (-not $State.AuthBlocked) {
+        return [pscustomobject]@{ Action = 'start'; SleepSec = 0; Reason = $null }
+    }
+    if ($Now -lt $State.AuthNextRetryAt) {
+        $remSec = [int][Math]::Ceiling(($State.AuthNextRetryAt - $Now).TotalSeconds)
+        $sleepSec = [Math]::Max(1, [Math]::Min([Math]::Max(1, $PollCapSec), $remSec))
+        return [pscustomobject]@{ Action = 'sleep'; SleepSec = $sleepSec; Reason = $State.AuthReason }
+    }
+    $probe = Get-DevTunnelAuthState -DtsshPath $DtsshPath
+    if ($probe.State -ceq 'auth_required') {
+        $State.AuthReason = $probe.Detail
+        $State.AuthBackoffSec = [Math]::Min($State.AuthBackoffMax, $State.AuthBackoffSec * 2)
+        $State.AuthNextRetryAt = $Now.AddSeconds($State.AuthBackoffSec)
+        return [pscustomobject]@{ Action = 'backoff'; SleepSec = 0; Reason = $State.AuthReason }
+    }
+    if (-not $State.AuthLatchedRejection) {
+        if ($probe.State -ceq 'authenticated') {
+            $State.AuthBlocked = $false
+            $State.AuthReason = $null
+            $State.AuthBackoffSec = $State.AuthBackoffInit
+            $State.AuthNextRetryAt = [datetime]::MinValue
+            return [pscustomobject]@{ Action = 'recovered_start'; SleepSec = 0; Reason = $null }
+        }
+        $State.AuthBackoffSec = [Math]::Min($State.AuthBackoffMax, $State.AuthBackoffSec * 2)
+        $State.AuthNextRetryAt = $Now.AddSeconds($State.AuthBackoffSec)
+        $State.AuthReason = "auth check inconclusive: $($probe.Detail)"
+        return [pscustomobject]@{ Action = 'backoff'; SleepSec = 0; Reason = $State.AuthReason }
+    }
+    # Latched host/relay rejection: allow one bounded probe launch without resetting
+    # AuthBlocked, AuthLatchedRejection, or AuthBackoffSec until hosting proves healthy.
+    return [pscustomobject]@{ Action = 'probe_start'; SleepSec = 0; Reason = $State.AuthReason }
+}
+
+function Invoke-LauncherHealthTransition {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][int]$RelayConnections,
+        [Parameter(Mandatory)][bool]$RelayChecked,
+        [Parameter(Mandatory)][bool]$HasTunnelId,
+        [Parameter(Mandatory)][bool]$ScheduledHealthCheck,
+        [Parameter(Mandatory)][bool]$SshdOk,
+        [Parameter(Mandatory)][int]$ConsecutiveFailureLimit,
+        [Parameter(Mandatory)][string]$DtsshPath
+    )
+    $relayAuthFailed = ($RelayChecked -and $RelayConnections -eq -2)
+    if ($relayAuthFailed) {
+        $State.AuthBlocked = $true
+        $State.AuthLatchedRejection = $true
+        $State.AuthReason = 'devtunnel show reported Dev Tunnels sign-in required'
+        return [pscustomobject]@{ Outcome = 'auth_required'; RelayOk = $false; RestartAllowed = $false }
+    }
+    $relayVerified = ($RelayChecked -and $RelayConnections -ge 0)
+    $relayOk = if ($RelayChecked -and $RelayConnections -eq 0) { $false } else { $true }
+    if ($State.AuthBlocked -and $relayVerified) {
+        $State.AuthBlocked = $false
+        $State.AuthLatchedRejection = $false
+        $State.AuthReason = $null
+        $State.AuthBackoffSec = $State.AuthBackoffInit
+        $State.AuthNextRetryAt = [datetime]::MinValue
+    } elseif ($State.AuthBlocked -and -not $HasTunnelId -and $ScheduledHealthCheck -and $SshdOk) {
+        if ((Get-DevTunnelAuthState -DtsshPath $DtsshPath).State -ceq 'authenticated') {
+            $State.AuthBlocked = $false
+            $State.AuthLatchedRejection = $false
+            $State.AuthReason = $null
+            $State.AuthBackoffSec = $State.AuthBackoffInit
+            $State.AuthNextRetryAt = [datetime]::MinValue
+        }
+    }
+    if ($relayOk -and $SshdOk) {
+        $State.FailCount = 0
+        $outcome = if ($State.AuthBlocked) { 'auth_required_preserved' } else { 'healthy' }
+        return [pscustomobject]@{ Outcome = $outcome; RelayOk = $true; RestartAllowed = $false }
+    }
+    $State.FailCount++
+    $restartAllowed = ($State.FailCount -ge $ConsecutiveFailureLimit) -and (-not $State.AuthBlocked)
+    $outcome = if ($State.FailCount -ge $ConsecutiveFailureLimit -and $State.AuthBlocked) {
+        'restart_deferred_auth'
+    } elseif ($restartAllowed) {
+        'restart'
+    } else {
+        'unhealthy'
+    }
+    return [pscustomobject]@{ Outcome = $outcome; RelayOk = $relayOk; RestartAllowed = $restartAllowed }
+}
+
 # ── Monitor loop ─────────────────────────────────────────────────────────
 
 $tunnelId = Resolve-TunnelId $Alias
@@ -892,28 +1106,27 @@ if ($existing) {
     if ($hostProc) { Write-Log "adopted existing dtssh host (pid $($hostProc.Id))" }
 }
 
-$authBackoffInit = [Math]::Max(1, $AuthBackoffInitialSec)
-$authBackoffMax  = [Math]::Max($authBackoffInit, $AuthBackoffMaxSec)
-$authBlocked = $false
-$authLatchedRejection = $false
-$authReason = $null
-$authBackoffSec = $authBackoffInit
-$authNextRetryAt = [datetime]::MinValue
+$monitorState = New-LauncherMonitorState -StartupAuth $startupAuth `
+    -AdoptedHostPid $(if ($hostProc) { $hostProc.Id } else { $null }) `
+    -InitialBackoffSec $AuthBackoffInitialSec -MaxBackoffSec $AuthBackoffMaxSec
 
-if (-not $hostProc -and $startupAuth.State -eq 'auth_required') {
-    $authBlocked = $true
-    $authReason = $startupAuth.Detail
-    $authNextRetryAt = (Get-Date).AddSeconds($authBackoffSec)
-    Write-Log "Dev Tunnels sign-in required ($authReason); deferring dtssh host start for ${authBackoffSec}s — run 'dtssh login'" 'WARN'
-    Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
-        -AuthRequired $true -Reason $authReason -Remediation 'dtssh login' `
-        -BackoffSec $authBackoffSec -NextRetryAt $authNextRetryAt
+if ($monitorState.AuthBlocked) {
+    if ($hostProc) {
+        Write-Log "Dev Tunnels sign-in required ($($monitorState.AuthReason)); protecting adopted host (pid $($hostProc.Id)) from unauthenticated restart — run 'dtssh login'" 'WARN'
+        Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
+            -AuthRequired $true -Reason $monitorState.AuthReason -Remediation 'dtssh login' `
+            -BackoffSec $monitorState.AuthBackoffSec -HostPid $hostProc.Id
+    } else {
+        Write-Log "Dev Tunnels sign-in required ($($monitorState.AuthReason)); deferring dtssh host start for $($monitorState.AuthBackoffSec)s — run 'dtssh login'" 'WARN'
+        Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
+            -AuthRequired $true -Reason $monitorState.AuthReason -Remediation 'dtssh login' `
+            -BackoffSec $monitorState.AuthBackoffSec -NextRetryAt $monitorState.AuthNextRetryAt
+    }
 } elseif ($hostProc) {
     Write-LauncherStatus -Path $script:LauncherStatusPath -State 'starting' `
         -AuthRequired $false -HostPid $hostProc.Id
 }
 
-$failCount = 0
 $nextHealthCheckAt = [datetime]::MinValue
 $nextSessionClassificationAt = [datetime]::MinValue
 $sessionPressureCache = $null
@@ -922,103 +1135,49 @@ try {
         if ($null -eq $hostProc -or $hostProc.HasExited) {
             if ($hostProc -and $hostProc.HasExited) {
                 $exitCode = $hostProc.ExitCode
-                $childDiag = ''
-                if ($script:OwnedChildLaunched -and -not $script:OwnedChildLogsConsumed) {
-                    $script:OwnedChildLogsConsumed = $true
-                    $errTail = Read-BoundedTail -Path $childErr -MaxBytes 4096
-                    $outTail = Read-BoundedTail -Path $childOut -MaxBytes 4096
-                    $childDiag = "$errTail`n$outTail"
-                }
-                $childAuthError = ($exitCode -ne 0) -and (Test-DevTunnelAuthError -Text $childDiag)
-                $liveAuth = if (-not $childAuthError) { Get-DevTunnelAuthState -DtsshPath $dtExe } else { $null }
-                if ($childAuthError -or ($liveAuth -and $liveAuth.State -eq 'auth_required')) {
-                    $wasBlocked = $authBlocked
-                    $authBlocked = $true
-                    if ($childAuthError) { $authLatchedRejection = $true }
-                    $authReason = if ($childAuthError) {
-                        Format-SingleLineDiagnostic (($childDiag -split "`r?`n" | Where-Object { Test-DevTunnelAuthError -Text $_ } | Select-Object -Last 1))
-                    } else {
-                        $liveAuth.Detail
-                    }
-                    if (-not $authReason) { $authReason = 'Dev Tunnels sign-in required' }
-                    $authBackoffSec = if ($wasBlocked) {
-                        [Math]::Min($authBackoffMax, $authBackoffSec * 2)
-                    } else {
-                        $authBackoffInit
-                    }
-                    $authNextRetryAt = (Get-Date).AddSeconds($authBackoffSec)
-                    Write-Log "dtssh host exited (code $exitCode) due to Dev Tunnels auth failure ($authReason); backing off ${authBackoffSec}s — run 'dtssh login'" 'WARN'
+                $monitorState.OwnedChildLaunched = $script:OwnedChildLaunched
+                $monitorState.OwnedChildLogsConsumed = $script:OwnedChildLogsConsumed
+                $monitorState.OwnedChildOutPath = $script:OwnedChildOutPath
+                $monitorState.OwnedChildErrPath = $script:OwnedChildErrPath
+                $exitTransition = Invoke-LauncherChildExitTransition -State $monitorState -ExitCode $exitCode -DtsshPath $dtExe
+                $script:OwnedChildLogsConsumed = $monitorState.OwnedChildLogsConsumed
+                if ($exitTransition.Kind -ceq 'auth_required') {
+                    Write-Log "dtssh host exited (code $exitCode) due to Dev Tunnels auth failure ($($exitTransition.Reason)); backing off $($exitTransition.BackoffSec)s — run 'dtssh login'" 'WARN'
                     Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
-                        -AuthRequired $true -Reason $authReason -Remediation 'dtssh login' `
-                        -BackoffSec $authBackoffSec -NextRetryAt $authNextRetryAt
-                    $hostProc = $null
+                        -AuthRequired $true -Reason $exitTransition.Reason -Remediation 'dtssh login' `
+                        -BackoffSec $exitTransition.BackoffSec -NextRetryAt $exitTransition.NextRetryAt
                 } else {
-                    if ($authBlocked) {
-                        if ($liveAuth -and $liveAuth.State -eq 'authenticated') {
-                            $authBlocked = $false
-                            $authLatchedRejection = $false
-                            $authReason = $null
-                            $authBackoffSec = $authBackoffInit
-                            $authNextRetryAt = [datetime]::MinValue
-                        } else {
-                            $authBackoffSec = [Math]::Min($authBackoffMax, $authBackoffSec * 2)
-                            $authNextRetryAt = (Get-Date).AddSeconds($authBackoffSec)
-                        }
-                    }
                     Write-Log "dtssh host exited (code $exitCode); restarting" 'WARN'
-                    $hostProc = $null
                 }
+                $hostProc = $null
             }
 
-            if ($authBlocked) {
-                $now = Get-Date
-                if ($now -lt $authNextRetryAt) {
-                    $remSec = [int][Math]::Ceiling(($authNextRetryAt - $now).TotalSeconds)
-                    $sleepSec = [Math]::Max(1, [Math]::Min([Math]::Max(1, $PressureCheckSec), $remSec))
-                    Start-Sleep -Seconds $sleepSec
+            if ($monitorState.AuthBlocked) {
+                $waitStep = Invoke-LauncherAuthWaitStep -State $monitorState -DtsshPath $dtExe -PollCapSec $PressureCheckSec
+                if ($waitStep.Action -ceq 'sleep') {
+                    Start-Sleep -Seconds $waitStep.SleepSec
                     continue
                 }
-                $probe = Get-DevTunnelAuthState -DtsshPath $dtExe
-                if ($probe.State -eq 'auth_required') {
-                    $authReason = $probe.Detail
-                    $authBackoffSec = [Math]::Min($authBackoffMax, $authBackoffSec * 2)
-                    $authNextRetryAt = (Get-Date).AddSeconds($authBackoffSec)
-                    Write-Log "Dev Tunnels sign-in still required ($authReason); backing off ${authBackoffSec}s — run 'dtssh login'" 'WARN'
+                if ($waitStep.Action -ceq 'backoff') {
+                    Write-Log "Dev Tunnels sign-in still required ($($waitStep.Reason)); backing off $($monitorState.AuthBackoffSec)s — run 'dtssh login'" 'WARN'
                     Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
-                        -AuthRequired $true -Reason $authReason -Remediation 'dtssh login' `
-                        -BackoffSec $authBackoffSec -NextRetryAt $authNextRetryAt
+                        -AuthRequired $true -Reason $waitStep.Reason -Remediation 'dtssh login' `
+                        -BackoffSec $monitorState.AuthBackoffSec -NextRetryAt $monitorState.AuthNextRetryAt
                     continue
                 }
-                if (-not $authLatchedRejection) {
-                    if ($probe.State -eq 'authenticated') {
-                        Write-Log "Dev Tunnels sign-in restored; resuming dtssh host"
-                        $authBlocked = $false
-                        $authReason = $null
-                        $authBackoffSec = $authBackoffInit
-                        $authNextRetryAt = [datetime]::MinValue
-                    } else {
-                        $authBackoffSec = [Math]::Min($authBackoffMax, $authBackoffSec * 2)
-                        $authNextRetryAt = (Get-Date).AddSeconds($authBackoffSec)
-                        Write-Log "Dev Tunnels sign-in status unknown ($($probe.Detail)); retrying in ${authBackoffSec}s — run 'dtssh login' if signed out" 'WARN'
-                        Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
-                            -AuthRequired $true -Reason "auth check inconclusive: $($probe.Detail)" -Remediation 'dtssh login' `
-                            -BackoffSec $authBackoffSec -NextRetryAt $authNextRetryAt
-                        continue
-                    }
-                } else {
-                    # A prior host/relay call rejected credentials even if `user show`
-                    # still reports cached login or unknown. Allow one bounded probe
-                    # launch without resetting backoff until hosting proves healthy.
-                    Write-Log "retrying dtssh host after ${authBackoffSec}s auth backoff to verify tunnel hosting" 'WARN'
+                if ($waitStep.Action -ceq 'recovered_start') {
+                    Write-Log "Dev Tunnels sign-in restored; resuming dtssh host"
+                } elseif ($waitStep.Action -ceq 'probe_start') {
+                    Write-Log "retrying dtssh host after $($monitorState.AuthBackoffSec)s auth backoff to verify tunnel hosting" 'WARN'
                 }
             }
 
             $hostProc = Start-HostProc
-            $failCount = 0
+            $monitorState.FailCount = 0
             $sessionPressureCache = $null
             $nextSessionClassificationAt = [datetime]::MinValue
             if (-not $tunnelId) { $tunnelId = Resolve-TunnelId $Alias; if ($tunnelId) { Write-Log "resolved tunnel id after start: $tunnelId" } }
-            if (-not $authBlocked) {
+            if (-not $monitorState.AuthBlocked) {
                 Write-LauncherStatus -Path $script:LauncherStatusPath -State 'starting' `
                     -AuthRequired $false -HostPid $hostProc.Id
             }
@@ -1085,7 +1244,7 @@ try {
             $IdleSessionReapThreshold -gt 0 -and
             $sessionPressure.IdleRoots -ge $IdleSessionReapThreshold
         ) {
-            if ($authBlocked) {
+            if ($monitorState.AuthBlocked) {
                 Write-Log "SESSION REAP deferred: Dev Tunnels sign-in required (run 'dtssh login')" 'WARN'
             } elseif ($sessionPressure.ActiveRoots -gt 0) {
                 Write-Log "SESSION REAP deferred: $($sessionPressure.ActiveRoots) command-bearing/forwarding SSH session(s) active" 'WARN'
@@ -1094,7 +1253,7 @@ try {
                 Stop-HostProc $hostProc.Id
                 Start-Sleep -Seconds 3
                 $hostProc = $null
-                $failCount = 0
+                $monitorState.FailCount = 0
                 $sessionPressureCache = $null
                 $nextSessionClassificationAt = [datetime]::MinValue
                 continue
@@ -1109,7 +1268,7 @@ try {
             $PreAuthReapThreshold -gt 0 -and
             $preAuthConns -ge $PreAuthReapThreshold
         ) {
-            if ($authBlocked) {
+            if ($monitorState.AuthBlocked) {
                 Write-Log "PRESSURE REAP deferred: Dev Tunnels sign-in required (run 'dtssh login')" 'WARN'
             } elseif (-not $sessionPressure) {
                 Write-Log "PRESSURE REAP deferred: sshd session classification unavailable; forcing banner health check" 'WARN'
@@ -1120,7 +1279,7 @@ try {
                 Stop-HostProc $hostProc.Id
                 Start-Sleep -Seconds 3
                 $hostProc = $null
-                $failCount = 0
+                $monitorState.FailCount = 0
                 $sessionPressureCache = $null
                 $nextSessionClassificationAt = [datetime]::MinValue
                 continue
@@ -1133,9 +1292,8 @@ try {
             # SERVING. The banner probe distinguishes a listening-but-wedged
             # sshd from a usable one. Forced pressure-path checks stay local;
             # only the scheduled health cadence queries the remote relay.
-            $relayOk = $true
-            $relayVerified = $false
-            $relayAuthFailed = $false
+            $relayChecked = $false
+            $conns = -1
             # A first-ever host start persists its tunnel record only after the
             # host registers, so startup resolution can miss it. Keep retrying on
             # the relay cadence; otherwise a dead relay is never detected.
@@ -1144,83 +1302,56 @@ try {
                 if ($tunnelId) { Write-Log "resolved tunnel id '$tunnelId' (alias $Alias); relay health monitoring enabled" }
             }
             if ($scheduledHealthCheck -and $tunnelId) {
+                $relayChecked = $true
                 $conns = Get-HostConnections $tunnelId
-                if ($conns -eq -2) {
-                    $relayAuthFailed = $true
-                    $relayOk = $false
-                } elseif ($conns -eq 0) {
-                    $relayVerified = $true
-                    $relayOk = $false
-                } elseif ($conns -gt 0) {
-                    $relayVerified = $true
-                    $relayOk = $true
-                }
-                # $conns -eq -1: transient/unknown — do not treat as a failure
-                # and do not clear a previously latched auth_required state.
             }
             $sshdOk = Test-SshdServing $Port
             if ($scheduledHealthCheck) {
                 $nextHealthCheckAt = (Get-Date).AddSeconds([Math]::Max(1, $HealthCheckSec))
             }
 
-            if ($relayAuthFailed) {
-                $authBlocked = $true
-                $authLatchedRejection = $true
-                $authReason = 'devtunnel show reported Dev Tunnels sign-in required'
+            $wasAuthBlocked = [bool]$monitorState.AuthBlocked
+            $prevFailCount = $monitorState.FailCount
+            $health = Invoke-LauncherHealthTransition -State $monitorState `
+                -RelayConnections $conns -RelayChecked $relayChecked `
+                -HasTunnelId ([bool]$tunnelId) -ScheduledHealthCheck $scheduledHealthCheck `
+                -SshdOk $sshdOk -ConsecutiveFailureLimit $ConsecutiveFailures -DtsshPath $dtExe
+
+            if ($health.Outcome -ceq 'auth_required') {
                 Write-LauncherStatus -Path $script:LauncherStatusPath -State 'auth_required' `
-                    -AuthRequired $true -Reason $authReason -Remediation 'dtssh login' `
-                    -BackoffSec $authBackoffSec -HostPid $hostProc.Id
+                    -AuthRequired $true -Reason $monitorState.AuthReason -Remediation 'dtssh login' `
+                    -BackoffSec $monitorState.AuthBackoffSec -HostPid $hostProc.Id
                 Write-Log "relay health check requires Dev Tunnels sign-in; keeping running host intact without restart loop — run 'dtssh login'" 'WARN'
             } else {
-                if ($authBlocked -and $relayVerified) {
+                if ($wasAuthBlocked -and -not $monitorState.AuthBlocked) {
                     Write-Log "Dev Tunnels relay authentication recovered"
-                    $authBlocked = $false
-                    $authLatchedRejection = $false
-                    $authReason = $null
-                    $authBackoffSec = $authBackoffInit
-                    $authNextRetryAt = [datetime]::MinValue
-                } elseif ($authBlocked -and -not $tunnelId -and $scheduledHealthCheck -and $sshdOk) {
-                    # Process-only mode (no tunnel id): verify live auth before clearing latch.
-                    if ((Get-DevTunnelAuthState -DtsshPath $dtExe).State -eq 'authenticated') {
-                        Write-Log "Dev Tunnels sign-in and sshd recovered"
-                        $authBlocked = $false
-                        $authLatchedRejection = $false
-                        $authReason = $null
-                        $authBackoffSec = $authBackoffInit
-                        $authNextRetryAt = [datetime]::MinValue
-                    }
                 }
-
-                if ($relayOk -and $sshdOk) {
-                    if ($failCount -ne 0) { Write-Log "recovered: healthy (relay connected, sshd :$Port serving banner)" }
-                    $failCount = 0
-                    if (-not $authBlocked) {
-                        Write-LauncherStatus -Path $script:LauncherStatusPath -State 'healthy' `
-                            -AuthRequired $false -HostPid $hostProc.Id
-                    }
+                if ($health.Outcome -ceq 'healthy') {
+                    if ($prevFailCount -ne 0) { Write-Log "recovered: healthy (relay connected, sshd :$Port serving banner)" }
+                    Write-LauncherStatus -Path $script:LauncherStatusPath -State 'healthy' `
+                        -AuthRequired $false -HostPid $hostProc.Id
+                } elseif ($health.Outcome -ceq 'auth_required_preserved') {
+                    # Keep latched auth_required intact across forced local or transient checks.
                 } else {
-                    $failCount++
                     $reasons = @()
-                    if (-not $relayOk) { $reasons += '0 relay host-connections' }
+                    if (-not $health.RelayOk) { $reasons += '0 relay host-connections' }
                     if (-not $sshdOk)  { $reasons += "sshd :$Port not serving (no SSH banner$(if ($PreAuthWarnThreshold -gt 0 -and $preAuthConns -ge $PreAuthWarnThreshold) { "; ~$preAuthConns unauthenticated connections — likely MaxStartups pressure" }))" }
-                    Write-Log "UNHEALTHY: $($reasons -join '; ') (consecutive $failCount/$ConsecutiveFailures)" 'WARN'
-                    if (-not $authBlocked) {
+                    Write-Log "UNHEALTHY: $($reasons -join '; ') (consecutive $($monitorState.FailCount)/$ConsecutiveFailures)" 'WARN'
+                    if (-not $monitorState.AuthBlocked) {
                         Write-LauncherStatus -Path $script:LauncherStatusPath -State 'unhealthy' `
                             -AuthRequired $false -Reason ($reasons -join '; ') -HostPid $hostProc.Id
                     }
-                    if ($failCount -ge $ConsecutiveFailures) {
-                        if ($authBlocked) {
-                            Write-Log "unhealthy restart deferred: Dev Tunnels sign-in required (run 'dtssh login')" 'WARN'
-                        } else {
-                            Write-Log "restarting dtssh host after $failCount unhealthy checks" 'WARN'
-                            Stop-HostProc $hostProc.Id
-                            Start-Sleep -Seconds 3
-                            $hostProc = $null
-                            $failCount = 0
-                            $sessionPressureCache = $null
-                            $nextSessionClassificationAt = [datetime]::MinValue
-                            continue
-                        }
+                    if ($health.Outcome -ceq 'restart_deferred_auth') {
+                        Write-Log "unhealthy restart deferred: Dev Tunnels sign-in required (run 'dtssh login')" 'WARN'
+                    } elseif ($health.RestartAllowed) {
+                        Write-Log "restarting dtssh host after $($monitorState.FailCount) unhealthy checks" 'WARN'
+                        Stop-HostProc $hostProc.Id
+                        Start-Sleep -Seconds 3
+                        $hostProc = $null
+                        $monitorState.FailCount = 0
+                        $sessionPressureCache = $null
+                        $nextSessionClassificationAt = [datetime]::MinValue
+                        continue
                     }
                 }
             }

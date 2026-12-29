@@ -948,6 +948,7 @@ function Assert-HostLauncherPython {
 
 function Start-HostLauncher {
     param([switch]$Foreground)
+    $script:LauncherWaitingForAuth = $false
     if (Get-HostProcess) { Write-Host "dtssh host already running"; return }
     Assert-HostLauncherPython
     if (-not (Test-Path $LauncherDst)) { throw "Launcher not installed: $LauncherDst" }
@@ -1015,6 +1016,7 @@ function Start-HostLauncher {
         if (Get-HostProcess) { Write-Host "dtssh host started for $Alias on port $Port"; return }
         $liveStatus = Read-LiveLauncherStatus
         if ($liveStatus -and $liveStatus.IsLive -and $liveStatus.Status.state -ceq 'auth_required') {
+            $script:LauncherWaitingForAuth = $true
             Write-Warning "dtssh host launcher is waiting for Dev Tunnels sign-in; run 'dtssh login' (host will start automatically once signed in)"
             return
         }
@@ -1092,8 +1094,9 @@ switch ($Action) {
         Write-DispatchCompanionConfig
         if (-not $NoStart) { Start-HostLauncher }
         # A fresh install creates its host key during first launch. Persist it
-        # immediately so the next convergence can restore the same identity.
-        if (-not $NoStart) { Wait-DtsshHostIdentity }
+        # immediately so the next convergence can restore the same identity,
+        # unless the detached launcher is explicitly waiting for Dev Tunnels sign-in.
+        if (-not $NoStart -and -not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }
         Write-Host "Done. On clients: dtssh discover; ssh $Alias"
     }
     'uninstall' {
@@ -1125,7 +1128,7 @@ switch ($Action) {
             Start-HostLauncher -Foreground
         } else {
             Start-HostLauncher
-            Wait-DtsshHostIdentity
+            if (-not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }
         }
     }
     'stop' { Stop-Launcher; Stop-HostLauncher }
@@ -1168,7 +1171,7 @@ switch ($Action) {
         $authRequired = (
             $authState.State -ceq 'auth_required' -or
             $showAuthError -or
-            ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.auth_required -eq $true -and $authState.State -cne 'authenticated')
+            ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.auth_required -eq $true)
         )
         if ($authRequired) {
             $authDetail = if ($authState.State -ceq 'auth_required' -and $authState.Detail) {

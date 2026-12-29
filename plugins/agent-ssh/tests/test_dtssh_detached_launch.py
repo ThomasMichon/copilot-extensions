@@ -62,9 +62,18 @@ function Start-Process {{
     Write-Host "start-process:$FilePath|$WorkingDirectory"
 }}
 """
-    script = prelude + _function("Start-DetachedHostLauncher") + "\n" + _function(
-        "Start-HostLauncher"
-    ) + "\n" + body
+    script = (
+        prelude
+        + _function("Get-LauncherStatusPath")
+        + "\n"
+        + _function("Read-LiveLauncherStatus")
+        + "\n"
+        + _function("Start-DetachedHostLauncher")
+        + "\n"
+        + _function("Start-HostLauncher")
+        + "\n"
+        + body
+    )
     proc = subprocess.run(
         [PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True, text=True, timeout=120, check=False,
@@ -148,6 +157,67 @@ Start-HostLauncher -Foreground
 """, tmp_path)
 
     assert out[0] == f"start-process:conhost.exe|{tmp_path}"
+
+
+def test_foreground_supervisor_waits_through_auth_required_then_validates_identity(tmp_path):
+    out = _run("""
+function Invoke-CimMethod { throw 'the foreground supervisor owns its child' }
+$script:ticks = 0
+$script:stopped = $false
+function Start-Process {
+    param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru)
+    $p = [pscustomobject]@{ HasExited = $false; Id = 5 }
+    $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { Write-Host 'waited-exit' }
+    return $p
+}
+function Stop-Process { param($Id, [switch]$Force, $ErrorAction) $script:stopped = $true }
+function Read-LiveLauncherStatus {
+    if ($script:ticks -lt 3) {
+        return [pscustomobject]@{
+            Path = 'status.json'; IsLive = $true
+            Status = [pscustomobject]@{ state = 'auth_required'; auth_required = $true }
+        }
+    }
+    return [pscustomobject]@{
+        Path = 'status.json'; IsLive = $true
+        Status = [pscustomobject]@{ state = 'starting'; auth_required = $false }
+    }
+}
+function Start-Sleep {
+    param($Seconds)
+    $script:ticks++
+    if ($script:ticks -ge 4) { $script:hostUp = $true }
+}
+function Wait-DtsshHostIdentity { Write-Host 'identity-validated' }
+Start-HostLauncher -Foreground 3>&1
+Write-Host "stopped:$($script:stopped)"
+""", tmp_path)
+
+    assert any("waiting for Dev Tunnels sign-in" in line for line in out)
+    assert "identity-validated" in out
+    assert "waited-exit" in out
+    assert "stopped:False" in out
+
+
+def test_detached_start_signals_auth_wait_to_defer_host_identity_validation(tmp_path):
+    out = _run("""
+function Invoke-CimMethod {
+    param($ClassName, $MethodName, $Arguments, $ErrorAction)
+    return [pscustomobject]@{ ReturnValue = 0; ProcessId = 4321 }
+}
+function Start-Sleep { param($Seconds) }
+function Read-LiveLauncherStatus {
+    return [pscustomobject]@{
+        Path = 'status.json'; IsLive = $true
+        Status = [pscustomobject]@{ state = 'auth_required'; auth_required = $true }
+    }
+}
+Start-HostLauncher 3>&1
+Write-Host "waiting-auth:$($script:LauncherWaitingForAuth)"
+""", tmp_path)
+
+    assert any("dtssh login" in line for line in out)
+    assert "waiting-auth:True" in out
 
 
 def _python_check(tmp_path: Path, path_dirs: list[Path]) -> subprocess.CompletedProcess:

@@ -61,10 +61,15 @@ def test_launcher_and_installer_auth_backoff_contracts() -> None:
     assert "[int]$AuthBackoffInitialSec = 60" in launcher_text
     assert "[int]$AuthBackoffMaxSec   = 300" in launcher_text
     assert "function Get-LauncherStatusPath" in launcher_text
+    assert "function Get-ChildLogPaths" in launcher_text
     assert "function Write-LauncherStatus" in launcher_text
     assert "function Test-DevTunnelAuthError" in launcher_text
     assert "function Get-DevTunnelAuthState" in launcher_text
     assert "function Read-BoundedTail" in launcher_text
+    assert "function New-LauncherMonitorState" in launcher_text
+    assert "function Invoke-LauncherChildExitTransition" in launcher_text
+    assert "function Invoke-LauncherAuthWaitStep" in launcher_text
+    assert "function Invoke-LauncherHealthTransition" in launcher_text
     assert "$script:OwnedChildLaunched = $true" in launcher_text
     assert "$script:OwnedChildLogsConsumed = $false" in launcher_text
     assert "SESSION REAP deferred: Dev Tunnels sign-in required" in launcher_text
@@ -75,6 +80,8 @@ def test_launcher_and_installer_auth_backoff_contracts() -> None:
     assert "function Get-LauncherStatusPath" in installer_text
     assert "function Read-LiveLauncherStatus" in installer_text
     assert "function Get-DevTunnelAuthState" in installer_text
+    assert "if (-not $NoStart -and -not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }" in installer_text
+    assert "if (-not $script:LauncherWaitingForAuth) { Wait-DtsshHostIdentity }" in installer_text
     assert "dtssh host launcher is alive and waiting for Dev Tunnels sign-in" in installer_text
     assert "devtunnel sign-in required" in installer_text
 
@@ -276,26 +283,22 @@ def test_launcher_status_is_alias_port_scoped_and_verifies_pid_start_time(
 
 @pytest.mark.skipif(PWSH is None or os.name != "nt", reason="Windows PowerShell 7 required")
 @pytest.mark.guard
-def test_latched_host_auth_rejection_backs_off_even_when_user_show_reports_logged_in(
+def test_production_monitor_transitions_cover_latched_backoff_adopted_host_and_recovery(
     tmp_path: Path,
 ) -> None:
-    """Exercise real auth-backoff state transitions:
-    1) Cached `user show: Logged in` does not reset exponential backoff after host rejection.
-    2) Adopted process exits do not attribute stale stderr logs.
-    3) Live host auth_required -> `show` succeeds with 0 conns clears auth latch and resumes normal unhealthy counting.
-    """
+    """Exercise the real extracted production transition functions without touching live Windows processes."""
     funcs = _extract_functions(
         LAUNCHER,
         [
             "Format-SingleLineDiagnostic",
             "Test-DevTunnelAuthError",
             "Read-BoundedTail",
+            "Get-ChildLogPaths",
+            "New-LauncherMonitorState",
+            "Invoke-LauncherChildExitTransition",
+            "Invoke-LauncherAuthWaitStep",
+            "Invoke-LauncherHealthTransition",
         ],
-    )
-    err_log = tmp_path / "dtssh-host.err.log"
-    err_log.write_text(
-        "devtunnel create: Unauthorized tunnel creation access: Anonymous does not have 'create' access scope\n",
-        encoding="utf-8",
     )
     script = (
         "$ErrorActionPreference = 'Stop'\n"
@@ -303,55 +306,91 @@ def test_latched_host_auth_rejection_backs_off_even_when_user_show_reports_logge
         + "\n"
         + dedent(
             f"""
-            $childErr = '{err_log}'
-            $authBackoffInit = 60
-            $authBackoffMax  = 300
+            $dir = '{tmp_path}'
+            $script:fakeAuthState = 'authenticated'
+            function Get-DevTunnelAuthState {{
+                param([Parameter(Mandatory)][string]$DtsshPath)
+                return [pscustomobject]@{{ State = $script:fakeAuthState; Detail = $script:fakeAuthState }}
+            }}
 
-            # Scenario A: 3 consecutive owned host exits with cached `Logged in`
-            $authBlocked = $false
-            $authLatchedRejection = $false
-            $authBackoffSec = $authBackoffInit
+            # 1) Per-launch log isolation across concurrent aliases.
+            $logsA = Get-ChildLogPaths -Directory $dir -AliasName 'alias-a' -ListenPort 2222 -LauncherPid 101 -Sequence 1
+            $logsB = Get-ChildLogPaths -Directory $dir -AliasName 'alias-b' -ListenPort 2223 -LauncherPid 202 -Sequence 1
+            [IO.File]::WriteAllText($logsA.ErrPath, 'transient exit')
+            [IO.File]::WriteAllText($logsB.ErrPath, "devtunnel create: Unauthorized tunnel creation access: Anonymous does not have 'create' access scope")
+
+            $now = [datetime]::new(2026, 12, 29, 12, 0, 0, [DateTimeKind]::Utc)
+            $stateA = New-LauncherMonitorState -StartupAuth ([pscustomobject]@{{ State = 'authenticated'; Detail = 'Logged in' }}) -Now $now
+            $stateA.OwnedChildLaunched = $true
+            $stateA.OwnedChildLogsConsumed = $false
+            $stateA.OwnedChildOutPath = $logsA.OutPath
+            $stateA.OwnedChildErrPath = $logsA.ErrPath
+            $exitA = Invoke-LauncherChildExitTransition -State $stateA -ExitCode 1 -DtsshPath 'dtssh.exe' -Now $now
+
+            # 2) Alias B hits auth error while cached `user show` still reports `authenticated` -> latched exponential backoff.
+            $stateB = New-LauncherMonitorState -StartupAuth ([pscustomobject]@{{ State = 'authenticated'; Detail = 'Logged in' }}) -Now $now
             $backoffs = @()
-            for ($attempt = 1; $attempt -le 4; $attempt++) {{
-                $owned = $true
-                $consumed = $false
-                $diag = if ($owned -and -not $consumed) {{ $consumed = $true; Read-BoundedTail -Path $childErr }} else {{ '' }}
-                $childAuthError = Test-DevTunnelAuthError -Text $diag
-                if ($childAuthError) {{
-                    $wasBlocked = $authBlocked
-                    $authBlocked = $true
-                    $authLatchedRejection = $true
-                    $authBackoffSec = if ($wasBlocked) {{ [Math]::Min($authBackoffMax, $authBackoffSec * 2) }} else {{ $authBackoffInit }}
-                    $backoffs += $authBackoffSec
+            for ($i = 1; $i -le 4; $i++) {{
+                $stateB.OwnedChildLaunched = $true
+                $stateB.OwnedChildLogsConsumed = $false
+                $stateB.OwnedChildOutPath = $logsB.OutPath
+                $stateB.OwnedChildErrPath = $logsB.ErrPath
+                $t = Invoke-LauncherChildExitTransition -State $stateB -ExitCode 1 -DtsshPath 'dtssh.exe' -Now $now
+                $backoffs += $t.BackoffSec
+                # Before deadline -> sleep; at deadline -> probe_start WITHOUT clearing latch.
+                $beforeStep = Invoke-LauncherAuthWaitStep -State $stateB -DtsshPath 'dtssh.exe' -PollCapSec 5 -Now ($now.AddSeconds(1))
+                $atDeadline = Invoke-LauncherAuthWaitStep -State $stateB -DtsshPath 'dtssh.exe' -PollCapSec 5 -Now $stateB.AuthNextRetryAt
+                if ($beforeStep.Action -cne 'sleep' -or $atDeadline.Action -cne 'probe_start') {{
+                    throw "Unexpected wait step: $($beforeStep.Action) / $($atDeadline.Action)"
                 }}
             }}
 
-            # Scenario B: Adopted process exit must NOT attribute stale err log
-            $adoptedOwned = $false
-            $adoptedDiag = if ($adoptedOwned) {{ Read-BoundedTail -Path $childErr }} else {{ '' }}
-            $adoptedAuthError = Test-DevTunnelAuthError -Text $adoptedDiag
+            # 3) A subsequent non-auth exit on a latched probe while `user show` still says cached `authenticated` MUST keep latch!
+            $logsB2 = Get-ChildLogPaths -Directory $dir -AliasName 'alias-b' -ListenPort 2223 -LauncherPid 202 -Sequence 2
+            [IO.File]::WriteAllText($logsB2.ErrPath, 'transient network drop')
+            $stateB.OwnedChildLaunched = $true
+            $stateB.OwnedChildLogsConsumed = $false
+            $stateB.OwnedChildOutPath = $logsB2.OutPath
+            $stateB.OwnedChildErrPath = $logsB2.ErrPath
+            $nonAuthOnLatch = Invoke-LauncherChildExitTransition -State $stateB -ExitCode 1 -DtsshPath 'dtssh.exe' -Now $now
+            $nonAuthKeptLatch = ($nonAuthOnLatch.Kind -ceq 'auth_required' -and $stateB.AuthLatchedRejection -and $stateB.AuthBlocked)
 
-            # Scenario C: Live host had authBlocked=$true, then `show` returns 0 conns -> clears auth latch and counts unhealthy
-            $liveAuthBlocked = $true
-            $liveLatched = $true
-            $liveBackoff = 240
-            $failCount = 0
-            $conns = 0
-            $relayVerified = ($conns -ge 0)
-            $relayOk = ($conns -gt 0)
-            if ($liveAuthBlocked -and $relayVerified) {{
-                $liveAuthBlocked = $false
-                $liveLatched = $false
-                $liveBackoff = $authBackoffInit
-            }}
-            if (-not $relayOk) {{ $failCount++ }}
+            # 4) Startup auth_required applies to an ADOPTED live host too (blocks premature reap), and adopted exit ignores stale logs.
+            $adoptedState = New-LauncherMonitorState -StartupAuth ([pscustomobject]@{{ State = 'auth_required'; Detail = 'Not logged in' }}) -AdoptedHostPid 999 -Now $now
+            $adoptedBlockedAtStart = $adoptedState.AuthBlocked
+            # Forced local banner check (RelayChecked=$false) must preserve auth_required, NOT mark healthy!
+            $forcedLocal = Invoke-LauncherHealthTransition -State $adoptedState -RelayConnections -1 -RelayChecked $false -HasTunnelId $true -ScheduledHealthCheck $false -SshdOk $true -ConsecutiveFailureLimit 2 -DtsshPath 'dtssh.exe'
+            # Relay show returns 0 conns (auth succeeded!) -> clears auth block and increments FailCount.
+            $zeroConns = Invoke-LauncherHealthTransition -State $adoptedState -RelayConnections 0 -RelayChecked $true -HasTunnelId $true -ScheduledHealthCheck $true -SshdOk $true -ConsecutiveFailureLimit 2 -DtsshPath 'dtssh.exe'
+            # Adopted child exit with stale auth err path must NOT attribute stale logs when OwnedChildLaunched=$false.
+            $adoptedState.OwnedChildLaunched = $false
+            $adoptedState.OwnedChildErrPath = $logsB.ErrPath
+            $adoptedExit = Invoke-LauncherChildExitTransition -State $adoptedState -ExitCode 1 -DtsshPath 'dtssh.exe' -Now $now
+
+            # 5) Unlatched startup auth_required backs off while Not logged in, then recovers automatically when Logged in.
+            $script:fakeAuthState = 'auth_required'
+            $unlatched = New-LauncherMonitorState -StartupAuth ([pscustomobject]@{{ State = 'auth_required'; Detail = 'Not logged in' }}) -InitialBackoffSec 60 -MaxBackoffSec 300 -Now $now
+            $waitStillOut = Invoke-LauncherAuthWaitStep -State $unlatched -DtsshPath 'dtssh.exe' -PollCapSec 5 -Now $unlatched.AuthNextRetryAt
+            $backoffAfterOut = $unlatched.AuthBackoffSec
+            $script:fakeAuthState = 'authenticated'
+            $waitRecovered = Invoke-LauncherAuthWaitStep -State $unlatched -DtsshPath 'dtssh.exe' -PollCapSec 5 -Now $unlatched.AuthNextRetryAt
+
+            # 6) Health check clears latched rejection on positive relay connections + sshd banner.
+            $healthRecovered = Invoke-LauncherHealthTransition -State $stateB -RelayConnections 1 -RelayChecked $true -HasTunnelId $true -ScheduledHealthCheck $true -SshdOk $true -ConsecutiveFailureLimit 2 -DtsshPath 'dtssh.exe'
 
             [pscustomobject]@{{
-                backoffs          = $backoffs
-                adopted_auth_err  = $adoptedAuthError
-                live_auth_cleared = (-not $liveAuthBlocked -and -not $liveLatched)
-                live_backoff      = $liveBackoff
-                live_fail_count   = $failCount
+                distinct_logs          = ($logsA.ErrPath -ne $logsB.ErrPath)
+                alias_a_exit           = $exitA.Kind
+                latched_backoffs       = $backoffs
+                non_auth_keeps_latch   = $nonAuthKeptLatch
+                adopted_blocked_start  = $adoptedBlockedAtStart
+                forced_local_outcome   = $forcedLocal.Outcome
+                zero_conns_cleared     = (-not $adoptedState.AuthBlocked -and $adoptedState.FailCount -eq 1 -and $zeroConns.Outcome -ceq 'unhealthy')
+                adopted_exit_kind      = $adoptedExit.Kind
+                unlatched_wait_out     = $waitStillOut.Action
+                unlatched_backoff_out  = $backoffAfterOut
+                unlatched_recovered    = ($waitRecovered.Action -ceq 'recovered_start' -and -not $unlatched.AuthBlocked)
+                health_cleared_latch   = ($healthRecovered.Outcome -ceq 'healthy' -and -not $stateB.AuthBlocked -and -not $stateB.AuthLatchedRejection -and $stateB.AuthBackoffSec -eq 60)
             }} | ConvertTo-Json -Compress
             """
         )
@@ -359,19 +398,27 @@ def test_latched_host_auth_rejection_backs_off_even_when_user_show_reports_logge
     proc = _run_pwsh(script)
     assert proc.returncode == 0, proc.stderr + proc.stdout
     data = json.loads(proc.stdout.strip())
-    assert data["backoffs"] == [60, 120, 240, 300]
-    assert data["adopted_auth_err"] is False
-    assert data["live_auth_cleared"] is True
-    assert data["live_backoff"] == 60
-    assert data["live_fail_count"] == 1
+    assert data["distinct_logs"] is True
+    assert data["alias_a_exit"] == "restart"
+    assert data["latched_backoffs"] == [60, 120, 240, 300]
+    assert data["non_auth_keeps_latch"] is True
+    assert data["adopted_blocked_start"] is True
+    assert data["forced_local_outcome"] == "auth_required_preserved"
+    assert data["zero_conns_cleared"] is True
+    assert data["adopted_exit_kind"] == "restart"
+    assert data["unlatched_wait_out"] == "backoff"
+    assert data["unlatched_backoff_out"] == 120
+    assert data["unlatched_recovered"] is True
+    assert data["health_cleared_latch"] is True
 
 
 @pytest.mark.skipif(PWSH is None or os.name != "nt", reason="Windows PowerShell 7 required")
 @pytest.mark.guard
-def test_install_host_status_reports_dtssh_login_and_explicit_tunnel_without_false_restart_advice(
+def test_install_host_status_reports_dtssh_login_and_honors_live_launcher_auth_rejection(
     tmp_path: Path,
 ) -> None:
-    """Run real `install-host.ps1 status` with isolated LOCALAPPDATA and fake devtunnel/dtssh."""
+    """Run real `install-host.ps1 status` with isolated LOCALAPPDATA and fake devtunnel/dtssh,
+    including verifying that a live launcher's latched auth_required overrides cached `Logged in`."""
     local_app = tmp_path / "localappdata"
     install_dir = local_app / "agent-ssh-dtssh"
     dtssh_bin = local_app / "dtssh" / "bin"
@@ -379,7 +426,6 @@ def test_install_host_status_reports_dtssh_login_and_explicit_tunnel_without_fal
     dtssh_bin.mkdir(parents=True)
 
     (dtssh_bin / "dtssh.cmd").write_text("@echo off\necho dtssh 0.1.0-test\nexit /b 0\n", encoding="utf-8")
-    # Provide devtunnel.cmd on PATH (no sibling devtunnel.exe so Get-DevTunnelExe resolves PATH).
     (dtssh_bin / "devtunnel.cmd").write_text(
         dedent(
             """\
@@ -422,6 +468,7 @@ def test_install_host_status_reports_dtssh_login_and_explicit_tunnel_without_fal
     assert "explicit-tid.usw2: sign-in required" in combined
     assert "install-host.ps1 stop; start" not in combined
 
+    # Healthy logged-in state with explicit tunnel.
     env["FAKE_STATE"] = "logged_in"
     proc_ok = _run_pwsh(
         f"& '{INSTALLER}' -Action status -Alias 'test-box' -Port 29991 -Tunnel 'explicit-tid.usw2' 3>&1",
@@ -432,133 +479,39 @@ def test_install_host_status_reports_dtssh_login_and_explicit_tunnel_without_fal
     assert "devtunnel auth: logged in" in combined_ok
     assert "explicit-tid.usw2: 1 host connection(s)" in combined_ok
 
-
-@pytest.mark.skipif(PWSH is None or os.name != "nt", reason="Windows PowerShell 7 required")
-@pytest.mark.guard
-def test_launcher_process_defers_host_spawns_during_auth_required_and_recovers_on_login(
-    tmp_path: Path,
-) -> None:
-    """Run the real dtssh-host-launcher.ps1 process against stubbed devtunnel/dtssh."""
-    local_app = tmp_path / "localappdata"
-    bin_dir = local_app / "dtssh" / "bin"
-    bin_dir.mkdir(parents=True)
-    mode_file = tmp_path / "auth-mode.txt"
-    mode_file.write_text("auth_required", encoding="utf-8")
-    spawn_log = tmp_path / "dtssh-spawns.log"
-
-    (bin_dir / "devtunnel.cmd").write_text(
-        dedent(
-            f"""\
-            @echo off
-            set /p MODE=<"{mode_file}"
-            if "%1"=="user" goto :user
-            if "%1"=="show" goto :show
-            exit 1
-            :user
-            if "%MODE%"=="auth_required" (
-              echo {{"status":"Not logged in"}}
-              exit 0
-            )
-            echo {{"status":"Logged in","account":"example@example.com"}}
-            exit 0
-            :show
-            if "%MODE%"=="auth_required" (
-              echo Entra ID login required. 1>&2
-              exit 3
-            )
-            echo Host connections : 1
-            exit 0
-            """
-        ),
-        encoding="utf-8",
-    )
-    (bin_dir / "dtssh.cmd").write_text(
-        dedent(
-            f"""\
-            @echo off
-            echo %* >> "{spawn_log}"
-            ping -n 30 127.0.0.1 >nul
-            exit 0
-            """
-        ),
-        encoding="utf-8",
-    )
-
-    alias = f"testauth{os.getpid()}"
-    port = 29993
-    status_path = local_app / "agent-ssh-dtssh" / f"launcher-status-{alias}-{port}.json"
-    env = os.environ.copy()
-    env["LOCALAPPDATA"] = str(local_app)
-    env["PATH"] = f"{bin_dir};{env.get('PATH', '')}"
-    assert PWSH is not None
-    proc = subprocess.Popen(  # noqa: S603 - resolved local PowerShell, fixed script
+    # Cached `user show: Logged in` + NO tunnel record, but live launcher latched auth_required=true!
+    # Run inside the same pwsh process so $PID + StartTime match the written launcher-status file.
+    launcher_funcs = _extract_functions(
+        LAUNCHER,
         [
-            PWSH,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(LAUNCHER),
-            "-Alias",
-            alias,
-            "-Port",
-            str(port),
-            "-Tunnel",
-            "tid-auth.usw2",
-            "-AuthBackoffInitialSec",
-            "2",
-            "-AuthBackoffMaxSec",
-            "4",
-            "-PressureCheckSec",
-            "1",
-            "-GracePeriodSec",
-            "2",
-            "-HealthCheckSec",
-            "2",
+            "Get-LauncherStatusPath",
+            "Get-CurrentProcessStartTicks",
+            "Format-SingleLineDiagnostic",
+            "Write-LauncherStatus",
         ],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
     )
-    try:
-        import time
+    proc_latched = _run_pwsh(
+        launcher_funcs
+        + "\n"
+        + dedent(
+            f"""
+            $Alias = 'test-box'
+            $Port = 29991
+            $script:LauncherStartTicks = Get-CurrentProcessStartTicks
+            $stPath = Get-LauncherStatusPath -Directory '{install_dir}' -AliasName $Alias -ListenPort $Port
+            Write-LauncherStatus -Path $stPath -State 'auth_required' -AuthRequired $true `
+                -Reason "Unauthorized tunnel creation access" -Remediation 'dtssh login' `
+                -BackoffSec 120 -NextRetryAt ([DateTime]::UtcNow.AddSeconds(120))
+            & '{INSTALLER}' -Action status -Alias 'test-box' -Port 29991 3>&1
+            """
+        ),
+        env=env,
+    )
+    assert proc_latched.returncode == 0, proc_latched.stderr + proc_latched.stdout
+    combined_latched = proc_latched.stdout + "\n" + proc_latched.stderr
+    assert "devtunnel sign-in required" in combined_latched
+    assert "Unauthorized tunnel creation access" in combined_latched
+    assert "dtssh login" in combined_latched
+    assert "install-host.ps1 stop; start" not in combined_latched
 
-        # Wait up to 15s for launcher-status to record auth_required.
-        deadline = time.monotonic() + 15.0
-        status = None
-        while time.monotonic() < deadline:
-            if status_path.is_file():
-                try:
-                    status = json.loads(status_path.read_text(encoding="utf-8"))
-                    if status.get("state") == "auth_required":
-                        break
-                except ValueError:
-                    pass
-            time.sleep(0.25)
-        assert status is not None and status.get("state") == "auth_required", status
-        assert status.get("auth_required") is True
-        assert status.get("remediation") == "dtssh login"
-        assert status.get("launcher_pid") == proc.pid
-        # Wait past one full backoff cycle while still unauthenticated -> ZERO dtssh spawns!
-        time.sleep(3.5)
-        assert not spawn_log.exists(), f"Unexpected dtssh spawn while unauthenticated: {spawn_log.read_text()}"
-
-        # Flip auth mode to logged_in -> launcher must automatically recover and start dtssh host!
-        mode_file.write_text("logged_in", encoding="utf-8")
-        recover_deadline = time.monotonic() + 15.0
-        while time.monotonic() < recover_deadline and not spawn_log.exists():
-            time.sleep(0.25)
-        assert spawn_log.exists(), "Launcher did not recover and spawn dtssh host after login restored"
-        lines = [line.strip() for line in spawn_log.read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert len(lines) == 1
-        assert f"--alias {alias}" in lines[0]
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
 
