@@ -205,14 +205,10 @@ class WorktreeDiscoveryCache:
         return dict(self._cache)
 
     def _sync_sources(self, resolver: AgentResolver | None) -> None:
-        prev_epoch = self._refresh.epoch
         self._cache = self._refresh.sync_sources(
             resolver, self._cache, self._classify_unsupported, self._fresh_unsupported,
-            self._passive_unsupported, self._project_refresh_sources,
+            self._passive_unsupported, self._project_refresh_sources, self._project_refresh_unsupported,
         )
-        if self._refresh.epoch != prev_epoch:
-            kept = set(self._refresh.sources)
-            self._project_refresh_unsupported = {k: v for k, v in self._project_refresh_unsupported.items() if k in kept}
 
     def render_snapshot(self) -> dict[str, Any]:
         self._sync_sources(self._resolver)

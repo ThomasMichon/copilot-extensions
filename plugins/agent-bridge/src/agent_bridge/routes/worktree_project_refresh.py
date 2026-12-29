@@ -103,9 +103,9 @@ async def run_project_refresh_source(
     is_unsupported: Callable[[str], bool],
     error_cls: type[Exception],
 ) -> tuple[str, list[_Row]]:
-    """Invoke ``list --json --current --refresh`` and classify capability support."""
+    """Invoke ``list --json --mux-details --current --refresh`` and classify capability support."""
     proj_raw, proj_stderr = await run_cmd(
-        ["list", "--json", "--current", "--refresh"], timeout=timeout,
+        ["list", "--json", "--mux-details", "--current", "--refresh"], timeout=timeout,
     )
     if proj_raw is None:
         if is_unsupported(proj_stderr):

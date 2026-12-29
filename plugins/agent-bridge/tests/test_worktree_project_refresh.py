@@ -117,13 +117,13 @@ async def test_refresh_live_uses_current_refresh_and_unblocks_launch_admission(
         assert evidence["sources"]["local"]["diagnostic"] is None
         assert evidence["last_refresh"]["goal_met"] is True
         assert cache.get_all()["local"][0].id == "fresh-wt"
-        assert seen_args[-1] == ["list", "--json", "--current", "--refresh"]
+        assert seen_args[-1] == ["list", "--json", "--mux-details", "--current", "--refresh"]
         # Launch admission check must pass without raising target_inventory_incomplete.
         _require_complete(evidence, project="sample", owner="local")
-        # Subsequent refresh_live goes straight to --current --refresh in one call.
+        # Subsequent refresh_live goes straight to --mux-details --current --refresh in one call.
         before = len(seen_args)
         assert (await cache.refresh_live())["outcome"] == "complete"
-        assert seen_args[before:] == [["list", "--json", "--current", "--refresh"]]
+        assert seen_args[before:] == [["list", "--json", "--mux-details", "--current", "--refresh"]]
     finally:
         await cache.stop()
 
@@ -219,7 +219,7 @@ async def test_stale_unacknowledged_current_roster_still_attempts_project_refres
         assert evidence["completeness"] == "complete"
         assert evidence["sources"]["local"]["diagnostic"] is None
         assert cache.get_all()["local"][0].id == "recovered"
-        assert seen_args[-1] == ["list", "--json", "--current", "--refresh"]
+        assert seen_args[-1] == ["list", "--json", "--mux-details", "--current", "--refresh"]
         _require_complete(evidence, project="sample", owner="local")
     finally:
         await cache.stop()
@@ -351,3 +351,42 @@ async def test_exec_ex_preserves_stdout_json_error_with_stderr_warnings() -> Non
     assert proj_refresh.is_project_refresh_unsupported(
         err, is_option_unsupported=refresh.is_option_unsupported,
     )
+
+
+@pytest.mark.asyncio
+async def test_source_binding_change_clears_negative_project_refresh_verdict_within_same_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = wt.WorktreeDiscoveryCache()
+    same_gen = "3" * 32
+    resolver: Any = SimpleNamespace(
+        agents={"local": AgentConfig(name="local", project="sample", cwd="/old-cli")},
+        inventory_sources={},
+    )
+    cache._resolver = resolver
+    upgraded_cli = False
+
+    async def source(_project: str, args: list[str], **_kwargs: Any) -> tuple[str | None, str]:
+        if not upgraded_cli:
+            if "--current" in args and "--refresh" in args:
+                return None, "--refresh requires --worktree-id"
+            return json.dumps(_envelope(worktree_id="old-cli-wt", generation=same_gen, include_receipt=False)), ""
+        if "--current" in args and "--refresh" in args:
+            return json.dumps(_envelope(worktree_id="new-cli-wt", generation=same_gen, include_receipt=True)), ""
+        return json.dumps(_envelope(worktree_id="new-cli-wt", generation=same_gen, include_receipt=False)), ""
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        first = await cache.refresh_live()
+        assert first["outcome"] == "partial"
+        assert "local" in cache._project_refresh_unsupported
+        # Switch binding (cwd changed) on same source name against same resident generation.
+        upgraded_cli = True
+        resolver.agents["local"] = AgentConfig(name="local", project="sample", cwd="/new-cli")
+        second = await cache.refresh_live()
+        assert second["outcome"] == "complete"
+        assert "local" not in cache._project_refresh_unsupported
+        assert "local" in cache._project_refresh_sources
+        assert cache.get_all()["local"][0].id == "new-cli-wt"
+    finally:
+        await cache.stop()

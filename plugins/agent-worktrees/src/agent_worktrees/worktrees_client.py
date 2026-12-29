@@ -580,6 +580,7 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
                 "error": {"code": code, "message": str(exc), "retry": retry},
             }), flush=True)
             return 1
+    refresh_wait_s: float | None = None
     try:
         # A passive read makes one bounded resident attempt and otherwise
         # returns the labeled saved roster; it never starts or awaits a resident.
@@ -593,6 +594,8 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
         return 0
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
+    if refresh_wait_started is not None:
+        refresh_wait_s = round(max(0.0, time.monotonic() - refresh_wait_started), 3)
     from . import bridge_turn_evidence, list_inventory
 
     inv_error = list_inventory.validate_inventory_args(args)
@@ -607,10 +610,10 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     inventory_selection = list_inventory.describe_inventory_selection(args)
     emitted = dict(result)
     emitted["worktrees"] = filtered_rows
-    if refresh_wait_started is not None and isinstance(emitted.get("project_refresh"), dict):
+    if refresh_wait_s is not None and isinstance(emitted.get("project_refresh"), dict):
         emitted["project_refresh"] = {
             **emitted["project_refresh"],
-            "wait_s": round(max(0.0, time.monotonic() - refresh_wait_started), 3),
+            "wait_s": refresh_wait_s,
         }
     if inventory_selection is not None:
         emitted["inventory_selection"] = inventory_selection

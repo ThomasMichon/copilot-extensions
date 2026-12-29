@@ -293,7 +293,7 @@ class WorktreeRefreshOwner:
 
     def sync_sources(
         self, resolver: AgentResolver | None, rows: dict[str, list[_Row]],
-        *unsupported: set[str],
+        *unsupported: set[str] | dict[str, Any],
     ) -> dict[str, list[_Row]]:
         eligible = [
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
@@ -323,7 +323,11 @@ class WorktreeRefreshOwner:
             self.sources.update(evidence)
             self._admissions.update(admissions)
             for verdicts in unsupported:
-                verdicts.intersection_update(kept)
+                if isinstance(verdicts, set):
+                    verdicts.intersection_update(kept)
+                else:
+                    for key in [k for k in verdicts if k not in kept]:
+                        del verdicts[key]
             return {name: entries for name, entries in rows.items() if name in kept}
         return rows
 

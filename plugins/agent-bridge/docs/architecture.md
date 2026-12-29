@@ -364,7 +364,7 @@ invalid observation times cannot replace a source's last good rows or renew
 their freshness. A plain `--fresh` projection read is not a live-refresh
 acknowledgement: when an explicit refresh (`refresh=true`) receives an
 unacknowledged current-roster-v1 envelope, Bridge invokes the producer's
-explicit project-refresh operation (`list --json --current --refresh`,
+explicit project-refresh operation (`list --json --mux-details --current --refresh`,
 `worktrees-project-refresh-v1`) and requires a verified `project_refresh`
 receipt matching `projection.generation` and
 `1 <= revision <= projection.revision` with `ok: true`. Older residents that

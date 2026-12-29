@@ -436,3 +436,114 @@ def test_publish_records_rejects_project_refresh_on_partial_unobserved_mux(
         assert "complete mux observations" in res["error"]["message"]
     finally:
         rt.shutdown()
+
+
+def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import bridge_turn_evidence, list_cache
+    from agent_worktrees.list_arguments import add_parsers
+
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(aw_cfg, "project_name", lambda: "demo")
+    monkeypatch.setattr(aw_cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(list_cache, "cache_key", lambda *a, **kw: "k")
+    monkeypatch.setattr(list_cache, "note_demand", lambda *a, **kw: None)
+    monkeypatch.setattr(list_watchdog, "pipe_closed", lambda _stream: False)
+    monkeypatch.setattr(client, "read_health", lambda: {"capabilities": [refresh.PROJECT_REFRESH_CAPABILITY]})
+
+    gen = "a" * 32
+
+    def fake_read(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        clock[0] += 2.0  # producer wait
+        return {
+            "ok": True,
+            "contract_version": 1,
+            "worktrees": [{**_row("wt-1"), "last_session_id": "11111111-1111-4111-8111-111111111111"}],
+            "projection": {
+                "quality": "current",
+                "schema_version": projection.SCHEMA_VERSION,
+                "generation": gen,
+                "revision": 7,
+                "observed_at": time.time(),
+                "roster_count": 1,
+                "selected_count": 1,
+            },
+            "project_refresh": {"request_id": req["project_refresh_id"], "generation": gen, "revision": 7},
+        }
+
+    def slow_annotate(*_a: Any, **_kw: Any) -> None:
+        clock[0] += 3.0  # post-read enrichment delay must NOT enter wait_s
+
+    monkeypatch.setattr(client, "read_current", fake_read)
+    monkeypatch.setattr(bridge_turn_evidence, "annotate_list", slow_annotate)
+
+    parser = argparse.ArgumentParser(prog="agent-worktrees")
+    add_parsers(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["list", "--json", "--current", "--refresh"])
+    assert client.emit_current(args) == 0
+    emitted = json.loads(capfd.readouterr().out)
+    assert emitted["project_refresh"]["wait_s"] == pytest.approx(2.0)
+
+
+def test_emit_current_mux_details_project_refresh_skips_bridge_subprocess_on_head_session_rows(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import bridge_turn_evidence, list_cache
+    from agent_worktrees.list_arguments import add_parsers
+
+    monkeypatch.setattr(aw_cfg, "project_name", lambda: "demo")
+    monkeypatch.setattr(aw_cfg, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(list_cache, "cache_key", lambda *a, **kw: "k")
+    monkeypatch.setattr(list_cache, "note_demand", lambda *a, **kw: None)
+    monkeypatch.setattr(list_watchdog, "pipe_closed", lambda _stream: False)
+    monkeypatch.setattr(client, "read_health", lambda: {"capabilities": [refresh.PROJECT_REFRESH_CAPABILITY]})
+
+    observe_calls = 0
+
+    def record_bridge_probe(*_a: Any, **_kw: Any) -> Any:
+        nonlocal observe_calls
+        observe_calls += 1
+        return None
+
+    monkeypatch.setattr(bridge_turn_evidence, "_observe", record_bridge_probe)
+
+    gen = "b" * 32
+
+    def fake_read(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "contract_version": 1,
+            "worktrees": [
+                {
+                    **_row("wt-1"),
+                    "machine": "host-a",
+                    "head_session_id": "22222222-2222-4222-8222-222222222222",
+                }
+            ],
+            "projection": {
+                "quality": "current",
+                "schema_version": projection.SCHEMA_VERSION,
+                "generation": gen,
+                "revision": 8,
+                "observed_at": time.time(),
+                "roster_count": 1,
+                "selected_count": 1,
+            },
+            "project_refresh": {"request_id": req["project_refresh_id"], "generation": gen, "revision": 8},
+        }
+
+    monkeypatch.setattr(client, "read_current", fake_read)
+
+    parser = argparse.ArgumentParser(prog="agent-worktrees")
+    add_parsers(parser.add_subparsers(dest="command"))
+    # Control: without --mux-details, head-session rows trigger _observe.
+    assert client.emit_current(parser.parse_args(["list", "--json", "--current", "--refresh"])) == 0
+    capfd.readouterr()
+    assert observe_calls == 1
+    # With --mux-details (Bridge's exact argv), _observe is suppressed.
+    assert client.emit_current(parser.parse_args(["list", "--json", "--mux-details", "--current", "--refresh"])) == 0
+    emitted = json.loads(capfd.readouterr().out)
+    assert emitted["project_refresh"]["revision"] == 8
+    assert observe_calls == 1
