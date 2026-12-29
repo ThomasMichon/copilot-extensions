@@ -5,12 +5,15 @@ import ast
 import hashlib
 import sys
 from collections import Counter
-from copy import deepcopy
+from copy import copy
 from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
-from retained_actor_presentation import legacy_guardian_projection, snapshot_guardian_projection
+from retained_actor_presentation import (
+    legacy_guardian_projection,
+    snapshot_guardian_projection,
+)
 
 _SPEC = "importlib.util.spec_from_file_location"
 _MODULE = "importlib.util.module_from_spec"
@@ -90,15 +93,43 @@ _INSTALLED_ACTORS = {
 }
 
 
-def _dump_ast(tree: ast.AST) -> str:
-    normalized = deepcopy(tree)
-    for node in ast.walk(normalized):
+def _without_empty_type_parameters(node: ast.AST) -> ast.AST:
+    """Keep the original tree untouched, copying only changed branches."""
+    replacement = node
+    for field, value in ast.iter_fields(node):
         if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and getattr(node, "type_params", None) == []
+            field == "type_params" and value == []
+            and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         ):
             # Python 3.12 added this empty field; nonempty type parameters stay pinned.
-            setattr(node, "_fields", tuple(field for field in node._fields if field != "type_params"))
+            if replacement is node:
+                replacement = copy(node)
+            vars(replacement)["_fields"] = tuple(name for name in node._fields if name != field)
+            continue
+        normalized: object
+        if isinstance(value, ast.AST):
+            normalized = _without_empty_type_parameters(value)
+        elif isinstance(value, list):
+            items = value
+            for index, item in enumerate(value):
+                if isinstance(item, ast.AST):
+                    child = _without_empty_type_parameters(item)
+                    if child is not item:
+                        if items is value:
+                            items = value.copy()
+                        items[index] = child
+            normalized = items
+        else:
+            continue
+        if normalized is not value:
+            if replacement is node:
+                replacement = copy(node)
+            setattr(replacement, field, normalized)
+    return replacement
+
+
+def _dump_ast(tree: ast.AST) -> str:
+    normalized = _without_empty_type_parameters(tree)
     options = {"show_empty": True} if sys.version_info >= (3, 13) else {}
     return ast.dump(normalized, **options)
 
