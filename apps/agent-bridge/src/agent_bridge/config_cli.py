@@ -152,27 +152,89 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
     from .cold_store_sources import scan_cold_store_registry
     from .provider_sources import scan_provider_registry
 
-    report = scan_provider_registry()
-    cold_report = scan_cold_store_registry()
+    do_fix = bool(getattr(args, "fix", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    providers_removed: tuple[str, ...] = ()
+    cold_store_removed: tuple[str, ...] = ()
+    providers_would_remove: tuple[str, ...] = ()
+    cold_store_would_remove: tuple[str, ...] = ()
+    providers_failed: tuple[tuple[str, str], ...] = ()
+    cold_store_failed: tuple[tuple[str, str], ...] = ()
+    if do_fix:
+        from .doctor_remediation import prune_stale_provider_dropins
+
+        remediated = prune_stale_provider_dropins(dry_run=dry_run)
+        report = remediated.provider_report
+        cold_report = remediated.cold_store_report
+        providers_removed = remediated.providers_removed
+        cold_store_removed = remediated.cold_store_removed
+        providers_would_remove = remediated.providers_would_remove
+        cold_store_would_remove = remediated.cold_store_would_remove
+        providers_failed = remediated.providers_failed
+        cold_store_failed = remediated.cold_store_failed
+    else:
+        report = scan_provider_registry()
+        cold_report = scan_cold_store_registry()
+
+    has_unlink_failures = bool(providers_failed or cold_store_failed)
     if args.json:
         from .__main__ import _json_out
 
-        _json_out(
-            {
-                "registry": "providers.d",
-                "authority": report.snapshot.authority.value,
-                "active": sorted(report.manifests),
-                "findings": [f.to_dict() for f in report.findings],
-                "cold_store_registry": "cold-store-providers.d",
-                "cold_store_authority": cold_report.snapshot.authority.value,
-                "cold_store_active": sorted(cold_report.manifests),
-                "cold_store_findings": [f.to_dict() for f in cold_report.findings],
-            }
-        )
+        payload: dict[str, object] = {
+            "registry": "providers.d",
+            "authority": report.snapshot.authority.value,
+            "active": sorted(report.manifests),
+            "findings": [f.to_dict() for f in report.findings],
+            "cold_store_registry": "cold-store-providers.d",
+            "cold_store_authority": cold_report.snapshot.authority.value,
+            "cold_store_active": sorted(cold_report.manifests),
+            "cold_store_findings": [f.to_dict() for f in cold_report.findings],
+        }
+        if do_fix:
+            payload["fixed"] = (not dry_run) and (not has_unlink_failures)
+            payload["dry_run"] = dry_run
+            payload["removed"] = list(providers_removed)
+            payload["cold_store_removed"] = list(cold_store_removed)
+            if has_unlink_failures:
+                payload["failed"] = [
+                    {"path": path, "error": error} for path, error in providers_failed
+                ]
+                payload["cold_store_failed"] = [
+                    {"path": path, "error": error} for path, error in cold_store_failed
+                ]
+            if dry_run:
+                payload["would_remove"] = list(providers_would_remove)
+                payload["cold_store_would_remove"] = list(cold_store_would_remove)
+        _json_out(payload)
     else:
+        if do_fix:
+            if dry_run:
+                planned = [*providers_would_remove, *cold_store_would_remove]
+                if planned:
+                    print(f"[DRY-RUN] Would remove {len(planned)} stale drop-in(s):")
+                    for path in planned:
+                        print(f"  - {path}")
+                else:
+                    print("[DRY-RUN] No stale schema-v1 drop-ins would be removed.")
+            else:
+                total_removed = [*providers_removed, *cold_store_removed]
+                if total_removed:
+                    print(f"[OK] Removed {len(total_removed)} stale drop-in(s):")
+                    for path in total_removed:
+                        print(f"  - {path}")
+                elif not has_unlink_failures:
+                    print("[OK] No stale schema-v1 drop-ins to remove.")
+                total_failed = [*providers_failed, *cold_store_failed]
+                if total_failed:
+                    print(
+                        f"[FAIL] Could not remove {len(total_failed)} stale drop-in(s):",
+                        file=sys.stderr,
+                    )
+                    for path, error in total_failed:
+                        print(f"  - {path}: {error}", file=sys.stderr)
         _print_registry_findings("providers.d", report, "provider namespace(s)")
         _print_registry_findings("cold-store-providers.d", cold_report, "capability/capabilities")
-    if report.findings or cold_report.findings:
+    if report.findings or cold_report.findings or has_unlink_failures:
         sys.exit(1)
 
 
@@ -187,6 +249,17 @@ def register_config_commands(sub: argparse._SubParsersAction[argparse.ArgumentPa
     telemetry_registrar(sub)
     doctor_p = sub.add_parser("doctor", help="Audit provider drop-ins and report exact stale-entry cleanup")
     doctor_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured provider findings")
+    doctor_p.add_argument(
+        "--fix",
+        action="store_true",
+        help="Remove verified stale schema-v1 drop-ins superseded by active plugin roots",
+    )
+    doctor_p.add_argument(
+        "--dry-run",
+        "-n",
+        action="store_true",
+        help="Preview stale drop-ins that --fix would remove without modifying files",
+    )
     doctor_p.set_defaults(func=_cmd_doctor)
 
     config_p = sub.add_parser("config", help="Manage configuration and topology profiles")
