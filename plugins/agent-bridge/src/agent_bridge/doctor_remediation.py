@@ -102,7 +102,7 @@ def _read_schema_v1_dropin(
     if not isinstance(raw, dict):
         return None
     schema_version = raw.get("schema_version")
-    if isinstance(schema_version, bool) or schema_version != 1:
+    if type(schema_version) is not int or schema_version != 1:
         return None
     plugin = raw.get("plugin")
     plugin_root = raw.get("plugin_root")
@@ -263,13 +263,13 @@ def prune_stale_provider_dropins(
     provider_report = scan_provider_registry(
         directory=providers_root,
         activation_report=activation,
-        include_plugins=True,
+        include_plugins=None,
         use_cache=False,
     )
     cold_report = scan_cold_store_registry(
         directory=cold_store_root,
         activation_report=activation,
-        include_plugins=True,
+        include_plugins=None,
         use_cache=False,
     )
 
@@ -321,19 +321,19 @@ def prune_stale_provider_dropins(
         cold_candidates, registry_root=cold_dir, target_field="capability",
     )
 
-    if prov_removed or cold_removed:
+    if prov_candidates or cold_candidates:
         clear_provider_discovery_cache()
         clear_cold_store_discovery_cache()
         provider_report = scan_provider_registry(
             directory=providers_root,
             activation_report=activation,
-            include_plugins=True,
+            include_plugins=None,
             use_cache=False,
         )
         cold_report = scan_cold_store_registry(
             directory=cold_store_root,
             activation_report=activation,
-            include_plugins=True,
+            include_plugins=None,
             use_cache=False,
         )
 

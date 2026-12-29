@@ -554,3 +554,93 @@ def test_doctor_fix_dry_run_previews_without_deleting_files(
     assert payload["removed"] == []
     assert payload["would_remove"] == [str(stale_cs)]
     assert stale_cs.exists()
+
+
+def test_doctor_fix_respects_env_override_rejects_float_schema_and_rescans_when_already_gone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    prov_dir = bridge_cfg / "providers.d"
+    cold_dir = bridge_cfg / "cold-store-providers.d"
+    prov_dir.mkdir(parents=True)
+    cold_dir.mkdir(parents=True)
+
+    live_cs = tmp_path / "main-marketplace" / "plugins" / "agent-codespaces"
+    cs_source, _, cs_shim = _make_plugin(
+        live_cs,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    # 1. With AGENT_BRIDGE_PROVIDERS_DIR set, walk_plugins is disabled, so an
+    # active valid v1 drop-in pointing to the live root must NOT be deleted.
+    active_dropin = prov_dir / "agent-codespaces.json"
+    active_dropin.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(live_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+    # 2. Float schema_version (1.0) is invalid and must NOT be treated as schema v1.
+    float_dropin = prov_dir / "float-schema.json"
+    float_dropin.write_text(
+        json.dumps({
+            "schema_version": 1.0,
+            "plugin": cs_source,
+            "plugin_root": str(live_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.setenv("AGENT_BRIDGE_PROVIDERS_DIR", str(prov_dir))
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    activation = _activation([(cs_source, live_cs)])
+
+    res_override = prune_stale_provider_dropins(activation_resolver=lambda **_: activation)
+    assert res_override.providers_removed == ()
+    assert active_dropin.exists()
+    assert float_dropin.exists()
+
+    # 3. Without override, float_dropin still stays untouched; if another process
+    # removes a stale candidate before unlink, doctor --fix still rescans cleanly.
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    float_dropin.unlink()
+    active_dropin.unlink()
+    old_cs = tmp_path / "installed-plugins" / "agent-codespaces"
+    old_cs_shim = _make_shim(
+        old_cs / "bin" / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    )
+    stale_cs = prov_dir / "agent-codespaces.json"
+    stale_cs.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(old_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(old_cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    res_raced = prune_stale_provider_dropins(
+        activation_resolver=lambda **_: activation,
+        before_unlink=lambda: stale_cs.unlink(),
+    )
+    assert res_raced.providers_removed == ()
+    assert res_raced.provider_report.findings == ()
