@@ -17,6 +17,7 @@ from agent_procutil._daemon_instance_identity import birth_identity, identity_st
 _LIMIT = 16 * 1024
 _NONCE = re.compile(r"[0-9a-f]{32}")
 _FAILED = "launch-failed.json"
+_PREPARING = ".preparing-"
 _LINUX_DOMAIN = re.compile(r"linux:([0-9a-f-]{36}):([1-9][0-9]*)")
 _INITIAL_PID_NS = 0xEFFFFFFC  # Linux procfs PROC_PID_INIT_INO
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -188,14 +189,68 @@ def _same_receipt_origin(data: dict[str, Any]) -> bool:
 
 def record_launch_failure(task_file: Path, binding: dict[str, Any]) -> None:
     folder = _directory(task_file)
-    with tempfile.NamedTemporaryFile(dir=folder, prefix=".failed-") as stream:
-        stream.write(json.dumps({
-            "binding": binding, "domain": _failure_domain(), "host": _failure_host(),
-        }).encode())
+    _publish_scope_record(folder / _FAILED, {
+        "binding": binding, "domain": _failure_domain(), "host": _failure_host(),
+    }, staging=folder, prefix=".failed-")
+
+
+def _publish_scope_record(
+    path: Path, data: dict[str, Any], *, staging: Path, prefix: str,
+) -> None:
+    with tempfile.NamedTemporaryFile(dir=staging, prefix=prefix) as stream:
+        stream.write(json.dumps(data).encode())
         stream.flush()
         os.fsync(stream.fileno())
-        os.link(stream.name, folder / _FAILED)
-    sync_scope_dir(folder)
+        os.link(stream.name, path)
+    sync_scope_dir(path.parent)
+
+
+def preparation_path(task_file: Path) -> Path:
+    return task_file.parent.parent / f"{_PREPARING}{task_file.parent.name}.json"
+
+
+def prepare_scope_directory(root: Path, task_file: Path, binding: dict[str, Any]) -> None:
+    parent = task_file.parent.parent
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if parent.resolve(strict=True) != parent:
+        raise ValueError("native script receipt directory is redirected")
+    for path in (root, parent.parent):
+        sync_scope_dir(path)
+    if os.path.lexists(task_file.parent):
+        raise FileExistsError("scope launch intent already exists")
+    pid = os.getpid()
+    birth = birth_identity(pid)
+    _publish_scope_record(preparation_path(task_file), {
+        "binding": binding.copy(), "domain": birth.rsplit(":", 1)[0], "host": _failure_host(),
+        "pid": pid, "birth": birth,
+    }, staging=parent.parent, prefix=".script-intent-")
+    task_file.parent.mkdir(mode=0o700)
+
+
+def clear_scope_preparation(task_file: Path, *, required: bool = False) -> None:
+    marker = preparation_path(task_file)
+    marker.unlink(missing_ok=not required)
+    sync_scope_dir(marker.parent)
+
+
+def abandoned_preparation(task_file: Path) -> dict[str, Any] | None:
+    try:
+        marker = _read_receipt(preparation_path(task_file))
+        pid, birth, scope = marker.get("pid"), marker.get("birth"), marker.get("binding")
+        if (
+            type(pid) is not int or pid <= 0 or not isinstance(birth, str)
+            or not isinstance(scope, dict) or marker.get("host") is None
+            or marker.get("domain") != birth.rsplit(":", 1)[0] or not _same_receipt_origin(marker)
+            or os.path.lexists(task_file.with_name("started.json"))
+        ):
+            return None
+        if marker["domain"] != _failure_domain() or identity_state(pid, birth) in {
+            "dead", "reused",
+        }:
+            return scope
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 def failure_receipt_matches(path: Path, binding: dict[str, Any]) -> bool:
@@ -225,7 +280,8 @@ def prepare_worker(
 ) -> list[str]:
     """Keep control metadata separate from the task-supplied argv and environment."""
     digest = hashlib.sha256(task_file.read_bytes()).hexdigest()
-    binding["task_sha256"] = digest
+    if binding.get("task_sha256") != digest:
+        raise ValueError("script payload changed after preparation")
     env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"] = json.dumps(binding, sort_keys=True)
     return [sys.executable, "-IB", "-m", "agent_dispatch.script_scope_worker", "--", *args]
 

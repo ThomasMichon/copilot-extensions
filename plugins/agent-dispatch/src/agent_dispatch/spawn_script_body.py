@@ -278,28 +278,35 @@ def _handle_digest(handle: str | None) -> str | None:
 
 
 def _start_scoped_script(
-    task: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
+    scope: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
     argv: list[str], cwd: str | None, env: dict[str, str], qualification: RunnerQualification,
 ) -> tuple[bool, dict[str, Any]]:
     from .client import DispatchError
     from .procutil import _process_tree_kwargs
     from .queue_records import SpawnState
-    from .script_scope_worker import _receipt, prepare_worker, record_launch_failure
+    from .script_scope_worker import (
+        _receipt,
+        clear_scope_preparation,
+        prepare_worker,
+        record_launch_failure,
+    )
     from .supervisor_native_lifecycle import native_restart_unit
 
-    if native_restart_unit() is None:
-        raise ValueError("script worker cannot prove its named supervisor unit")
     instance = task_file.parent.name
     revision = _scope_revision(startup)
-    scope = {
-        "scope": f"agent-daemon-{instance}.scope", "task": str(task["id"]), "worker": worker_id,
-        "reservation": startup["key"], "revision": revision,
-        "publication_base": startup["revision"],
-        "antecedent_sha256": _handle_digest(startup.get("carried_handle")),
-    }
-    prep = prepare_worker(task_file, scope, argv, env)
-    command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())
-    launch_options = _process_tree_kwargs()
+    try:
+        if native_restart_unit() is None:
+            raise ValueError("script worker cannot prove its named supervisor unit")
+        prep = prepare_worker(task_file, scope, argv, env)
+        command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())
+        launch_options = _process_tree_kwargs()
+    except (OSError, RuntimeError, ValueError) as error:
+        try:
+            record_launch_failure(task_file, scope)
+            clear_scope_preparation(task_file)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return False, {"error": str(error)}
     handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
     client, key = startup["client"], startup["key"]
 
@@ -312,6 +319,7 @@ def _start_scoped_script(
     def nonlaunch(detail: str, *, check_publication: bool = False) -> tuple[bool, dict[str, Any]]:
         try:
             record_launch_failure(task_file, scope)
+            clear_scope_preparation(task_file)
             if not check_publication or published(client.get_reservation(key)):
                 client.request_spawn_release(
                     key, detail=detail, finished_startup_revision=revision,
@@ -330,6 +338,7 @@ def _start_scoped_script(
     if row.get("state") != SpawnState.SPAWNED or row.get("startup_complete") is not False:
         return nonlaunch("scope reservation is not accepting startup", check_publication=True)
     try:
+        clear_scope_preparation(task_file, required=True)
         child = subprocess.Popen(  # noqa: S603 -- exact argv from the selected spawn path
             command, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, **launch_options,
         )
@@ -382,6 +391,8 @@ def make_script_spawn(
             return False, {"error": str(exc)}
 
         task_file_path: str | None = None
+        scope: dict[str, Any] | None = None
+        scope_start_called = False
         try:
             startup = task.get("_script_scope_startup")
             from .supervisor_lane_status import RESTART_NATIVE_LANE
@@ -389,29 +400,41 @@ def make_script_spawn(
             native_scope = RESTART_NATIVE_LANE.get()
             if native_scope:
                 from .install_paths import install_dir
-                from .script_scope_worker import _failure_host, require_unified_cgroup, sync_scope_dir
+                from .script_scope_worker import (
+                    _failure_host,
+                    prepare_scope_directory,
+                    require_unified_cgroup,
+                    sync_scope_dir,
+                )
 
                 if not isinstance(startup, dict):
                     return False, {"error": "named supervisor has no script reservation binding"}
                 require_unified_cgroup()
                 if _failure_host() is None:
-                    return False, {"error": "cannot qualify the local script worker receipt origin"}
-                parent = install_dir() / "run" / "script-worker-scopes"
-                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                if parent.resolve(strict=True) != parent:
-                    return False, {"error": "native script receipt directory is redirected"}
-                attempt = json.dumps([str(task["id"]), startup["key"], _scope_revision(startup)])
+                    return False, {"error": "cannot qualify local script worker receipt origin"}
+                root = install_dir()
+                parent = root / "run" / "script-worker-scopes"
+                revision = _scope_revision(startup)
+                attempt = json.dumps([str(task["id"]), startup["key"], revision])
                 scope_dir = parent / hashlib.sha256(attempt.encode()).hexdigest()[:32]
+                task_data = {k: v for k, v in task.items() if not k.startswith("_")}
+                payload = json.dumps(task_data, sort_keys=True).encode()
+                scope = {
+                    "scope": f"agent-daemon-{scope_dir.name}.scope", "task": str(task["id"]),
+                    "worker": worker_id, "reservation": startup["key"], "revision": revision,
+                    "publication_base": startup["revision"],
+                    "antecedent_sha256": _handle_digest(startup.get("carried_handle")),
+                    "task_sha256": hashlib.sha256(payload).hexdigest(),
+                }
+                path = scope_dir / "task.json"
                 try:
-                    scope_dir.mkdir(mode=0o700)
+                    prepare_scope_directory(root, path, scope)
                 except FileExistsError:
                     return False, {"retained": True, "error": "scope launch intent already exists"}
-                path = scope_dir / "task.json"
                 task_file_path = str(path)
                 fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as file:
-                    task_data = {k: v for k, v in task.items() if not k.startswith("_")}
-                    json.dump(task_data, file, sort_keys=True)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(payload)
                     file.flush()
                     os.fsync(file.fileno())
                 for directory in (scope_dir, parent):
@@ -445,9 +468,10 @@ def make_script_spawn(
             if heartbeat_seconds is not None:
                 env["AGENT_DISPATCH_SCRIPT_HEARTBEAT_SECONDS"] = str(heartbeat_seconds)
 
-            if native_scope and isinstance(startup, dict):
+            if scope is not None and isinstance(startup, dict):
+                scope_start_called = True
                 return _start_scoped_script(
-                    task, startup, worker_id, Path(task_file_path), argv, cwd, env, qualification,
+                    scope, startup, worker_id, Path(task_file_path), argv, cwd, env, qualification,
                 )
             from .procutil import _process_tree_kwargs
 
@@ -459,8 +483,18 @@ def make_script_spawn(
                 **_process_tree_kwargs(),
             )
         except (OSError, RuntimeError, ValueError) as exc:
-            if task_file_path:
+            if scope_start_called:
+                return False, {"retained": True, "error": str(exc)}
+            if task_file_path and scope is None:
                 _cleanup_script_task_file(task_file_path, unpublished=True)
+            elif task_file_path and scope is not None:
+                from .script_scope_worker import clear_scope_preparation, record_launch_failure
+
+                try:
+                    record_launch_failure(Path(task_file_path), scope)
+                    clear_scope_preparation(Path(task_file_path))
+                except (OSError, ValueError, RuntimeError):
+                    pass
             return False, {"error": str(exc)}
         start_token = None
         try:

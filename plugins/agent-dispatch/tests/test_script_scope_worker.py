@@ -212,10 +212,25 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
     }
     cgroup = ""
     birth = "linux:boot:123:456"
+    synced: list[Path] = []
+    sync = script_scope_worker.sync_scope_dir
+
+    def sync_directory(path: Path) -> None:
+        sync(path)
+        synced.append(path)
+
+    monkeypatch.setattr(script_scope_worker, "sync_scope_dir", sync_directory)
 
     def publish(key: str, **kwargs: Any) -> dict[str, Any]:
         assert key == current["key"]
         events.append("complete" if kwargs.get("startup_complete") else "reserve")
+        if not kwargs.get("startup_complete"):
+            handle = spawn_script_body._parse_script_body_handle(kwargs["session_handle"])
+            assert handle is not None and handle[3] is not None
+            payload = Path(handle[3])
+            parent = tmp_path / "run" / "script-worker-scopes"
+            assert synced == [tmp_path, parent.parent, parent, payload.parent, parent]
+            assert script_scope_worker.preparation_path(payload).is_file()
         current.update(kwargs)
         return current
 
@@ -242,6 +257,8 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         nonlocal cgroup
         assert events == ["reserve"]
         events.append("launch")
+        original = Path(env["AGENT_DISPATCH_SCRIPT_TASK_FILE"])
+        assert not script_scope_worker.preparation_path(original).exists()
         assert env["DBUS_SESSION_BUS_ADDRESS"] == "fixture-supervisor-bus"
         binding = json.loads(env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"])
         assert command[1] == f"--unit={binding['scope']}"
@@ -292,6 +309,104 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         assert spawn_script_body.script_body_verdict(
             result["session"], 0, None, lambda *_: pytest.fail("lost native receipt"),
         ) == "unknown"
+
+
+def test_closed_preparation_is_recovered_after_interruption_in_mkdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    parent = tmp_path / "run" / "script-worker-scopes"
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    owner = Supervisor(
+        client, spawn_fn=spawn_script_body.make_script_spawn(), repo=TEST_REPO, machine="fixture",
+    )
+    mkdir = Path.mkdir
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(path: Path, *args: Any, **kwargs: Any) -> None:
+        mkdir(path, *args, **kwargs)
+        if path.parent == parent:
+            assert script_scope_worker.preparation_path(path / "task.json").is_file()
+            raise Interrupted()
+
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        prepared = owner._prepare_spawn_task(
+            {**asdict(task), "payload_inline": json.dumps({"argv": ["fixture"]})},
+            asdict(reservation),
+        )
+        with monkeypatch.context() as interrupted, pytest.raises(Interrupted):
+            interrupted.setattr(Path, "mkdir", interrupt)
+            owner.spawn_fn(prepared)
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("unconfirmed launch"))
+        assert owner.spawn_fn(prepared)[1]["retained"]
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    assert queue.get_reservation(reservation.key) == reservation
+    monkeypatch.setattr(script_scope_worker, "identity_state", lambda *_: "dead")
+    assert owner.release_requested_bodies() == 0
+    assert len(list(parent.iterdir())) == 2  # The active row still fences the attempt.
+    closed = queue.fail_spawn(reservation.key, detail="independently closed")
+    replacement = Supervisor(
+        client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+        machine="fixture",
+    )
+    assert replacement.release_requested_bodies() == 0
+    assert not list(parent.iterdir()) and queue.get_reservation(reservation.key) == closed
+
+
+def test_published_preparation_is_recovered_only_after_creator_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit", lambda: "fixture.service",
+    )
+    monkeypatch.setattr(script_scope_runner.RunnerQualification, "command", lambda *a, **k: ["x"])
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    owner = Supervisor(
+        client, spawn_fn=spawn_script_body.make_script_spawn(), repo=TEST_REPO, machine="fixture",
+    )
+    publish = client.record_spawn
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(*args: Any, **kwargs: Any) -> None:
+        publish(*args, **kwargs)
+        raise Interrupted()
+
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        prepared = owner._prepare_spawn_task(
+            {**asdict(task), "payload_inline": json.dumps({"argv": ["fixture"]})},
+            asdict(reservation),
+        )
+        with monkeypatch.context() as interrupted, pytest.raises(Interrupted):
+            interrupted.setattr(client, "record_spawn", interrupt)
+            interrupted.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("launch"))
+            owner.spawn_fn(prepared)
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    assert owner.reconcile() == 0
+    assert owner.release_requested_bodies() == 0
+    row = queue.get_reservation(reservation.key)
+    assert row is not None and row.state == SpawnState.SPAWNED and not row.startup_complete
+    monkeypatch.setattr(script_scope_worker, "identity_state", lambda *_: "dead")
+    assert owner.reconcile() == 0
+    assert owner.release_requested_bodies() == 1
+    row = queue.get_reservation(reservation.key)
+    assert row is not None and row.state == SpawnState.FAILED and row.startup_fenced
+    assert row.conclusion_state == "complete"
+    assert not list((tmp_path / "run" / "script-worker-scopes").iterdir())
 
 
 def test_scoped_startup_with_carried_handle_completes_at_published_revision(

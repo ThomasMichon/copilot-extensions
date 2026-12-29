@@ -100,9 +100,19 @@ def complete_proved_script_startup(owner: Supervisor, row: dict[str, Any]) -> di
     if binding is None:
         return row
     path, scope = binding
-    from .script_scope_worker import launch_failed, verdict
+    from .script_scope_worker import (
+        abandoned_preparation,
+        clear_scope_preparation,
+        launch_failed,
+        record_launch_failure,
+        verdict,
+    )
 
     try:
+        if abandoned_preparation(path) == scope:
+            if not launch_failed(path, scope):
+                record_launch_failure(path, scope)
+            clear_scope_preparation(path)
         if launch_failed(path, scope):
             return owner.client.request_spawn_release(
                 row["key"], detail="scoped script process was not created",
@@ -113,7 +123,7 @@ def complete_proved_script_startup(owner: Supervisor, row: dict[str, Any]) -> di
                 row["key"], session_handle=row["session_handle"], startup_complete=True,
                 startup_revision=row["startup_revision"],
             )
-    except (DispatchError, httpx.TransportError):
+    except (OSError, ValueError, RuntimeError, DispatchError, httpx.TransportError):
         pass
     return row
 
@@ -192,15 +202,23 @@ def _retire_unpublished(path: Path, scope: dict[str, Any], receipt: Path, marker
 
 
 def _sweep_unpublished_failure(owner: Supervisor, path: Path) -> None:
-    from .script_scope_worker import _FAILED, _directory, _read_receipt, failure_receipt_matches
+    from .script_scope_worker import (
+        _FAILED,
+        _directory,
+        _read_receipt,
+        abandoned_preparation,
+        failure_receipt_matches,
+        preparation_path,
+    )
 
     receipt = path.with_name(_FAILED)
     marker = path.parent.parent / f"{_RETIRING_PREFIX}{path.parent.name}.json"
     try:
         if os.path.lexists(path.parent):
             _directory(path)
+        prepared = not os.path.lexists(marker) and not os.path.lexists(receipt)
         evidence = marker if os.path.lexists(marker) else receipt
-        scope = _read_receipt(evidence).get("binding")
+        scope = abandoned_preparation(path) if prepared else _read_receipt(evidence).get("binding")
         if not isinstance(scope, dict):
             return
         task, key = scope.get("task"), scope.get("reservation")
@@ -212,7 +230,7 @@ def _sweep_unpublished_failure(owner: Supervisor, path: Path) -> None:
             or revision != base + int(antecedent is not None)
             or not _expected_scope(path, scope)
             or scope.get("scope") != f"agent-daemon-{path.parent.name}.scope"
-            or not failure_receipt_matches(evidence, scope)
+            or (not prepared and not failure_receipt_matches(evidence, scope))
         ):
             return
         row = owner.client.get_reservation(key)
@@ -222,32 +240,68 @@ def _sweep_unpublished_failure(owner: Supervisor, path: Path) -> None:
         if current is not None and not isinstance(current, str):
             return
         parsed = _parse_script_body_handle(current)
-        if parsed is not None and parsed[3] == str(path):
+        bound = parsed is not None and parsed[3] == str(path)
+        if bound and not (
+            prepared and row.get("state") in SpawnState.RELEASABLE
+            and not os.path.lexists(path.parent)
+        ):
             return  # The published reservation owns its receipt and cleanup.
         actual = row.get("startup_revision")
         if type(actual) is not int or actual < base:
             return
-        if actual == base and (
+        if not bound and actual == base and (
             row.get("state") not in SpawnState.RELEASABLE or _handle_digest(current) != antecedent
         ):
             return  # A delayed publication can still commit against the original revision.
         if path.parent.parent in _scope_roots() and owner._matches_pool(owner.client.get(task)):
-            _retire_unpublished(path, scope, receipt, marker)
+            if not prepared:
+                _retire_unpublished(path, scope, receipt, marker)
+            else:
+                _retire_unpublished_preparation(path, scope, preparation_path(path))
     except (OSError, ValueError, DispatchError, httpx.TransportError):
         return
 
 
+def _retire_unpublished_preparation(
+    path: Path, scope: dict[str, Any], marker: Path,
+) -> None:
+    from .script_scope_worker import abandoned_preparation, sync_scope_dir
+
+    witness = marker.lstat()
+    if abandoned_preparation(path) != scope:
+        return
+    folder = path.parent
+    if os.path.lexists(folder):
+        if any(entry != path for entry in folder.iterdir()):
+            return
+        if os.path.lexists(path):
+            info = path.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_uid != witness.st_uid
+                or stat.S_IMODE(info.st_mode) != 0o600 or path.resolve(strict=True) != path
+            ):
+                return
+            path.unlink()
+            sync_scope_dir(folder)
+        folder.rmdir()
+    sync_scope_dir(marker.parent)
+    if os.path.samestat(marker.lstat(), witness):
+        marker.unlink()
+        sync_scope_dir(marker.parent)
+
+
 def _failure_inventory(roots: tuple[Path, ...]) -> list[Path]:
-    from .script_scope_worker import _FAILED
+    from .script_scope_worker import _FAILED, _PREPARING
 
     paths: set[Path] = set()
     for root in roots:
         try:
             paths.update(path.with_name("task.json") for path in root.glob(f"*/{_FAILED}"))
-            paths.update(
-                root / path.stem.removeprefix(_RETIRING_PREFIX) / "task.json"
-                for path in root.glob(f"{_RETIRING_PREFIX}*.json")
-            )
+            for prefix in (_RETIRING_PREFIX, _PREPARING):
+                paths.update(
+                    root / path.stem.removeprefix(prefix) / "task.json"
+                    for path in root.glob(f"{prefix}*.json")
+                )
         except OSError:
             continue
     return sorted(paths)
