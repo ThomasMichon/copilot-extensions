@@ -81,6 +81,25 @@ _NO_PROJECT_COMMANDS = {
 }
 
 
+def _has_invalid_reconcile_pending(rest: list[str]) -> bool:
+    """True when ``create --reconcile-pending`` lacks a non-empty key or conflicts with request ID."""
+    if "--reconcile-pending" not in rest:
+        return False
+    has_request_id = any(
+        arg == "--creation-request-id" or arg.startswith("--creation-request-id=")
+        for arg in rest
+    )
+    if has_request_id:
+        return True
+    key_value: str | None = None
+    for idx, arg in enumerate(rest):
+        if arg == "--creation-key":
+            key_value = rest[idx + 1] if idx + 1 < len(rest) else ""
+        elif arg.startswith("--creation-key="):
+            key_value = arg.split("=", 1)[1]
+    return key_value is None or not key_value.strip()
+
+
 def _is_no_project_invocation(args_list: list[str]) -> bool:
     """Whether this exact argv can run without resolving one project."""
     if not args_list:
@@ -90,7 +109,9 @@ def _is_no_project_invocation(args_list: list[str]) -> bool:
         return True
     if command == "list" and "--all-projects" in args_list[1:]:
         return True
-    if command == "create" and "--capabilities" in args_list[1:]:
+    if command == "create" and (
+        "--capabilities" in args_list[1:] or _has_invalid_reconcile_pending(args_list[1:])
+    ):
         return True
     if args_list[:2] == ["worktree-allocation-receive", "capabilities"]:
         return True

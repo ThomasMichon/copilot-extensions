@@ -27,6 +27,7 @@ _DEFAULT_TIMEOUT_S = 60.0
 _RECONCILE_TIMEOUT_S = 15.0
 _CREATE_TIMEOUT_S = 180.0
 _CAPABILITY_CACHE_TTL_S = 60.0
+_CAPABILITY_FAILURE_COOLDOWN_S = 15.0
 
 
 def _runtime_generation_key(prefix: Sequence[str]) -> tuple[Any, ...]:
@@ -198,6 +199,7 @@ class WorktreesWorkspaceAuthority:
         keyed_lookup: KeyedLookup | None = None,
         owner_ref: str | None = None,
         capability_cache_ttl_s: float = _CAPABILITY_CACHE_TTL_S,
+        capability_failure_cooldown_s: float = _CAPABILITY_FAILURE_COOLDOWN_S,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._explicit_prefix = list(launch_prefix) if launch_prefix is not None else None
@@ -220,6 +222,7 @@ class WorktreesWorkspaceAuthority:
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
         self._capability_cache_ttl_s = max(0.0, float(capability_cache_ttl_s))
+        self._capability_failure_cooldown_s = max(0.0, float(capability_failure_cooldown_s))
         self._clock: Callable[[], float] = clock or time.monotonic
         self._reconcile_cap_cache: tuple[tuple[Any, ...], bool, float] | None = None
 
@@ -328,7 +331,11 @@ class WorktreesWorkspaceAuthority:
         if cached is not None and cached[0] == runtime_key and now < cached[2]:
             return cached[1]
         argv = [*prefix, "-p", project, "create", "--capabilities"]
-        res = self._runner(argv, self._reconcile_timeout_s)
+        try:
+            res = self._runner(argv, self._reconcile_timeout_s)
+        except Exception:
+            self._reconcile_cap_cache = (runtime_key, False, now + self._capability_failure_cooldown_s)
+            return False
         payload = _extract_last_json_object(res.stdout or "")
         if (
             res.returncode == 0
@@ -341,7 +348,7 @@ class WorktreesWorkspaceAuthority:
         if res.returncode == 2 or (res.returncode == 0 and isinstance(payload, dict)):
             self._reconcile_cap_cache = (runtime_key, False, now + self._capability_cache_ttl_s)
             return False
-        self._reconcile_cap_cache = None
+        self._reconcile_cap_cache = (runtime_key, False, now + self._capability_failure_cooldown_s)
         return False
 
     def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:

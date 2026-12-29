@@ -607,7 +607,7 @@ def test_reconcile_pending_recovers_durable_interrupted_creation_without_realloc
 
     # Explicit owner-native reconcile promotes the exact original allocation to complete without reallocating.
     reconciled = requests.reconcile_pending(config, "logical:interrupted", facts)
-    assert reconciled["worktree"] == calls[0]
+    assert {k: reconciled["worktree"][k] for k in calls[0]} == calls[0]
     assert reconciled["creation"]["status"] == "complete"
     assert reconciled["creation"]["replayed"] is True
     assert reconciled["creation"]["reconciled"] is True
@@ -615,7 +615,7 @@ def test_reconcile_pending_recovers_durable_interrupted_creation_without_realloc
 
     # Subsequent ordinary create replays the now-complete journal entry cleanly.
     replayed = requests.create(config, "logical:interrupted", facts, allocate)
-    assert replayed["worktree"] == calls[0]
+    assert replayed["worktree"] == reconciled["worktree"]
     assert replayed["creation"]["replayed"] is True
     assert len(calls) == 1
 
@@ -691,7 +691,8 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
     with pytest.raises(requests.CreationRequestFailure) as term_exc:
         requests.reconcile_pending(config, "logical:term", facts)
     assert term_exc.value.status == "terminal"
-    assert term_exc.value.worktree == term_wt
+    assert term_exc.value.worktree is not None
+    assert {k: term_exc.value.worktree[k] for k in term_wt} == term_wt
 
     # Repeated terminal responses via BOTH create() and reconcile_pending() preserve the worktree ID!
     repeat_calls: tuple[Callable[[], dict[str, Any]], ...] = (
@@ -702,7 +703,7 @@ def test_reconcile_pending_refuses_live_creator_preserves_uncertainty_and_detect
         with pytest.raises(requests.CreationRequestFailure) as repeat_exc:
             fn()
         assert repeat_exc.value.status == "terminal"
-        assert repeat_exc.value.worktree == term_wt
+        assert repeat_exc.value.worktree == term_exc.value.worktree
 
     # Changed facts -> conflict; unknown key -> not_found.
     with pytest.raises(requests.CreationRequestFailure) as conflict_exc:
@@ -901,7 +902,7 @@ def test_reconcile_pending_requires_pair_and_seed_completion_before_promotion(
         launch_seed_state.LaunchSeed(seed_id="seed-123", kind="new", text=seed_text, revision=1),
     )
     reconciled = requests.reconcile_pending(config, "logical:seed-gap", seed_facts)
-    assert reconciled["worktree"] == seed_wt
+    assert {k: reconciled["worktree"][k] for k in seed_wt} == seed_wt
     assert reconciled["creation"]["reconciled"] is True
 
 
@@ -1107,6 +1108,9 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
     )
     with pytest.raises(OSError):
         requests.create(config, "logical:slow-pair", pair_facts, interrupt_with_nonce)
+    # Remove the retained pairing row so _verify_pending_pair_ready exercises live state_root resolution.
+    with sqlite3.connect(records.parent / "workspace-creation.sqlite3") as db:
+        db.execute("DELETE FROM creation_pairing_intents")
     entered_pair, release_pair = Event(), Event()
 
     def _slow_state_root(_cfg: cfg.Config) -> state_root.StateRoot:
@@ -1311,3 +1315,110 @@ def test_reconcile_pending_verifies_owner_finalizing_mutation_authority_txn_and_
         fin_fut.result()
     assert lf_exc.value.status == "pending"
     assert requests.inspect(config, "logical:late-fin-lock")["status"] == "pending"  # type: ignore[index]
+
+
+@pytest.mark.guard
+def test_reconcile_completed_identity_first_inverse_drift_machine_projection_and_cli_entrypoint(
+    allocation: Allocation, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    """Covers completed-receipt identity-first verification (missing/replaced never terminalize),
+    inverse binding drift honoring retained required:false, machine-identity fields in reconciled
+    worktree output for `run` claim settlement, and unrouted real CLI main() entrypoint."""
+    import agent_worktrees.__main__ as main
+    from agent_worktrees import state_root, worktree_ops_cli
+
+    config, base_facts, allocate, calls, records = allocation
+    no_pair_facts = {**base_facts, "kind": "session", "no_pair": True}
+
+    # 1. Completed receipt: missing checkout OR missing record stays pending (NEVER terminalizes!),
+    #    and a replaced finalized record raises conflict (NEVER terminalizes)!
+    created = requests.create(config, "logical:comp-missing-dir", no_pair_facts, allocate)
+    Path(created["worktree"]["path"]).rmdir()
+    with pytest.raises(requests.CreationRequestFailure) as dir_exc:
+        requests.reconcile_pending(config, "logical:comp-missing-dir", no_pair_facts)
+    assert dir_exc.value.status == "pending"
+    assert requests.inspect(config, "logical:comp-missing-dir")["status"] == "complete"  # type: ignore[index]
+
+    created2 = requests.create(config, "logical:comp-replaced-fin", no_pair_facts, allocate)
+    rep_path = records / f"{created2['worktree']['id']}.yaml"
+    rep_data = json.loads(rep_path.read_text())
+    rep_data["creation_nonce"] = "replacement-nonce"
+    rep_data["status"] = "finalized"
+    rep_path.write_text(json.dumps(rep_data))
+    with pytest.raises(requests.CreationRequestFailure) as rep_exc:
+        requests.reconcile_pending(config, "logical:comp-replaced-fin", no_pair_facts)
+    assert rep_exc.value.status == "conflict"
+    assert requests.inspect(config, "logical:comp-replaced-fin")["status"] == "complete"  # type: ignore[index]
+
+    created3 = requests.create(config, "logical:comp-missing-rec", no_pair_facts, allocate)
+    (records / f"{created3['worktree']['id']}.yaml").unlink()
+    with pytest.raises(requests.CreationRequestFailure) as mrec_exc:
+        requests.reconcile_pending(config, "logical:comp-missing-rec", no_pair_facts)
+    assert mrec_exc.value.status == "pending"
+    assert requests.inspect(config, "logical:comp-missing-rec")["status"] == "complete"  # type: ignore[index]
+
+    # 2. Inverse binding drift: created when requires_external=False (retaining required:false),
+    #    then external knowledge binding added before reconciliation -> still promotes cleanly!
+    pair_opt_facts = {**base_facts, "kind": "session", "no_pair": False}
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent), source="launch_repo",
+            repo="worker", stateless=False, requires_external=False, bound=True,
+        ),
+    )
+
+    def interrupt_with_machine(reserve: Reserve) -> NoReturn:
+        wt = {
+            "id": f"mach-{len(calls)}", "repo": "worker",
+            "path": str(records.parent / f"mach-co-{len(calls)}"),
+            "branch": f"worktree/mach-{len(calls)}",
+        }
+        reserve({**wt, "creation_nonce": f"nonce-{wt['id']}"})
+        calls.append(wt)
+        Path(wt["path"]).mkdir()
+        (records / f"{wt['id']}.yaml").write_text(json.dumps({
+            "worktree_id": wt["id"], "repo": wt["repo"],
+            "worktree_path": wt["path"], "branch": wt["branch"],
+            "status": "active", "creation_nonce": f"nonce-{wt['id']}",
+            "machine": "host-box", "platform": "windows",
+            "machine_identity_version": 1, "environment": "windows",
+            "execution_machine": "host-box-win",
+        }))
+        raise OSError("lost before complete")
+
+    with pytest.raises(OSError):
+        requests.create(config, "logical:inverse-drift", pair_opt_facts, interrupt_with_machine)
+
+    # Now add external state-root binding AFTER creation!
+    monkeypatch.setattr(
+        state_root,
+        "resolve_state_root",
+        lambda _cfg: state_root.StateRoot(
+            path=str(records.parent / "new-knowledge"), source="knowledge_repo",
+            repo="knowledge", stateless=True, requires_external=True, bound=True,
+        ),
+    )
+    reconciled_inv = requests.reconcile_pending(config, "logical:inverse-drift", pair_opt_facts)
+    assert reconciled_inv["creation"]["reconciled"] is True
+
+    # 3. Reconciled output carries machine identity fields so `run` settles its resource claim!
+    inv_record = tracking.load_record(records / f"{reconciled_inv['worktree']['id']}.yaml")
+    assert reconciled_inv["worktree"]["machine"] == inv_record.machine
+    assert reconciled_inv["worktree"]["execution_machine"] == inv_record.execution_machine
+    claim = worktree_ops_cli._claim_from_run_output(json.dumps(reconciled_inv))
+    assert claim is not None
+    assert claim.kind == "worktree"
+    assert claim.ref == f"{inv_record.execution_machine}/worker/{inv_record.worktree_id}"
+
+    # 4. Real CLI entrypoint main() from an unrouted directory (no registered project) emits
+    #    creation.status == 'invalid' and exits 1 BEFORE project routing!
+    unrouted_dir = tmp_path / "unrouted-cwd"
+    unrouted_dir.mkdir()
+    monkeypatch.chdir(unrouted_dir)
+    monkeypatch.setattr(main, "_resolve_active_project", lambda _p=None: (None, None))
+    rc = main.main(["create", "--no-owner", "--reconcile-pending", "--json"])
+    assert rc == 1
+    cli_out = json.loads(capfd.readouterr().out)
+    assert cli_out["creation"]["status"] == "invalid"

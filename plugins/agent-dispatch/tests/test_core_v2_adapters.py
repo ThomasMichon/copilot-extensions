@@ -1270,6 +1270,81 @@ def test_worktrees_workspace_authority_capability_cache_refreshes_on_upgrade_and
     assert auth.ensure_workspace(repo="org/repo", task_id="t3", dedup_key="dk-3") == "wt-upgraded-1"
     assert seen_cap_probes == 4
 
+    # 5. Runtime-level failure cooldown: rc=1, malformed JSON, and timeout/exception failures cache
+    #    False for capability_failure_cooldown_s across distinct tasks/keys and invalidate on binary change!
+    fail_mode: dict[str, str] = {"kind": "rc1"}
+    fail_probes = 0
+
+    def _failing_cap_runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_probes
+        cmd = list(argv)
+        if "repos" in cmd and "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"repos": [{"name": "my-proj", "remote": "https://github.com/org/repo.git"}]}), "",
+            )
+        if "--capabilities" in cmd:
+            fail_probes += 1
+            if fail_mode["kind"] == "rc1":
+                return subprocess.CompletedProcess(cmd, 1, "", "transient runtime error")
+            if fail_mode["kind"] == "malformed":
+                return subprocess.CompletedProcess(cmd, 0, "not-json{", "")
+            if fail_mode["kind"] == "exc":
+                raise WorkspaceAdapterError("capability probe timed out")
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({
+                    "schema": "agent-worktrees.create-capabilities.v1",
+                    "version": 1,
+                    "reconcile_pending": True,
+                }), "",
+            )
+        if "--reconcile-pending" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({
+                    "worktree": {"id": "wt-recovered-1"},
+                    "creation": {"version": 1, "status": "complete", "replayed": True, "reconciled": True},
+                }), "",
+            )
+        return subprocess.CompletedProcess(
+            cmd, 3, json.dumps({
+                "error": "pending",
+                "creation": {"version": 1, "status": "pending", "repeat_new": False},
+                "worktree": {"id": "wt-recovered-1"},
+            }), "",
+        )
+
+    fail_bin = tmp_path / "fail-aw.bin"
+    fail_bin.write_text("v1", encoding="utf-8")
+    fclock = {"t": 500.0}
+    fauth = WorktreesWorkspaceAuthority(
+        launch_prefix=[str(fail_bin)],
+        runner=_failing_cap_runner,
+        capability_cache_ttl_s=60.0,
+        capability_failure_cooldown_s=15.0,
+        clock=lambda: fclock["t"],
+    )
+    for kind in ("rc1", "malformed", "exc"):
+        fail_mode["kind"] = kind
+        before = fail_probes
+        # First distinct task triggers 1 probe; second task & keyed cleanup within cooldown trigger 0 probes!
+        with pytest.raises(WorkspaceCreationPendingError):
+            fauth.ensure_workspace(repo="org/repo", task_id=f"ta-{kind}", dedup_key=f"dka-{kind}")
+        with pytest.raises(WorkspaceCreationPendingError):
+            fauth.ensure_workspace(repo="org/repo", task_id=f"tb-{kind}", dedup_key=f"dkb-{kind}")
+        assert fauth.release_workspace_by_dedup_key(f"dkc-{kind}", task_id=f"tc-{kind}", repo="org/repo") is False
+        assert fail_probes == before + 1
+        fclock["t"] += 16.0  # advance past 15s cooldown for next failure class
+
+    # Runtime binary replacement invalidates active cooldown immediately!
+    fail_mode["kind"] = "exc"
+    before_up = fail_probes
+    with pytest.raises(WorkspaceCreationPendingError):
+        fauth.ensure_workspace(repo="org/repo", task_id="t-pre-up", dedup_key="dk-pre-up")
+    assert fail_probes == before_up + 1
+    fail_mode["kind"] = "ok"
+    fail_bin.write_text("v2-fixed-runtime", encoding="utf-8")
+    assert fauth.ensure_workspace(repo="org/repo", task_id="t-post-up", dedup_key="dk-post-up") == "wt-recovered-1"
+    assert fail_probes == before_up + 2
+
 
 def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_work(
     tmp_path: Path,
