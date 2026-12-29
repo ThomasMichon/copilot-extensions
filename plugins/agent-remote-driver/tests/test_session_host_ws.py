@@ -355,8 +355,9 @@ async def test_same_host_preserves_tcp_order_during_ws_opt_in(
     reader, writer = await open_fixture_tcp("127.0.0.1", facts["port"])
     try:
         await protocol.write_message(writer, protocol.MsgType.ATTACH, protocol.pack_attach(0, facts["nonce"].encode()))
-        assert (await asyncio.wait_for(protocol.read_message(reader), 1))[0] == protocol.MsgType.HELLO
-        assert (await asyncio.wait_for(protocol.read_message(reader), 1))[0] == protocol.MsgType.FRAME
+        for expected in (protocol.MsgType.HELLO, protocol.MsgType.FRAME):
+            received = await asyncio.wait_for(protocol.read_message(reader), 1)
+            assert received is not None and received[0] == expected
         await protocol.write_message(writer, protocol.MsgType.WRITE, b"one input\n")
         await asyncio.wait_for(began.wait(), 1)
         writer.write(

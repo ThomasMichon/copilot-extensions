@@ -1,6 +1,6 @@
 {
   "captured_from": {
-    "commit": "9e1e9d083d26e0796346ff89e10b0e4abc4f9fa1",
+    "commit": "63d435b9a772a36a1f7198b468046b348d8b833a",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/session_preferences.py",
