@@ -157,3 +157,39 @@ def test_inventory_matches_builder_suffixes_metadata_fallbacks_and_engine_copy_c
     assert app["py_files"] == 3
     assert audit["plugin_scripts"]["vendored_installer_engine_copies"] == 2
 
+
+def test_preflight_counts_all_subprocess_spawning_apis_and_sourceless_assets(
+    tmp_path: Path,
+) -> None:
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {"agent_worktrees": ("scripts/**/*",)}\n',
+        encoding="utf-8",
+    )
+    # Source-less pre-embedded _runtime_assets fallback (no scripts/ directory)
+    embedded = tmp_path / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "_runtime_assets"
+    embedded.mkdir(parents=True, exist_ok=True)
+    (embedded / "blob.bin").write_bytes(b"x" * 1_500_001)
+
+    plan = (
+        tmp_path / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_runtime_plan.py"
+    )
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(
+        "import subprocess\n"
+        "subprocess.call(['a'])\n"
+        "subprocess.getoutput('b')\n"
+        "subprocess.getstatusoutput('c')\n",
+        encoding="utf-8",
+    )
+
+    audit = bloat.audit_repo(tmp_path)
+    assert audit["preflight"]["subprocess_call_sites"] == 3
+    assert audit["application_resources"]["agent_worktrees"]["files"] == 1
+    assert audit["application_resources"]["agent_worktrees"]["bytes"] == 1_500_001
+    errors = bloat.check_budget(audit, {"schema": bloat.SCHEMA, "targets": bloat.DEFAULT_TARGETS, "baselines": {}})
+    assert any("application_resources.agent_worktrees.bytes=1,500,001 exceeds target" in e for e in errors)
+    assert any("preflight.subprocess_call_sites=3 exceeds target 0" in e for e in errors)
+
+

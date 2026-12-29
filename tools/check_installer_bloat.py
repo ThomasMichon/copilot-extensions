@@ -37,7 +37,9 @@ SCHEMA = "copilot-extensions.installer-performance-budget/v1"
 TIMINGS_SCHEMA = "copilot-extensions.update-phase-timings/v1"
 
 _IGNORED_DUP_NAMES = frozenset({"__init__.py", "setup.py"})
-_SUBPROCESS_ATTRS = frozenset({"run", "Popen", "check_output", "check_call"})
+_SUBPROCESS_ATTRS = frozenset({
+    "run", "Popen", "call", "check_output", "check_call", "getoutput", "getstatusoutput",
+})
 _RESOURCE_SUFFIXES = frozenset({
     ".py", ".ps1", ".sh", ".cmd", ".conf", ".pyz", ".json", ".yaml", ".awk", ".cs", ".mjs",
 })
@@ -159,6 +161,12 @@ def _audit_application_resources(repo: Path) -> dict[str, dict[str, int]]:
                     candidate = project_dir / rel_src / name
                     if key not in selected and candidate.is_file():
                         selected[key] = candidate
+        else:
+            included = project_dir / "src" / pkg / "_runtime_assets"
+            if included.is_dir():
+                for path in included.rglob("*"):
+                    if path.is_file() and "__pycache__" not in path.parts:
+                        selected[path.relative_to(included).as_posix()] = path
         matched = [selected[k] for k in sorted(selected)]
         py_files = [path for path in matched if path.suffix == ".py"]
         py_name_counts = Counter(
