@@ -934,40 +934,45 @@ _ensure_uv_index() {
 # get machine` a project so it can resolve the machine registry from any CWD.
 _adopted_projects() {
     local reg home suite selector selected root="${INSTALL_DIR:-}"
-    while [[ "$root" == */ && "$root" != / ]]; do root="${root%/}"; done
     if [[ -n "${AGENT_WORKTREES_PROJECTS_YAML:-}" ]]; then
         reg="$AGENT_WORKTREES_PROJECTS_YAML"
     elif [[ -n "${AGENT_WORKTREES_HOME:-}" ]]; then
         reg="$AGENT_WORKTREES_HOME/projects.yaml"
     elif [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" || -n "${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]]; then
         return 0
-    elif [[ "$root" == /*/apps/agent-dispatch ]] &&
-        [[ "${root%/apps/agent-dispatch}" != "${HOME:-}/.copilot-extensions" ]]; then
-        suite="${root%/apps/agent-dispatch}"
-        [[ ! -L "$suite" ]] || return 0
-        reg="$suite/registry/projects.yaml"
-        [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 0
     else
-        home="${AGENT_HOME:-${HOME:-}}"
+        home="$(_registry_path_key "${AGENT_HOME:-${HOME:-}}")" || return 0
         [[ "$home" == /* && -d "$home" && -x "$home" ]] || return 0
         suite="$home/.copilot-extensions"
-        selector="$suite/install-footprint"
-        [[ ! -L "$suite" && ! -L "$selector" ]] || return 0
-        if [[ -e "$suite" ]]; then
-            [[ -d "$suite" && -x "$suite" ]] || return 0
+        local default_home
+        default_home="$(_registry_path_key "${HOME:-}")" || return 0
+        if [[ "$home" == "$default_home" && -n "$root" ]]; then
+            root="$(_registry_path_key "$root")" || return 0
+            if [[ "$root" == /*/apps/agent-dispatch && "${root%/apps/agent-dispatch}" != "$suite" ]]; then
+                suite="${root%/apps/agent-dispatch}"
+                [[ ! -L "$suite" ]] || return 0
+                reg="$suite/registry/projects.yaml"
+            fi
         fi
-        if [[ ! -e "$selector" ]]; then
-            selected=legacy
-        else
-            [[ -f "$selector" && -r "$selector" ]] || return 0
-            # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
-            IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 0
+        if [[ -z "${reg:-}" ]]; then
+            selector="$suite/install-footprint"
+            [[ ! -L "$suite" && ! -L "$selector" ]] || return 0
+            if [[ -e "$suite" ]]; then
+                [[ -d "$suite" && -x "$suite" ]] || return 0
+            fi
+            if [[ ! -e "$selector" ]]; then
+                selected=legacy
+            else
+                [[ -f "$selector" && -r "$selector" ]] || return 0
+                # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
+                IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 0
+            fi
+            case "$selected" in
+                new|$'new\n'|$'new\r\n') reg="$suite/registry/projects.yaml" ;;
+                legacy|$'legacy\n'|$'legacy\r\n') reg="$home/.agent-worktrees/projects.yaml" ;;
+                *) return 0 ;;
+            esac
         fi
-        case "$selected" in
-            new|$'new\n'|$'new\r\n') reg="$suite/registry/projects.yaml" ;;
-            legacy|$'legacy\n'|$'legacy\r\n') reg="$home/.agent-worktrees/projects.yaml" ;;
-            *) return 0 ;;
-        esac
         [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 0
     fi
     [[ -f "$reg" ]] || return 0
@@ -978,6 +983,21 @@ _adopted_projects() {
             sub(/:[[:space:]]*$/, "", $1); print $1
         }
     ' "$reg" 2>/dev/null || true
+}
+
+_registry_path_key() {
+    local path="$1" part key=""
+    local -a parts
+    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
+    IFS=/ read -r -a parts <<< "$path"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|.) ;;
+            ..) return 1 ;; # Do not reinterpret a parent traversal through possible links.
+            *) key="$key/$part" ;;
+        esac
+    done
+    printf '%s' "${key:-/}"
 }
 
 # Deploy the self-provisioning binstub (install-on-first-use). Fast path execs the

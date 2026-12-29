@@ -19,7 +19,9 @@ def _projects(path: Path, name: str) -> None:
 
 
 def _read(home: Path, **env: str) -> list[str]:
-    script = "set -uo pipefail\n" + _function("_adopted_projects") + "\n_adopted_projects\n"
+    script = "set -uo pipefail\n" + "\n".join(map(
+        _function, ("_registry_path_key", "_adopted_projects"),
+    )) + "\n_adopted_projects\n"
     result = subprocess.run(
         [BASH, "-c", script], capture_output=True, check=True, text=True, timeout=10,
         env={"PATH": os.environ["PATH"], "HOME": str(home), **env},
@@ -79,7 +81,12 @@ def test_installer_preserves_explicit_and_scoped_registry_boundaries(tmp_path: P
     scoped = str(suite / "apps" / "agent-dispatch")
     assert _read(tmp_path, INSTALL_DIR=scoped) == ["scoped-project"]
     assert _read(tmp_path, INSTALL_DIR=scoped + "//") == ["scoped-project"]
+    assert _read(tmp_path, INSTALL_DIR=scoped.replace("/apps/", "/apps/./")) == ["scoped-project"]
+    assert _read(tmp_path, INSTALL_DIR=scoped + "/.") == ["scoped-project"]
+    assert _read(tmp_path, INSTALL_DIR=scoped + "/../agent-dispatch") == []
     assert _read(tmp_path, AGENT_HOME=str(alternate)) == ["alternate-project"]
+    assert _read(tmp_path, AGENT_HOME=str(alternate), INSTALL_DIR=scoped) == ["alternate-project"]
+    assert _read(tmp_path, AGENT_HOME=str(tmp_path) + "/.", INSTALL_DIR=scoped) == ["scoped-project"]
     assert _read(tmp_path, INSTALL_DIR=scoped, COPILOT_EXTENSIONS_CONTEXT="cell") == []
     assert _read(tmp_path, AGENT_WORKTREES_HOME=str(worktrees)) == ["directory-project"]
     assert _read(
