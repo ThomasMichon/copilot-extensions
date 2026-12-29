@@ -86,7 +86,8 @@ def layered_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Pat
     (control / "machines.yaml").write_text("control_plane: {project: control}\n", "utf-8")
     registry = tmp_path / "repos.yaml"
     registry.write_text(json.dumps({"repos": {
-        "control": {"class": "worktree", **dict.fromkeys(("wsl", "linux", "windows"), str(control))},
+        "control": {"remote": "https://forge.example/owner/control.git", "class": "worktree",
+                    **dict.fromkeys(("wsl", "linux", "windows"), str(control))},
         "widget": {"remote": _REMOTE, "class": "worktree",
                    **dict.fromkeys(("wsl", "linux", "windows"), str(anchor))},
     }}), "utf-8")
@@ -145,6 +146,43 @@ def test_projectless_capabilities_keep_the_effective_control_plane_policy(
     assert refused["policy_evidence"] == "incomplete" and not any(refused["operations"].values())
 
 
+def test_projectless_capabilities_accept_absent_optional_marketplace_config(
+    layered_policy: tuple[Path, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import registry_paths
+    from test_registry_paths import _payload, _select, _stamp
+
+    _, overlay = layered_policy
+    payload = _payload(tmp_path, "packaged-worktrees")
+    receipt, _ = _stamp(
+        tmp_path / "durable", payload, marketplace="example", repository="owner/extensions",
+    )
+    _select(monkeypatch, receipt, payload)
+    context = registry_paths.installation_context()
+    assert context is not None and context["marketplaceId"]
+    config.global_config_path().write_text("machine: local-fixture\n", "utf-8")
+    (tmp_path / "control" / "machines.yaml").write_text(
+        "control_plane: {project: control}\nmachines: {}\n", "utf-8",
+    )
+    overlay.write_text("related: {widget: {pr: {enabled: true, provider: github}}}\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["provider"] == "github"
+    assert result["operations"]["qualified-create"] is True
+    assert "policy_evidence" not in result
+
+    marketplace_overlay = (
+        tmp_path / "control" / config.MARKETPLACE_OVERLAYS_DIR
+        / context["marketplaceId"] / "config.yaml"
+    )
+    marketplace_overlay.parent.mkdir(parents=True)
+    marketplace_overlay.write_text("invalid: [\n", "utf-8")
+    assert cli.main(_ARGS) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
+
+
 def test_projectless_capabilities_never_acquire_an_unrelated_siblings_policy(
     layered_policy: tuple[Path, Path], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
@@ -154,7 +192,11 @@ def test_projectless_capabilities_never_acquire_an_unrelated_siblings_policy(
     broken_policy = config.inrepo_config_path(sibling)
     broken_policy.parent.mkdir(parents=True)
     broken_policy.write_text("pr: [\n", "utf-8")
-    machine.write_text(json.dumps({"repos": {"sibling": {"anchor": str(sibling)}}}), "utf-8")
+    unrelated = json.dumps({"repos": {"sibling": {"anchor": str(sibling)}}})
+    machine.write_text(unrelated, "utf-8")
+    control_state = config.project_dir("control")
+    control_state.mkdir()
+    (control_state / "config.yaml").write_text(unrelated, "utf-8")
     overlay.write_text("related: {widget: {pr: {enabled: true, provider: github}}}\n", "utf-8")
     load = config._load_inrepo_config
     acquired: list[Path] = []

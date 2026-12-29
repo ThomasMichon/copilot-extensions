@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 def parse_repository(value: object) -> str:
     if not isinstance(value, str):
@@ -20,7 +22,7 @@ def remember_checkout_free_pr(bindings, name, machine_repo, related_pr):
         bindings[name] = cfg._parse_pr(raw.get("pr"))
 
 
-def control_plane_pr_map():
+def control_plane_pr_map(*, strict: bool = False) -> dict[str, dict[str, Any]]:
     """Share discovery only within an explicitly scoped config acquisition."""
     from . import config as cfg
 
@@ -28,6 +30,7 @@ def control_plane_pr_map():
         cfg.config_acquisition.owner_call,
         cfg._control_plane_related_pr_map, cfg._CONTROL_PLANE_PR_OWNER,
         source="control-plane-related-pr",
+        **({"strict": True} if strict else {}),
     )
 
 
