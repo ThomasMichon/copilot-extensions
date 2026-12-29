@@ -953,8 +953,17 @@ def test_standalone_resource_substitution_refused_even_with_fresh_manifest(tmp_p
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native wheel staging paths")
 def test_worktrees_wheel_preserves_resources_in_deep_windows_build(tmp_path: Path) -> None:
+    expected = {
+        name: path.read_bytes()
+        for name, path in __import__("plugin_runtime_resources").application_resources(
+            ROOT / "plugins" / "agent-worktrees", "agent_worktrees",
+        ).items()
+    }
+    assert not any("_runtime_admission/" in name for name in expected)
+    relative = max(expected, key=len)
     root = tmp_path.parent / ("d" + uuid.uuid4().hex[:8])
-    padding = max(1, 105 - len(str(root)) - 3)
+    base_len = len(str(root / "p" / "build" / "bdist.win-amd64" / "wheel" / relative))
+    padding = max(1, 265 - base_len)
     project = root / ("x" * padding) / "p"
     native_project = Path("\\\\?\\" + str(project))
     shutil.copytree(
@@ -963,18 +972,7 @@ def test_worktrees_wheel_preserves_resources_in_deep_windows_build(tmp_path: Pat
             "__pycache__", "*.egg-info", ".venv", ".test-runs", "build", "dist", "tests", "docs",
         ),
     )
-    relative = (
-        "agent_worktrees/_runtime_assets/scripts/_runtime_admission/libs/"
-        "agent-procutil/src/agent_procutil/windows_broker_installation.py"
-    )
     assert len(str(project / "build" / "bdist.win-amd64" / "wheel" / relative)) >= 260
-    expected = {
-        name: path.read_bytes()
-        for name, path in __import__("plugin_runtime_resources").application_resources(
-            ROOT / "plugins" / "agent-worktrees", "agent_worktrees",
-        ).items()
-    }
-    assert relative in expected
     archives = root / "wheels"
     archives.mkdir()
     result = subprocess.run(
