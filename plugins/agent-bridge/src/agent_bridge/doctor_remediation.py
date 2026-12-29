@@ -57,6 +57,8 @@ class RemediationResult:
     cold_store_report: ColdStoreRegistryReport
     providers_would_remove: tuple[str, ...] = ()
     cold_store_would_remove: tuple[str, ...] = ()
+    providers_failed: tuple[tuple[str, str], ...] = ()
+    cold_store_failed: tuple[tuple[str, str], ...] = ()
     dry_run: bool = False
 
 
@@ -181,6 +183,8 @@ def _collect_stale_dropins(
     for finding in report.findings:
         if finding.status != "inactive" or finding.reason != "identity-mismatch":
             continue
+        if is_plugin_template_entry(finding.entry, relative_manifest):
+            continue
         parsed = _read_schema_v1_dropin(Path(finding.entry), registry_root, target_field)
         if parsed is None:
             continue
@@ -196,6 +200,8 @@ def _collect_stale_dropins(
         except OSError:
             children = []
         for path in children:
+            if is_plugin_template_entry(str(path), relative_manifest):
+                continue
             parsed = _read_schema_v1_dropin(path, registry_root, target_field)
             if parsed is None:
                 continue
@@ -230,8 +236,9 @@ def _unlink_candidates(
     *,
     registry_root: Path,
     target_field: str,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
     removed: list[str] = []
+    failed: list[tuple[str, str]] = []
     for candidate in candidates:
         if not _matches_candidate(candidate, registry_root, target_field):
             continue
@@ -240,9 +247,9 @@ def _unlink_candidates(
             removed.append(str(candidate.path))
         except FileNotFoundError:
             continue
-        except OSError:
-            continue
-    return tuple(removed)
+        except OSError as exc:
+            failed.append((str(candidate.path), str(exc)))
+    return tuple(removed), tuple(failed)
 
 
 def prune_stale_provider_dropins(
@@ -314,10 +321,10 @@ def prune_stale_provider_dropins(
     if before_unlink is not None:
         before_unlink()
 
-    prov_removed = _unlink_candidates(
+    prov_removed, prov_failed = _unlink_candidates(
         prov_candidates, registry_root=prov_dir, target_field="namespace",
     )
-    cold_removed = _unlink_candidates(
+    cold_removed, cold_failed = _unlink_candidates(
         cold_candidates, registry_root=cold_dir, target_field="capability",
     )
 
@@ -344,5 +351,7 @@ def prune_stale_provider_dropins(
         cold_store_report=cold_report,
         providers_would_remove=prov_planned,
         cold_store_would_remove=cold_planned,
+        providers_failed=prov_failed,
+        cold_store_failed=cold_failed,
         dry_run=False,
     )

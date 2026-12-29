@@ -644,3 +644,94 @@ def test_doctor_fix_respects_env_override_rejects_float_schema_and_rescans_when_
     )
     assert res_raced.providers_removed == ()
     assert res_raced.provider_report.findings == ()
+
+
+def test_doctor_fix_preserves_plugin_templates_under_references_override_and_reports_unlink_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from agent_bridge import config_cli, doctor_remediation
+
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    # 1. Even if AGENT_BRIDGE_PROVIDERS_DIR points directly at a plugin's
+    # references/ dir containing bridge-provider.json with a stale plugin_root,
+    # doctor --fix must never delete a provider template.
+    live_cs = tmp_path / "main-marketplace" / "plugins" / "agent-codespaces"
+    cs_source, _, cs_shim = _make_plugin(
+        live_cs,
+        name="agent-codespaces",
+        rel_manifest="references/bridge-provider.json",
+        payload={
+            "schema_version": 1,
+            "plugin": "agent-codespaces@copilot-extensions",
+            "namespace": "codespace",
+            "restricted": False,
+        },
+    )
+    old_cs = tmp_path / "installed-plugins" / "agent-codespaces"
+    old_cs_shim = _make_shim(
+        old_cs / "bin" / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    )
+    template_path = old_cs / "references" / "bridge-provider.json"
+    template_path.parent.mkdir(parents=True, exist_ok=True)
+    template_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(old_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(old_cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+
+    bridge_cfg = tmp_path / "apps" / "agent-bridge"
+    (bridge_cfg / "cold-store-providers.d").mkdir(parents=True)
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(bridge_cfg))
+    monkeypatch.setenv("AGENT_BRIDGE_PROVIDERS_DIR", str(template_path.parent))
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    activation = _activation([(cs_source, live_cs)])
+
+    res_tmpl = prune_stale_provider_dropins(activation_resolver=lambda **_: activation)
+    assert res_tmpl.providers_removed == ()
+    assert template_path.exists()
+
+    # 2. A non-ENOENT unlink error reports failed paths, sets fixed=False, and exits 1.
+    prov_dir = bridge_cfg / "providers.d"
+    prov_dir.mkdir(parents=True, exist_ok=True)
+    stale_cs = prov_dir / "agent-codespaces.json"
+    stale_cs.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": cs_source,
+            "plugin_root": str(live_cs.resolve()),
+            "namespace": "codespace",
+            "command": [str(cs_shim)],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.setattr(
+        doctor_remediation, "resolve_active_plugins", lambda **_: activation,
+    )
+    orig_unlink = Path.unlink
+
+    def deny_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == stale_cs:
+            raise PermissionError("access denied")
+        orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", deny_unlink)
+    with pytest.raises(SystemExit) as exc_info:
+        config_cli._cmd_doctor(argparse.Namespace(json=True, fix=True, dry_run=False))
+    assert exc_info.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["fixed"] is False
+    assert payload["removed"] == []
+    assert payload["failed"] == [{"path": str(stale_cs), "error": "access denied"}]
+    assert stale_cs.exists()
