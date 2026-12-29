@@ -14,11 +14,18 @@ from tempfile import TemporaryDirectory
 
 from agent_procutil.footprint import peer_root, read_install_footprint_selector
 from agent_procutil.owned_process import run_caller_owned
+from agent_procutil._short_runtime_slot import is_short_runtime_name
 
 from . import config, configuration
 from .source_start import require_selected_slot
 
 UNIT = "agent-vault.service"
+_HISTORICAL_ENV = frozenset({
+    "PYTHONUTF8", "AGENT_VAULT_HOME", "AGENT_VAULT_RUN_DIR", "AGENT_VAULT_CORE_RUN_DIR",
+    "AGENT_VAULT_CACHE_DIR", "AGENT_VAULT_SOCKET", "AGENT_VAULT_PID", "AGENT_VAULT_LOG",
+    "AGENT_VAULT_SYSTEMD_UNIT", "AGENT_VAULT_TASK_NAME", "AGENT_VAULT_INSTALLATION_ID",
+    "AGENT_VAULT_CONFIG",
+})
 
 
 def _literal(value: str) -> str:
@@ -32,16 +39,19 @@ def _token(value: str, *, argument: bool = False) -> str:
     return '"' + (encoded.replace("$", "$$") if argument else encoded) + '"'
 
 
-def render_unit(root: Path, launcher: Path, source: str, *, native_default: bool) -> str:
+def render_unit(
+    root: Path, launcher: Path, source: str, config_path: str, *, native_default: bool,
+) -> str:
     default_flag = " --native-default-owner" if native_default else ""
     command = f"{_token(str(launcher))} __serve-boot --source {_token(source, argument=True)}"
     return (
         "[Unit]\nDescription=Agent Vault (selected application)\n\n[Service]\nType=simple\n"
         f"WorkingDirectory={_literal(str(root))}/.\n"
         "UnsetEnvironment=AGENT_VAULT_HOME AGENT_VAULT_RUN_DIR AGENT_VAULT_CACHE_DIR "
-        "AGENT_VAULT_CORE_RUN_DIR AGENT_VAULT_CONFIG AGENT_VAULT_SOCKET "
+        "AGENT_VAULT_CORE_RUN_DIR AGENT_VAULT_SOCKET "
         "AGENT_VAULT_INSTALLATION_ID\n"
         f"Environment=AGENT_VAULT_SYSTEMD_UNIT={UNIT}\n"
+        f"Environment={_token(f'AGENT_VAULT_CONFIG={config_path}')}\n"
         f"ExecStart={command}{default_flag}\nRestart=on-failure\nRestartSec=5\n\n"
         "[Install]\nWantedBy=default.target\n"
     )
@@ -92,11 +102,21 @@ def _selected(home: Path) -> tuple[Path, Path]:
     _read(renderer)
     generate = runpy.run_path(str(renderer))["global_binstubs"]
     launcher = home / ".local/bin/agent-vault"
+    selector: dict[str, tuple[Path, str]] = {}
+    names = [launcher.name]
+    if is_short_runtime_name(slot.name):
+        base = getattr(sys, "_base_executable", None)
+        if not isinstance(base, str) or not base:
+            raise ValueError("Short Vault publication requires its fixed bootstrap")
+        bootstrap = slot / ".runtime-bootstrap"
+        _directory(bootstrap)
+        selector["short_selector"] = (Path(base), _read(bootstrap / "_short_runtime_slot.py").decode("utf-8"))
+        names.append(f"{launcher.name}-select-slot.py")
     expected = generate(
-        "agent-vault", record["root_environment"], record["default_directory"], root=root,
+        "agent-vault", record["root_environment"], record["default_directory"], root=root, **selector,
     )
-    if _read(launcher) != expected[launcher.name].encode("utf-8") or not os.access(
-        launcher, os.X_OK,
+    if not os.access(launcher, os.X_OK) or any(
+        _read(launcher.with_name(name)) != expected[name].encode("utf-8") for name in names
     ):
         raise ValueError("Global Vault launcher does not match the selected application")
     return root, launcher
@@ -124,15 +144,63 @@ def _properties() -> dict[str, str]:
 
 
 def _historical_unit(data: bytes, legacy: Path) -> bool:
-    lines = data.decode("utf-8").splitlines()
-    if [line for line in lines if line.startswith("WorkingDirectory=")] != [
-        f"WorkingDirectory={legacy}",
-    ]:
+    text = data.decode("utf-8")
+    if any(ord(char) < 32 and char != "\n" for char in text):
         return False
-    commands = [line.removeprefix("ExecStart=") for line in lines if line.startswith("ExecStart=")]
-    if len(commands) != 1:
+    sections: dict[str, list[str]] = {}
+    section = ""
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line in ("[Unit]", "[Service]", "[Install]") and line not in sections:
+            section = line
+            sections[section] = []
+        elif not section or line != line.strip() or line.endswith("\\"):
+            return False
+        else:
+            sections[section].append(line)
+    if (
+        list(sections) != ["[Unit]", "[Service]", "[Install]"]
+        or sections["[Unit]"] != [
+            "Description=agent-vault -- local KeePassXC-backed secret store", "After=default.target",
+        ]
+        or sections["[Install]"] != ["WantedBy=default.target"]
+    ):
         return False
-    argv = shlex.split(commands[0])
+    fields: dict[str, str] = {}
+    environment: dict[str, str] = {}
+    for line in sections["[Service]"]:
+        key, separator, value = line.partition("=")
+        if not separator or not value:
+            return False
+        if key == "Environment":
+            assignments = shlex.split(value)
+            if len(assignments) != 1:
+                return False
+            name, delimiter, setting = assignments[0].partition("=")
+            if not delimiter or name in environment or not setting:
+                return False
+            environment[name] = setting
+        elif key in fields:
+            return False
+        else:
+            fields[key] = value
+    command = fields.pop("ExecStart", "")
+    if fields != {
+        "Type": "simple", "Restart": "on-failure", "RestartSec": "5", "WorkingDirectory": str(legacy),
+    }:
+        return False
+    if (
+        not _HISTORICAL_ENV <= environment.keys() <= _HISTORICAL_ENV | {"AGENT_VAULT_PIPE", "AGENT_VAULT_PORT"}
+        or environment["PYTHONUTF8"] != "1"
+        or environment["AGENT_VAULT_HOME"] != str(legacy)
+        or environment["AGENT_VAULT_SYSTEMD_UNIT"] != UNIT
+        or environment["AGENT_VAULT_TASK_NAME"] != "AgentVault"
+        or environment.get("AGENT_VAULT_PORT", "0") != "0"
+        or not Path(environment["AGENT_VAULT_CONFIG"]).is_absolute()
+    ):
+        return False
+    argv = shlex.split(command)
     if (
         len(argv) not in (9, 10)
         or argv[:2] != ["/bin/sh", str(legacy / "bin/vault-service.sh")]
@@ -159,7 +227,7 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Vault configuration does not opt in to a local service")
     snapshot = configuration.service_configuration_snapshot()
     body = render_unit(
-        root, launcher, snapshot["root"],
+        root, launcher, snapshot["root"], snapshot["config"],
         native_default=snapshot.get("native_default_owner") == "1",
     )
     configured = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
