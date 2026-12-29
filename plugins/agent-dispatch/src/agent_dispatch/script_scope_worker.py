@@ -143,17 +143,25 @@ def record_launch_failure(task_file: Path, binding: dict[str, Any]) -> None:
     sync_scope_dir(folder)
 
 
-def launch_failed(task_file: Path, binding: dict[str, Any]) -> bool:
+def failure_receipt_matches(path: Path, binding: dict[str, Any]) -> bool:
     try:
-        folder = _directory(task_file)
-        if os.path.lexists(folder / "started.json"):
-            return False
-        data = _read_receipt(folder / _FAILED)
+        data = _read_receipt(path)
         return (
             set(data) in ({"binding", "domain"}, {"binding", "domain", "host"})
             and data["binding"] == binding and _same_failure_origin(data)
         )
     except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def launch_failed(task_file: Path, binding: dict[str, Any]) -> bool:
+    try:
+        folder = _directory(task_file)
+        return (
+            not os.path.lexists(folder / "started.json")
+            and failure_receipt_matches(folder / _FAILED, binding)
+        )
+    except (OSError, ValueError):
         return False
 
 

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 _PENDING = "pending"
 _CONTRACT = {"kind": "scoped-script-receipt", "version": 1}
 _DETAIL = json.dumps(_CONTRACT, separators=(",", ":"), sort_keys=True)
+_RETIRING_PREFIX = ".retiring-"
 
 
 def _pending(row: dict[str, Any]) -> bool:
@@ -160,13 +161,43 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
         return False
 
 
-def _sweep_unpublished_failure(owner: Supervisor, receipt_path: Path) -> None:
-    from .script_scope_worker import _directory, _read_receipt, launch_failed
+def _retire_unpublished(path: Path, scope: dict[str, Any], receipt: Path, marker: Path) -> None:
+    from .script_scope_worker import failure_receipt_matches, launch_failed, sync_scope_dir
 
-    path = receipt_path.with_name("task.json")
+    parent = marker.parent
+    info = parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != getattr(os, "getuid", lambda: -1)()
+            or parent.resolve(strict=True) != parent):
+        return
+    if not os.path.lexists(marker):
+        if not launch_failed(path, scope):
+            return
+        os.link(receipt, marker, follow_symlinks=False)
+    if not failure_receipt_matches(marker, scope):
+        return
+    witness = marker.lstat()
+    if os.path.lexists(receipt):
+        if not os.path.samestat(receipt.lstat(), witness) or not launch_failed(path, scope):
+            return
+    elif os.path.lexists(path) or os.path.lexists(path.with_name("started.json")):
+        return
+    # Keep a sibling link across receipt unlink, rmdir, and the final parent sync.
+    sync_scope_dir(parent)
+    if _retire_receipt(path, scope) and os.path.samestat(marker.lstat(), witness):
+        marker.unlink()
+        sync_scope_dir(parent)
+
+
+def _sweep_unpublished_failure(owner: Supervisor, path: Path) -> None:
+    from .script_scope_worker import _FAILED, _directory, _read_receipt, failure_receipt_matches
+
+    receipt = path.with_name(_FAILED)
+    marker = path.parent.parent / f"{_RETIRING_PREFIX}{path.parent.name}.json"
     try:
-        _directory(path)
-        scope = _read_receipt(receipt_path).get("binding")
+        if os.path.lexists(path.parent):
+            _directory(path)
+        evidence = marker if os.path.lexists(marker) else receipt
+        scope = _read_receipt(evidence).get("binding")
         if not isinstance(scope, dict):
             return
         task, key = scope.get("task"), scope.get("reservation")
@@ -178,7 +209,7 @@ def _sweep_unpublished_failure(owner: Supervisor, receipt_path: Path) -> None:
             or revision != base + int(antecedent is not None)
             or not _expected_scope(path, scope)
             or scope.get("scope") != f"agent-daemon-{path.parent.name}.scope"
-            or not launch_failed(path, scope)
+            or not failure_receipt_matches(evidence, scope)
         ):
             return
         row = owner.client.get_reservation(key)
@@ -198,7 +229,7 @@ def _sweep_unpublished_failure(owner: Supervisor, receipt_path: Path) -> None:
         ):
             return  # A delayed publication can still commit against the original revision.
         if path.parent.parent in _scope_roots() and owner._matches_pool(owner.client.get(task)):
-            _retire_receipt(path, scope)
+            _retire_unpublished(path, scope, receipt, marker)
     except (OSError, ValueError, DispatchError, httpx.TransportError):
         return
 
@@ -208,19 +239,23 @@ def sweep_unpublished(owner: Supervisor) -> None:
         return
     from .script_scope_worker import _FAILED
 
-    receipts: list[Path] = []
+    paths: set[Path] = set()
     for root in _scope_roots():
         try:
-            receipts.extend(root.glob(f"*/{_FAILED}"))
+            paths.update(path.with_name("task.json") for path in root.glob(f"*/{_FAILED}"))
+            paths.update(
+                root / path.stem.removeprefix(_RETIRING_PREFIX) / "task.json"
+                for path in root.glob(f"{_RETIRING_PREFIX}*.json")
+            )
         except OSError:
             continue
-    receipts.sort()
-    if not receipts:
+    if not paths:
         owner._scope_failure_scan_after = None
         return
+    ordered = sorted(paths)
     after = owner._scope_failure_scan_after
-    start = bisect_right(receipts, after) % len(receipts) if after is not None else 0
-    batch = (receipts[start:] + receipts[:start])[:8]
+    start = bisect_right(ordered, after) % len(ordered) if after is not None else 0
+    batch = (ordered[start:] + ordered[:start])[:8]
     for path in batch:
         _sweep_unpublished_failure(owner, path)
     owner._scope_failure_scan_after = batch[-1]

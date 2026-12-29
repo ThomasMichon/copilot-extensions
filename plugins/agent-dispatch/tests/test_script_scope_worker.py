@@ -233,9 +233,12 @@ def test_queue_rejects_scope_bound_to_prepublication_revision_when_replacing_han
     assert queue.get_reservation(reservation.key) == reservation
 
 
-@pytest.mark.parametrize("publication", ["committed", "readback-unavailable", "uncommitted"])
+@pytest.mark.parametrize(("publication", "interruption"), [
+    ("committed", None), ("readback-unavailable", None), ("uncommitted", "payload"),
+    ("uncommitted", "directory"), ("uncommitted", "parent-sync"),
+])
 def test_ambiguous_scoped_publication_proves_nonlaunch_without_releasing_another_handle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str, interruption: str | None,
 ) -> None:
     queue = TaskQueue(tmp_path / "tasks.db")
     task = queue.create("controlled script worker", exclusive_key="fixture:exclusive")
@@ -288,6 +291,8 @@ def test_ambiguous_scoped_publication_proves_nonlaunch_without_releasing_another
         assert len(staged) == 1
         receipt = staged[0]
         payload = receipt.with_name("task.json")
+        folder = receipt.parent
+        marker = folder.parent / f".retiring-{folder.name}.json"
         assert sup.release_requested_bodies() == 0
         assert receipt.exists() and payload.exists()
         assert queue.get_reservation(reservation.key) == reservation
@@ -297,18 +302,44 @@ def test_ambiguous_scoped_publication_proves_nonlaunch_without_releasing_another
             machine="fixture",
         )
         original_unlink = Path.unlink
+        original_rmdir = Path.rmdir
+        original_sync = script_scope_worker.sync_scope_dir
 
         def interrupt_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
             if path == payload:
+                assert marker.exists()
                 raise OSError("payload unlink interrupted")
             original_unlink(path, *args, **kwargs)
 
+        def interrupt_rmdir(path: Path) -> None:
+            if path == folder:
+                assert marker.exists() and not receipt.exists()
+                raise OSError("rmdir interrupted after receipt unlink")
+            original_rmdir(path)
+
+        def interrupt_sync(path: Path) -> None:
+            if path == folder.parent and not folder.exists():
+                assert marker.exists()
+                raise OSError("final scope-parent sync interrupted")
+            original_sync(path)
+
         with monkeypatch.context() as interrupted:
-            interrupted.setattr(Path, "unlink", interrupt_unlink)
+            if interruption == "payload":
+                interrupted.setattr(Path, "unlink", interrupt_unlink)
+            elif interruption == "directory":
+                interrupted.setattr(Path, "rmdir", interrupt_rmdir)
+            else:
+                interrupted.setattr(script_scope_worker, "sync_scope_dir", interrupt_sync)
             assert replacement.release_requested_bodies() == 0
-            assert receipt.exists() and payload.exists()
-        assert replacement.release_requested_bodies() == 0
-        assert not receipt.parent.exists()
+        assert marker.exists()
+        assert receipt.exists() == payload.exists() == (interruption == "payload")
+        assert folder.exists() == (interruption != "parent-sync")
+        resumed = Supervisor(
+            client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+            machine="fixture",
+        )
+        assert resumed.release_requested_bodies() == 0
+        assert not folder.exists() and not marker.exists()
         assert queue.get_reservation(reservation.key) == independently_closed
         return
     assert current.startup_revision == 2
