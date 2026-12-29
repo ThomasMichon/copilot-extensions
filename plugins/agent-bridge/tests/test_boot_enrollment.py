@@ -187,6 +187,18 @@ def test_only_the_selected_application_publication_can_be_used_at_boot(
         boot._selected_launcher(tmp_path)
     entry.chmod(0o700)
     assert boot._selected_launcher(tmp_path) == (root, launcher)
+    if short:
+        original = python.rename(python.with_name("python-fixture"))
+        python.mkdir(mode=0o700)
+        with pytest.raises(ValueError, match="owned executable selected interpreter"):
+            boot._selected_launcher(tmp_path)
+        python.rmdir()
+        python.symlink_to(original)
+        with pytest.raises(ValueError, match="owned executable selected interpreter"):
+            boot._selected_launcher(tmp_path)
+        python.unlink()
+        original.rename(python)
+        assert boot._selected_launcher(tmp_path) == (root, launcher)
     marker.write_text(json.dumps({"version": "stale", "completed_at": "fixture", "pid": 1}))
     with pytest.raises(ValueError, match="complete current generation"):
         boot._selected_launcher(tmp_path)

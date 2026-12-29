@@ -55,6 +55,19 @@ def _owner_file(path: Path) -> bytes:
         return stream.read((1 << 20) + 1)
 
 
+def _owned_executable(path: Path) -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+        and not info.st_mode & 0o022 and os.access(path, os.X_OK)
+    )
+
+
 def _selected_launcher(home: Path) -> tuple[Path, Path]:
     root = application_root("agent-bridge", origin=__file__)
     prefix = Path(sys.prefix)
@@ -86,8 +99,11 @@ def _selected_launcher(home: Path) -> tuple[Path, Path]:
         completed = callable(complete) and complete(slot, generation)
     else:
         completed = _usable_slot_python(root, generation) == python
-    if not completed or not os.access(python, os.X_OK):
+    if not completed:
         raise ValueError("Boot enrollment requires a complete current generation")
+    _check_path(python.parent)
+    if not _owned_executable(python):
+        raise ValueError("Boot enrollment requires an owned executable selected interpreter")
     entry = slot / "agent-bridge.sh"
     if not os.access(entry, os.X_OK) or not _owner_file(entry):
         raise ValueError("Boot enrollment requires an executable selected Bridge command")
