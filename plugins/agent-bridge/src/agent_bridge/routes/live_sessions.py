@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio as asyncio
 from collections.abc import AsyncIterator
+from functools import partial
 import json
 import math
 import sqlite3
@@ -196,8 +197,6 @@ async def _register_with_fold_receipt(
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     producer_folds: list[ProducerFold] = []
-    # Whether another process may take this id over is decided inside the
-    # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
     try:
         status = await asyncio.to_thread(
             register_live_session_fenced, db, body.session_id,
@@ -235,10 +234,11 @@ async def _register_with_fold_receipt(
         raise HTTPException(status_code=500, detail="registration not persisted")
     store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
+        evidence = store.producer_turn_evidence
         for fold in producer_folds:
             if fold.destination.matches(row):
-                held = bf.rebind_alias(fold)
-                store.producer_turn_evidence.rebind_alias(db, fold, held_activity=held)
+                held = bf.rebind_alias(fold, settled=partial(evidence.settle_held, db, fold.destination))
+                evidence.rebind_alias(db, fold, held_activity=held)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])

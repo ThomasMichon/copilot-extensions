@@ -320,7 +320,11 @@ def test_fold_does_not_publish_idle_before_exact_reconciliation(
     )
 
 
-def test_fold_does_not_restore_idle_with_an_exact_root_tool_still_held(tmp_db: Database) -> None:
+@pytest.mark.parametrize("completion", ["replay", "expire"])
+@pytest.mark.parametrize("held_tool", [True, False])
+def test_fold_resolves_carried_idle_only_after_held_activity_settles(
+    tmp_db: Database, completion: str, held_tool: bool,
+) -> None:
     client, store, producer = _setup(tmp_db, cli=True, backfill=True)
     app = client.app
     assert isinstance(app, FastAPI)
@@ -328,17 +332,23 @@ def test_fold_does_not_restore_idle_with_an_exact_root_tool_still_held(tmp_db: D
     successor = "renamed-producer"
     target = f"/api/v1/live-sessions/{successor}"
     assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
-    _send(client, SID, producer, _event(
-        "tool.execution_start", "held-root", 100, data={"toolCallId": "root"},
-    ))
+    start = (
+        _event("tool.execution_start", "held-root", 100, data={"toolCallId": "root"})
+        if held_tool else _event("assistant.message", "held-root", 100, data={"content": "prior"})
+    )
+    _send(client, SID, producer, start)
     assert store.get(SID) is None
     _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
     assert client.get(target).json()["turn_state"] == "idle"
     assert _rename(client, tmp_db, producer) == successor
     assert client.get(target).json()["turn_state"] is None
-    response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": []})
-    assert response.is_success and response.json()["replay_accepted"] is True
-    assert client.get(target).json()["turn_state"] == "running"
+    if completion == "replay":
+        response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": []})
+        assert response.is_success and response.json()["replay_accepted"] is True
+    else:
+        app.state.history_backfill.release_expired(store, float("inf"))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running" if held_tool else "idle", 200)
 
 
 def test_a_same_process_legacy_rename_carries_idle_without_qualifying_sdk_time(

@@ -135,7 +135,7 @@ class HistoryBackfill:
                 del self._pending[sid]
                 self._bump(sid)
 
-    def rebind_alias(self, fold: ProducerFold) -> bool:
+    def rebind_alias(self, fold: ProducerFold, *, settled: Callable[[], None]) -> bool:
         pin = fold.destination
         sid = pin.session_id
         with self._lock:
@@ -163,6 +163,7 @@ class HistoryBackfill:
                 "deadline": min(p["deadline"] for p in carried),
                 "held": held,
                 "registration": pin.parameters()[1:],
+                "settled": settled,
             }
             self._done.discard(sid)
             self._bump(sid)
@@ -208,9 +209,16 @@ class HistoryBackfill:
                 self._pending.pop(sid, None)
                 self._done.add(sid)
                 self._bump(sid)
-        for sid, p in expired:
-            for batch in p["held"]:
-                batch.land(store, sid, worktree_of(sid))
+        for sid, pending in expired:
+            self._drain(store, sid, pending, worktree_of(sid))
+
+    @staticmethod
+    def _drain(store: Any, sid: str, pending: dict[str, Any], worktree_id: str | None) -> int:
+        held = cast("list[_Batch]", pending["held"])
+        count = sum(batch.land(store, sid, worktree_id) for batch in held)
+        if settled := pending.get("settled"):
+            settled()
+        return count
 
     def held_event_ids(self, session_id: str) -> frozenset[str]:
         """Return SDK event IDs currently held while *session_id*'s replay is pending."""
@@ -272,9 +280,7 @@ class HistoryBackfill:
                     if isinstance(event_id := event.get("id"), str) and event_id:
                         held_live.setdefault(event_id, event)
         count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id, held_live)
-        for batch in pending["held"]:
-            count += batch.land(store, session_id, worktree_id)
-        return count, True
+        return count + self._drain(store, session_id, pending, worktree_id), True
 
     def snapshot_prune_candidates(self) -> dict[str, int]:
         """Capture current backfill keys and their touch generations."""

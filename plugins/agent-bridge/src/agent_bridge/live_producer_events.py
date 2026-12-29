@@ -110,6 +110,7 @@ class _TurnEvidence:
     watermark: float | None = None
     tools: ProducerTools = field(default_factory=ProducerTools)
     projection: _Projection | None = None
+    awaiting_drain: bool = False
 
     def project(self, state: str | None) -> str | None:
         if state != "idle":
@@ -191,11 +192,21 @@ class ProducerTurnEvidence:
             evidence.projection = (
                 replace(selected, state=None) if withheld and selected is not None else selected
             )
+            evidence.awaiting_drain = held_activity
             if evidence.projection is None and (evidence.tools.incomplete or evidence.tools.open):
                 self._clear_idle(db, pin, row)
             elif not held_activity:
                 self._reproject(db, pin, evidence)
             self._remember(pin, evidence)
+
+    def settle_held(self, db: Database, pin: ProducerPin) -> None:
+        with self._lock:
+            entry = self._watermarks.get(pin.session_id)
+            if entry is None or entry[0] != pin or not entry[1].awaiting_drain:
+                return
+            evidence = entry[1]
+            self._reproject(db, pin, evidence)
+            evidence.awaiting_drain = False
 
     @staticmethod
     def _clear_idle(db: Database, pin: ProducerPin, row: dict[str, Any]) -> None:
@@ -329,11 +340,13 @@ class ProducerTurnEvidence:
                     completed = stamp
             if not observed:
                 if tools_changed and pin.matches(db.get_live_session_exact(pin.session_id)):
-                    if not alias_only and not replay:
+                    if not alias_only and not replay and not evidence.awaiting_drain:
                         self._reproject(db, pin, evidence)
                     self._remember(pin, evidence)
                 return
             projection = _Projection(state, activity, evidence.project(state))
+            if evidence.awaiting_drain and projection.state == "idle":
+                projection = replace(projection, state=None)
             # Only the winning replay signal can borrow authority from an exact held live copy.
             if self._persist(db, pin, evidence, projection, completed, replay=replay and not live_confirmed):
                 self._remember(pin, evidence)
