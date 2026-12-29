@@ -694,12 +694,22 @@ async def test_an_unheld_failed_start_refuses_the_next_launch_until_it_settles(
         assert second.spawned is None
         assert _pid_alive(first.host_pid) and _pid_alive(first.child_pid)
 
-        # Once storage recovers, the next call stops the first launch and proceeds.
+        # Storage recovery restores the receipt, not admission's stop authority.
         storage["ok"] = True
         third = hosted.manager._hosted_launch_custody()
         argv = list(hosted.session.target.spawn_command)
         argv[2] = "serve"
         serve = SpawnTarget(type="command", spawn_command=argv, env={"HOSTED_MARK": "1"})
+        with pytest.raises(hosted_cleanup_pending.HostedCleanupPendingError):
+            await hosted.manager._connect_owned_host(
+                hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
+                custody=third, target=serve,
+            )
+        assert third.spawned is None
+        assert _pid_alive(first.host_pid) and _pid_alive(first.child_pid)
+        await hosted_transport_prepare.settle_local_launch_for_session_end(
+            hosted.manager, "sid-stall", exact=False,
+        )
         client, acp_sid = await asyncio.wait_for(hosted.manager._connect_owned_host(
             hosted.session, on_acp_event=lambda *_: None, permission_callback=None,
             custody=third, target=serve,

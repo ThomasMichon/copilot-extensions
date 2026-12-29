@@ -283,8 +283,6 @@ class _SessionHostConnectionMixin(
                 preference_options.update(
                     local_target_settings=True, launch_preferences={}, provider_intent=False,
                 )
-            # Each spawner waits off-loop for the Host's loopback endpoint,
-            # forwarded when the Host is remote.
             step_started = time.monotonic()
             if remote_child_argv is None and hosted_launch is None:
                 require_path_hosting(work_dir)
@@ -315,8 +313,11 @@ class _SessionHostConnectionMixin(
                 host_options["journaled_launch"] = True
             if hosted_launch is not None:
                 from .hosted_transport_prepare import require_hosted_spawn_slot
+                from .local_retirement_evidence import empty_slot_guard
 
-                await require_hosted_spawn_slot(self, session_id, recheck=True)
+                guard = empty_slot_guard(session_id)
+                await cast("HostedLaunchCustody", spawner).prepare_stderr(session_id)
+                await require_hosted_spawn_slot(self, session_id, recheck=True, expected_guard=guard)
             spawning = spawner.spawn(
                 args, cwd=work_dir, env=child_env, session_id=session_id,
                 **host_options,

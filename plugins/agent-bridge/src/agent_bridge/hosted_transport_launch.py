@@ -615,14 +615,16 @@ class HostedLaunchCustody(LocalSpawner):
         """The newest lines the transport child wrote to stderr."""
         return _read_stderr_tail(self.stderr_log, lines)
 
+    async def prepare_stderr(self, session_id: str) -> None:
+        if self.capture_stderr and self.stderr_log is None:
+            self.stderr_log = await asyncio.to_thread(
+                _new_stderr_log, session_id, self.index_path,
+            )
+
     async def spawn(self, child_argv: list[str], **kwargs: Any) -> SpawnedHost:
         env = settle_unset(dict(kwargs.get("env") or {}))
-        if self.capture_stderr:
-            # Creating and pruning the log directory is filesystem work; keep
-            # it off the event loop like the Host launch itself.
-            self.stderr_log = await asyncio.to_thread(
-                _new_stderr_log, str(kwargs.get("session_id") or "session"), self.index_path,
-            )
+        await self.prepare_stderr(str(kwargs.get("session_id") or "session"))
+        if self.stderr_log is not None:
             env[CHILD_STDERR_LOG_ENV] = self.stderr_log
         if kwargs.get("cwd"):
             # Every path handed to the Host is absolute: it resolves them

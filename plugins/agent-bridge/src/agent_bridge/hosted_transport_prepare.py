@@ -469,12 +469,14 @@ async def settle_local_launch_for_session_end(
         raise RemoteHostRecoveryPendingError(message) from exc
 
 
-async def require_hosted_spawn_slot(manager: SessionManager, session_id: str, *, recheck: bool = False) -> None:
+async def require_hosted_spawn_slot(
+    manager: SessionManager, session_id: str, *, recheck: bool = False, expected_guard: object | None = None,
+) -> None:
     from .local_retirement_evidence import empty_slot_guard
     from .session_host.host_index import is_retiring
 
     if recheck:
-        if _UNSETTLED.get(session_id) is not None:
+        if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not expected_guard:
             raise hosted_cleanup_pending.HostedCleanupPendingError()
     else:
         await settle_local_launch_for_admission(manager, session_id)
