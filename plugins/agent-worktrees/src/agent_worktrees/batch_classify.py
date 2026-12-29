@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -96,20 +97,32 @@ def classify_records_bounded(
             )
         return state_map
 
+    results: dict[str, git_ops.WorktreeStateInfo] = {}
+    worker_count = min(workers, len(records))
+    first_error: BaseException | None = None
+    cleanup_lock = threading.Lock()
+    cleanup_errors: list[push_timeout.ObservationCleanupError] = []
+
+    def _record_cleanup_error(exc: push_timeout.ObservationCleanupError) -> None:
+        with cleanup_lock:
+            if not any(existing is exc for existing in cleanup_errors):
+                cleanup_errors.append(exc)
+
     def _run_one(rec: tracking.WorktreeRecord) -> git_ops.WorktreeStateInfo:
         if deadline is not None and deadline.expired():
             return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
         # Keep non-thread-safe PresentationProgress callbacks off worker threads;
         # the calling monitor thread fires observation_boundary() as futures settle.
-        with progress_scope(None):
-            return classify_one(
-                rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx,
-            )
-
-    results: dict[str, git_ops.WorktreeStateInfo] = {}
-    worker_count = min(workers, len(records))
-    first_error: BaseException | None = None
-    cleanup_errors: list[push_timeout.ObservationCleanupError] = []
+        # Record cleanup ownership directly inside the worker so even work queued
+        # by a failing submit() before a Future is returned never loses ownership.
+        try:
+            with progress_scope(None):
+                return classify_one(
+                    rec, repo=repo, active_paths=active_paths, session_ctx=session_ctx,
+                )
+        except push_timeout.ObservationCleanupError as cleanup_exc:
+            _record_cleanup_error(cleanup_exc)
+            raise
 
     executor = ThreadPoolExecutor(
         max_workers=worker_count, thread_name_prefix="aw-classify",
@@ -133,7 +146,7 @@ def classify_records_bounded(
             try:
                 results[rec.worktree_id] = done.result()
             except push_timeout.ObservationCleanupError as cleanup_exc:
-                cleanup_errors.append(cleanup_exc)
+                _record_cleanup_error(cleanup_exc)
                 if first_error is None:
                     first_error = cleanup_exc
                 _cancel_others(pending, done)
@@ -161,7 +174,7 @@ def classify_records_bounded(
             try:
                 fut.result()
             except push_timeout.ObservationCleanupError as cleanup_exc:
-                cleanup_errors.append(cleanup_exc)
+                _record_cleanup_error(cleanup_exc)
             except BaseException:
                 pass
 

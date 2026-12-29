@@ -386,8 +386,10 @@ def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_er
     assert exc_info.value is err_wait
     assert err_wait in retained_wait
 
-    # 2. Failure during executor.submit() still drains earlier submitted work and retains its cleanup error.
-    err_submit = _make_err("submit-failure")
+    # 2. Failure during executor.submit() AFTER the work item was already queued
+    # (without its Future ever entering `pending`) still retains its cleanup error.
+    err_first = _make_err("submit-first")
+    err_unreturned = _make_err("submit-queued-before-raise")
     retained_submit: list[push_timeout.ObservationCleanupError] = []
     orig_submit = ThreadPoolExecutor.submit
     submit_count = 0
@@ -395,13 +397,15 @@ def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_er
     def flaky_submit(self: ThreadPoolExecutor, fn: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal submit_count
         submit_count += 1
+        fut = orig_submit(self, fn, *args, **kwargs)
         if submit_count == 2:
+            # Simulate _adjust_thread_count failing after enqueuing the work item.
             raise RuntimeError("thread-start-failed")
-        return orig_submit(self, fn, *args, **kwargs)
+        return fut
 
-    def submit_worker(_rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
+    def submit_worker(rec: tracking.WorktreeRecord, **_kwargs: Any) -> git_ops.WorktreeStateInfo:
         time.sleep(0.02)
-        raise err_submit
+        raise err_first if rec.worktree_id == "wt-0" else err_unreturned
 
     with monkeypatch.context() as scoped:
         scoped.setattr(ThreadPoolExecutor, "submit", flaky_submit)
@@ -415,5 +419,5 @@ def test_interrupted_wait_and_submit_failure_cancel_and_retain_worker_cleanup_er
                     classify_one=submit_worker,
                     max_workers=2,
                 )
-    assert exc_info2.value is err_submit
-    assert retained_submit == [err_submit]
+    assert exc_info2.value in (err_first, err_unreturned)
+    assert set(retained_submit) == {err_first, err_unreturned}
