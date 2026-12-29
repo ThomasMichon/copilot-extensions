@@ -32,17 +32,30 @@ def select_fast_entry(argv: list[str]) -> Callable[[], int] | None:
 
 def _run_version() -> int:
     from . import __version__
+    from ._peer_launch import ContextRefused
     from .source_build import effective_runtime_version
 
     try:
-        from ._build_info import BUILD_INFO  # type: ignore[import-not-found]
+        try:
+            from ._build_info import BUILD_INFO  # type: ignore[import-not-found]
 
-        ver = effective_runtime_version(BUILD_INFO.get("version", "0.0.0"))
-        commit = BUILD_INFO.get("commit", "unknown")[:8]
-        print(f"agent-codespaces {ver} ({commit})")
-    except ImportError:
-        print(f"agent-codespaces {__version__}")
-    return 0
+            ver = effective_runtime_version(BUILD_INFO.get("version", "0.0.0"))
+            commit = BUILD_INFO.get("commit", "unknown")[:8]
+            print(f"agent-codespaces {ver} ({commit})")
+        except ImportError:
+            print(f"agent-codespaces {__version__}")
+        return 0
+    except ContextRefused as error:
+        print(
+            f"[BLOCKED] CodeSpace installation context refused: {error}",
+            file=sys.stderr,
+        )
+        return _COORDINATION_EXIT
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def _run_acp_model_flags() -> int:

@@ -194,3 +194,31 @@ def test_acp_model_flags_refuses_malformed_installation_context(tmp_path: Path) 
     assert proc.returncode == 78, proc.stdout + proc.stderr
     assert proc.stdout == ""
     assert "[BLOCKED]" in proc.stderr
+
+
+def test_version_maps_resolution_errors_and_interrupts_to_cli_exit_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    from agent_codespaces import source_build
+
+    monkeypatch.setitem(
+        sys.modules,
+        "agent_codespaces._build_info",
+        types.SimpleNamespace(BUILD_INFO={"version": "1.0.0", "commit": "deadbeef"}),
+    )
+
+    def raise_runtime(_version: str) -> str:
+        raise RuntimeError("broken runtime version")
+
+    monkeypatch.setattr(source_build, "effective_runtime_version", raise_runtime)
+    assert entry.console_entry(["version"]) == 1
+    assert "ERROR: broken runtime version" in capsys.readouterr().err
+
+    def raise_interrupt(_version: str) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(source_build, "effective_runtime_version", raise_interrupt)
+    assert entry.console_entry(["version"]) == 130
