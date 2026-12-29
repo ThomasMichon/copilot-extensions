@@ -451,6 +451,20 @@ def test_stable_boot_follows_ordinary_rollback_and_compact_reapply(tmp_path: Pat
         ]
     assert (root / "run").is_dir() and (root / "logs").is_dir()
     assert not list(foreign.iterdir())
+    log = path_bindings[config.LOG_ENV]
+    legacy_log = foreign / log.name
+    legacy_log.write_text("retained log\n")
+    legacy_log.chmod(0o600)
+    for link in (log.symlink_to, lambda path: os.link(path, log)):
+        link(legacy_log)
+        refused = boot_result()
+        assert refused.returncode == 1 and "owned ordinary log file" in refused.stderr
+        assert legacy_log.read_text() == "retained log\n"
+        log.unlink()
+    log.write_text("selected log\n")
+    log.chmod(0o600)
+    assert boot_result().returncode == 0
+    log.unlink()
     (root / "logs").rmdir()
     (root / "logs").symlink_to(foreign, target_is_directory=True)
     refused = boot_result()

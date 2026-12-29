@@ -170,7 +170,6 @@ PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
 
 
 def setup_binstubs() -> dict[str, str]:
-    """Return version-local setup entries for the canonical install scripts."""
     return {
         "setup.ps1": (
             "$ErrorActionPreference = 'Stop'\n"
@@ -191,7 +190,6 @@ def slot_binstubs(
     python_request: str | None = None, source_project: bool = False,
     removal: bool = False,
 ) -> dict[str, str]:
-    """Return relocatable app/install stubs without publishing any of them."""
     package, separator, attribute = module.partition(":")
     if (
         name == "install" or not _NAME.fullmatch(name) or not _MODULE.fullmatch(package)
@@ -458,7 +456,6 @@ def slot_binstubs(
         + "    }\n"
         + "    exit $LASTEXITCODE\n"
         + "}\n"
-        # A failed process start must not inherit the caller's prior zero exit status.
         + "$previousPath = $env:PATH\n"
         + "$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH\n"
         + "$global:LASTEXITCODE = 1\n"
@@ -596,7 +593,6 @@ done
 
 
 def _any_case_pattern(path: str) -> str:
-    """A shell pattern matching ``path`` in any letter case with either separator."""
     return "".join(
         "[\\\\/]" if character == "/" else
         f"[{character}{character.upper()}]" if character.isalpha() else character
@@ -750,6 +746,11 @@ if __name__ == "__main__":
             owner = directory.lstat()
             if not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.getuid() or owner.st_mode & 0o022:
                 raise ValueError("Vault boot requires owned runtime state directories")
+        log = root / "logs/agent-vault-service.log"
+        if os.path.lexists(log):
+            info = log.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+                raise ValueError("Vault boot requires an owned ordinary log file")
         if _selected_application_leaf(root, "agent-vault.sh") != leaf:
             raise ValueError("Vault boot selection changed before launch")
         os.environ["AGENT_VAULT_HOME"] = str(root)
