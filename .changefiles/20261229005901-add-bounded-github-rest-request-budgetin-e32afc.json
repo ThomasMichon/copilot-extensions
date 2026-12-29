@@ -1,0 +1,9 @@
+{
+  "comment": "Add bounded GitHub REST request budgeting and conditional ETag GET caching",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

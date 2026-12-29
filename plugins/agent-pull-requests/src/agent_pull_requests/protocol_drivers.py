@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
+from .github_rest_budget import RestLane
 from .protocol_azure_devops import AzureDevOpsProtocolDriver
 from .protocol_base import (
     ProtocolError,
@@ -63,6 +64,18 @@ def _lock_for_key(key: tuple[object, ...]) -> threading.Lock:
         return lock
 
 
+def _github_driver() -> GitHubProtocolDriver:
+    driver = _DRIVERS["github"]
+    if not isinstance(driver, GitHubProtocolDriver):
+        raise TypeError("registered github driver is not GitHubProtocolDriver")
+    return driver
+
+
+def github_rest_budget_status() -> dict[str, Any]:
+    """Return honest process-local GitHub REST budget and ETag cache status."""
+    return _github_driver().rest_budget.status()
+
+
 def clear_binding_caches() -> None:
     """Clear shared standalone binding config, credential, and related-inventory caches."""
     from .repo_config_related import clear_related_inventory_cache
@@ -72,6 +85,7 @@ def clear_binding_caches() -> None:
         _TOKEN_CACHE.clear()
         _TOKEN_FAILURE_BACKOFF.clear()
         _KEY_LOCKS.clear()
+    _github_driver().rest_budget.reset()
     clear_related_inventory_cache()
 
 
@@ -439,10 +453,47 @@ def standalone_bound_fetch(
     return snap
 
 
+def standalone_rest_poll_pull(
+    repo: str,
+    number: int,
+    api_base: str = "",
+    *,
+    cwd: Path | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+    token: ResolvedToken | None = None,
+    lane: RestLane = "watch",
+) -> dict[str, Any]:
+    """Poll one GitHub PR via conditional ETag REST GET using the shared REST budget."""
+    if not standalone_supports_binding("github", api_base):
+        raise ValueError(
+            "unsupported provider binding for standalone GitHub REST polling: "
+            f"api_base={api_base!r}"
+        )
+    norm_api = _normalize_api_base(api_base)
+    config = _config_for_binding(
+        repo, "github", norm_api, cwd=cwd, home=home, worktrees_home=worktrees_home,
+    )
+    driver = _github_driver()
+    effective_token = (
+        token
+        if token is not None
+        else _cached_token_for_config(config, home=home, worktrees_home=worktrees_home)
+    )
+    try:
+        return driver.poll_pull_rest(repo, number, config=config, token=effective_token, lane=lane)
+    except ProtocolError as exc:
+        if token is None and exc.http_status in (401, 403):
+            _invalidate_token_for_config(config, home=home, worktrees_home=worktrees_home)
+        raise
+
+
 __all__ = [
     "clear_binding_caches",
     "get_protocol_driver",
+    "github_rest_budget_status",
     "resolve_driver_and_config",
     "standalone_bound_fetch",
+    "standalone_rest_poll_pull",
     "standalone_supports_binding",
 ]

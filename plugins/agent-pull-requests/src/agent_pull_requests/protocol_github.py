@@ -15,31 +15,21 @@ from urllib.parse import quote, urlsplit
 from .cli_convergence import CHECKS_QUERY, LIST_QUERY
 from .github_contract import (
     ADD_THREAD_REPLY_MUTATION as _ADD_THREAD_REPLY_MUTATION,
-)
-from .github_contract import (
     ENABLE_AUTO_MERGE_MUTATION as _ENABLE_AUTO_MERGE_MUTATION,
-)
-from .github_contract import (
     MARK_READY_MUTATION as _MARK_READY_MUTATION,
-)
-from .github_contract import (
     RESOLVE_THREAD_MUTATION as _RESOLVE_THREAD_MUTATION,
-)
-from .github_contract import (
     RICH_STATUS_QUERY as _RICH_STATUS_QUERY,
-)
-from .github_contract import (
     THREAD_COMMENTS_QUERY as _THREAD_COMMENTS_QUERY,
-)
-from .github_contract import (
     THREAD_OWNER_QUERY as _THREAD_OWNER_QUERY,
-)
-from .github_contract import (
     UNRESOLVE_THREAD_MUTATION as _UNRESOLVE_THREAD_MUTATION,
-)
-from .github_contract import (
     WATCH_QUERY,
     parse_repo_slug,
+)
+from .github_rest_budget import (
+    GitHubRestBudget,
+    RestBudgetConfig,
+    RestLane,
+    normalize_github_rest_pull,
 )
 from .protocol_base import (
     ProtocolError,
@@ -131,10 +121,16 @@ class GitHubProtocolDriver:
 
     protocol: Protocol = "github"
 
-    def __init__(self, *, shadow_only: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        shadow_only: bool = False,
+        rest_budget: GitHubRestBudget | None = None,
+    ) -> None:
         if type(shadow_only) is not bool:
             raise ValueError("shadow_only must be a boolean")
         self.shadow_only = shadow_only
+        self.rest_budget = rest_budget or GitHubRestBudget(RestBudgetConfig.from_env())
 
     def _enforce(self, action: str, config: ResolvedRepoConfig, *, call_flag: bool = False) -> None:
         enforce_mutation_allowed(
@@ -198,24 +194,26 @@ class GitHubProtocolDriver:
         return payload
 
     def _rest(
-        self,
-        method: str,
-        path: str,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken,
-        json_body: Any | None = None,
-        accept: str = "application/vnd.github+json",
+        self, method: str, path: str, *, config: ResolvedRepoConfig, token: ResolvedToken,
+        json_body: Any | None = None, accept: str = "application/vnd.github+json",
+        lane: RestLane = "read", enforce_budget: bool | None = None,
     ) -> tuple[int, Any]:
         rest_base, _ = github_endpoints(config.api_base)
-        url = f"{rest_base}{path}"
-        status, payload, _ = http_json_request(
-            method,
-            url,
-            headers=self._headers(token, accept=accept),
-            json_body=json_body,
+        return self.rest_budget.request_json(
+            method, f"{rest_base}{path}", rest_base=rest_base, token=token,
+            headers=self._headers(token, accept=accept), json_body=json_body,
+            accept=accept, lane=lane, enforce_budget=enforce_budget, http_call=http_json_request,
         )
-        return status, payload
+
+    def poll_pull_rest(
+        self, repo: str, number: int, *, config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None, lane: RestLane = "watch",
+    ) -> dict[str, Any]:
+        owner, name = parse_repo_slug(repo)
+        path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}"
+        tok = self._token(config, token)
+        status, data = self._rest("GET", path, config=config, token=tok, lane=lane)
+        return normalize_github_rest_pull(repo, number, status, data)
 
     def _require_pr_node(self, payload: dict[str, Any], repo: str, number: int) -> dict[str, Any]:
         repository = (payload.get("data") or {}).get("repository")
@@ -736,7 +734,9 @@ class GitHubProtocolDriver:
             elif del_status == 422:
                 # HTTP 422 can mean either "already deleted" or "ref cannot be deleted";
                 # confirm absence via GET before reporting branch_deleted=True.
-                check_status, _ = self._rest("GET", ref_path, config=config, token=tok)
+                check_status, _ = self._rest(
+                    "GET", ref_path, config=config, token=tok, enforce_budget=False,
+                )
                 branch_deleted = check_status == 404
         return {
             "repo": repo,
