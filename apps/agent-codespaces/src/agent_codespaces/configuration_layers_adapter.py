@@ -6,8 +6,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from configuration_context import context_from_owner, delivered_context, read_owner_context
-from configuration_layers import ConfigurationError, compose, read_source
+from configuration_context import (
+    context_from_owner,
+    context_matches_repository,
+    delivered_context,
+    read_owner_context,
+)
+from configuration_layers import Composition, ConfigurationError, compose, read_source
 
 
 def configuration_report(root: Path) -> dict[str, Any] | None:
@@ -15,11 +20,12 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
     from ._peer_launch import launch_prefix
 
     own = worktrees.validate_context()
-    delivered = delivered_context()
+    delivered = delivered_context(repository_root=root if own is None else None)
     if delivered is not None:
-        if own is not None and context_from_owner(delivered)["installation_cell"] != str(own["cellRoot"]):
+        context = context_from_owner(delivered)
+        if own is not None and context["installation_cell"] != str(own["cellRoot"]):
             raise ConfigurationError("CodeSpace configuration belongs to another installation cell")
-        if delivered_context(repository_root=root) is not None:
+        if context_matches_repository(context, root):
             return delivered
     if own is not None:
         import os
@@ -38,7 +44,7 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
     else:
         # Without a native delivered projection, an optional legacy owner is
         # unavailable to this read. Do not run its lazy/provisioning front door.
-        prefix = None
+        prefix = []
     report = read_owner_context(prefix, str(root))
     if (
         report is not None and own is not None
@@ -50,7 +56,7 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
 
 def compose_documents(
     report: dict[str, Any], machine_root: Path,
-) -> dict[str, Any]:
+) -> Composition:
     from .config import _repo_config_layers
 
     context = context_from_owner(report)
