@@ -354,6 +354,7 @@ async def resolve_controller_cwd(
 ) -> str | None:
     """Honor explicit controller context without requiring managed adoption."""
     from .acquisition_authority import read_controller_inventory
+    from .acquisition_contract import AcquisitionRefused
     from .caller_project import _OWNER_REF
     from .caller_session import normalize_caller_session_id
     from .routes.worktree_reporting import reported_machine
@@ -426,6 +427,10 @@ async def resolve_controller_cwd(
         canonical = canonical.resolve(strict=True)
         if path is not None and canonical != path:
             raise ValueError("controller path differs from owned checkout")
+    except AcquisitionRefused as exc:
+        detail = str(exc).strip()
+        suffix = f" ({exc.code}: {detail})" if detail else f" ({exc.code})"
+        raise RuntimeError(f"Venue controller context could not be verified{suffix}") from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise RuntimeError("Venue controller context could not be verified") from exc
     return str(canonical)
