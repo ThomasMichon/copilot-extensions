@@ -309,17 +309,53 @@ def test_repeated_unknown_inventory_exhausts_recovery_slots_without_losing_evide
     coverage, = owner.passive_view.coverage(expires_at=int(clock[0]) + 60, checkpoint=None)
     assert coverage["snapshot_recovery_slots_remaining"] == 63
 
-    # Even once MAX_ARCHIVE_GENERATIONS is reached, automatic recovery slides the
-    # bounded archive window to generation 2, prunes superseded generation 1, and
-    # restores observation after backoff without manual intervention.
-    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
-    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 1)
+    # After the 60s post-recovery backoff elapses, observation resumes automatically.
     clock[0] += 60
     assert cycle()["observed"] == 0
     assert control["queries"] == 66 and not control["snapshots"]
+
+
+def test_inventory_slides_archive_window_past_max_archive_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    """When MAX_ARCHIVE_GENERATIONS is reached, automatic recovery slides the window
+    to the next generation, prunes superseded generation 1, and resumes observation."""
+    from agent_pull_requests import snapshot_batch_recovery as recovery
+
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 1)
+    clock = [float(int(time.time()))]
+    store, owner, projection, control = setup(
+        tmp_path, monkeypatch, native, clock=lambda: clock[0], cooldown=300,
+    )
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity is not None
+    unknown = envelope([7, 8]) | {
+        "outcome": "partial", "error": "transport-unavailable", "total_count": 3,
+        "query_attempts": 2, "credential_acquisitions": 2,
+    }
+    control["value"] = unknown
+
+    def cycle() -> Document:
+        return owner.cycle(expires_at=int(clock[0]) + 60)
+
+    # 1st unknown -> fills active ledger (1/1) after cooldown.
+    assert cycle()["observed"] == 0
     clock[0] += 301
     assert cycle()["observed"] == 0
-    assert control["queries"] == 66 and not control["snapshots"]
+    clock[0] += 60
+    # 2nd unknown -> archives generation 1 (1/1 archive cap) after cooldown.
+    assert cycle()["observed"] == 0
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    clock[0] += 60
+    # 3rd unknown -> slides past MAX_ARCHIVE_GENERATIONS=1 to generation 2, prunes gen 1.
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 3 and not control["snapshots"]
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 3 and not control["snapshots"]
     assert not (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).exists()
     assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
     assert projection.query(
@@ -327,7 +363,7 @@ def test_repeated_unknown_inventory_exhausts_recovery_slots_without_losing_evide
     )["inventory"]["error"] == "native-admission-recovery-cooldown"
     clock[0] += 60
     assert cycle()["observed"] == 0
-    assert control["queries"] == 67 and not control["snapshots"]
+    assert control["queries"] == 4 and not control["snapshots"]
 
 
 @pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])
