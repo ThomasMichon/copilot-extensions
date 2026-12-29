@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -33,19 +34,37 @@ def _pending(row: dict[str, Any]) -> bool:
 
 
 def _binding(row: dict[str, Any]) -> tuple[Path, dict[str, Any]] | None:
-    from .install_paths import install_dir
+    from .install_paths import install_dir, legacy_install_dir
 
     handle = row.get("session_handle")
     parsed, scope = _parse_script_body_handle(handle), _scope_binding(handle)
     if parsed is None or scope is None or not parsed[3]:
         return None
     path = Path(parsed[3])
+    root = install_dir()
+    parent = path.parent.parent
     if (
         scope.get("reservation") != row.get("key") or scope.get("task") != row.get("task_id")
         or scope.get("revision") != row.get("startup_revision") or scope.get("worker") != parsed[0]
-        or path.parent.parent != install_dir() / "run" / "script-worker-scopes"
     ):
         return None
+    if parent != root / "run" / "script-worker-scopes":
+        suite = Path.home() / ".copilot-extensions"
+        selector = suite / "install-footprint"
+        if (root != legacy_install_dir() or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+                or parent != suite / "apps" / "agent-dispatch" / "run" / "script-worker-scopes"):
+            return None
+        try:
+            marker = selector.lstat()
+            if (not stat.S_ISREG(marker.st_mode) or marker.st_size > 8
+                    or selector.resolve() != selector
+                    or selector.read_bytes() not in {b"legacy", b"legacy\n", b"legacy\r\n"}):
+                return None
+        except OSError:
+            return None
+        attempt = json.dumps([row["task_id"], row["key"], row["startup_revision"]])
+        if path.parent.name != hashlib.sha256(attempt.encode()).hexdigest()[:32]:
+            return None
     return path, scope
 
 
@@ -54,7 +73,7 @@ def is_scoped(row: dict[str, Any]) -> bool:
 
 
 def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
-    from .script_scope_worker import _directory, sync_scope_dir, verdict
+    from .script_scope_worker import _FAILED, _directory, launch_failed, sync_scope_dir, verdict
 
     receipt = path.parent / "started.json"
     try:
@@ -63,6 +82,8 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != getattr(os, "getuid", lambda: -1)()
                 or parent.resolve(strict=True) != parent):
             return False
+        if launch_failed(path, scope):
+            receipt = path.parent / _FAILED
         if os.path.lexists(receipt):
             folder = _directory(path)
             if verdict(path, scope) != "gone":
@@ -72,7 +93,8 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
             for entry in folder.iterdir():
                 if entry in {path, receipt}:
                     continue
-                if (not entry.name.startswith(".started-")
+                prefix = ".failed-" if receipt.name == _FAILED else ".started-"
+                if (not entry.name.startswith(prefix)
                         or not os.path.samestat(entry.lstat(), receipt_id)):
                     return False
                 staged.append(entry)
@@ -101,9 +123,10 @@ def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
     if binding is None or not _pending(row):
         return
     path, scope = binding
-    from .script_scope_worker import verdict
+    from .script_scope_worker import _FAILED, verdict
 
-    if os.path.lexists(path) or os.path.lexists(path.parent / "started.json"):
+    evidence = (path, path.parent / "started.json", path.parent / _FAILED)
+    if any(os.path.lexists(p) for p in evidence):
         if verdict(path, scope) != "gone":
             return
     try:

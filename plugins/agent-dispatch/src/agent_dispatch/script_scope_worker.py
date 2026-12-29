@@ -16,6 +16,7 @@ from agent_procutil._daemon_instance_identity import birth_identity, identity_st
 
 _LIMIT = 16 * 1024
 _NONCE = re.compile(r"[0-9a-f]{32}")
+_FAILED = "launch-failed.json"
 
 
 def _cgroup(pid: int) -> str:
@@ -74,6 +75,8 @@ def _receipt(task_file: Path, binding: dict[str, Any]) -> dict[str, Any]:
 
 def verdict(task_file: Path, binding: dict[str, Any]) -> str:
     try:
+        if launch_failed(task_file, binding):
+            return "gone"
         entry = _receipt(task_file, binding)
         pid, birth, cgroup = (entry[key] for key in ("pid", "birth", "cgroup"))
         state = identity_state(pid, birth)
@@ -93,6 +96,31 @@ def verdict(task_file: Path, binding: dict[str, Any]) -> str:
     except (OSError, ValueError, RuntimeError):
         pass
     return "unknown"
+
+
+def _failure_domain() -> str:
+    return birth_identity(os.getpid()).rsplit(":", 1)[0]
+
+
+def record_launch_failure(task_file: Path, binding: dict[str, Any]) -> None:
+    folder = _directory(task_file)
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".failed-") as stream:
+        stream.write(json.dumps({"binding": binding, "domain": _failure_domain()}).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(stream.name, folder / _FAILED)
+    sync_scope_dir(folder)
+
+
+def launch_failed(task_file: Path, binding: dict[str, Any]) -> bool:
+    try:
+        folder = _directory(task_file)
+        if os.path.lexists(folder / "started.json"):
+            return False
+        data = _read_receipt(folder / _FAILED)
+        return data == {"binding": binding, "domain": _failure_domain()}
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def prepare_worker(
@@ -123,12 +151,13 @@ def enter_worker(args: list[str]) -> None:
     pid = os.getpid()
     cgroup = _cgroup(pid)
     scope = f"agent-daemon-{folder.name}.scope"
+    task_raw = task_file.read_bytes()
     if (
         not args or args[0] != "--" or len(args) < 2 or not isinstance(binding, dict)
         or PurePosixPath(cgroup).name != scope or binding.get("scope") != scope
         or binding.get("task") != os.environ.get("AGENT_DISPATCH_SCRIPT_TASK_ID")
         or binding.get("worker") != os.environ.get("AGENT_DISPATCH_SCRIPT_WORKER_ID")
-        or hashlib.sha256(task_file.read_bytes()).hexdigest() != binding.get("task_sha256")
+        or hashlib.sha256(task_raw).hexdigest() != binding.get("task_sha256")
     ):
         raise ValueError("script worker was not placed in its reservation-owned scope")
     body = json.dumps({
@@ -140,7 +169,13 @@ def enter_worker(args: list[str]) -> None:
         os.fsync(stream.fileno())
         os.link(stream.name, folder / "started.json")
         sync_scope_dir(folder)
-    os.execvpe(args[1], args[1:], os.environ)  # noqa: S606 -- supervisor-bound task argv
+    from .spawn_script_body import _load_script_spec
+
+    _, _, overlay, _ = _load_script_spec(json.loads(task_raw))
+    child_env = dict(os.environ)
+    child_env.update({key: value for key, value in overlay.items()
+                      if not key.startswith("AGENT_DISPATCH_SCRIPT_")})
+    os.execvpe(args[1], args[1:], child_env)  # noqa: S606 -- supervisor-bound task argv
 
 
 if __name__ == "__main__":

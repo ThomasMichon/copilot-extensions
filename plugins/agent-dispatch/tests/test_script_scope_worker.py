@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -103,6 +104,7 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         nonlocal cgroup
         assert events == ["reserve"]
         events.append("launch")
+        assert env["DBUS_SESSION_BUS_ADDRESS"] == "fixture-supervisor-bus"
         binding = json.loads(env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"])
         assert command[1] == f"--unit={binding['scope']}"
         cgroup = f"/user.slice/{binding['scope']}"
@@ -113,7 +115,11 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
             ):
                 child.setenv(name, env[name])
             if admitted:
-                child.setattr(os, "execvpe", lambda exe, argv, env: events.append(f"exec:{exe}"))
+                def execute(exe: str, argv: list[str], child_env: dict[str, str]) -> None:
+                    assert child_env["DBUS_SESSION_BUS_ADDRESS"] == "fixture-worker-bus"
+                    events.append(f"exec:{exe}")
+
+                child.setattr(os, "execvpe", execute)
                 script_scope_worker.enter_worker(command[7:])
                 return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
             cgroup = "/user.slice/wrong.scope"
@@ -122,8 +128,11 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         return SimpleNamespace(pid=os.getpid(), poll=lambda: 78)
 
     monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "fixture-supervisor-bus")
     task = {
-        "id": "task-fixture", "payload_inline": json.dumps({"argv": ["fixture-body"]}),
+        "id": "task-fixture", "payload_inline": json.dumps({
+            "argv": ["fixture-body"], "env": {"DBUS_SESSION_BUS_ADDRESS": "fixture-worker-bus"},
+        }),
         "_script_scope_startup": {"key": current["key"], "revision": 1, "client": client},
     }
     token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
@@ -399,3 +408,82 @@ def test_scoped_receipt_retries_final_parent_fsync_after_rmdir(
     assert not script_scope_settlement._retire_receipt(task_file, {})
     assert not folder.exists() and parent_calls == 1
     assert script_scope_settlement._retire_receipt(task_file, {}) and parent_calls == 2
+
+
+def test_scoped_process_creation_failure_releases_exact_startup_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit", lambda: "fixture.service",
+    )
+    monkeypatch.setattr(script_scope_runner.RunnerQualification, "command", lambda *a, **k: ["x"])
+
+    def failed(*_: Any, **__: Any) -> Any:
+        raise FileNotFoundError("missing task working directory")
+
+    monkeypatch.setattr(subprocess, "Popen", failed)
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    payload = {
+        "id": task.id, "payload_inline": json.dumps({"argv": ["fixture"]}),
+        "_script_scope_startup": {
+            "key": reservation.key, "revision": reservation.startup_revision, "client": client,
+        },
+    }
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        ok, result = spawn_script_body.make_script_spawn()(payload)
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+    assert not ok and result["retained"]
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and current.state == SpawnState.RELEASING and current.startup_fenced
+    sup = Supervisor(client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO)
+    assert sup.release_requested_bodies() == 1
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and current.state == SpawnState.FAILED
+    assert current.conclusion_state == "complete"
+    assert not list((tmp_path / "run" / "script-worker-scopes").iterdir())
+
+
+def test_legacy_after_rollback_can_retire_exact_application_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task = queue.create("controlled script worker")
+    reservation, _ = queue.reserve_spawn(task.id)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(install_paths, "install_dir", install_paths.legacy_install_dir)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    suite = tmp_path / ".copilot-extensions"
+    nonce = hashlib.sha256(json.dumps([task.id, reservation.key, 1]).encode()).hexdigest()[:32]
+    parent = suite / "apps" / "agent-dispatch" / "run" / "script-worker-scopes" / nonce
+    parent.mkdir(mode=0o700, parents=True)
+    path = parent / "task.json"
+    path.write_text("{}", encoding="utf-8")
+    (parent / "started.json").write_text("{}", encoding="utf-8")
+    scope = {
+        "worker": "script-1", "task": task.id, "reservation": reservation.key, "revision": 1,
+    }
+    handle = spawn_script_body._encode_script_body_handle(
+        "script-1", 0, None, task_file=str(path), scope=scope,
+    )
+    queue.record_spawn(
+        reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
+    )
+    queue.request_spawn_release(reservation.key, disposition="settled")
+    monkeypatch.setattr(script_scope_worker, "verdict", lambda *_: "gone")
+    sup = Supervisor(
+        cast(DispatchClient, QueueBackedClient(queue)),
+        spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+    )
+    (suite / "install-footprint").write_text("new\n", encoding="ascii")
+    assert sup.release_requested_bodies() == 0 and path.exists()
+    (suite / "install-footprint").write_text("legacy\n", encoding="ascii")
+    assert sup.release_requested_bodies() == 1
+    current = queue.get_reservation(reservation.key)
+    assert current is not None and current.state == SpawnState.SETTLED
+    assert current.conclusion_state == "complete" and not parent.exists()

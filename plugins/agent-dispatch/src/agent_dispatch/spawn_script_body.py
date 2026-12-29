@@ -29,6 +29,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
+
 from .script_scope_runner import RunnerQualification
 
 SpawnFn = Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]]
@@ -140,6 +142,7 @@ def script_body_verdict(
 def complete_proved_script_startups(supervisor: Any) -> int:
     from .client import DispatchError
     from .queue_records import SpawnState
+    from .script_scope_worker import launch_failed
 
     completed = 0
     rows = (
@@ -154,6 +157,16 @@ def complete_proved_script_startups(supervisor: Any) -> int:
         if (scope is None or parsed is None or scope.get("reservation") != row["key"]
                 or scope.get("task") != row["task_id"]
                 or scope.get("revision") != row.get("startup_revision")):
+            continue
+        if parsed[3] and launch_failed(Path(parsed[3]), scope):
+            try:
+                supervisor.client.request_spawn_release(
+                    row["key"], detail="scoped script process was not created",
+                    finished_startup_revision=row["startup_revision"],
+                )
+            except (DispatchError, httpx.TransportError):
+                continue
+            completed += 1
             continue
         observed = script_body_verdict(handle, 0, None, _default_script_body_verdict)
         if observed == _tracking().UNKNOWN:
@@ -291,7 +304,7 @@ def _start_scoped_script(
 ) -> tuple[bool, dict[str, Any]]:
     from .client import DispatchError
     from .procutil import _process_tree_kwargs
-    from .script_scope_worker import _receipt, prepare_worker
+    from .script_scope_worker import _receipt, prepare_worker, record_launch_failure
     from .supervisor_native_lifecycle import native_restart_unit
 
     if native_restart_unit() is None:
@@ -303,17 +316,29 @@ def _start_scoped_script(
     }
     prep = prepare_worker(task_file, scope, argv, env)
     command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())
+    launch_options = _process_tree_kwargs()
     handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
     try:
         startup["client"].record_spawn(
             startup["key"], session_handle=handle, startup_revision=startup["revision"],
         )
-    except DispatchError:
+    except (DispatchError, httpx.TransportError):
         return False, {"retained": True, "error": "scope reservation publication unconfirmed"}
     try:
         child = subprocess.Popen(  # noqa: S603 -- exact argv from the selected spawn path
-            command, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, **_process_tree_kwargs(),
+            command, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, **launch_options,
         )
+    except (OSError, ValueError):
+        try:
+            record_launch_failure(task_file, scope)
+            startup["client"].request_spawn_release(
+                startup["key"], detail="scoped script process was not created",
+                finished_startup_revision=startup["revision"],
+            )
+        except (OSError, ValueError, RuntimeError, DispatchError, httpx.TransportError):
+            pass
+        return False, {"retained": True, "error": "scoped script process was not created"}
+    try:
         until = time.monotonic() + 3.0
         while True:
             try:
@@ -400,7 +425,8 @@ def make_script_spawn(
                     json.dump(task, file, sort_keys=True)
 
             env = dict(os.environ)
-            env.update(extra_env)
+            if not native_scope:
+                env.update(extra_env)
             env.update(
                 {
                     "AGENT_DISPATCH_SCRIPT_TASK_ID": str(task["id"]),
