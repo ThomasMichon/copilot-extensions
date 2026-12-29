@@ -970,7 +970,7 @@ _selected_worktrees_registry() {
                 if [[ "$app_suite" == "$default_home/.copilot-extensions" ]]; then
                     [[ "$(_worktrees_footprint "$app_suite")" == new ]] || return 1
                 fi
-                if [[ "$home" == "$default_home" || "$app_suite" == "$default_home/.copilot-extensions" ]]; then
+                if [[ "$home" == "$default_home" ]]; then
                     suite="$app_suite"
                     [[ ! -L "$suite" ]] || return 1
                     reg="$suite/registry/projects.yaml"

@@ -1933,7 +1933,7 @@ function Get-DispatchSelectedWorktreesRegistry {
                     (Get-DispatchWorktreesFootprint $defaultSuite) -ne 'new') {
                 return
             }
-            if ($registryHome -eq $profileDir -or $appSuite -eq $defaultSuite) {
+            if ($registryHome -eq $profileDir) {
                 $suite = $appSuite
                 $selected = 'new'
             }

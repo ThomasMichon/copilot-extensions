@@ -217,9 +217,9 @@ def test_installer_machine_resolution_binds_executable_and_namespace(
     helper, name = ((_shell_helper, "_worktrees_machine") if flavor == "sh" else
                     (_ps_helper, "Get-DispatchWorktreesMachine"))
 
-    def resolve(**env: str) -> tuple[list[str], list[str]]:
+    def resolve(install_dir: str = install, **env: str) -> tuple[list[str], list[str]]:
         log.write_text("", encoding="utf-8")
-        observed = helper(home, name, CALLS=str(log), INSTALL_DIR=install, **env)
+        observed = helper(home, name, CALLS=str(log), INSTALL_DIR=install_dir, **env)
         return observed, log.read_text(encoding="utf-8").splitlines()
 
     owner_source = (
@@ -244,6 +244,21 @@ def test_installer_machine_resolution_binds_executable_and_namespace(
     assert resolve(AGENT_HOME=str(alternate), EXPECTED_HOME=str(alternate)) == (
         ["legacy"], ["legacy:direct", "legacy:legacy-only"],
     )
+    default_suite = marker.parent
+    alternate_suite = alternate / ".copilot-extensions"
+    default_app = str(default_suite / "apps" / "agent-dispatch")
+    _projects(default_suite / "registry" / "projects.yaml", "shared", "default-only")
+    _projects(alternate_suite / "registry" / "projects.yaml", "shared", "alternate-only")
+    (alternate_suite / "install-footprint").write_bytes(b"new\n")
+    _write_receiver(default_suite / "apps" / "agent-worktrees", flavor, "default")
+    _write_receiver(alternate_suite / "apps" / "agent-worktrees", flavor, "alternate")
+    assert resolve(default_app) == (["default"], ["default:direct", "default:shared"])
+    assert resolve(default_app, AGENT_HOME=str(alternate)) == (
+        ["alternate"], ["alternate:direct", "alternate:shared"],
+    )
+    marker.write_bytes(b"legacy\n")
+    assert resolve(default_app, AGENT_HOME=str(alternate)) == ([], [])
+    marker.write_bytes(b"new\n")
     assert resolve(
         AGENT_WORKTREES_PROJECTS_YAML=str(scoped_registry), AGENT_WORKTREES_HOME=str(legacy),
     ) == (
