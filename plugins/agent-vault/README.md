@@ -913,6 +913,7 @@ detach children from their caller or change credential stdin/output handling.
   intact, verifies the separate selected registration, and does not restart Vault.
   The scoped boot entry lives at the application root and invokes the current
   completed slot's foreground service, including after a retained-version rollback.
+  The unit explicitly binds the selected socket, PID file, and log to that root.
   It retains the enrolled external Python across slot changes while that executable
   is still intact. A missing or changed interpreter is reported, not silently replaced.
 - Windows updates start the incoming generation independently; the old build preferably settles work and retires itself. A bounded, ownership-checked central retirement handles stuck predecessors, but live credential children retain writer exclusion. Compatible private auth handoff preserves unexpired unlocked state without resetting its lifetime. See [runtime replacement](docs/runtime-replacement.md) for the contract, readiness distinction and remaining POSIX/systemd migration.

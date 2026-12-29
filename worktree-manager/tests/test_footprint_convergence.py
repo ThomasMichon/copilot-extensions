@@ -616,6 +616,10 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     assert state() == "launcher-unverified"
     command.with_suffix(".absent").rename(command)
     assert state() == "verified"
+    for path in ("run/agent-vault.sock", "run/agent-vault-service.pid", "logs/agent-vault-service.log"):
+        _write(fragment, text.replace(str(root / path), str(tmp_path / ".agent-vault" / path)))
+        assert state() == "target-mismatch"
+    _write(fragment, text)
     wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
     wrong.chmod(0o700)
     _write(fragment, text.replace(str(bootstrap), str(wrong)))

@@ -562,11 +562,6 @@ def _launcher_root(root: Path) -> Path:
 _SUITE_APPS = ".copilot-extensions/apps/"
 
 
-# Windows paths compare case-insensitively with either separator; POSIX paths
-# compare exactly, so a case-distinct custom root stays an explicit binding.
-# Every launch runs this, so a Windows pin spelled from a profile, or one that
-# cannot name a footprint default, is decided by shell patterns alone; only a
-# footprint-shaped pin spelled otherwise folds, once, in a single process.
 _SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
 pin=$root home=${HOME:-} user=${USERPROFILE:-}
 if [ -n "$pin" ] && [ "${OS:-}" = Windows_NT ]; then
@@ -719,7 +714,6 @@ if __name__ == "__main__":
 
 
 def vault_foreground_boot(ownership_reader: str) -> str:
-    """Root-owned Linux boot entry; its service invocation predates enrollment."""
     return ownership_reader.rstrip() + "\n" + _GLOBAL_SLOT_SELECTION + r'''
 if __name__ == "__main__":
     import runpy
@@ -751,6 +745,11 @@ if __name__ == "__main__":
         python = slot / ".venv/bin/python"
         if python.resolve(strict=True) != python or not python.is_file() or not os.access(python, os.X_OK):
             raise ValueError("Vault boot requires its physical selected interpreter")
+        for directory in (root / "run", root / "logs"):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            owner = directory.lstat()
+            if not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.getuid() or owner.st_mode & 0o022:
+                raise ValueError("Vault boot requires owned runtime state directories")
         if _selected_application_leaf(root, "agent-vault.sh") != leaf:
             raise ValueError("Vault boot selection changed before launch")
         os.environ["AGENT_VAULT_HOME"] = str(root)

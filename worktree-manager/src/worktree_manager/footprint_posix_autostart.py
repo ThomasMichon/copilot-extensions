@@ -152,17 +152,23 @@ def _selected_vault_target(fields: dict[str, list[str]], name: str, root: Path, 
         or argv[7:] not in ([], ["--native-default-owner"])
         or fields.get("UnsetEnvironment") != [
             "AGENT_VAULT_HOME AGENT_VAULT_RUN_DIR AGENT_VAULT_CACHE_DIR AGENT_VAULT_CORE_RUN_DIR "
-            "AGENT_VAULT_SOCKET AGENT_VAULT_INSTALLATION_ID",
+            "AGENT_VAULT_INSTALLATION_ID",
         ]
     ):
         return False
     bindings = [value.partition("=") for value in _environment(fields)]
-    if len(bindings) != 2 or any(not delimiter for _, delimiter, _ in bindings):
+    if len(bindings) != 5 or any(not delimiter for _, delimiter, _ in bindings):
         return False
     environment = {key: value for key, _, value in bindings}
     path = environment.get("AGENT_VAULT_CONFIG", "")
+    literal = str(root).replace("%", "%%")
     return (
-        environment.get("AGENT_VAULT_SYSTEMD_UNIT") == name
+        environment == {
+            "AGENT_VAULT_SYSTEMD_UNIT": name, "AGENT_VAULT_CONFIG": path,
+            "AGENT_VAULT_SOCKET": f"{literal}/run/agent-vault.sock",
+            "AGENT_VAULT_PID": f"{literal}/run/agent-vault-service.pid",
+            "AGENT_VAULT_LOG": f"{literal}/logs/agent-vault-service.log",
+        }
         and Path(path).is_absolute()
         and not any(char in path.replace("%%", "") for char in "%\r\n")
     )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import runpy
 import shlex
 import shutil
@@ -410,11 +411,34 @@ def test_stable_boot_follows_ordinary_rollback_and_compact_reapply(tmp_path: Pat
     old = fixture_slot("1.0", "retained", False)
     compact = fixture_slot("2.0", "current", True)
     arguments = ["--configuration-root", "/example/config", "--native-default-owner"]
+    foreign = tmp_path / "rollback-runtime"
+    foreign.mkdir()
+    path_bindings = {
+        config.SOCKET_ENV: root / "run/agent-vault.sock",
+        config.PID_ENV: root / "run/agent-vault-service.pid",
+        config.LOG_ENV: root / "logs/agent-vault-service.log",
+    }
+    environment = dict(os.environ)
+    environment.update({key: str(foreign / path.name) for key, path in path_bindings.items()})
+    unit = boot.render_unit(
+        root, Path(sys.executable).resolve(), "/example/config", "/example/settings.json",
+        unit="agent-vault-fixture.service", native_default=True,
+    )
+    for line in unit.splitlines():
+        if line.startswith("Environment="):
+            key, value = shlex.split(line.removeprefix("Environment="))[0].split("=", 1)
+            environment[key] = value
+        if line.startswith("UnsetEnvironment="):
+            for key in line.removeprefix("UnsetEnvironment=").split():
+                environment.pop(key, None)
+    assert {key: environment[key] for key in path_bindings} == {
+        key: str(path) for key, path in path_bindings.items()
+    }
 
     def boot_result() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-I", "-S", "-B", str(entry), *arguments],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=10, env=environment,
         )
 
     for version, label in [("2.0", "current"), ("1.0", "retained"), ("2.0", "current")]:
@@ -425,6 +449,13 @@ def test_stable_boot_follows_ordinary_rollback_and_compact_reapply(tmp_path: Pat
             label, str(root), "-I", "-B", "-m", "agent_vault.service",
             "--foreground", "--persistent", *arguments,
         ]
+    assert (root / "run").is_dir() and (root / "logs").is_dir()
+    assert not list(foreign.iterdir())
+    (root / "logs").rmdir()
+    (root / "logs").symlink_to(foreign, target_is_directory=True)
+    refused = boot_result()
+    assert refused.returncode == 1 and "owned runtime state directories" in refused.stderr
+    (root / "logs").unlink()
     (compact / ".install-complete.json").unlink()
     refused = boot_result()
     assert refused.returncode == 1 and "completed selected application" in refused.stderr
