@@ -45,7 +45,7 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_finite_wor
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError, _run_owned
 
-from .install_paths import _CONTROL_CREDENTIAL_ENV_KEYS, install_dir
+from .install_paths import install_dir
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_broker import WindowsDaemonProcess
@@ -111,8 +111,12 @@ _AGENT_WORKTREES_ENV_SCRUB = frozenset({
     "PYTHONPATH",
     "VIRTUAL_ENV",
     "__PYVENV_LAUNCHER__",
+    "AGENT_DISPATCH_CONTROL_TOKEN",
+    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
     "AGENT_DISPATCH_TOKEN",
-}) | _CONTROL_CREDENTIAL_ENV_KEYS
+})
 
 #: Memoized result of :func:`powershell_host`'s ``PATH`` resolution.
 _POWERSHELL_HOST: str | None = None
