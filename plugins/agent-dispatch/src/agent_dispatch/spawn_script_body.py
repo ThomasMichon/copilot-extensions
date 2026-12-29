@@ -18,10 +18,12 @@ patch it on ``agent_dispatch.spawn_script_body`` directly, not on
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -33,12 +35,26 @@ ScriptBodyVerdictFn = Callable[[int, "str | None"], str]
 _SCRIPT_BODY_PREFIX = "script-body:"
 
 
-def _cleanup_script_task_file(task_file: str | None) -> None:
+def _cleanup_script_task_file(task_file: str | None, *, unpublished: bool = False) -> None:
     if not isinstance(task_file, str) or not task_file:
         return
     try:
-        Path(task_file).unlink(missing_ok=True)
-    except OSError:
+        path = Path(task_file)
+        if path.name == "task.json" and path.parent.parent.name == "script-worker-scopes":
+            from .script_scope_worker import _directory, _read_receipt, verdict
+
+            folder = _directory(path)
+            receipt = folder / "started.json"
+            if not unpublished:
+                scope = _read_receipt(receipt).get("binding")
+                if not isinstance(scope, dict) or verdict(path, scope) != _tracking().GONE:
+                    return
+                receipt.unlink()
+            path.unlink(missing_ok=True)
+            folder.rmdir()
+        else:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError):
         pass
 
 
@@ -48,6 +64,7 @@ def _encode_script_body_handle(
     start_token: str | None,
     *,
     task_file: str | None = None,
+    scope: dict[str, Any] | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -55,6 +72,7 @@ def _encode_script_body_handle(
             "pid": pid,
             "start_token": start_token,
             "task_file": task_file,
+            **({"scope": scope} if scope is not None else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -85,13 +103,64 @@ def _parse_script_body_handle(
     task_file = payload.get("task_file")
     if not isinstance(worker_id, str) or not worker_id:
         return None
-    if not isinstance(pid, int) or pid <= 0:
+    scope = payload.get("scope")
+    if type(pid) is not int or (pid <= 0 and not (pid == 0 and isinstance(scope, dict))):
         return None
     if start_token is not None and not isinstance(start_token, str):
         return None
     if task_file is not None and not isinstance(task_file, str):
         return None
     return worker_id, pid, start_token, task_file
+
+
+def _scope_binding(handle: str | None) -> dict[str, Any] | None:
+    if _parse_script_body_handle(handle) is None or handle is None:
+        return None
+    data = json.loads(handle[len(_SCRIPT_BODY_PREFIX):])
+    scope = data.get("scope")
+    return scope if isinstance(scope, dict) else None
+
+
+def script_body_verdict(
+    handle: str | None, pid: int, start_token: str | None, fallback: ScriptBodyVerdictFn,
+) -> str:
+    scope = _scope_binding(handle)
+    if scope is None:
+        return fallback(pid, start_token)
+    from .script_scope_worker import verdict
+
+    parsed = _parse_script_body_handle(handle)
+    if parsed is None or not parsed[3] or parsed[0] != scope.get("worker"):
+        return _tracking().UNKNOWN
+    return verdict(Path(parsed[3]), scope)
+
+
+def complete_proved_script_startups(supervisor: Any) -> int:
+    from .client import DispatchError
+    from .queue import SpawnState
+
+    completed = 0
+    for row in supervisor._pool_reservations(state=SpawnState.SPAWNED):
+        if row.get("startup_complete") is True or row.get("release_requested"):
+            continue
+        handle = row.get("session_handle")
+        scope, parsed = _scope_binding(handle), _parse_script_body_handle(handle)
+        if (scope is None or parsed is None or scope.get("reservation") != row["key"]
+                or scope.get("task") != row["task_id"]
+                or scope.get("revision") != row.get("startup_revision")):
+            continue
+        observed = script_body_verdict(handle, 0, None, _default_script_body_verdict)
+        if observed == _tracking().UNKNOWN:
+            continue
+        try:
+            supervisor.client.record_spawn(
+                row["key"], session_handle=handle, startup_complete=True,
+                startup_revision=row["startup_revision"],
+            )
+        except DispatchError:
+            continue
+        completed += 1
+    return completed
 
 
 def _default_script_body_verdict(pid: int, start_token: str | None) -> str:
@@ -119,7 +188,9 @@ def _default_script_body_verdict(pid: int, start_token: str | None) -> str:
     return _tracking().LIVE if current == start_token else _tracking().GONE
 
 
-def _load_script_spec(task: dict[str, Any]) -> tuple[list[str], str | None, dict[str, str], int | None]:
+def _load_script_spec(
+    task: dict[str, Any],
+) -> tuple[list[str], str | None, dict[str, str], int | None]:
     raw_payload = task.get("payload_inline")
     if not isinstance(raw_payload, str) or not raw_payload.strip():
         raise ValueError("script embodiment requires a JSON payload_inline object")
@@ -208,6 +279,54 @@ def _tracking() -> _Tracking:
     return tracking
 
 
+def _start_scoped_script(
+    task: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
+    argv: list[str], cwd: str | None, env: dict[str, str],
+) -> tuple[bool, dict[str, Any]]:
+    from agent_procutil.linux_daemon_scope import scope_command
+
+    from .client import DispatchError
+    from .procutil import _process_tree_kwargs
+    from .script_scope_worker import _receipt, prepare_worker
+    from .supervisor_native_lifecycle import native_restart_unit
+
+    if native_restart_unit() is None:
+        raise ValueError("script worker cannot prove its named supervisor unit")
+    instance = task_file.parent.name
+    scope = {
+        "scope": f"agent-daemon-{instance}.scope", "task": str(task["id"]), "worker": worker_id,
+        "reservation": startup["key"], "revision": startup["revision"],
+    }
+    prep = prepare_worker(task_file, scope, argv, env)
+    command = scope_command(prep, instance, os.environ, cwd=os.getcwd())
+    if command == prep:
+        raise ValueError("script worker has no independent systemd scope")
+    handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
+    try:
+        startup["client"].record_spawn(
+            startup["key"], session_handle=handle, startup_revision=startup["revision"],
+        )
+    except DispatchError:
+        return False, {"retained": True, "error": "scope reservation publication unconfirmed"}
+    try:
+        child = subprocess.Popen(  # noqa: S603 -- exact argv from the selected spawn path
+            command, cwd=cwd or None, env=env, stdin=subprocess.DEVNULL, **_process_tree_kwargs(),
+        )
+        until = time.monotonic() + 3.0
+        while True:
+            try:
+                if _receipt(task_file, scope)["pid"] != child.pid:
+                    raise ValueError("native scope returned a different worker PID")
+                return True, {"session": handle, "worktree": None}
+            except FileNotFoundError:
+                if child.poll() is not None or time.monotonic() >= until:
+                    break
+                time.sleep(0.05)
+    except (OSError, ValueError):
+        pass
+    return False, {"retained": True, "error": "scope admission remains unconfirmed; not retried"}
+
+
 def make_script_spawn(
     *,
     route: str = "",
@@ -238,16 +357,45 @@ def make_script_spawn(
 
         task_file_path: str | None = None
         try:
-            task_file = tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                suffix=f"-{task.get('id') or 'task'}.json",
-                delete=False,
-            )
-            json.dump(task, task_file, sort_keys=True)
-            task_file.flush()
-            task_file_path = task_file.name
-            task_file.close()
+            startup = task.get("_script_scope_startup")
+            from .supervisor_lane_status import RESTART_NATIVE_LANE
+
+            if RESTART_NATIVE_LANE.get():
+                from .install_paths import install_dir
+
+                if not isinstance(startup, dict):
+                    return False, {"error": "named supervisor has no script reservation binding"}
+                parent = install_dir() / "run" / "script-worker-scopes"
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if parent.resolve(strict=True) != parent:
+                    return False, {"error": "native script receipt directory is redirected"}
+                attempt = json.dumps([str(task["id"]), startup["key"], startup["revision"]])
+                scope_dir = parent / hashlib.sha256(attempt.encode()).hexdigest()[:32]
+                try:
+                    scope_dir.mkdir(mode=0o700)
+                except FileExistsError:
+                    return False, {"retained": True, "error": "scope launch intent already exists"}
+                path = scope_dir / "task.json"
+                task_file_path = str(path)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    task_data = {k: v for k, v in task.items() if not k.startswith("_")}
+                    json.dump(task_data, file, sort_keys=True)
+                    file.flush()
+                    os.fsync(file.fileno())
+                for directory in (scope_dir, parent):
+                    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", suffix=f"-{task.get('id') or 'task'}.json",
+                    delete=False,
+                ) as file:
+                    task_file_path = file.name
+                    json.dump(task, file, sort_keys=True)
 
             env = dict(os.environ)
             env.update(extra_env)
@@ -269,6 +417,10 @@ def make_script_spawn(
             if heartbeat_seconds is not None:
                 env["AGENT_DISPATCH_SCRIPT_HEARTBEAT_SECONDS"] = str(heartbeat_seconds)
 
+            if RESTART_NATIVE_LANE.get():
+                return _start_scoped_script(
+                    task, startup, worker_id, Path(task_file_path), argv, cwd, env,
+                )
             from .procutil import _process_tree_kwargs
 
             process = subprocess.Popen(  # noqa: S603 -- deterministic argv from task payload
@@ -278,9 +430,9 @@ def make_script_spawn(
                 stdin=subprocess.DEVNULL,
                 **_process_tree_kwargs(),
             )
-        except OSError as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             if task_file_path:
-                Path(task_file_path).unlink(missing_ok=True)
+                _cleanup_script_task_file(task_file_path, unpublished=True)
             return False, {"error": str(exc)}
         start_token = None
         try:

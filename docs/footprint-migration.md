@@ -92,6 +92,14 @@ those cases from a verified registration. Rollback holds the new enablement
 and restores the original legacy link. This does not provision the primary
 units or named profiles owned by a master supervisor.
 
+An interrupted fragment/link publication resumes only with the same held
+legacy registration, prepared file identities, and selected unit. A missing
+published link is not recreated: it may be a deliberate disable. At boot, a
+named unit waits with bounded backoff only for a proven finite hold and
+revalidates its profile, runtime and native unit before accepting work.
+Script-backed workers run in their own proven systemd user scopes; an
+unconfirmed launch retains its reservation rather than being replayed.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers

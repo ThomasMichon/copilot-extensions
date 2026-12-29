@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import socket
 import sys
+from collections.abc import Callable
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -18,6 +22,7 @@ from agent_dispatch import (
     early_cli,
     install_paths,
     source_start,
+    source_systemd_hold,
     supervise_cli,
     supervisor_native_lifecycle,
 )
@@ -80,12 +85,16 @@ def selected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
     return root, path
 
 
+@pytest.mark.parametrize("name", ["alpha", "-alpha"])
 def test_render_then_start_named_lane_without_loading_peers(
     selected: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    name: str,
 ) -> None:
     root, profile = selected
+    if profile.stem != name:
+        profile = profile.rename(profile.with_name(f"{name}.env"))
     (profile.parent / "unrelated.env").write_text("not valid or selected\n", encoding="utf-8")
     with profile.open("a", encoding="utf-8") as stream:
         stream.write('SYNTHETIC_LITERAL="$HOME-testing"\n')
@@ -109,14 +118,14 @@ def test_render_then_start_named_lane_without_loading_peers(
     monkeypatch.setattr(install_paths, "coordinator_config_identity", lambda *a, **kw: "approved")
     monkeypatch.setattr(
         supervisor_native_lifecycle, "native_restart_unit",
-        lambda: native._scoped_names(root, "alpha")[1],
+        lambda: native._scoped_names(root, name)[1],
     )
     from agent_dispatch.__main__ import main
 
-    assert main([native.COMMAND, "render", "alpha"]) == 0
+    assert main([native.COMMAND, "render", "--", name]) == 0
     body = capsys.readouterr().out
     assert f"WorkingDirectory={root}" in body
-    assert f"agent-dispatch {native.COMMAND} run alpha" in body
+    assert f"agent-dispatch {native.COMMAND} run -- {name}" in body
     assert "ingest" not in body and "curate" not in body and "EnvironmentFile=" not in body
     assert not calls
 
@@ -124,20 +133,22 @@ def test_render_then_start_named_lane_without_loading_peers(
         "version": 1, "status": "complete", "ownerSessionId": "fixture",
         "startedAt": "2026-01-01T00:00:00Z", "summary": "fixture",
     }), encoding="utf-8")
-    assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 0
+    exec_start = next(line for line in body.splitlines() if line.startswith("ExecStart="))
+    unit_argv = exec_start.split()[1:]
+    assert early_cli.dispatch(unit_argv) == 0
     assert calls == [(
         ["ingest", "curate"], str(profile), hashlib.sha256(profile.read_bytes()).hexdigest(),
-        native._scoped_names(root, "alpha")[1], "$HOME-testing",
+        native._scoped_names(root, name)[1], "$HOME-testing",
     )]
     def superseded(_args: argparse.Namespace) -> int:
         assert lane.RESTART_NATIVE_LANE.get()
         raise lane.LaneSuperseded()
 
     monkeypatch.setattr(supervise_cli, "_cmd_supervise", superseded)
-    assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 75
+    assert early_cli.dispatch(unit_argv) == 75
     assert not lane.RESTART_NATIVE_LANE.get()
     monkeypatch.setattr(supervisor_native_lifecycle, "native_restart_unit", lambda: None)
-    assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 78
+    assert early_cli.dispatch(unit_argv) == 78
     assert len(calls) == 1
 
 
@@ -151,6 +162,123 @@ def test_boot_stays_inert_while_migration_or_maintenance_holds(
     marker.touch()
     monkeypatch.setattr(supervise_cli, "_cmd_supervise", lambda _: pytest.fail("must not start"))
     assert early_cli.dispatch([native.COMMAND, "run", "alpha"]) == 78
+
+
+@pytest.mark.parametrize("after_wait", ["permit", "generation", "operator", "unit", "expiry"])
+def test_finite_maintenance_wait_and_exact_readmission(
+    selected: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, after_wait: str,
+) -> None:
+    root, _ = selected
+    suite = root.parent.parent
+    marker, notice_path = suite / "maintenance", suite / "maintenance.json"
+    marker.touch()
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    notice = {
+        "version": 1, "status": "active", "ownerSessionId": "fixture",
+        "startedAt": "2026-12-01T00:00:00Z", "summary": "fixture",
+    }
+    notice_path.write_text(json.dumps({
+        **notice,
+        "owner": "worktree-manager footprint migrate:fixture",
+        "host": socket.gethostname(), "pid": os.getpid(), "reason": "fixture",
+        "enteredAt": notice["startedAt"], "expectedUntil": "2026-12-01T00:01:30Z",
+        "token": "fixture-data" * 4,
+    }))
+    clock = 0.0
+    active_root = root
+    waits: list[float] = []
+    starts: list[bool] = []
+    await_release = source_systemd_hold.await_release
+
+    def sleep(delay: float) -> None:
+        nonlocal clock, active_root
+        assert not starts
+        waits.append(delay)
+        clock += delay
+        if clock >= 61 and after_wait != "expiry" and marker.exists():
+            marker.unlink()
+            notice_path.write_text(json.dumps({**notice, "status": "complete"}))
+            if after_wait == "generation":
+                active_root = suite
+
+    def fake_wait(root: Path, validate: Callable[[], None], **_: object) -> bool:
+        return await_release(
+            root, validate, clock=lambda: clock,
+            wall=lambda: start.timestamp() + clock, sleep=sleep,
+        )
+
+    def launch(_: argparse.Namespace) -> int:
+        starts.append(True)
+        return 0
+
+    monkeypatch.setattr(source_systemd_hold, "await_release", fake_wait)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: active_root)
+    monkeypatch.setattr(supervise_cli, "_cmd_supervise", launch)
+    monkeypatch.setattr(install_paths, "coordinator_config_identity", lambda *a, **kw: "approved")
+    monkeypatch.setattr(
+        action_controls, "action_decision",
+        lambda *a, **kw: SimpleNamespace(inhibited=after_wait == "operator", error=None),
+    )
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit",
+        lambda: None if after_wait == "unit" else native._scoped_names(root, "alpha")[1],
+    )
+    assert early_cli.dispatch([native.COMMAND, "run", "--", "alpha"]) == (
+        0 if after_wait == "permit" else 78
+    )
+    assert waits[:6] == [1, 2, 4, 8, 16, 30]
+    assert waits[6:] == ([29] if after_wait == "expiry" else [])
+    assert starts == ([True] if after_wait == "permit" else [])
+
+
+@pytest.mark.parametrize("outcome", ["released", "foreign", "wait-budget"])
+def test_migration_retry_requires_exact_local_inode_and_owner(
+    selected: tuple[Path, Path], outcome: str,
+) -> None:
+    from agent_procutil._daemon_instance_identity import birth_identity
+
+    root, _ = selected
+    directory = root.parent.parent / "footprint-migration"
+    directory.mkdir()
+    fence = directory / "fence"
+    pid = os.getpid()
+    fence.write_text(f"{pid} 9000 migration-fixture\n", encoding="ascii")
+    link = directory / ".fence-owner-0"
+    os.link(fence, link)
+    scope = hashlib.sha256("\0".join((
+        sys.platform, socket.gethostname(),
+        Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+        os.readlink("/proc/self/ns/pid"),
+    )).encode()).hexdigest()
+    info = link.stat()
+    link.with_suffix(".json").write_text(json.dumps({
+        "version": 1, "pid": pid, "migrationId": "migration-fixture",
+        "fileId": [info.st_dev, info.st_ino], "start": birth_identity(pid).rsplit(":", 1)[-1],
+        "scope": scope if outcome != "foreign" else "not-local",
+    }))
+    waits: list[float] = []
+
+    def sleep(delay: float) -> None:
+        waits.append(delay)
+        if outcome == "released":
+            fence.unlink()
+
+    def admit() -> bool:
+        return source_systemd_hold.await_release(
+            root, lambda: None, deadline=3.0, clock=lambda: sum(waits),
+            wall=lambda: 1.0 + sum(waits), sleep=sleep,
+        )
+
+    if outcome == "released":
+        assert admit() and waits == [1]
+    elif outcome == "foreign":
+        with pytest.raises(ValueError, match="matching live owner"):
+            admit()
+        assert not waits
+    else:
+        with pytest.raises(ValueError, match="wait budget"):
+            admit()
+        assert waits == [1, 2] and fence.is_file()
 
 
 def test_refuses_duplicate_master_custody_and_unselected_footprint(

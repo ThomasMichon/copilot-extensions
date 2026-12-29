@@ -1,0 +1,104 @@
+"""Verify script scope custody with a synthetic systemd receiver, never a native unit."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from agent_procutil import linux_daemon_scope
+
+from agent_dispatch import (
+    install_paths,
+    script_scope_worker,
+    spawn_script_body,
+    supervisor_lane_status,
+    supervisor_native_lifecycle,
+)
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux cgroup receipts")
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, admitted: bool,
+) -> None:
+    events: list[str] = []
+    current: dict[str, Any] = {"key": "reservation:fixture", "task_id": "task-fixture"}
+    cgroup = ""
+    birth = "linux:boot:123:456"
+
+    def publish(key: str, **kwargs: Any) -> None:
+        assert key == current["key"]
+        events.append("complete" if kwargs.get("startup_complete") else "reserve")
+        current.update(kwargs)
+
+    client = SimpleNamespace(record_spawn=publish)
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_native_lifecycle, "native_restart_unit",
+        lambda: "agent-dispatch-supervisor-fixture.service",
+    )
+    monkeypatch.setattr(script_scope_worker, "birth_identity", lambda pid: birth)
+    monkeypatch.setattr(script_scope_worker, "_cgroup", lambda pid: cgroup)
+    monkeypatch.setattr(
+        script_scope_worker, "identity_state",
+        lambda pid, witness: "matching" if pid == os.getpid() and witness == birth else "reused",
+    )
+    monkeypatch.setattr(
+        linux_daemon_scope, "scope_command",
+        lambda command, instance, *_args, **_kw: [
+            "fixture-systemd-run", f"--unit=agent-daemon-{instance}.scope", "--", *command,
+        ],
+    )
+
+    def start(command: list[str], *, env: dict[str, str], **_: Any) -> SimpleNamespace:
+        nonlocal cgroup
+        assert events == ["reserve"]
+        events.append("launch")
+        binding = json.loads(env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"])
+        assert command[1] == f"--unit={binding['scope']}"
+        cgroup = f"/user.slice/{binding['scope']}"
+        with monkeypatch.context() as child:
+            for name in (
+                "AGENT_DISPATCH_SCRIPT_SCOPE_BINDING", "AGENT_DISPATCH_SCRIPT_TASK_FILE",
+                "AGENT_DISPATCH_SCRIPT_TASK_ID", "AGENT_DISPATCH_SCRIPT_WORKER_ID",
+            ):
+                child.setenv(name, env[name])
+            if admitted:
+                child.setattr(os, "execvpe", lambda exe, argv, env: events.append(f"exec:{exe}"))
+                script_scope_worker.enter_worker(command[7:])
+                return SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+            cgroup = "/user.slice/wrong.scope"
+            with pytest.raises(ValueError, match="reservation-owned scope"):
+                script_scope_worker.enter_worker(command[7:])
+        return SimpleNamespace(pid=os.getpid(), poll=lambda: 78)
+
+    monkeypatch.setattr(spawn_script_body.subprocess, "Popen", start)
+    task = {
+        "id": "task-fixture", "payload_inline": json.dumps({"argv": ["fixture-body"]}),
+        "_script_scope_startup": {"key": current["key"], "revision": 1, "client": client},
+    }
+    token = supervisor_lane_status.RESTART_NATIVE_LANE.set(True)
+    try:
+        ok, result = spawn_script_body.make_script_spawn()(task)
+        assert ok is admitted
+        expected = ["reserve", "launch"] + (["exec:fixture-body"] if admitted else [])
+        assert events == expected
+        assert spawn_script_body.make_script_spawn()(task)[1]["retained"] is True
+    finally:
+        supervisor_lane_status.RESTART_NATIVE_LANE.reset(token)
+
+    replacement = SimpleNamespace(client=client, _pool_reservations=lambda **_: [current])
+    assert spawn_script_body.complete_proved_script_startups(replacement) == int(admitted)
+    assert ("complete" in events) is admitted
+    if admitted:
+        assert result["session"] == current["session_handle"]
+        cgroup = "/user.slice/foreign.scope"
+        assert spawn_script_body.script_body_verdict(
+            result["session"], 0, None, lambda *_: pytest.fail("lost native receipt"),
+        ) == "unknown"

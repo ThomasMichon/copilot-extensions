@@ -111,6 +111,7 @@ from .spawn_script_body import (  # noqa: F401 -- compatibility re-exports
     _parse_script_body_handle,
     _tracking,
     make_script_spawn,
+    script_body_verdict,
 )
 from .supervisor_conclusion import (  # noqa: F401 -- re-exported for existing call sites/tests
     _CONCLUSION_COMPLETE,
@@ -671,6 +672,16 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             return prepare_task(self.client, task, reservation, instance=self.pool_instance if callable(ordinary) and ordinary(task) else None,
                                 supervisor_id=self.supervisor_id)
         if not self._spawn_requires_reusable_worktree(task):
+            from .supervisor_lane_status import RESTART_NATIVE_LANE
+
+            if (RESTART_NATIVE_LANE.get()
+                    and self._spawn_attribute(task, "allocation_interface", "") == "script"):
+                return {
+                    **task, "_script_scope_startup": {
+                        "key": reservation["key"], "revision": reservation["startup_revision"],
+                        "client": self.client,
+                    },
+                }
             return task
         from .workspace_binding import prepare_workspace
         return prepare_workspace(self, task, reservation)
@@ -717,7 +728,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 _worker_id, pid, start_token, _task_file = script_handle
                 try:
-                    return self.script_body_verdict_fn(pid, start_token) != _tracking().GONE
+                    return self._script_scope_verdict(reservation, pid, start_token) != _tracking().GONE
                 except Exception:
                     return True
             worktree = _worktree_from_reservation(
@@ -761,7 +772,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         if script_handle is not None:
             _worker_id, pid, start_token, _task_file = script_handle
             try:
-                return self.script_body_verdict_fn(pid, start_token) != _tracking().GONE
+                return self._script_scope_verdict(reservation, pid, start_token) != _tracking().GONE
             except Exception:
                 return True
         # A suspended CLI normally releases its process slot. A pending
@@ -911,6 +922,13 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             return False
         return True
 
+    def _script_scope_verdict(
+        self, reservation: dict[str, Any], pid: int, start_token: str | None,
+    ) -> str:
+        return script_body_verdict(
+            reservation.get("session_handle"), pid, start_token, self.script_body_verdict_fn,
+        )
+
     def reconcile_reserving(self, *, now: float | None = None) -> int:
         """Recover pre-launch reservations after a supervisor interruption.
 
@@ -1012,7 +1030,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 worker_id, pid, start_token, _task_file = script_handle
                 try:
-                    verdict = self.script_body_verdict_fn(pid, start_token)
+                    verdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     verdict = _tracking().UNKNOWN
                 if verdict == _tracking().UNKNOWN:
@@ -2872,7 +2890,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 _worker_id, pid, start_token, _task_file = script_handle
                 if self.publish_activity:
                     try:
-                        verdict = self.script_body_verdict_fn(pid, start_token)
+                        verdict = self._script_scope_verdict(res, pid, start_token)
                     except Exception:
                         verdict = _tracking().UNKNOWN
                     try:
@@ -2886,7 +2904,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 if task.get("status") not in _LEASED or not owner:
                     continue
                 try:
-                    sverdict = self.script_body_verdict_fn(pid, start_token)
+                    sverdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     sverdict = _tracking().UNKNOWN
                 if sverdict == _tracking().LIVE and self.heartbeat:
@@ -3127,7 +3145,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             if script_handle is not None:
                 worker_id, pid, start_token, task_file = script_handle
                 try:
-                    sverdict = self.script_body_verdict_fn(pid, start_token)
+                    sverdict = self._script_scope_verdict(res, pid, start_token)
                 except Exception:
                     sverdict = tracking.UNKNOWN
                 if sverdict == tracking.GONE:

@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
-import json
 import math
 import os
 import re
 import stat
 import sys
+import time
 from contextlib import redirect_stderr
 from pathlib import Path
 
@@ -18,32 +18,6 @@ COMMAND = "__source-systemd-supervisor"
 _PROFILE = re.compile(r"[A-Za-z0-9_-]+")
 _PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 _MAX_PROFILE = 64 * 1024
-
-
-def _held(root: Path) -> bool:
-    suite = root.parent.parent
-    markers = (suite / "maintenance", suite / "footprint-migration" / "fence", root / "maintenance")
-    if any(os.path.lexists(marker) for marker in markers):
-        return True
-    notice = suite / "maintenance.json"
-    try:
-        info = notice.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_PROFILE:
-            return True
-        with notice.open("rb") as stream:
-            raw = stream.read(_MAX_PROFILE + 1)
-        data = json.loads(raw) if len(raw) <= _MAX_PROFILE else None
-    except FileNotFoundError:
-        return any(os.path.lexists(marker) for marker in markers)
-    except (OSError, ValueError):
-        return True
-    return not (
-        isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1
-        and data.get("status") == "complete"
-        and all(isinstance(data.get(key), str) and data[key].strip() for key in (
-            "ownerSessionId", "startedAt", "summary",
-        ))
-    ) or any(os.path.lexists(marker) for marker in markers)
 
 
 def _scoped_names(root: Path, name: str) -> tuple[str, str]:
@@ -72,7 +46,7 @@ def render(home: Path, root: Path, name: str) -> str:
         "[Service]\nType=simple\n"
         f"Environment=PATH={search}\nEnvironment=AGENT_DISPATCH_INSTALL_DIR={root}\n"
         f"WorkingDirectory={root}\n"
-        f"ExecStart={home}/.local/bin/agent-dispatch {COMMAND} run {name}\n"
+        f"ExecStart={home}/.local/bin/agent-dispatch {COMMAND} run -- {name}\n"
         "Restart=on-failure\nRestartSec=10\nRestartPreventExitStatus=78\n\n"
         "[Install]\nWantedBy=default.target\n"
     )
@@ -137,6 +111,7 @@ def _named_lane(
 
 
 def command(argv: list[str]) -> int:
+    from . import source_systemd_hold as hold
     from .action_controls import action_decision
     from .install_paths import (
         _selector_is_new,
@@ -154,17 +129,17 @@ def command(argv: list[str]) -> int:
     try:
         root = require_selected_source()
         unit = render(Path.home(), root, args.profile)
-        if sys.platform != "linux" or not _selector_is_new(root.parent.parent):
-            raise ValueError("named systemd supervisor requires the selected Linux application")
-        if args.action == "run" and _held(root):
-            return 78
-        path, values, digest, arguments, parsed = _named_lane(root, args.profile)
+
+        def validate() -> None:
+            if (sys.platform != "linux" or not _selector_is_new(root.parent.parent)
+                    or require_selected_source() != root):
+                raise ValueError("named systemd supervisor requires selected Linux application")
+
+        validate()
         if args.action == "render":
+            _named_lane(root, args.profile)
             print(unit, end="")
             return 0
-        decision = action_decision("automatic-runtime-reconcile", root=root, automatic=True)
-        if decision.inhibited or decision.error:
-            return 78
         from .config import load_config
         from .supervisor_lane_status import (
             GENERATION_ENV,
@@ -174,25 +149,40 @@ def command(argv: list[str]) -> int:
         )
         from .supervisor_native_lifecycle import native_restart_unit
 
-        service = capture_service_environment(root)
-        identity = coordinator_config_identity(
-            root, load_config_fn=load_config, config_identity_fn=config_identity, captured=service,
-        )
         _, name = _scoped_names(root, args.profile)
-        effective = capture_supervisor_environment(
-            root, profile_values=values, profile_name=str(path), service_env=service,
-            coordinator_identity=identity, expand_profile_values=False,
-        )
-        effective.update({
-            PROFILE_ENV: str(path), GENERATION_ENV: digest,
-            "AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT": name,
-            "AGENT_DISPATCH_SUPERVISOR_MAIN_PID": str(os.getpid()),
-        })
-        if not _selector_is_new(root.parent.parent) or _held(root):
-            return 78
-        with temporary_environment(effective):
-            if native_restart_unit() != name:
+        deadline = time.monotonic() + hold._MAX_WAIT
+
+        def permitted() -> bool:
+            decision = action_decision("automatic-runtime-reconcile", root=root, automatic=True)
+            return not (decision.inhibited or decision.error)
+
+        while True:
+            hold.await_release(root, validate, deadline=deadline)
+            if not permitted():
                 return 78
+            path, values, digest, arguments, parsed = _named_lane(root, args.profile)
+            service = capture_service_environment(root)
+            identity = coordinator_config_identity(
+                root, load_config_fn=load_config, config_identity_fn=config_identity,
+                captured=service,
+            )
+            effective = capture_supervisor_environment(
+                root, profile_values=values, profile_name=str(path), service_env=service,
+                coordinator_identity=identity, expand_profile_values=False,
+            )
+            effective.update({
+                PROFILE_ENV: str(path), GENERATION_ENV: digest,
+                "AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT": name,
+                "AGENT_DISPATCH_SUPERVISOR_MAIN_PID": str(os.getpid()),
+            })
+            with temporary_environment(effective):
+                if native_restart_unit() != name or not permitted():
+                    return 78
+            if _named_lane(root, args.profile)[2] != digest:
+                return 78
+            if hold.await_release(root, validate, deadline=deadline):
+                continue  # Discard data prepared before the hold cleared.
+            break
     except (OSError, ValueError, RuntimeError):
         # Profile data and the effective environment are not diagnostic output.
         print("agent-dispatch: named systemd supervisor could not be qualified", file=sys.stderr)

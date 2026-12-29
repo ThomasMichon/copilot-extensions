@@ -1,0 +1,208 @@
+"""Read-only admission for finite Manager holds at the named-supervisor boundary."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import stat
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_RECORD_LIMIT = 8192
+_MAX_WAIT = 3600.0
+_MAX_BACKOFF = 30.0
+_FENCE_RECORD = re.compile(rb"([1-9][0-9]{0,9}) ([0-9]{1,19}) ([!-~]{1,256})\n")
+
+
+@dataclass(frozen=True)
+class _Hold:
+    maintenance: tuple[str, str] | None = None
+    fence: tuple[int, str, str] | None = None
+    until: float | None = None
+
+
+def _owned(path: Path) -> os.stat_result:
+    info = path.lstat()
+    getuid = getattr(os, "getuid", None)
+    if (getuid is None or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != getuid() or info.st_size > _RECORD_LIMIT):
+        raise ValueError("unqualified hold record")
+    return info
+
+
+def _read(path: Path) -> tuple[bytes, os.stat_result] | None:
+    try:
+        info = _owned(path)
+    except FileNotFoundError:
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("hold record changed while opening")
+        raw = stream.read(_RECORD_LIMIT + 1)
+    if len(raw) > _RECORD_LIMIT or not os.path.samestat(info, _owned(path)):
+        raise ValueError("hold record changed while reading")
+    return raw, info
+
+
+def _object(raw: bytes) -> dict[str, Any]:
+    result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("hold record is not an object")
+    return result
+
+
+def _fence(path: Path, now: float) -> tuple[tuple[int, str, str], float] | None:
+    from agent_procutil._daemon_instance_identity import birth_identity
+
+    record = _read(path)
+    if record is None:
+        return None
+    if path.parent.resolve(strict=True) != path.parent:
+        raise ValueError("redirected migration fence")
+    raw, info = record
+    fields = _FENCE_RECORD.fullmatch(raw)
+    if fields is None:
+        raise ValueError("invalid migration fence")
+    pid, expiry, migration_id = int(fields[1]), int(fields[2]), fields[3].decode("ascii")
+    if not 0 < pid < 2**31 or not now < expiry < 2**63:
+        raise ValueError("inactive migration fence is not permission")
+    local_scope = hashlib.sha256("\0".join((
+        sys.platform, socket.gethostname(),
+        Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+        os.readlink("/proc/self/ns/pid"),
+    )).encode()).hexdigest()
+    if os.readlink("/proc/self") != str(os.getpid()):
+        raise ValueError("unproved migration PID namespace")
+    birth = birth_identity(pid)
+    for suffix in ("0", "1"):
+        witness = path.with_name(f".fence-owner-{suffix}")
+        try:
+            if not os.path.samestat(info, _owned(witness)):
+                continue
+        except FileNotFoundError:
+            continue
+        proof_entry = _read(witness.with_suffix(".json"))
+        if proof_entry is None:
+            continue
+        proof = _object(proof_entry[0])
+        if (
+            type(proof.get("version")) is int and proof["version"] == 1
+            and type(proof.get("pid")) is int and proof["pid"] == pid
+            and proof.get("fileId") == [info.st_dev, info.st_ino]
+            and proof.get("migrationId") == migration_id and proof.get("scope") == local_scope
+            and proof.get("start") == birth.rsplit(":", 1)[-1]
+            and os.readlink(f"/proc/{pid}/ns/pid") == os.readlink("/proc/self/ns/pid")
+            and os.path.samestat(info, _owned(path))
+        ):
+            return (pid, birth, migration_id), float(expiry)
+    raise ValueError("migration fence lacks a matching live owner")
+
+
+def _observe(root: Path, now: float) -> tuple[_Hold, tuple[str, str] | None]:
+    from . import _installation_context as contract
+
+    suite = root.parent.parent
+    if suite.resolve(strict=True) != suite:
+        raise ValueError("redirected maintenance directory")
+    marker = _read(suite / "maintenance")
+    notice = _read(suite / "maintenance.json")
+    if os.path.lexists(root / "maintenance"):
+        raise ValueError("unqualified application maintenance")
+    maintenance = completion = None
+    maintenance_pid = None
+    deadlines: list[float] = []
+    if notice is not None:
+        data = _object(notice[0])
+        owner, started, summary = (data.get(k) for k in ("ownerSessionId", "startedAt", "summary"))
+        if (
+            type(data.get("version")) is not int or data["version"] != 1
+            or not isinstance(owner, str) or not owner.strip()
+            or not isinstance(started, str) or not started.strip()
+            or not isinstance(summary, str) or not summary.strip()
+        ):
+            raise ValueError("ambiguous conduct maintenance notice")
+        if marker is None and data.get("status") == "complete":
+            completion = (owner, started)
+        else:
+            from agent_procutil._daemon_instance_identity import birth_identity
+
+            def live(pid: int) -> bool:
+                try:
+                    return bool(birth_identity(pid))
+                except (OSError, ValueError):
+                    return False
+
+            result = getattr(contract, "_maintenance_inspection")(
+                profile=suite.parent, plugin_root=None,
+                current_time=datetime.fromtimestamp(now, timezone.utc),
+                host=socket.gethostname(), pid_is_live=live,
+            )
+            if (
+                marker is None or marker[0] or data.get("status") != "active"
+                or result.get("state") != "active" or result.get("scope") != "user"
+                or result.get("owner") != f"worktree-manager footprint migrate:{owner}"
+                or result.get("enteredAt") != started
+                or result.get("authorization", {}).get("state") != "ready"
+                or not os.path.samestat(notice[1], _owned(suite / "maintenance.json"))
+                or not os.path.samestat(marker[1], _owned(suite / "maintenance"))
+            ):
+                raise ValueError("unqualified conduct maintenance")
+            maintenance = (owner, started)
+            maintenance_pid = result["pid"]
+            deadlines.append(datetime.fromisoformat(result["expectedUntil"]).timestamp())
+    elif marker is not None:
+        raise ValueError("maintenance has no owner proof")
+    fence = _fence(suite / "footprint-migration" / "fence", now)
+    if fence is not None:
+        if maintenance_pid is not None and fence[0][0] != maintenance_pid:
+            raise ValueError("maintenance and migration fence owners disagree")
+        deadlines.append(fence[1])
+    until = min(deadlines) if deadlines else None
+    return _Hold(maintenance, fence[0] if fence else None, until), completion
+
+
+def await_release(
+    root: Path, validate: Callable[[], None], *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Wait only for a proved, unchanged finite owner. Expiry never clears a marker."""
+    deadline = clock() + _MAX_WAIT if deadline is None else deadline
+    interval = 1.0
+    proof: _Hold = _Hold()
+    while True:
+        validate()
+        now = wall()
+        current, completion = _observe(root, now)
+        if (
+            (proof.maintenance and current.maintenance
+             and proof.maintenance != current.maintenance)
+            or (proof.fence and current.fence and proof.fence != current.fence)
+        ):
+            raise ValueError("hold ownership changed")
+        waiting_notice = proof.maintenance is not None and completion != proof.maintenance
+        if current.until is None and not waiting_notice:
+            return proof.until is not None
+        until = current.until if current.until is not None else proof.until
+        if until is None:
+            raise ValueError("maintenance completion was not proved")
+        delay = min(interval, deadline - clock(), until - now)
+        if delay <= 0:
+            raise ValueError("finite boot hold did not clear within its wait budget")
+        proof = _Hold(
+            current.maintenance or (proof.maintenance if waiting_notice else None),
+            current.fence or proof.fence, until,
+        )
+        sleep(delay)
+        interval = min(interval * 2, _MAX_BACKOFF)

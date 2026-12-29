@@ -7,16 +7,17 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 
+from . import application_footprints
 from . import footprint_migration_registration_backends as backends
 from . import footprint_migration_registrations as registrations
 from . import footprint_migration_services as services
+from .footprint_named_supervisor_publication import Publication, journal_path
 from .footprint_posix_autostart import _PROPERTIES, _manager_rows, _selected_unit
 
 _LEGACY_UNIT = re.compile(r"agent-dispatch-supervisor-([A-Za-z0-9_-]+)\.service")
@@ -130,11 +131,12 @@ def _render(home: Path, root: Path, name: str) -> bytes:
     env = services.scrubbed_environment()
     env["AGENT_DISPATCH_INSTALL_DIR"] = str(root)
     output = run_caller_owned(
-        [str(launcher), "__source-systemd-supervisor", "render", name], cwd=root, env=env,
+        [str(launcher), "__source-systemd-supervisor", "render", "--", name], cwd=root, env=env,
         timeout=20, max_stdout_bytes=_LIMIT, max_stderr_bytes=4096, binary=True,
     )
     body = output.stdout
-    if output.returncode or not isinstance(body, bytes) or not body.startswith(_MARKER.encode("ascii")):
+    if (output.returncode or not isinstance(body, bytes)
+            or not body.startswith(_MARKER.encode("ascii"))):
         raise ValueError("selected Dispatch slot does not qualify the named boot entry")
     return body
 
@@ -144,7 +146,8 @@ def _same_link(path: Path, fragment: Path) -> bool:
 
 
 def _publish(
-    backend: backends.SystemdBackend, name: str, body: bytes, initial: Mapping[str, str],
+    home: Path, backend: backends.SystemdBackend, name: str, body: bytes,
+    initial: Mapping[str, str], entry: Mapping[str, Any], validate: Callable[[], None],
 ) -> str:
     if sys.platform != "linux":
         raise ValueError("named systemd registration requires Linux")
@@ -152,7 +155,26 @@ def _publish(
     fragment = directory / name
     wants = directory / "default.target.wants"
     link = wants / name
-    if initial["LoadState"] != "not-found" or os.path.lexists(fragment) or os.path.lexists(link):
+    publication = Publication(home, fragment, link, body, entry, validate)
+
+    def check_effective() -> None:
+        backend._call("daemon-reload")
+        effective = _show(backend, name)
+        if (
+            effective["LoadState"] != "loaded" or effective["FragmentPath"] != str(fragment)
+            or effective["DropInPaths"] or effective["UnitFileState"] != "enabled"
+            or effective["NeedDaemonReload"] != "no" or not _same_link(link, fragment)
+            or _read(fragment) != body
+        ):
+            raise ValueError("published registration did not match effective systemd state")
+
+    if publication.rolling_back():
+        publication.rollback(lambda: backend._call("daemon-reload"))
+        initial = _show(backend, name)
+    pending = publication.pending()
+    if not pending and (
+        initial["LoadState"] != "not-found" or os.path.lexists(fragment) or os.path.lexists(link)
+    ):
         if (
             initial["LoadState"] == "loaded" and initial["FragmentPath"] == str(fragment)
             and initial["DropInPaths"] == "" and initial["NeedDaemonReload"] == "no"
@@ -162,41 +184,18 @@ def _publish(
             return "already-enabled"
         return "preserved-existing"
     if initial["DropInPaths"] or initial["FragmentPath"] or initial["UnitFileState"]:
-        return "preserved-existing"
-    if not _ordinary(directory, directory=True):
-        raise ValueError("unit publication directory is redirected or foreign-owned")
-    wants.mkdir(mode=0o755, exist_ok=True)
-    if not _ordinary(wants, directory=True):
-        raise ValueError("unit publication directory is redirected or foreign-owned")
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".dispatch-supervisor-") as stream:
-        stream.write(body)
-        stream.flush()
-        os.fchmod(stream.fileno(), 0o644)
-        os.fsync(stream.fileno())
-        os.link(stream.name, fragment)
-        try:
-            os.symlink(f"../{name}", link)
-        except OSError:
-            # A concurrent enable, edit, or replacement is not ours to undo.
-            try:
-                if (
-                    not os.path.lexists(link)
-                    and os.path.samestat(os.fstat(stream.fileno()), fragment.lstat())
-                    and _read(fragment) == body
-                ):
-                    fragment.unlink()
-            except FileNotFoundError:
-                pass
-            raise
-    backend._call("daemon-reload")
-    effective = _show(backend, name)
-    if (
-        effective["LoadState"] != "loaded" or effective["FragmentPath"] != str(fragment)
-        or effective["DropInPaths"] or effective["UnitFileState"] != "enabled"
-        or effective["NeedDaemonReload"] != "no" or not _same_link(link, fragment)
-        or _read(fragment) != body
-    ):
-        raise ValueError("published registration did not match effective systemd state")
+        if not pending:
+            return "preserved-existing"
+        if (initial["DropInPaths"] or initial["FragmentPath"] != str(fragment)
+                or initial["UnitFileState"] not in ("enabled", "disabled")):
+            raise ValueError("pending registration conflicts with effective systemd state")
+    if not pending:
+        publication.prepare()
+    try:
+        publication.publish(check_effective)
+    except (OSError, ValueError):
+        publication.rollback(lambda: backend._call("daemon-reload"))
+        raise
     return "enabled"
 
 
@@ -237,10 +236,12 @@ def reconcile(
             selected = _selected_unit("agent-dispatch-supervisor", root).removesuffix(".service")
             target = f"{selected}-{profile}.service"
             new_state = _show(backend, target)
+            pending = os.path.lexists(journal_path(home, target))
             if (
                 new_state["LoadState"] not in ("loaded", "not-found") or new_state["DropInPaths"]
-                or new_state["UnitFileState"] not in ("", "enabled")
             ):
+                if pending:
+                    raise ValueError("pending registration conflicts with an operator unit")
                 result["status"] = "preserved-existing"
                 continue
             fragment = backend.unit_dir / target
@@ -248,12 +249,27 @@ def reconcile(
                 new_state["FragmentPath"] != str(fragment) or not _ordinary(fragment)
                 or not _read(fragment).startswith(_MARKER.encode("ascii"))
             ):
+                if pending:
+                    raise ValueError("pending registration fragment no longer qualifies")
                 result["status"] = "preserved-existing"
                 continue
             config = Path("supervisors") / f"{profile}.env"
             if _read(root / config) != _read(old / config):
                 raise ValueError("the selected profile differs from its held legacy profile")
-            result["status"] = _publish(backend, target, _render(home, root, profile), new_state)
+
+            def validate(
+                legacy_name: str = legacy, snapshot: Mapping[str, Any] = entry,
+            ) -> None:
+                hold_key = f"{backends.SYSTEMD_UNIT}:{legacy_name}"
+                if (
+                    application_footprints.install_footprint(home) != registrations.NEW
+                    or registrations.read_ledger(home).get(hold_key) != snapshot
+                ):
+                    raise ValueError("footprint or legacy hold changed during publication")
+
+            result["status"] = _publish(
+                home, backend, target, _render(home, root, profile), new_state, entry, validate,
+            )
         except OwnedCleanupError:
             raise
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

@@ -1,0 +1,140 @@
+"""Verify independent native custody before a scoped script worker may execute."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from agent_procutil._daemon_instance_identity import birth_identity, identity_state
+
+_LIMIT = 16 * 1024
+_NONCE = re.compile(r"[0-9a-f]{32}")
+
+
+def _cgroup(pid: int) -> str:
+    rows = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8").splitlines()
+    paths = [line.removeprefix("0::") for line in rows if line.startswith("0::")]
+    if len(paths) != 1 or not paths[0].startswith("/") or ".." in PurePosixPath(paths[0]).parts:
+        raise ValueError("unqualified unified cgroup")
+    return paths[0]
+
+
+def _directory(task_file: Path) -> Path:
+    folder = task_file.parent
+    info = folder.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode) or info.st_uid != getattr(os, "getuid")()
+        or stat.S_IMODE(info.st_mode) != 0o700 or folder.resolve(strict=True) != folder
+        or _NONCE.fullmatch(folder.name) is None or task_file.name != "task.json"
+    ):
+        raise ValueError("unqualified native script receipt directory")
+    return folder
+
+
+def _read_receipt(path: Path) -> dict[str, Any]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != getattr(os, "getuid")()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > _LIMIT):
+            raise ValueError("unqualified native script receipt")
+        raw = stream.read(_LIMIT + 1)
+    data = json.loads(raw)
+    if len(raw) > _LIMIT or not isinstance(data, dict):
+        raise ValueError("invalid native script receipt")
+    return data
+
+
+def _receipt(task_file: Path, binding: dict[str, Any]) -> dict[str, Any]:
+    folder = _directory(task_file)
+    data = _read_receipt(folder / "started.json")
+    expected_unit = f"agent-daemon-{folder.name}.scope"
+    pid, birth, cgroup = (data.get(key) for key in ("pid", "birth", "cgroup"))
+    if (
+        data.get("binding") != binding or binding.get("scope") != expected_unit
+        or type(pid) is not int or pid <= 0 or not isinstance(birth, str)
+        or not birth.startswith("linux:")
+        or not isinstance(cgroup, str) or not cgroup.startswith("/")
+        or ".." in PurePosixPath(cgroup).parts or PurePosixPath(cgroup).name != expected_unit
+    ):
+        raise ValueError("native script receipt does not match the reservation")
+    return data
+
+
+def verdict(task_file: Path, binding: dict[str, Any]) -> str:
+    try:
+        entry = _receipt(task_file, binding)
+        pid, birth, cgroup = (entry[key] for key in ("pid", "birth", "cgroup"))
+        state = identity_state(pid, birth)
+        if state == "matching":
+            exact = _cgroup(pid) == cgroup and identity_state(pid, birth) == state
+            return "live" if exact else "unknown"
+        if state in {"dead", "reused"}:
+            try:
+                events = Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "cgroup.events"
+                status = events.read_text("ascii")
+            except FileNotFoundError:
+                if Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+                    return "gone"
+            else:
+                if "populated 0" in status.splitlines():
+                    return "gone"
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return "unknown"
+
+
+def prepare_worker(
+    task_file: Path, binding: dict[str, Any], args: list[str], env: dict[str, str],
+) -> list[str]:
+    """Keep control metadata separate from the task-supplied argv and environment."""
+    digest = hashlib.sha256(task_file.read_bytes()).hexdigest()
+    binding["task_sha256"] = digest
+    env["AGENT_DISPATCH_SCRIPT_SCOPE_BINDING"] = json.dumps(binding, sort_keys=True)
+    return [sys.executable, "-IB", "-m", "agent_dispatch.script_scope_worker", "--", *args]
+
+
+def enter_worker(args: list[str]) -> None:
+    raw_binding = os.environ.pop("AGENT_DISPATCH_SCRIPT_SCOPE_BINDING")
+    binding = json.loads(raw_binding)
+    task_file = Path(os.environ["AGENT_DISPATCH_SCRIPT_TASK_FILE"])
+    folder = _directory(task_file)
+    pid = os.getpid()
+    cgroup = _cgroup(pid)
+    scope = f"agent-daemon-{folder.name}.scope"
+    if (
+        not args or args[0] != "--" or len(args) < 2 or not isinstance(binding, dict)
+        or PurePosixPath(cgroup).name != scope or binding.get("scope") != scope
+        or binding.get("task") != os.environ.get("AGENT_DISPATCH_SCRIPT_TASK_ID")
+        or binding.get("worker") != os.environ.get("AGENT_DISPATCH_SCRIPT_WORKER_ID")
+        or hashlib.sha256(task_file.read_bytes()).hexdigest() != binding.get("task_sha256")
+    ):
+        raise ValueError("script worker was not placed in its reservation-owned scope")
+    body = json.dumps({
+        "binding": binding, "pid": pid, "birth": birth_identity(pid), "cgroup": cgroup,
+    })
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".started-") as stream:
+        stream.write(body.encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(stream.name, folder / "started.json")
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    os.execvpe(args[1], args[1:], os.environ)
+
+
+if __name__ == "__main__":
+    try:
+        enter_worker(sys.argv[1:])
+    except (KeyError, OSError, ValueError, RuntimeError):
+        sys.exit(78)

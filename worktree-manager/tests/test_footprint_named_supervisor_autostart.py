@@ -17,6 +17,7 @@ from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_registration_backends as backends
 from worktree_manager import footprint_migration_registrations as registrations
 from worktree_manager import footprint_named_supervisor_autostart as named
+from worktree_manager import footprint_named_supervisor_publication as publication
 from worktree_manager.footprint_posix_autostart import _selected_unit
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd registration")
@@ -105,9 +106,9 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
     def fake_child(
         argv: list[str], *, cwd: Path, env: dict[str, str], **kwargs: Any,
     ) -> subprocess.CompletedProcess[bytes]:
-        assert argv[:3] == [
+        assert argv[:-1] == [
             str(home / ".local" / "bin" / "agent-dispatch"),
-            "__source-systemd-supervisor", "render",
+            "__source-systemd-supervisor", "render", "--",
         ]
         assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(cwd)
         rendered.append(argv[-1])
@@ -115,7 +116,8 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
             return subprocess.CompletedProcess(argv, 2, b"", b"unsupported command")
         return subprocess.CompletedProcess(argv, 0, (
             f"{named._MARKER}[Service]\nWorkingDirectory={cwd}\n"
-            f"ExecStart={argv[0]} {argv[1]} run {argv[-1]}\n[Install]\nWantedBy=default.target\n"
+            f"ExecStart={argv[0]} {argv[1]} run -- {argv[-1]}\n"
+            "[Install]\nWantedBy=default.target\n"
         ).encode(), b"")
 
     monkeypatch.setattr(named, "run_caller_owned", fake_child)
@@ -128,11 +130,14 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Setup:
     return home, systemd, rendered, execute
 
 
-def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(setup: _Setup) -> None:
+@pytest.mark.parametrize("profile", ["alpha", "-alpha"])
+def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(
+    setup: _Setup, profile: str,
+) -> None:
     home, sd, rendered, execute = setup
-    legacy = sd.legacy("alpha")
+    legacy = sd.legacy(profile)
     sd.legacy("opt-out", enabled=False)
-    selected = sd.selected("alpha")
+    selected = sd.selected(profile)
     link = sd.wants / selected.name
     old_link = sd.wants / legacy.name
 
@@ -141,7 +146,7 @@ def test_apply_rollback_and_reapply_transfer_exact_hold_without_native_start(set
     assert link.resolve(strict=True) == selected
     assert not old_link.exists()
     assert not sd.selected("opt-out").exists()
-    assert rendered == ["alpha"]
+    assert rendered == [profile]
     preimage = selected.stat().st_ino
 
     reply = execute(migration.rollback)
@@ -204,18 +209,17 @@ def test_enable_link_failure_does_not_strand_the_owned_unit(
     legacy = sd.legacy("alpha")
     selected = sd.selected("alpha")
     link = sd.wants / selected.name
-    symlink = os.symlink
+    move = publication.move_no_replace
 
-    def fail_selected(
-        source: str | os.PathLike[str], target: str | os.PathLike[str], *args: Any, **kwargs: Any,
-    ) -> None:
+    def fail_selected(source: Path, target: Path) -> None:
         if target == link:
             assert selected.is_file()
+            assert source.is_symlink()
             raise OSError("injected failure publishing the selected enablement link")
-        return symlink(source, target, *args, **kwargs)
+        move(source, target)
 
     with monkeypatch.context() as injected:
-        injected.setattr(os, "symlink", fail_selected)
+        injected.setattr(publication, "move_no_replace", fail_selected)
         reply = execute(migration.apply)
     assert reply["outcome"] == "failed", reply
     assert migration.read_selector(home) == "legacy"
@@ -228,7 +232,70 @@ def test_enable_link_failure_does_not_strand_the_owned_unit(
     assert not (sd.wants / legacy.name).exists()
 
 
-def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(setup: _Setup) -> None:
+class _Interrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize(
+    "interruption", ["before-link", "after-link", "rollback", "operator-disable"],
+)
+def test_new_receiver_reconciles_only_its_durable_publication(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, interruption: str,
+) -> None:
+    home, sd, _, _ = setup
+    sd.legacy("alpha")
+    target = sd.selected("alpha")
+    link = sd.wants / target.name
+    backend = backends.SystemdBackend(sd.units, systemctl=sd)
+    held = {"heldBy": "incoming", "name": "agent-dispatch-supervisor-alpha.service"}
+    body = (named._MARKER + "[Service]\nExecStart=/bin/true\n").encode()
+    tx = publication.Publication(home, target, link, body, held, lambda: None)
+    move = publication.move_no_replace
+    unlink = Path.unlink
+
+    def run() -> str:
+        return named._publish(
+            home, backend, target.name, body, named._show(backend, target.name),
+            held, lambda: None,
+        )
+
+    def interrupt_move(source: Path, destination: Path) -> None:
+        if destination != link:
+            move(source, destination)
+        elif interruption == "before-link":
+            raise _Interrupted()
+        elif interruption == "rollback":
+            raise OSError("injected link failure")
+        else:
+            move(source, destination)
+            raise _Interrupted()
+
+    def interrupt_rollback(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == target:
+            assert tx.rolling_back()
+            raise _Interrupted()
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as injected, pytest.raises(_Interrupted):
+        injected.setattr(publication, "move_no_replace", interrupt_move)
+        if interruption == "rollback":
+            injected.setattr(Path, "unlink", interrupt_rollback)
+        run()
+    assert tx.pending() and target.is_file()
+    if interruption == "operator-disable":
+        link.unlink()
+        with pytest.raises(ValueError, match="operator change"):
+            run()
+        assert tx.pending() and not link.is_symlink() and target.read_bytes() == body
+    else:
+        assert run() == "enabled"
+        assert link.resolve(strict=True) == target and not tx.pending()
+    assert {call[0] for call in sd.calls} <= {"daemon-reload", "show"}
+
+
+def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(
+    setup: _Setup,
+) -> None:
     home, sd, rendered, execute = setup
     legacy = sd.legacy("older-payload")
     selected = sd.selected("older-payload")

@@ -32,6 +32,8 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
     from .embody import EmbodyUnavailable
     from .ordinary_bridge import reserve_for_backend
     from .spawn_factories import SpawnPreparationRetained, request_failed_created_spawn_release
+    from .spawn_script_body import complete_proved_script_startups
+    from .supervisor_lane_status import RESTART_NATIVE_LANE
     from .supervisor_pool_allocator import begin_cycle, instance_allocation_enabled
 
     try:
@@ -46,6 +48,9 @@ def _poll(self: Supervisor, *, now: float, trace: SpawnDiagnostics) -> list[str]
             getattr(self, name)(**kwargs)
 
     call("reconcile")
+    if RESTART_NATIVE_LANE.get():
+        with trace.stage("reconcile_script_scope_startups"):
+            complete_proved_script_startups(self)
     with trace.stage("finalize_obsolete_closeouts"):
         from .supervisor_relevance_finalize_first import sweep as finalize_obsolete_closeouts
 
