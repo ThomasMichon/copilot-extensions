@@ -58,10 +58,16 @@ group/entry path. Windows setup refuses shell-sensitive entry characters
 unavailable/locked vault fails with an actionable error rather
 than displaying an unexpected prompt. Unattended adapter calls are bounded;
 setup allows up to 125 seconds around the vault's bounded operation;
-prompt-enabled setup allows up to 180 seconds. Persisted-source cache reads
-allow up to 45 seconds including the owning payload gate's native-shell
-provenance validation; legacy explicit-argv reads retain their 15-second bound.
-Both preserve bounded output, non-breakaway containment and child cleanup.
+prompt-enabled setup allows up to 180 seconds. Persisted-source cache reads resolve the validated direct Python interpreter
+inside the pinned `AGENT_VAULT_HOME` runtime slot (running `-I -X utf8 -B -m
+agent_vault get <entry> password --cache-only` with a 10-second bound) instead
+of spawning nested command-shell and PowerShell payload launchers; when no
+validated direct interpreter is present, reads fall back to the configured
+owning payload argv with its 45-second bound, and legacy explicit-argv reads
+retain their 15-second bound. Both preserve bounded output, non-breakaway
+containment, child cleanup, and allowlist-only sanitized diagnostics when the
+cache is empty, locked, or unavailable (never prompting, logging key material,
+or falling back to another identity).
 
 Worktrees delegates context selection and key/cache operations to agent-vault's
 `identity-key context` and `identity-key setup` commands. It does not import vault
