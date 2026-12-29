@@ -83,6 +83,28 @@ selector, or a missing client on the selected footprint, does not cause the
 opposite copy to run. Pre-tool continues to report unavailable policy evidence
 in that case. This does not replace a hook already loaded by an older session.
 
+During apply on Linux or WSL, migration transfers boot enablement for a
+classic named Dispatch supervisor only from an exact, current legacy hold.
+It verifies the copied profile and the loaded scoped unit without starting the
+supervisor. Disabled or masked units, custom registrations and drop-ins are
+not rewritten. The `namedSupervisorAutostart` switch evidence distinguishes
+those cases from a verified registration. Rollback holds the new enablement
+and restores the original legacy link. This does not provision the primary
+units or named profiles owned by a master supervisor.
+
+An interrupted fragment/link publication resumes only with the same held
+legacy registration, prepared file identities, and selected unit. A missing
+published link is not recreated: it may be a deliberate disable. Before the
+registration hold ledger can move a visible link, the migration verifies and
+commits that publication so a later restore need not reuse its old inode. At boot, a
+named unit waits with bounded backoff only for a proven finite hold and
+revalidates its profile, runtime and native unit before accepting work.
+Script-backed workers require a unified cgroup v2 mount and run in their own
+systemd user scopes. An unconfirmed launch retains its reservation rather than
+being replayed. A legacy Dispatch reader cannot settle these scoped handles, so
+rollback keeps the application selected until its supervisor finishes retiring
+the scoped attempts. Re-run the rollback plan after they have settled.
+
 The plan compares published frontdoors against the running Manager's trusted
 installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
