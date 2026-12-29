@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 from typing import TYPE_CHECKING, Any, Callable
@@ -227,6 +228,41 @@ def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> No
         return
 
 
+_HEARTBEAT_INTERVAL_S = 15.0
+
+
+@contextmanager
+def _preparation_heartbeat(
+    label: str, *, interval_s: float = _HEARTBEAT_INTERVAL_S,
+) -> Iterator[None]:
+    """Emit periodic human-operation progress lines during long preparation children."""
+    try:
+        from update_telemetry.human import current_operation
+    except ImportError:
+        yield
+        return
+    operation = current_operation()
+    if operation is None or interval_s <= 0:
+        yield
+        return
+    operation.progress(f"{label} starting", state="running")
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(interval_s):
+            operation.progress(f"{label} still working", state="running")
+
+    thread = threading.Thread(
+        target=_beat, name=f"update-heartbeat-{label}", daemon=True,
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
 def prepare_footprint(
     tool: Path, resolved: ResolvedSource, output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
@@ -280,11 +316,12 @@ def prepare_footprint(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-footprint"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
                 _format_preparer_failure(
@@ -459,11 +496,12 @@ def prepare_local_footprint(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-local-footprint"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
                 _format_preparer_failure(
@@ -532,11 +570,12 @@ def prepare_local_applications(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-local-applications"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise ValueError(
                 _format_preparer_failure(
@@ -680,11 +719,12 @@ def _run_application_preparer(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = installer.engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider), env=child_env,
-                timeout=deadline - time.monotonic(), deadline=deadline,
-                procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-applications"):
+                result = installer.engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider), env=child_env,
+                    timeout=deadline - time.monotonic(), deadline=deadline,
+                    procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise ValueError(
                 _format_preparer_failure(

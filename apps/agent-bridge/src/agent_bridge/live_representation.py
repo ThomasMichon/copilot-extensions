@@ -48,6 +48,7 @@ from collections.abc import Callable
 
 from .events import EventLog, SseEvent
 from process_telemetry.emission import LEGACY
+from .live_producer_events import ProducerTurnEvidence
 from .live_turn_state import (
     derive_turn_state as derive_turn_state,
 )
@@ -488,6 +489,7 @@ class LiveEventStore:
 
     def __init__(self, *, telemetry_legacy: bool = True) -> None:
         self._telemetry_legacy = telemetry_legacy
+        self.producer_turn_evidence = ProducerTurnEvidence()
         self._logs: dict[str, EventLog] = {}
         # Per-session dedup of already-ingested SDK event ids (the set gives O(1)
         # membership; the deque bounds it FIFO). Guarded by ``_lock``.
@@ -735,12 +737,13 @@ class LiveEventStore:
         sdk_events: list[dict[str, Any]],
         *,
         worktree_id: str | None = None,
+        accepted_events: list[dict[str, Any]] | None = None,
     ) -> int:
         """Translate + append a batch of raw SDK events; return the count appended.
 
         Each item is a raw SDK event ``{"type": str, "data": dict, "id": str}``.
-        Events that translate to nothing (unknown/dropped types) are silently
-        skipped.
+        `accepted_events` reports raw events admitted by dedup, including those
+        that translate to nothing.
 
         Defense-in-depth dedup: the extension already dedups the CLI runtime's
         per-subscription redelivery (one logical event arrives at its handler
@@ -765,6 +768,8 @@ class LiveEventStore:
                 and not self._mark_seen(session_id, event_id)
             ):
                 continue
+            if accepted_events is not None:
+                accepted_events.append(item)
             data = item.get("data")
             data = data if isinstance(data, dict) else {}
             # Carry an envelope ``agentId`` into the translator so a sub-agent's
