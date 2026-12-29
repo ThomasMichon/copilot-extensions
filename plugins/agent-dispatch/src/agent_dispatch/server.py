@@ -509,17 +509,19 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
             )
         from .local_control_ipc import LocalControlServer, local_control_ipc_supported
 
-        local_ipc_enabled = local_control_ipc_supported()
-        app = build_app(cfg, local_control_ipc=local_ipc_enabled)
         global _local_control_server
-        if local_ipc_enabled:
+        _local_control_server = None
+        if local_control_ipc_supported():
             try:
                 _local_control_server = LocalControlServer(
-                    app, run_directory=run_dir(), version=__version__,
+                    None, run_directory=run_dir(), version=__version__,
                 )
             except Exception as exc:
                 log.warning("could not start OS-authenticated local control IPC (%s)", exc)
                 _local_control_server = None
+        app = build_app(cfg, local_control_ipc=_local_control_server is not None)
+        if _local_control_server is not None:
+            _local_control_server.set_app(app)
         # Stage C: pre-bind the listening socket ourselves so we can capture the
         # OS-assigned port and advertise the *actual* endpoint before serving. Passing
         # the already-bound socket to uvicorn avoids a fixed-port reservation entirely.

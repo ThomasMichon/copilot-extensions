@@ -48,7 +48,13 @@ def target_cli_args(args: argparse.Namespace, *, credentials: bool = True) -> li
     elif authority == "local":
         flags.append("--local")
     if credentials:
-        for name in ("token", "control_token"):
+        if getattr(args, "control_token_stdin", False):
+            raise DispatchError(
+                400,
+                "--control-token-stdin cannot be forwarded to repeated child invocations; "
+                "use --control-token-file or --control-token-vault-ref instead",
+            )
+        for name in ("token", "control_token", "control_token_file", "control_token_vault_ref"):
             if getattr(args, name, None):
                 flags += ["--" + name.replace("_", "-"), getattr(args, name)]
     return flags
@@ -66,8 +72,8 @@ def supervisor_authority_target(args: argparse.Namespace) -> str:
 
 
 def locked_supervisor_status(
-    args: argparse.Namespace, scope: str, *, status: dict | None, holder: int | None, error: str | None,
-) -> dict:
+    args: argparse.Namespace, scope: str, *, status: dict[str, Any] | None, holder: int | None, error: str | None,
+) -> dict[str, Any]:
     if client_authority(args) == "legacy":
         return {"ensured": False, "reason": "already running"}
     owner = (status or {}).get("owner")

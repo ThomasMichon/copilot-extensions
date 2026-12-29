@@ -200,6 +200,23 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
     shared_flag = bool(getattr(args, "shared", False))
     use_shared_control = False
 
+    if not explicit_url and not shared_flag and authority in {"local", "legacy"}:
+        local_transport = local_control_transport_for_args(args, use_shared_control=False)
+        if local_transport is not None:
+            local_probe = ControlSourceProbe(
+                source="local_os_peer", configured=True, present=True, token=None,
+            )
+            with cli.DispatchClient(
+                "http://localhost", token=None, control_token=None, transport=local_transport,
+            ) as client:
+                def local_request_probe(_control_token: str | None) -> Any:
+                    return client._http.get(CONTROL_READINESS_PATH)
+
+                result = evaluate_control_readiness(
+                    local_probe, request_probe=local_request_probe, has_data_token=False,
+                )
+            return emit(result)
+
     if explicit_url:
         url = str(explicit_url)
         data_token = explicit_token or _config.client_token()
@@ -236,24 +253,6 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         else:
             url = _config.client_url(**discovery)
             data_token = explicit_token or _config.client_token()
-
-    local_transport = local_control_transport_for_args(
-        args, use_shared_control=use_shared_control,
-    )
-    if local_transport is not None:
-        local_probe = ControlSourceProbe(
-            source="local_os_peer", configured=True, present=True, token=None,
-        )
-        with cli.DispatchClient(
-            "http://localhost", token=None, control_token=None, transport=local_transport,
-        ) as client:
-            def local_request_probe(_control_token: str | None) -> Any:
-                return client._http.get(CONTROL_READINESS_PATH)
-
-            result = evaluate_control_readiness(
-                local_probe, request_probe=local_request_probe, has_data_token=False,
-            )
-        return emit(result)
 
     probe = resolve_control_source(args, shared=use_shared_control)
     if data_token and not (

@@ -29,6 +29,8 @@ _WIN_ERROR_PIPE_CONNECTED = 535
 _WIN_ERROR_PIPE_BUSY = 231
 _WIN_ERROR_BROKEN_PIPE = 109
 _WIN_ERROR_NO_DATA = 232
+_WIN_ERROR_PIPE_NOT_CONNECTED = 233
+_WIN_PIPE_EOF_ERRORS = (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA, _WIN_ERROR_PIPE_NOT_CONNECTED)
 _WIN_WAIT_OBJECT_0 = 0
 _WIN_INVALID_HANDLE = c.c_void_p(-1).value
 _MAX_PIPE_INSTANCES = 32
@@ -220,7 +222,7 @@ class WinPipeStream:
                     self._handle, c.byref(ov), c.byref(transferred), False,
                 ):
                     err = self._api.native.error()
-                    if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+                    if err in _WIN_PIPE_EOF_ERRORS:
                         return 0
                     raise OSError(f"pipe overlapped I/O failed ({err})")
                 return int(transferred.value)
@@ -237,7 +239,7 @@ class WinPipeStream:
                 self._handle, c.byref(ov), c.byref(transferred), False,
             ):
                 err = self._api.native.error()
-                if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+                if err in _WIN_PIPE_EOF_ERRORS:
                     return 0
                 raise OSError(f"pipe overlapped I/O failed ({err})")
             return int(transferred.value)
@@ -259,7 +261,7 @@ class WinPipeStream:
             if ok:
                 return buf.raw[: read_n.value]
             err = self._api.native.error()
-            if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+            if err in _WIN_PIPE_EOF_ERRORS:
                 return b""
             if err != _WIN_ERROR_IO_PENDING:
                 raise OSError(f"ReadFile failed ({err})")

@@ -327,13 +327,21 @@ def _client(
     args: argparse.Namespace, *, ensure: bool = True,
     allow_ssh_failover: bool = True, read_only: bool = False,
 ) -> DispatchClient:
+    from .client_authority import client_authority
+    from .client_control import local_control_transport_for_args
     from .task_worker_cli import task_worker
 
     worker = task_worker(args)
     if worker is not None:
         return worker.client()
+    authority = client_authority(args)
+    eligible_local_ipc = (not read_only) and authority in {"local", "legacy"}
+    if eligible_local_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)) is not None:
+        return DispatchClient("http://localhost", token=None, control_token=None, transport=lt)
     if ensure and not read_only:
         _ensure_local_coordinator(args)
+        if eligible_local_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)) is not None:
+            return DispatchClient("http://localhost", token=None, control_token=None, transport=lt)
     # SSH-transport failover: local coordinator down + a peer configured -> open
     # an SSH port-forward to the peer's loopback coordinator (per-machine key =
     # identity, tokenless) and run this command against it, keeping local context.
@@ -359,18 +367,9 @@ def _client(
     url, token = (
         _resolve_client_target(args, read_only=True) if read_only else _resolve_client_target(args)
     )
-    from .client_authority import client_authority
-    from .client_control import local_control_transport_for_args
-
-    authority = client_authority(args)
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
-    local_transport = (
-        None if read_only else local_control_transport_for_args(args, use_shared_control=use_shared_control)
-    )
-    if local_transport is not None:
-        return DispatchClient("http://localhost", token=None, control_token=None, transport=local_transport)
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
         shared=use_shared_control,

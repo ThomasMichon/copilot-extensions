@@ -13,9 +13,13 @@ most once, on the first request that actually needs control authority.
 from __future__ import annotations
 
 import argparse
+import io
 import os
+from pathlib import Path
+import stat
+import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from .client_errors import DispatchError
@@ -23,6 +27,140 @@ from .client_errors import DispatchError
 #: A resolved control bearer, a zero-argument resolver deferred until first
 #: use, or ``None`` for no control authority.
 ControlTokenSource = str | Callable[[], str | None] | None
+
+CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
+    "AGENT_DISPATCH_CONTROL_TOKEN",
+    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
+    "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT",
+})
+_MAX_TOKEN_FILE_BYTES = 16 * 1024
+
+
+def strip_control_credential_env(
+    env: Mapping[str, str], *, windows: bool | None = None,
+) -> dict[str, str]:
+    """Return a copy of ``env`` with Dispatch control-bearer variables removed."""
+    is_win = (os.name == "nt") if windows is None else windows
+    if is_win:
+        return {k: v for k, v in env.items() if k.upper() not in CONTROL_CREDENTIAL_ENV_KEYS}
+    return {k: v for k, v in env.items() if k not in CONTROL_CREDENTIAL_ENV_KEYS}
+
+
+def _ordinary_regular_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def _is_valid_bearer_text(token: str) -> bool:
+    return bool(token) and token.isascii() and "\r" not in token and "\n" not in token
+
+
+def read_control_token_file(path: str | Path) -> tuple[str | None, str | None]:
+    """Read a control bearer from a protected non-symlink regular file."""
+    target = Path(path).expanduser()
+    try:
+        info = target.lstat()
+    except OSError as exc:
+        return None, f"cannot stat control token file ({exc.strerror or type(exc).__name__})"
+    if not _ordinary_regular_file(info):
+        return None, "control token file must be an ordinary regular file (no symlinks)"
+    if info.st_size > _MAX_TOKEN_FILE_BYTES:
+        return None, "control token file exceeds maximum size"
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        if info.st_uid != getuid():
+            return None, "control token file is not owned by the current user"
+        if info.st_mode & 0o077:
+            return None, "control token file permissions must restrict group/other access (0600)"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        return None, f"cannot open control token file ({exc.strerror or type(exc).__name__})"
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            actual = os.fstat(stream.fileno())
+            if not stat.S_ISREG(actual.st_mode) or actual.st_size > _MAX_TOKEN_FILE_BYTES:
+                return None, "control token file changed during read"
+            raw = stream.read(_MAX_TOKEN_FILE_BYTES + 1)
+    except OSError as exc:
+        return None, f"cannot read control token file ({exc.strerror or type(exc).__name__})"
+    if len(raw) > _MAX_TOKEN_FILE_BYTES:
+        return None, "control token file exceeds maximum size"
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None, "control token file is not valid UTF-8"
+    if not text:
+        return None, "control token file is empty"
+    if not _is_valid_bearer_text(text):
+        return None, "control token file contains non-ASCII or multiline bearer text"
+    return text, None
+
+
+def read_control_token_stdin(
+    stream: io.TextIOBase | Any | None = None,
+) -> tuple[str | None, str | None]:
+    """Read one control bearer line from stdin (STDIO pipe, never argv/env)."""
+    src = sys.stdin if stream is None else stream
+    try:
+        raw = src.readline(_MAX_TOKEN_FILE_BYTES + 1)
+    except OSError as exc:
+        return None, f"cannot read control token from stdin ({exc.strerror or type(exc).__name__})"
+    if len(raw) > _MAX_TOKEN_FILE_BYTES:
+        return None, "control token on stdin exceeds maximum size"
+    text = str(raw).strip()
+    if not text:
+        return None, "control token stdin is empty"
+    if not _is_valid_bearer_text(text):
+        return None, "control token on stdin contains non-ASCII or multiline bearer text"
+    return text, None
+
+
+def resolve_control_token_vault_ref(
+    entry_ref: str,
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve a control bearer directly via ``agent-vault get <entry> password``."""
+    import shutil
+    import subprocess
+    from agent_procutil import no_window_kwargs
+
+    ref = entry_ref.strip()
+    if not ref or "\0" in ref or "\r" in ref or "\n" in ref:
+        return None, "invalid vault entry reference"
+    exe = shutil.which("agent-vault")
+    if not exe:
+        return None, "agent-vault executable not found on PATH"
+    run = subprocess.run if runner is None else runner
+    try:
+        proc = run(
+            [exe, "get", ref, "password", "--require-running"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+            env=strip_control_credential_env(os.environ),
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"vault reference lookup failed ({type(exc).__name__})"
+    if int(proc.returncode) != 0:
+        return None, f"agent-vault exited {proc.returncode}"
+    lines = [line.strip() for line in str(proc.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None, "agent-vault returned empty output"
+    token = lines[-1]
+    if not _is_valid_bearer_text(token):
+        return None, "agent-vault returned invalid bearer text"
+    return token, None
 
 
 def register_control_token_flags(parser: argparse.ArgumentParser) -> None:

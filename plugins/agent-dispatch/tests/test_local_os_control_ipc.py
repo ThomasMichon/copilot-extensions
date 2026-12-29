@@ -342,7 +342,7 @@ def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
         transport = local_control_ipc.LocalControlIPCTransport(ep, timeout=5.0)
         try:
             with DispatchClient("http://localhost", transport=transport) as client:
-                with pytest.raises((httpx.ConnectError, httpx.RemoteProtocolError)):
+                with pytest.raises((httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
                     client.control_readiness()
         finally:
             transport.close()
@@ -681,3 +681,226 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(posix_env, tmp_path)
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in posix_env
     monkeypatch.setattr(install_paths, "os", os)
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
+)
+def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify sync/async /events SSE streaming, percent-encoded path decoding, and
+    IPC-before-TCP target selection (never calling TCP discovery when local IPC is live)."""
+    import asyncio
+    import threading
+    import time
+
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    routing_dir = tmp_path / "routing"
+    run_dir.mkdir()
+    routing_dir.mkdir()
+    monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_dir))
+    monkeypatch.setenv(dispatch_config.ROUTING_DIR_ENV, str(routing_dir))
+    monkeypatch.setattr(
+        dispatch_config,
+        "client_url",
+        lambda **_kw: pytest.fail("TCP discovery must not run when eligible local IPC is live"),
+    )
+
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(queue, token=None, control_token=None, local_control_ipc=True)
+    seen_session_paths: list[str] = []
+
+    @app.get("/test-encoded/{ident}")
+    def _echo_ident(ident: str) -> dict[str, str]:
+        seen_session_paths.append(ident)
+        return {"ident": ident}
+
+    server = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+    )
+    assert server._own_loop is not None
+    app.state.bus.bind_loop(server._own_loop)
+    try:
+        server.advertise()
+        parser = main_cli.build_parser()
+
+        # 1. Both _client() and control-readiness resolve via local IPC without calling client_url()!
+        rc = main_cli.main(["--local", "control-readiness"])
+        cr_out = json.loads(capsys.readouterr().out)
+        assert rc == 0 and cr_out["ready"] is True and cr_out["source"] == "local_os_peer"
+
+        with main_cli._client(parser.parse_args(["--local", "list"]), ensure=False) as client:
+            # 2. Percent-encoded path identifier decodes to "session:alpha" before routing!
+            resp = client._http.get("/test-encoded/session%3Aalpha")
+            assert resp.status_code == 200
+            assert resp.json() == {"ident": "session:alpha"}
+            assert seen_session_paths == ["session:alpha"]
+
+            # 3. Sync stream_events(ready_frame=True) delivers ready + live published event!
+            sync_received: list[dict[str, Any]] = []
+            ready_seen = threading.Event()
+
+            def _consume_sync() -> None:
+                for ev in client.stream_events(ready_frame=True):
+                    sync_received.append(ev)
+                    if ev.get("type") == "ready":
+                        ready_seen.set()
+                    if len(sync_received) >= 2:
+                        break
+
+            t_sync = threading.Thread(target=_consume_sync, daemon=True)
+            t_sync.start()
+            assert ready_seen.wait(timeout=5.0), "did not receive SSE ready frame over sync IPC"
+            app.state.bus.publish({"type": "task.created", "task": {"id": "sync-ev-1"}})
+            t_sync.join(timeout=5.0)
+            assert [e.get("type") for e in sync_received] == ["ready", "task.created"]
+
+            # 4. Async async_stream_events() delivers ready + live published event over IPC!
+            async def _consume_async() -> list[dict[str, Any]]:
+                got: list[dict[str, Any]] = []
+                async for ev in client.async_stream_events(read_timeout=5.0):
+                    got.append(ev)
+                    if ev.get("type") == "ready":
+                        app.state.bus.publish({"type": "task.updated", "task": {"id": "async-ev-1"}})
+                    if len(got) >= 2:
+                        break
+                return got
+
+            async_received = asyncio.run(_consume_async())
+            assert [e.get("type") for e in async_received] == ["ready", "task.updated"]
+            time.sleep(0.05)
+    finally:
+        server.close()
+        queue.close()
+
+
+def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Premature EOF on an incomplete Content-Length response raises RemoteProtocolError,
+    and post-send connection drops never trigger ConnectRetryClient mutation replay."""
+    from agent_dispatch import client_authority, server as dispatch_server
+    from agent_dispatch.client_errors import DispatchError
+    from agent_dispatch.rendezvous import _endpoint_lock
+
+    ep = local_control_ipc.LocalControlEndpoint(
+        transport="pipe" if sys.platform == "win32" else "unix",
+        endpoint="inert-endpoint",
+        pid=os.getpid(),
+        process_start_time="inert-birth",
+    )
+
+    # 1. Premature EOF: 200 OK with Content-Length: 100 but only 10 bytes before EOF -> RemoteProtocolError!
+    class _TruncatedStream:
+        def __init__(self) -> None:
+            self._chunks = [b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789", b""]
+
+        def read(self, _size: int, _timeout: float) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def write_all(self, _data: bytes, _timeout: float) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    trunc_transport = local_control_ipc.LocalControlIPCTransport(ep, timeout=5.0)
+    monkeypatch.setattr(trunc_transport, "_open_stream", lambda _t: _TruncatedStream())
+    with httpx.Client(base_url="http://localhost", transport=trunc_transport) as hc:
+        with pytest.raises(httpx.RemoteProtocolError):
+            hc.get("/health")
+
+    # 2. Committed mutation with lost response: ConnectRetryClient MUST NOT retry after write_all!
+    transmissions: list[bytes] = []
+
+    class _DropAfterWriteStream:
+        def read(self, _size: int, _timeout: float) -> bytes:
+            return b""
+
+        def write_all(self, data: bytes, _timeout: float) -> None:
+            transmissions.append(data)
+
+        def close(self) -> None:
+            return
+
+    drop_transport = local_control_ipc.LocalControlIPCTransport(ep, timeout=5.0)
+    monkeypatch.setattr(drop_transport, "_open_stream", lambda _t: _DropAfterWriteStream())
+    with DispatchClient("http://localhost", transport=drop_transport) as dc:
+        with pytest.raises(httpx.RemoteProtocolError):
+            dc.create("Non-replayable mutation", repo="example-org/example-repo")
+    assert len(transmissions) == 1, "post-send drop must never replay a transmitted mutation"
+
+    # 3. target_cli_args forwards --control-token-file and --control-token-vault-ref and rejects stdin.
+    parser = main_cli.build_parser()
+    f_args = parser.parse_args(["--url", "http://remote.example", "--control-token-file", "/tmp/tok", "list"])
+    assert client_authority.target_cli_args(f_args) == [
+        "--url", "http://remote.example", "--control-token-file", "/tmp/tok",
+    ]
+    v_args = parser.parse_args(["--shared", "--control-token-vault-ref", "Example/Entry", "list"])
+    assert client_authority.target_cli_args(v_args) == [
+        "--shared", "--control-token-vault-ref", "Example/Entry",
+    ]
+    s_args = parser.parse_args(["--url", "http://remote.example", "--control-token-stdin", "list"])
+    with pytest.raises(DispatchError, match="--control-token-stdin"):
+        client_authority.target_cli_args(s_args)
+
+    # 4. Locked clear_control_endpoint preserves a successor's newly advertised descriptor.
+    run_dir = tmp_path / "cutover-run"
+    run_dir.mkdir()
+    pred = local_control_ipc.LocalControlEndpoint(
+        transport=ep.transport, endpoint="pred-ep", pid=1111, process_start_time="b1",
+    )
+    succ = local_control_ipc.LocalControlEndpoint(
+        transport=ep.transport, endpoint="succ-ep", pid=2222, process_start_time="b2",
+    )
+    local_control_ipc.write_control_endpoint(run_dir, pred)
+    with _endpoint_lock(run_dir):
+        # Successor replaces descriptor atomically while lock is held by cutover/advertisement.
+        (run_dir / local_control_ipc.CONTROL_ENDPOINT_FILENAME).write_text(
+            json.dumps({
+                "schema": 1, "transport": succ.transport, "endpoint": succ.endpoint,
+                "pid": succ.pid, "process_start_time": succ.process_start_time, "version": "",
+            }),
+            encoding="utf-8",
+        )
+    local_control_ipc.clear_control_endpoint(run_dir, pid=pred.pid, endpoint=pred.endpoint)
+    retained = local_control_ipc.read_control_endpoint(run_dir)
+    assert retained is not None and retained.pid == succ.pid and retained.endpoint == succ.endpoint
+
+    # 5. LocalControlServer constructor failure keeps local_control_ipc=False (no false advertisement).
+    seen_apps: list[Any] = []
+
+    def _boom_local_server(*_a: Any, **_kw: Any) -> Any:
+        raise OSError("simulated local control IPC bind failure")
+
+    class _CaptureUvicornServer:
+        def __init__(self, cfg_obj: Any) -> None:
+            seen_apps.append(cfg_obj.app)
+
+        def run(self, *_a: Any, **_kw: Any) -> None:
+            return
+
+    import uvicorn
+
+    monkeypatch.setattr(local_control_ipc, "LocalControlServer", _boom_local_server)
+    monkeypatch.setattr(uvicorn, "Server", _CaptureUvicornServer)
+    monkeypatch.setattr(dispatch_server, "has_live_local_coordinator", lambda **_kw: False)
+    monkeypatch.setattr(dispatch_server, "_publish_routing", lambda *_a, **_kw: None)
+    monkeypatch.setattr(dispatch_server, "_clear_routing", lambda: None)
+    monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(tmp_path / "fail-run"))
+    monkeypatch.setenv(dispatch_config.ROUTING_DIR_ENV, str(tmp_path / "fail-routing"))
+    cfg_fail = dispatch_config.Config(
+        host="127.0.0.1", port=0, db_path=str(tmp_path / "qfail-serve.db"), control_token=None,
+    )
+    dispatch_server.serve(cfg_fail, passive=True)
+    assert len(seen_apps) == 1
+    assert getattr(seen_apps[0].state, "local_control_ipc", None) is False
+    with TestClient(seen_apps[0]) as tc_fail:
+        h = tc_fail.get("/health").json()
+        assert h["local_os_control"] is False
+        assert h["task_relevance"]["local_os_control"] is False
+        assert h["task_relevance"]["control_authority_configured"] is False
+
