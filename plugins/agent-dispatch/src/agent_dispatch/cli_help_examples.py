@@ -8,7 +8,7 @@ TOP_LEVEL_HELP_DESCRIPTION = (
     "Quickstart:\n"
     "  agent-dispatch list --status queued,started    # discover open tasks in this repo\n"
     "  agent-dispatch show <task-id>                  # inspect task state, card, and payload\n"
-    "  agent-dispatch claim <task-id>                 # claim, then run `start`, `suspend`, or `complete`"
+    "  agent-dispatch claim <task-id>                 # claim, run `start` first, then `suspend` or `complete`"
 )
 
 LIST_HELP_EPILOG = (

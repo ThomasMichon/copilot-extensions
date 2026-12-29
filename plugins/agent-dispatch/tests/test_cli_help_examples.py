@@ -46,7 +46,10 @@ def test_top_level_help_has_three_line_quickstart_near_top(
     assert len(cmd_lines) == 3
     assert any("agent-dispatch list" in line for line in cmd_lines)
     assert any("agent-dispatch show" in line for line in cmd_lines)
-    assert any("agent-dispatch claim" in line for line in cmd_lines)
+    assert any(
+        "agent-dispatch claim" in line and "run `start` first, then `suspend` or `complete`" in line
+        for line in cmd_lines
+    )
 
 
 @pytest.mark.parametrize(
