@@ -303,6 +303,8 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("The user manager did not load the owned Vault boot definition")
     if _legacy_fingerprint(home, directory) != digest:
         raise ValueError("Legacy Vault unit changed before enablement")
+    if _selected(home) != (root, launcher):
+        raise ValueError("Selected Vault publication changed before enablement")
     if properties["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)
     link = directory / "default.target.wants" / name

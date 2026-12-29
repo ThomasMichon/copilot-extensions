@@ -547,7 +547,8 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     bootstrap = Path(sys.executable).resolve(strict=True)
     python = slot / ".venv/bin/python"
     python.parent.mkdir(parents=True)
-    python.symlink_to(bootstrap)
+    shutil.copyfile(bootstrap, python)
+    python.chmod(0o700)
     renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))["global_binstubs"]
     publication = renderer(
         "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(bootstrap, reader),
@@ -583,6 +584,8 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     assert state() == "launcher-unverified"
     entry.chmod(0o700)
     assert state() == "verified"
+    _write(launcher, publication[launcher.name] + "bootstrap=/bin/false\n").chmod(0o700)
+    assert state() == "launcher-unverified"
 
 
 @pytest.mark.parametrize(("role", "filename"), [

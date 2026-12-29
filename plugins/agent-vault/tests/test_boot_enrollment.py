@@ -116,6 +116,25 @@ def test_enrollment_requires_exact_held_preimage_and_never_restarts(
     assert set(calls) == {"show", "verify", "daemon-reload", "enable"}
 
 
+def test_refuses_enablement_if_selection_changes_during_reload(
+    deployed: tuple[Path, Path, bytes, list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, legacy, _, calls = deployed
+    legacy.unlink()
+    fixture_native = boot._native
+
+    def native(*args: str) -> str:
+        result = fixture_native(*args)
+        if args[2] == "daemon-reload":
+            monkeypatch.setattr(boot, "_selected", lambda home: (home, home / ".local/bin/agent-vault"))
+        return result
+
+    monkeypatch.setattr(boot, "_native", native)
+    with pytest.raises(ValueError, match="publication changed before enablement"):
+        boot.enroll(dry_run=False, expect_sha256=None)
+    assert "enable" not in calls and not (legacy.parent / "default.target.wants").exists()
+
+
 def test_rollback_and_reapply_preserve_both_boot_registrations(
     deployed: tuple[Path, Path, bytes, list[str]], tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
