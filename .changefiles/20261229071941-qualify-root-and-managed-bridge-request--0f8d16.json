@@ -1,0 +1,9 @@
+{
+  "comment": "Qualify root and managed Bridge request observations without inferring liveness",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
