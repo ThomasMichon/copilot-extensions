@@ -33,27 +33,26 @@ REPLAY_WAIT_SECONDS = 60.0
 #: This daemon generation's start: a session registered before it lost its log.
 GENERATION_STARTED_AT = time.time()
 
-_ObserveBatch = Callable[[list[dict[str, Any]], bool], None]
+_CurrentBatch = Callable[[str], bool]
+_ObserveBatch = Callable[[str, list[dict[str, Any]]], None]
 
 
 @dataclass
 class _Batch:
     raw: list[dict[str, Any]]
-    current: Callable[[], bool] | None = None
+    current: _CurrentBatch | None = None
     observed: _ObserveBatch | None = None
 
     def land(self, store: Any, sid: str, worktree_id: str | None) -> int:
-        if self.current is not None and not self.current():
+        if self.current is not None and not self.current(sid):
             return 0
         if self.observed is None:
             return cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
-        log = store.get(sid)
-        prior_open_tool = log is not None and log.active_tool_call(include_nested=False) is not None
         accepted: list[dict[str, Any]] = []
         count = cast(int, store.ingest(
             sid, self.raw, worktree_id=worktree_id, accepted_events=accepted,
         ))
-        self.observed(accepted, prior_open_tool)
+        self.observed(sid, accepted)
         return count
 
 
@@ -81,6 +80,21 @@ class HistoryBackfill:
             if pending is not None and pending["registration"] != _registration_key(row):
                 del self._pending[sid]
                 self._bump(sid)
+
+    def rebind_alias(self, old_id: str, row: dict[str, Any]) -> None:
+        sid = row["session_id"]
+        with self._lock:
+            pending = self._pending.get(old_id)
+            if pending is None or pending["registration"] != _registration_key(row):
+                return
+            del self._pending[old_id]
+            self._bump(old_id)
+            if successor := self._pending.get(sid):
+                pending["held"].extend(successor["held"])
+                pending["deadline"] = min(pending["deadline"], successor["deadline"])
+            self._pending[sid] = pending
+            self._done.discard(sid)
+            self._bump(sid)
 
     def maybe_start(self, db: Any, store: Any, row: dict[str, Any], now: float) -> bool:
         """Ask *row*'s extension for its history when it predates this
@@ -137,7 +151,7 @@ class HistoryBackfill:
             )
 
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
-               worktree_id: str | None, current: Callable[[], bool] | None = None,
+               worktree_id: str | None, current: _CurrentBatch | None = None,
                observed: _ObserveBatch | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
         batch = _Batch(raw, current, observed)
@@ -156,12 +170,12 @@ class HistoryBackfill:
 
     def replay_with_acceptance(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                                worktree_id: str | None,
-                               current: Callable[[], bool] | None = None,
+                               current: _CurrentBatch | None = None,
                                observed: _ObserveBatch | None = None) -> tuple[int, bool]:
         """Land a replayed history, then the live events held for it. A replay
         nothing awaits (late, or unsolicited) is ignored: it would land out of
         order after newer events. Acceptance is independent of the event count."""
-        if current is not None and not current():
+        if current is not None and not current(session_id):
             return 0, False
         with self._lock:
             pending = self._pending.pop(session_id, None)
@@ -232,7 +246,7 @@ def latest_id(store: Any, session_id: str) -> int:
 
 
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
-           replay: bool, current: Callable[[], bool] | None = None,
+           replay: bool, current: _CurrentBatch | None = None,
            observed: _ObserveBatch | None = None) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store

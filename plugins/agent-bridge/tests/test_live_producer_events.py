@@ -255,6 +255,87 @@ def test_a_legacy_open_tool_prevents_the_first_qualified_idle(tmp_db: Database) 
     assert client.get(ROOT).json()["turn_state"] != "idle"
 
 
+def test_a_replacement_does_not_inherit_a_predecessors_open_tool(tmp_db: Database) -> None:
+    client, _store, original = _setup(tmp_db)
+    _send(
+        client,
+        SID,
+        original,
+        _event(
+            "tool.execution_start",
+            "original",
+            100,
+            data={"toolCallId": "old", "toolName": "example"},
+        ),
+    )
+    replacement = _Producer(
+        pid=original["pid"] + 1, process_started_at=original["process_started_at"] + 1
+    )
+    assert client.post("/api/v1/live-sessions", json={"session_id": SID, **replacement}).is_success
+    _send(client, SID, replacement, _event("assistant.idle", "new-idle", 200))
+    assert client.get(ROOT).json()["turn_state"] == "idle"
+
+
+def test_a_timestamped_tool_start_without_identity_cannot_establish_idle(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db)
+    _send(
+        client,
+        SID,
+        producer,
+        _event("tool.execution_start", "unidentified", 100, data={"toolName": "example"}),
+        _event("assistant.idle", "idle", 200),
+    )
+    assert client.get(ROOT).json()["turn_state"] is None
+
+
+def test_late_unresolved_tool_invalidates_current_idle_without_advancing_sdk_time(
+    tmp_db: Database,
+) -> None:
+    client, _store, producer = _setup(tmp_db)
+    _send(client, SID, producer, _event("assistant.idle", "idle-first", 130))
+    _send(
+        client,
+        SID,
+        producer,
+        _event(
+            "tool.execution_start",
+            "late-start",
+            100,
+            data={"toolCallId": "late", "toolName": "example"},
+        ),
+    )
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 130)
+
+
+def test_a_confirmed_rename_preserves_original_held_tools_after_replay(tmp_db: Database) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True, cli=True)
+    _send(
+        client,
+        SID,
+        producer,
+        _event(
+            "tool.execution_start",
+            "held",
+            100,
+            data={"toolCallId": "held-tool", "toolName": "example"},
+        ),
+    )
+    assert store.get(SID) is None
+    renamed = _rename(client, tmp_db, producer)
+    target = f"/api/v1/live-sessions/{renamed}"
+    replay = client.post(
+        f"{target}/events?replay=true",
+        json={
+            "producer": producer,
+            "events": [_event("assistant.message", "replayed", 90)],
+        },
+    )
+    assert replay.json()["replay_accepted"] is True
+    _send(client, renamed, producer, _event("assistant.idle", "idle", 130))
+    assert client.get(target).json()["turn_state"] == "running"
+
+
 def test_late_tool_start_is_not_discarded_by_the_turn_watermark(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
     _send(client, SID, producer, _event("assistant.message", "current", 125))

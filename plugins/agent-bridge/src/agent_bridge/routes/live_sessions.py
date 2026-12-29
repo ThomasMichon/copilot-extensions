@@ -220,6 +220,7 @@ async def register_live_session(
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             if pin is not None:
                 store.producer_turn_evidence.rebind_alias(alias_id, pin)
+                _backfill.backfill(request.app.state).rebind_alias(alias_id, row)
             store.alias(alias_id, row["session_id"])
     _backfill.on_registration(request, row)  # a session that lost its history in a restart replays it
     return _to_info(row)
@@ -523,6 +524,7 @@ async def ingest_live_events(
     from ..live_turn_state import (
         apply_live_turn_state,
         apply_replayed_turn_state,
+        is_subagent_event,
         snapshot_seen_ids,
     )
     pin = None
@@ -545,14 +547,15 @@ async def ingest_live_events(
         else frozenset()
     )
 
-    def current() -> bool:
-        return pin is not None and pin.matches(db.get_live_session_exact(session_id))
+    def current(release_id: str) -> bool:
+        selected = pin.renamed(db, release_id) if pin is not None else None
+        return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    def observe(accepted_events: list[dict[str, Any]], prior_open_tool: bool) -> None:
-        if pin is not None:
+    def observe(release_id: str, accepted_events: list[dict[str, Any]]) -> None:
+        selected = pin.renamed(db, release_id) if pin is not None else None
+        if selected is not None:
             store.producer_turn_evidence.apply(
-                db, pin, accepted_events, replay=replay, alias_only=ingress_session_id != session_id,
-                prior_open_tool=prior_open_tool,
+                db, selected, accepted_events, replay=replay, alias_only=ingress_session_id != session_id,
             )
 
     ingested, accepted = _backfill.ingest(
@@ -560,7 +563,7 @@ async def ingest_live_events(
         current=current if pin is not None else None,
         observed=observe if pin is not None else None,
     )
-    if pin is not None and not current():
+    if pin is not None and not current(session_id):
         raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
     if pin is not None and not replay and raw and ingress_session_id == session_id:
         pin.renew_lease(db, time.time())
@@ -583,6 +586,12 @@ async def ingest_live_events(
             db, store, session_id, raw, now=time.time(), already_seen=already_seen
         )
     log = store.get(session_id)
+    if pin is None and log is not None and any(
+        ev["type"] == "tool.execution_start" and not is_subagent_event(ev) for ev in raw
+    ) and log.active_tool_call(include_nested=False) is not None:
+        legacy_pin = ProducerPin.from_registration(registration)
+        if legacy_pin is not None and ingress_session_id == session_id:
+            store.producer_turn_evidence.note_legacy_open_tool(db, legacy_pin)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),
     )

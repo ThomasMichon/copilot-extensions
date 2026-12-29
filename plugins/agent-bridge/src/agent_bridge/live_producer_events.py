@@ -60,6 +60,14 @@ class ProducerPin:
             (now, *self.parameters()),
         )
 
+    def renamed(self, db: Database, session_id: str) -> ProducerPin | None:
+        if session_id == self.session_id:
+            return self
+        if db.resolve_live_session_id(self.session_id) != session_id:
+            return None
+        new = replace(self, session_id=session_id)
+        return new if new.matches(db.get_live_session_exact(session_id)) else None
+
 
 @dataclass
 class _TurnEvidence:
@@ -130,6 +138,24 @@ class ProducerTurnEvidence:
             del self._watermarks[old_id]
             self._remember(pin, evidence)
 
+    def note_legacy_open_tool(self, db: Database, pin: ProducerPin) -> None:
+        with self._lock:
+            if not pin.matches(db.get_live_session_exact(pin.session_id)):
+                return
+            previous = self._watermarks.get(pin.session_id)
+            if previous is None and not self._reserve_room(db):
+                self._record_skip(pin)
+                return
+            evidence = (
+                previous[1] if previous is not None and previous[0] == pin else _TurnEvidence()
+            )
+            evidence.tools.incomplete = True
+            self._remember(pin, evidence)
+
+    def _record_skip(self, pin: ProducerPin) -> None:
+        if self._skipped_through is None or pin.registered_at > self._skipped_through:
+            self._skipped_through = pin.registered_at
+
     def apply(
         self,
         db: Database,
@@ -138,7 +164,6 @@ class ProducerTurnEvidence:
         *,
         replay: bool,
         alias_only: bool = False,
-        prior_open_tool: bool = False,
     ) -> None:
         if not accepted_events:
             return
@@ -150,11 +175,10 @@ class ProducerTurnEvidence:
                 evidence = (
                     replace(previous[1], tools=previous[1].tools.copy())
                     if previous[0] == pin
-                    else _TurnEvidence(tools=ProducerTools(incomplete=prior_open_tool))
+                    else _TurnEvidence()
                 )
             elif not self._reserve_room(db):
-                if self._skipped_through is None or pin.registered_at > self._skipped_through:
-                    self._skipped_through = pin.registered_at
+                self._record_skip(pin)
                 if not replay and derive_turn_state(accepted_events)[0] is not None:
                     db.execute_write(
                         f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} "
@@ -168,11 +192,8 @@ class ProducerTurnEvidence:
                 evidence = _TurnEvidence(
                     tools=ProducerTools(
                         incomplete=(
-                            prior_open_tool
-                            or (
-                                self._skipped_through is not None
-                                and pin.registered_at <= self._skipped_through
-                            )
+                            self._skipped_through is not None
+                            and pin.registered_at <= self._skipped_through
                         )
                     )
                 )
@@ -207,8 +228,10 @@ class ProducerTurnEvidence:
                         evidence.tools.incomplete = True
                     state, observed = None, True
                     continue
-                if kind == "tool.execution_start" and isinstance(tool_id, str) and tool_id:
-                    if not evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS):
+                if kind == "tool.execution_start":
+                    if not isinstance(tool_id, str) or not tool_id:
+                        evidence.tools.incomplete = True
+                    elif not evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS):
                         continue
                     tools_changed = True
                 if evidence.watermark is not None and stamp < evidence.watermark:
