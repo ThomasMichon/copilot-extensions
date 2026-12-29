@@ -37,22 +37,25 @@ def isolated_instance_registry(
         monkeypatch.delenv("COPILOT_EXTENSIONS_DAEMON_TEST_CONTEXT", raising=False)
 
 
-@pytest.fixture(autouse=True)
-def isolate_mock_daemon_caller(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
-) -> None:
-    fixtures = request.fixturenames
-    legacy_fake = request.node.path.name == "test_agent_procutil.py" and "fake_popen" in fixtures
-    if "declared_mock_daemon" in fixtures or legacy_fake:
-        from agent_procutil import linux_daemon_scope
+@pytest.fixture
+def unmanaged_daemon_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_procutil import linux_daemon_scope
 
-        # These fixtures fake application Popen, not the supervisor's systemd probe.
-        monkeypatch.setattr(linux_daemon_scope, "caller_unit", lambda: None)
+    monkeypatch.setattr(linux_daemon_scope, "caller_unit", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def isolate_legacy_mock_daemon_caller(request: pytest.FixtureRequest) -> None:
+    # Legacy application Popen doubles do not model the supervisor's systemd probe.
+    fixtures = request.fixturenames
+    if "fake_popen" in fixtures and "unmanaged_daemon_caller" not in fixtures:
+        request.getfixturevalue("unmanaged_daemon_caller")
 
 
 @pytest.fixture
 def declared_mock_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+    unmanaged_daemon_caller: None,
 ) -> None:
     """Fake executables declare fixture provenance rather than exercising lookup."""
     import agent_procutil as pu
