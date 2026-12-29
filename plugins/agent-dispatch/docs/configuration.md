@@ -24,6 +24,9 @@ loopback for mirrored WSL networking, or the specific WSL adapter address for
 NAT. An explicit host still takes precedence. Source installation can replace
 a coordinator left on loopback by an earlier release if its process and other
 configuration match; it verifies the new coordinator at the resolved address.
+Adapter discovery uses Windows IP Helper, not a PowerShell command. If the
+lookup fails or times out, startup reports that failure rather than selecting
+an unrelated interface.
 
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command

@@ -1,0 +1,175 @@
+"""Bounded Windows IP Helper observation of the WSL virtual Ethernet adapter."""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Protocol, cast
+
+_WSL_ALIASES = frozenset({"vethernet (wsl)", "vethernet (wsl (hyper-v firewall))"})
+_ADDRESS_FLAGS = 0x0100 | 0x0002 | 0x0004 | 0x0008  # All interfaces, unicast only; no DNS servers.
+_INITIAL_BUFFER_SIZE = 15 * 1024
+_MAX_BUFFER_SIZE = 1024 * 1024
+_ERROR_BUFFER_OVERFLOW = 111
+_ERROR_NO_DATA = 232
+_IP_DAD_STATE_PREFERRED = 4
+
+
+class WslAdapterError(RuntimeError):
+    """The native lookup could not establish whether the adapter is usable."""
+
+
+class _SocketAddress(ctypes.Structure):
+    _fields_ = [("Address", ctypes.c_void_p), ("Length", ctypes.c_int)]
+
+
+class _SockaddrIn(ctypes.Structure):
+    _fields_ = [
+        ("Family", ctypes.c_uint16),
+        ("Port", ctypes.c_uint16),
+        ("IPv4", ctypes.c_uint8 * 4),
+        ("Padding", ctypes.c_uint8 * 8),
+    ]
+
+
+class _Unicast(ctypes.Structure):
+    pass
+
+
+class _Adapter(ctypes.Structure):
+    pass
+
+
+# The leading 64-bit union in both Win32 structures contains Length and Flags/IfIndex.
+_Unicast._fields_ = [
+    ("Alignment", ctypes.c_uint64),
+    ("Next", ctypes.POINTER(_Unicast)),
+    ("Address", _SocketAddress),
+    ("PrefixOrigin", ctypes.c_int32),
+    ("SuffixOrigin", ctypes.c_int32),
+    ("DadState", ctypes.c_int32),
+]
+_Adapter._fields_ = [
+    ("Alignment", ctypes.c_uint64),
+    ("Next", ctypes.POINTER(_Adapter)),
+    ("AdapterName", ctypes.c_char_p),
+    ("FirstUnicastAddress", ctypes.POINTER(_Unicast)),
+    ("FirstAnycastAddress", ctypes.c_void_p),
+    ("FirstMulticastAddress", ctypes.c_void_p),
+    ("FirstDnsServerAddress", ctypes.c_void_p),
+    ("DnsSuffix", ctypes.c_wchar_p),
+    ("Description", ctypes.c_wchar_p),
+    ("FriendlyName", ctypes.c_wchar_p),
+]
+
+
+class _AdapterQuery(Protocol):
+    def __call__(
+        self, family: int, flags: int, reserved: None, adapters: ctypes._Pointer[_Adapter],
+        size: ctypes._Pointer[ctypes.c_uint32], /,
+    ) -> int: ...
+
+
+def _native_get_addresses() -> _AdapterQuery:
+    if sys.platform != "win32":
+        raise WslAdapterError("GetAdaptersAddresses is only available on Windows")
+    try:
+        get_addresses = ctypes.WinDLL("iphlpapi.dll", winmode=0x00000800).GetAdaptersAddresses
+    except (OSError, AttributeError) as error:
+        raise WslAdapterError(f"unable to load GetAdaptersAddresses: {error}") from error
+    get_addresses.argtypes = [
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.POINTER(_Adapter), ctypes.POINTER(ctypes.c_uint32),
+    ]
+    get_addresses.restype = ctypes.c_uint32
+    return cast(_AdapterQuery, get_addresses)
+
+
+def _read_adapters() -> tuple[bool, str | None]:
+    get_addresses = _native_get_addresses()
+    size = ctypes.c_uint32(_INITIAL_BUFFER_SIZE)
+    for _ in range(3):
+        allocated = size.value
+        buffer = ctypes.create_string_buffer(allocated)
+        adapters = ctypes.cast(buffer, ctypes.POINTER(_Adapter))
+        code = get_addresses(socket.AF_INET, _ADDRESS_FLAGS, None, adapters, ctypes.pointer(size))
+        if code == _ERROR_NO_DATA:
+            return False, None
+        if code == 0:
+            return _find_wsl_ipv4(adapters)
+        if code != _ERROR_BUFFER_OVERFLOW:
+            raise WslAdapterError(f"GetAdaptersAddresses failed (Win32 error {code})")
+        if not allocated < size.value <= _MAX_BUFFER_SIZE:
+            raise WslAdapterError("GetAdaptersAddresses returned an invalid buffer size")
+    raise WslAdapterError("GetAdaptersAddresses adapter table kept growing")
+
+
+def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | None]:
+    seen = False
+    while adapters:
+        adapter = adapters.contents
+        adapters = adapter.Next
+        if (adapter.FriendlyName or "").casefold() not in _WSL_ALIASES:
+            continue
+        seen = True
+        addresses = adapter.FirstUnicastAddress
+        while addresses:
+            address = addresses.contents
+            addresses = address.Next
+            info = address.Address
+            if not info.Address or info.Length < ctypes.sizeof(_SockaddrIn):
+                continue
+            if address.DadState != _IP_DAD_STATE_PREFERRED:
+                continue
+            sockaddr = ctypes.cast(info.Address, ctypes.POINTER(_SockaddrIn)).contents
+            if sockaddr.Family != socket.AF_INET:
+                continue
+            ip = ipaddress.IPv4Address(bytes(sockaddr.IPv4))
+            if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
+                return True, str(ip)
+    return seen, None
+
+
+@dataclass
+class _Observation:
+    done: threading.Event = field(default_factory=threading.Event)
+    result: tuple[bool, str | None] | None = None
+    error: Exception | None = None
+
+
+_lock = threading.Lock()
+_pending: _Observation | None = None
+
+
+def _observe(pending: _Observation) -> None:
+    try:
+        pending.result = _read_adapters()
+    except Exception as error:
+        pending.error = error
+    finally:
+        pending.done.set()
+
+
+def query_wsl_adapter(timeout: float) -> tuple[bool, str | None]:
+    """Return adapter presence and preferred IPv4, or report a bounded lookup failure."""
+    global _pending
+    deadline = time.monotonic() + timeout
+    with _lock:
+        pending = _pending
+        if pending is None or pending.done.is_set():
+            pending = _Observation()
+            # IP Helper is synchronous; share any stalled observation instead of spawning more.
+            threading.Thread(target=_observe, args=(pending,), daemon=True, name="dispatch-wsl-adapter").start()
+            _pending = pending
+    if not pending.done.wait(max(0.0, deadline - time.monotonic())):
+        raise WslAdapterError(f"GetAdaptersAddresses timed out after {timeout:g}s")
+    if pending.error is not None:
+        raise WslAdapterError(str(pending.error)) from pending.error
+    if pending.result is None:
+        raise WslAdapterError("GetAdaptersAddresses returned no observation")
+    return pending.result

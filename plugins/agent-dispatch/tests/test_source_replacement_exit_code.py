@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -236,7 +234,7 @@ def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
     ))
     probes: list[float] = []
 
-    def slow_probe(_env: object, *, timeout: float) -> tuple[str, str | None]:
+    def slow_probe(*, timeout: float) -> tuple[str, str | None]:
         probes.append(timeout)
         return "unknown", None
 
@@ -253,7 +251,7 @@ def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
     assert probes == [2.0]
 
 
-def test_supervisor_successor_uses_captured_windows_profile_and_path(
+def test_supervisor_successor_uses_captured_windows_profile_without_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_dispatch import install_paths, netinfo
@@ -266,28 +264,22 @@ def test_supervisor_successor_uses_captured_windows_profile_and_path(
     monkeypatch.setenv("USERPROFILE", str(ambient))
     monkeypatch.setenv("PATH", str(ambient))
     monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
-    calls: list[str] = []
+    calls: list[float] = []
 
-    def which(executable: str, *, path: str | None = None) -> str:
-        assert path == str(captured)
-        return str(captured / executable)
+    def probe(timeout: float) -> tuple[bool, str]:
+        calls.append(timeout)
+        return True, "192.0.2.17"
 
-    def probe(_argv: list[str], *, env: dict[str, str], **_kw: object) -> SimpleNamespace:
-        assert env["USERPROFILE"] == str(captured)
-        calls.append(env["PATH"])
-        return SimpleNamespace(returncode=0, stdout="192.0.2.17\n")
-
-    monkeypatch.setattr(shutil, "which", which)
-    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", probe)
     successor = install_paths.successor_supervisor_environment(
         tmp_path, load_config_fn=dispatch_config.load_config, config_identity_fn=source_start.config_identity,
-        base={"USERPROFILE": str(captured), "PATH": str(captured), "AGENT_DISPATCH_INSTALL_DIR": str(tmp_path)},
+        base={"USERPROFILE": str(captured), "AGENT_DISPATCH_INSTALL_DIR": str(tmp_path)},
     )
     expected = source_start.config_identity(dispatch_config.Config(
         host="192.0.2.17", db_path=str(tmp_path / "tasks.db"),
     ))
     assert successor[install_paths.COORDINATOR_CONFIG_IDENTITY_ENV] == expected
-    assert calls == [str(captured)]
+    assert calls == [2.0]
 
 
 def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
@@ -318,7 +310,7 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
         _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=10,
     )
 
-    def probe(_env: object, *, timeout: float) -> tuple[str, str | None]:
+    def probe(*, timeout: float) -> tuple[str, str | None]:
         assert timeout == 2.0
         attempt_times.append(now[0])
         if len(attempt_times) == 1:
