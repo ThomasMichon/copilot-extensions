@@ -239,6 +239,41 @@ class TestPythonRuntimeEnvScrub:
             assert captured.get(name) == (None if isolated else value)
         assert captured["GIT_TERMINAL_PROMPT"] == "0"
 
+    def test_only_unattended_calls_suppress_the_credential_manager_window(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import agent_worktrees.git_ops as go
+        monkeypatch.delenv("GCM_INTERACTIVE", raising=False)
+        seen: list[dict[str, str]] = []
+
+        def fake_run(cmd: list[str], **kw: typing.Any) -> _GitResult:
+            seen.append(kw["env"])
+            return _GitResult(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        go.git("ls-remote", "origin", check=False, unattended=True)
+        go.git("ls-remote", "origin", check=False)
+        assert seen[0]["GCM_INTERACTIVE"] == "never"
+        assert "GCM_INTERACTIVE" not in seen[1]
+
+    def test_unattended_timeout_kills_the_whole_process_tree(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import agent_worktrees.git_ops as go
+        bounded: list[list[str]] = []
+
+        def fake_bounded(cmd: list[str], **kw: typing.Any) -> subprocess.CompletedProcess[str]:
+            bounded.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def plain_run(cmd: list[str], **kw: typing.Any) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("a plain timeout kills only git.exe, orphaning its helpers")
+
+        monkeypatch.setattr(push_timeout, "run_bounded", fake_bounded)
+        monkeypatch.setattr(subprocess, "run", plain_run)
+        go.git("fetch", "origin", "--quiet", check=False, timeout=15.0, unattended=True)
+        assert bounded and bounded[0][-3:] == ["fetch", "origin", "--quiet"]
+
 
 class TestNoHooks:
     """#3707: the plugin's mechanical git ops (squash re-commit / rebase)

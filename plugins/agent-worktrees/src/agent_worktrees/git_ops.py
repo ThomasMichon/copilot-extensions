@@ -126,6 +126,7 @@ def git(
     kill_tree: bool = False,
     isolated_repository: bool = False,
     auth_acquisition: bool = False,
+    unattended: bool = False,
     input_data: None = None,
     observation_deadline: float | None = None,
     extra_config: tuple[tuple[str, str], ...] = (),
@@ -144,6 +145,7 @@ def git(
     kill_tree: bool = False,
     isolated_repository: bool = False,
     auth_acquisition: bool = False,
+    unattended: bool = False,
     input_data: bytes,
     observation_deadline: float | None = None,
     extra_config: tuple[tuple[str, str], ...] = (),
@@ -162,6 +164,7 @@ def git(
     kill_tree: bool = False,
     isolated_repository: bool = False,
     auth_acquisition: bool = False,
+    unattended: bool = False,
     input_data: bytes | None,
     observation_deadline: float | None = None,
     extra_config: tuple[tuple[str, str], ...] = (),
@@ -179,6 +182,7 @@ def git(
     kill_tree: bool = False,
     isolated_repository: bool = False,
     auth_acquisition: bool = False,
+    unattended: bool = False,
     input_data: bytes | None = None,
     observation_deadline: float | None = None,
     extra_config: tuple[tuple[str, str], ...] = (),
@@ -204,6 +208,8 @@ def git(
         kill_tree: If True (real timeout), kill the whole tree on a stall -- :mod:`push_timeout`.
         isolated_repository: Ignore inherited Git repo/config selectors; use cwd.
         auth_acquisition: Record update-auth use only after this acquisition child runs.
+        unattended: No one is watching (background sweeps): never open a Git
+            Credential Manager sign-in window, and kill the whole process tree on timeout.
         input_data: Captured binary stdin/output for plumbing protocols.
     Returns:
         CompletedProcess with text output, or bytes when input_data is supplied.
@@ -218,6 +224,12 @@ def git(
     from .update_auth_context import repository_environment, run_acquisition
     env = repository_environment(env)
     env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0"})
+    if unattended:
+        from ._git_credential_route import NON_INTERACTIVE
+        env.update(NON_INTERACTIVE)
+        # A plain subprocess timeout kills only git.exe on Windows, orphaning
+        # its remote and credential helpers; kill the whole tree instead.
+        kill_tree = kill_tree or (capture and timeout is not None)
     cmd = [resolve_git(env=env, cwd=cwd), *git_acquisition_budget.git_prefix(args), *prefix, *args]
 
     def execute() -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:

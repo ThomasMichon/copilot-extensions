@@ -502,7 +502,7 @@ class ResidentSessionReconciler:
             result = git_ops.git(
                 "fetch", "origin", "--quiet",
                 cwd=record.worktree_path, check=False, capture=True,
-                timeout=_REPO_FRESHNESS_FETCH_TIMEOUT_S,
+                timeout=_REPO_FRESHNESS_FETCH_TIMEOUT_S, unattended=True,
             )
         except Exception:
             return
