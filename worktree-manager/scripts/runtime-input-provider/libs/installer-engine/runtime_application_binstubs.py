@@ -1,8 +1,12 @@
 """Two-layer application launchers; installation and service policy stay app-owned."""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import shlex
+import stat
 from pathlib import Path, PurePath, PureWindowsPath
 
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -16,8 +20,6 @@ _CLEAR = (
     "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
 )
 _FLAGS = "run --locked --no-dev --no-editable --link-mode hardlink"
-# Legacy hosts reparse native arguments; Windows PowerShell also counts escaped
-# quotes when deciding whether to wrap one, so it doubles them instead.
 _PS_LEGACY_ARGUMENTS = r"""} else {
     $quote = if ($PSVersionTable.PSVersion.Major -lt 6) { '$1$1""' } else { '$1$1\"' }
     $forwarded = @($args | ForEach-Object {
@@ -30,8 +32,6 @@ for ($index = 0; $index -lt $forwarded.Count; $index++) {
     if ($forwarded[$index] -ceq '--%') { $forwarded[$index] = [Text.StringBuilder]::new('--%') }
 }
 """
-# Resolve uv while errors still stop the launcher, so a missing command can
-# never fall through to a relaxed native call that reports a stale status.
 _PS_UV_RESOLVE = r"""$uv = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty Source
 if (-not $uv) {
@@ -166,13 +166,10 @@ _CMD_UV_CACHE_GUARD = (
     'set "_SLOT_DRV="\r\n'
     'set "_UV_DRV="\r\n'
 )
-# Legacy payload launchers hand piped PowerShell input only to slots carrying
-# this line; libs/payload-invocation/template_rendering.py mirrors it.
 PIPELINE_INPUT_CAPABILITY = "# launcher-capability: pipeline-input/v1"
 
 
 def setup_binstubs() -> dict[str, str]:
-    """Return version-local setup entries for the canonical install scripts."""
     return {
         "setup.ps1": (
             "$ErrorActionPreference = 'Stop'\n"
@@ -193,7 +190,6 @@ def slot_binstubs(
     python_request: str | None = None, source_project: bool = False,
     removal: bool = False,
 ) -> dict[str, str]:
-    """Return relocatable app/install stubs without publishing any of them."""
     package, separator, attribute = module.partition(":")
     if (
         name == "install" or not _NAME.fullmatch(name) or not _MODULE.fullmatch(package)
@@ -220,7 +216,7 @@ def slot_binstubs(
     app_uv_flags = flags + " --managed-python --no-sync --no-python-downloads"
     result = {}
 
-    # 1. Slot-local installer: runs through PATH uv to sync and precompile .venv.
+
     ps_install_prepare = cmd_install_prepare = sh_install_prepare = ""
     if source_project:
         ps_install_prepare = (
@@ -255,8 +251,6 @@ def slot_binstubs(
         + ps_install_prepare
         + _PS_SLOT_PYCACHE
         + "if ($pycache) { $env:PYTHONPYCACHEPREFIX = $pycache }\n"
-        # uv's bytecode worker uses site-packages as cwd; Windows CreateProcess
-        # rejects cwd >= 260 chars (os error 267) on ultra-long repair slots.
         + "$compileArgs = @(if ([IO.Path]::DirectorySeparatorChar -ne [char]'\\' -or $slot.Length -lt 220) { '--compile-bytecode' })\n"
         + "$ErrorActionPreference = 'Continue'\n"
         + PIPELINE_INPUT_CAPABILITY + "\n"
@@ -381,8 +375,6 @@ def slot_binstubs(
     result["install.sh"] = install_shell
     result["install"] = install_shell
 
-    # 2. Staged application launcher: invokes the slot's .venv interpreter
-    # directly with a slot-scoped external pycache_prefix (no per-call uv run).
     script = name + ".py"
     ps_app_target = f"-m {module}" if not separator else f"(Join-Path $slot '{script}')"
     cmd_app_target = f"-m {module}" if not separator else f'"%SLOT%\\{script}"'
@@ -452,8 +444,7 @@ def slot_binstubs(
         + ps_removal + ps_prepare
         + _PS_SLOT_PYCACHE
         + "$cacheArgs = @(if ($pycache) { '-X'; \"pycache_prefix=$pycache\" } else { '-B' })\n"
-        # PowerShell's .NET Process.Start enforces MAX_PATH on direct executable
-        # paths; fall back to uv only for ultra-long Windows slot paths.
+        # Windows PowerShell Process.Start still enforces MAX_PATH.
         + "if ([IO.Path]::DirectorySeparatorChar -eq [char]'\\' -and $python.Length -ge 250) {\n"
         + "".join("    " + line + "\n" for line in _PS_UV_RESOLVE.splitlines())
         + "    $ErrorActionPreference = 'Continue'\n"
@@ -465,10 +456,6 @@ def slot_binstubs(
         + "    }\n"
         + "    exit $LASTEXITCODE\n"
         + "}\n"
-        # Native stderr must not terminate a caller that redirects it; the
-        # application's exit status is the contract. Prepend the venv bin dir
-        # (matching uv run) and seed LASTEXITCODE nonzero so a failed process
-        # start never inherits the caller's prior zero exit status.
         + "$previousPath = $env:PATH\n"
         + "$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH\n"
         + "$global:LASTEXITCODE = 1\n"
@@ -572,11 +559,6 @@ def _launcher_root(root: Path) -> Path:
 _SUITE_APPS = ".copilot-extensions/apps/"
 
 
-# Windows paths compare case-insensitively with either separator; POSIX paths
-# compare exactly, so a case-distinct custom root stays an explicit binding.
-# Every launch runs this, so a Windows pin spelled from a profile, or one that
-# cannot name a footprint default, is decided by shell patterns alone; only a
-# footprint-shaped pin spelled otherwise folds, once, in a single process.
 _SHELL_INHERITED_ROOT = r'''root="${@ENVIRONMENT@:-}"
 pin=$root home=${HOME:-} user=${USERPROFILE:-}
 if [ -n "$pin" ] && [ "${OS:-}" = Windows_NT ]; then
@@ -611,7 +593,6 @@ done
 
 
 def _any_case_pattern(path: str) -> str:
-    """A shell pattern matching ``path`` in any letter case with either separator."""
     return "".join(
         "[\\\\/]" if character == "/" else
         f"[{character}{character.upper()}]" if character.isalpha() else character
@@ -671,7 +652,7 @@ def _inherited_cmd_root(root_environment: str, default_directory: str, cmd_root:
     )
 
 
-_GLOBAL_SLOT_SELECTOR = r'''
+_GLOBAL_SLOT_SELECTION = r'''
 
 def _selected_application_leaf(root: Path, command: str) -> str:
     if not root.is_absolute() or ".." in root.parts:
@@ -709,7 +690,10 @@ def _selected_application_leaf(root: Path, command: str) -> str:
     if not _short_runtime_ordinary(_short_runtime_native(entry).lstat(), stat.S_IFREG):
         raise ValueError("Selected application command is not an ordinary file")
     return slot.name
+'''
 
+
+_GLOBAL_SLOT_SELECTOR = _GLOBAL_SLOT_SELECTION + r'''
 
 if __name__ == "__main__":
     import sys
@@ -725,6 +709,96 @@ if __name__ == "__main__":
 '''
 
 
+def vault_foreground_boot(ownership_reader: str) -> str:
+    return ownership_reader.rstrip() + "\n" + _GLOBAL_SLOT_SELECTION + r'''
+if __name__ == "__main__":
+    import runpy
+    import sys
+
+    try:
+        if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode):
+            raise ValueError("Vault boot requires an isolated bootstrap")
+        root = Path(__file__).parent
+        selector = root.parent.parent / "install-footprint"
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(selector, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Vault boot footprint marker is not ordinary")
+            footprint = stream.read(16).strip()
+        if (root.name != "agent-vault" or root.parent.name != "apps"
+                or root.parent.parent.name != ".copilot-extensions" or footprint != b"new"):
+            raise ValueError("Vault boot requires the selected application footprint")
+        leaf = _selected_application_leaf(root, "agent-vault.sh")
+        slot = root / "versions" / leaf
+        helper = slot / ".runtime-bootstrap/versioned_runtime.py"
+        if helper.resolve(strict=True) != helper or not helper.is_file():
+            raise ValueError("Vault boot completion owner is unavailable")
+        runtime = runpy.run_path(str(helper))
+        short = is_short_runtime_name(leaf)
+        if not (runtime["_complete_at"](slot, read_short_runtime_version(slot))
+                if short else runtime["is_complete"](root, leaf)):
+            raise ValueError("Vault boot requires a completed selected application")
+        python = slot / ".venv/bin/python"
+        if python.resolve(strict=True) != python or not python.is_file() or not os.access(python, os.X_OK):
+            raise ValueError("Vault boot requires its physical selected interpreter")
+        for directory in (root / "run", root / "logs"):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            owner = directory.lstat()
+            if not stat.S_ISDIR(owner.st_mode) or owner.st_uid != os.getuid() or owner.st_mode & 0o022:
+                raise ValueError("Vault boot requires owned runtime state directories")
+        log = root / "logs/agent-vault-service.log"
+        if os.path.lexists(log):
+            info = log.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+                raise ValueError("Vault boot requires an owned ordinary log file")
+        if _selected_application_leaf(root, "agent-vault.sh") != leaf:
+            raise ValueError("Vault boot selection changed before launch")
+        os.environ["AGENT_VAULT_HOME"] = str(root)
+        os.execv(python, [str(python), "-I", "-B", "-m", "agent_vault.service",
+                          "--foreground", "--persistent", *sys.argv[1:]])
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
+        print(f"Vault boot refused: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
+'''
+
+
+def pinned_vault_boot(root: Path, python: Path, body: str) -> str:
+    getuid = getattr(os, "getuid", None)
+    if getuid is None or not python.is_absolute() or python.is_relative_to(root) or Path(os.path.realpath(python, strict=True)) != python:
+        raise ValueError("Vault boot interpreter must be a physical external executable")
+    with os.fdopen(os.open(python, os.O_RDONLY | getattr(os, "O_NOFOLLOW") | getattr(os, "O_NONBLOCK")), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid not in (0, getuid())
+                or before.st_mode & 0o022 or not 0 < before.st_size <= 64 << 20 or not os.access(python, os.X_OK)):
+            raise ValueError("Vault boot interpreter is not a bounded owned executable")
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining and (chunk := stream.read(min(remaining, 65536))):
+            digest.update(chunk)
+            remaining -= len(chunk)
+        def identity(row: os.stat_result) -> tuple[int, ...]:
+            return row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns, row.st_mode
+        if remaining or identity(before) != identity(os.fstat(stream.fileno())) or identity(before) != identity(python.lstat()):
+            raise ValueError("Vault boot interpreter changed while reading")
+    return _VAULT_PIN + json.dumps([str(python), digest.hexdigest()]) + "\n" + body
+
+
+_VAULT_PIN = "# Vault boot interpreter v1: "
+
+
+def read_vault_boot_pin(root: Path, content: str, body: str) -> Path | None:
+    line, _, code = content.partition("\n")
+    if code == body and line.startswith(_VAULT_PIN):
+        try:
+            record = json.loads(line.removeprefix(_VAULT_PIN))
+            if isinstance(record, list) and len(record) == 2 and isinstance(record[0], str) and isinstance(record[1], str):
+                python = Path(record[0])
+                return python if pinned_vault_boot(root, python, body) == content else None
+        except (OSError, ValueError, RecursionError):
+            pass
+    return None
+
+
 def _bootstrap_inside(bootstrap: PurePath, root: PurePath) -> bool:
     def native_key(path: PurePath) -> PurePath:
         if not isinstance(path, PureWindowsPath):
@@ -735,6 +809,18 @@ def _bootstrap_inside(bootstrap: PurePath, root: PurePath) -> bool:
         return PureWindowsPath("\\\\?\\UNC\\" + text[2:] if text.startswith("\\\\") else "\\\\?\\" + text)
 
     return native_key(bootstrap).is_relative_to(native_key(root))
+
+
+def _global_power(root_line: str, environment: str, command: str, *, before: str = "", inside: str = "") -> str:
+    return (
+        "$ErrorActionPreference = 'Stop'\n" + root_line + before
+        + f"$priorRoot = $env:{environment}\n$env:{environment} = $root\ntry {{\n" + inside
+        + "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{command}.ps1') @args\n"
+        "    } else {\n"
+        f"        & (Join-Path $slot '{command}.ps1') @args\n"
+        f"    }}\n}} finally {{\n    $env:{environment} = $priorRoot\n}}\nexit $LASTEXITCODE\n"
+    )
 
 
 def _short_global_binstubs(
@@ -785,22 +871,9 @@ def _short_global_binstubs(
     return {
         name: shell,
         name + ".sh": shell,
-        name + ".ps1": (
-            "$ErrorActionPreference = 'Stop'\n"
-            + _inherited_powershell_root(root_environment, default_directory, root)
-            + f"$priorRoot = $env:{root_environment}\n"
-            f"$env:{root_environment} = $root\n"
-            "try {\n"
-            + "    " + function
-            + "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{windows_command}.ps1') @args\n"
-            "    } else {\n"
-            f"        & (Join-Path $slot '{windows_command}.ps1') @args\n"
-            "    }\n"
-            "} finally {\n"
-            f"    $env:{root_environment} = $priorRoot\n"
-            "}\n"
-            "exit $LASTEXITCODE\n"
+        name + ".ps1": _global_power(
+            _inherited_powershell_root(root_environment, default_directory, root),
+            root_environment, windows_command, inside="    " + function,
         ),
         name + ".cmd": (
             "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
@@ -836,19 +909,7 @@ def global_binstubs(
     name: str, root_environment: str, default_directory: str, *, root: Path | None = None,
     slot_directory: str = "", short_selector: tuple[Path, str] | None = None,
 ) -> dict[str, str]:
-    """Globals only resolve the current marker and invoke the slot-local app.
-
-    A launcher with a baked ``root`` ignores an inherited root binding that
-    names a footprint default it was not installed under: the legacy
-    ``~/<default_directory>`` or any application root under the suite's
-    ``~/.copilot-extensions/apps``. A session launched before ``footprint
-    migrate`` switched the footprint (or before a rollback) keeps that pin, and
-    honoring it would run the unselected footprint's layout. An explicit
-    binding anywhere else, such as an isolated test root, is honored.
-
-    Only the explicitly short-capable publication uses the fixed bootstrap
-    and bundled reader. Existing legacy launchers do not require either.
-    """
+    """Resolve the selected slot, ignoring stale footprint defaults but not custom root overrides."""
     if (
         not _NAME.fullmatch(name) or not _ENVIRONMENT.fullmatch(root_environment)
         or not re.fullmatch(r"\.[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*", default_directory)
@@ -895,25 +956,11 @@ def global_binstubs(
     return {
         name: shell,
         name + ".sh": shell,
-        name + ".ps1": (
-            "$ErrorActionPreference = 'Stop'\n"
-            + ps_root +
+        name + ".ps1": _global_power(ps_root, root_environment, windows_command, before=(
             "$version = [IO.File]::ReadAllText((Join-Path $root 'current-version')).Trim()\n"
             "if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { throw 'Invalid current application version' }\n"
             "$slot = Join-Path (Join-Path $root 'versions') $version\n"
-            f"$priorRoot = $env:{root_environment}\n"
-            f"$env:{root_environment} = $root\n"
-            "try {\n"
-            "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-            f"        (Get-Variable input -ValueOnly) | & (Join-Path $slot '{windows_command}.ps1') @args\n"
-            "    } else {\n"
-            f"        & (Join-Path $slot '{windows_command}.ps1') @args\n"
-            "    }\n"
-            "} finally {\n"
-            f"    $env:{root_environment} = $priorRoot\n"
-            "}\n"
-            "exit $LASTEXITCODE\n"
-        ),
+        )),
         name + ".cmd": (
             "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
             + cmd_root +

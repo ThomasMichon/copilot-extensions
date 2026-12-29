@@ -758,7 +758,7 @@ def run_tick(
                 )
                 ack_event_id = None
                 state.pop("events_cursor", None)
-                if sub_cursor is not None and next_cursor is None:
+                if sub_cursor is not None and (_gap or next_cursor is None):
                     next_cursor = sub_cursor
                 needs_reconcile = True
 
@@ -768,14 +768,33 @@ def run_tick(
                     if type(state.get("events_cursor")) is int
                     else None
                 )
-                for _ in range(MAX_PAGES):
-                    ev_page = svc.events(
-                        target,
-                        registration_id=reg_id,
-                        after=page_cursor,
-                        limit=16,
-                        deadline=deadline,
-                    )
+                reset_stale_events_cursor = False
+                pages_fetched = 0
+                while pages_fetched < MAX_PAGES:
+                    try:
+                        ev_page = svc.events(
+                            target,
+                            registration_id=reg_id,
+                            after=page_cursor,
+                            limit=16,
+                            deadline=deadline,
+                        )
+                    except PRServiceHttpError as exc:
+                        if (
+                            exc.status == 400
+                            and exc.code == "invalid_repository_request"
+                            and page_cursor is not None
+                            and not events_received
+                            and not reset_stale_events_cursor
+                        ):
+                            reset_stale_events_cursor = True
+                            page_cursor = None
+                            state.pop("events_cursor", None)
+                            _save_state(state_path, state)
+                            needs_reconcile = True
+                            continue
+                        raise
+                    pages_fetched += 1
                     if ev_page.get("status") in {"cancelled", "expired"}:
                         raise PRServiceHttpError(404, "repository_registration_not_found")
                     raw_events = ev_page.get("events")
