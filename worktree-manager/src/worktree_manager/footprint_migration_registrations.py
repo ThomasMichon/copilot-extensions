@@ -81,23 +81,21 @@ class Matcher:
 
     def __init__(self, home: Path, *, windows: bool | None = None) -> None:
         self.windows = os.name == "nt" if windows is None else windows
-        self.home = str(home) if self.windows else str(home).replace("\\", "/")
+        self.home = str(home)
         apps_root = states.suite_root(home) / "apps"
         self.roots: list[tuple[str, str, str]] = []
         for app in states.APPLICATIONS:
             if app in states.SHARED_ROOTS:
                 continue
             for side, path in ((LEGACY, home / f".{app}"), (NEW, apps_root / app)):
-                raw = str(path) if self.windows else str(path).replace("\\", "/")
-                self.roots.append((self._fold(raw), app, side))
+                self.roots.append((self._fold(str(path)), app, side))
 
     def _fold(self, text: str) -> str:
         return text.replace("/", "\\").casefold() if self.windows else text
 
     def normalize(self, command: str) -> str:
-        home = self.home.replace("\\", "\\\\")
         pattern = _WINDOWS_HOME if self.windows else _POSIX_HOME
-        text = pattern.sub(lambda _found: home.replace("\\\\", "\\"), command)
+        text = pattern.sub(lambda _found: self.home, command)
         text = _TILDE.sub(lambda found: found.group(1) + self.home, text)
         return self._fold(text)
 

@@ -318,9 +318,13 @@ def test_bridge_target_accepts_escaped_home_but_not_supplemental_startup(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="user-systemd unit ownership")
-@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize(("short", "profile"), [
+    (False, "owner % name"),
+    (False, r"owner\name%"),
+    (True, "owner % name"),
+])
 def test_convergence_requires_the_published_bridge_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, short: bool, profile: str,
 ) -> None:
     repo = Path(__file__).resolve().parents[2]
     source = repo / "plugins/agent-bridge/src/agent_bridge/boot_enrollment.py"
@@ -332,7 +336,7 @@ def test_convergence_requires_the_published_bridge_launcher(
     ], type_ignores=[])
     scope: dict[str, Any] = {"Path": Path}
     exec(compile(helpers, str(source), "exec"), scope)
-    home = tmp_path / "owner % name"
+    home = tmp_path / profile
     root = states.suite_root(home) / "apps/agent-bridge"
     launcher = home / ".local/bin/agent-bridge"
     text = scope["render_unit"](root, launcher)
