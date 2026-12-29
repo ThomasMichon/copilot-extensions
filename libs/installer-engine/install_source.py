@@ -39,6 +39,21 @@ APPLICATION_INSTALL_CONTRACT = {
 APPLICATION_INSTALL_CAPABILITIES = ("callback-timeouts/v1", "global-bin/v1", "closed-wheel-source/v1", "runtime-scope/v1")
 
 
+_HEX_HASH = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def _is_linked(path: Path) -> bool:
+    return path.is_symlink() or bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _has_diagnostics(plugin: Path) -> bool:
+    return (plugin / "scripts" / "installer_diagnostics.py").is_file()
+
+
 class _ApplicationDeclarationConflict(_engine_module.ContentRepairRequired):
     """Different valid contracts require explicit repair, not corruption recovery."""
 
@@ -85,7 +100,7 @@ class ProjectSource:
             or composition.get("main_seed") != self.record.get("main_head")
             or any(
                 not isinstance(composition.get(key), str)
-                or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", composition[key]) is None
+                or _HEX_HASH.fullmatch(composition[key]) is None
                 for key in ("main_seed", "tree")
             )
         ):
@@ -94,7 +109,7 @@ class ProjectSource:
 
 
 def _read(path: Path) -> dict[str, Any]:
-    if path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
+    if _is_linked(path):
         raise ValueError("installation input must not be linked")
     if not path.is_file() or path.stat().st_size > 4 << 20:
         raise ValueError("installation input is not a bounded ordinary document")
@@ -120,7 +135,7 @@ def _member(root: Path, name: object) -> Path:
     result = root
     for part in relative.parts:
         result /= part
-        if result.is_symlink() or getattr(result.lstat(), "st_file_attributes", 0) & 0x400:
+        if _is_linked(result):
             raise ValueError("installation input member must not be linked")
     return result
 
@@ -139,7 +154,7 @@ def select_project(snapshot: Path, component: str) -> ProjectSource:
         or record.get("kind") == "main" and record.get("main_head") is None
         or any(
             not isinstance(record.get(key), str)
-            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", record[key]) is None
+            or _HEX_HASH.fullmatch(record[key]) is None
             for key in (
                 ("source_commit", "source_tree", "main_head")
                 if record.get("main_head") is not None else ("source_commit", "source_tree")
@@ -182,13 +197,13 @@ def wheel_inputs(
     """Retain an independently admitted profile; this receiver grants no approval."""
     if not profile_path.is_absolute() or not wheel_directory.is_absolute():
         raise ValueError("wheel inputs require absolute profile and directory paths")
-    if wheel_directory.is_symlink() or getattr(wheel_directory.lstat(), "st_file_attributes", 0) & 0x400:
+    if _is_linked(wheel_directory):
         raise ValueError("wheel input directory must not be linked")
     deadline = deadline or time.monotonic() + 600
     profile = _read(profile_path)
-    if expected_profile_sha256 is not None and hashlib.sha256(json.dumps(
-        profile, sort_keys=True, separators=(",", ":"), allow_nan=False,
-    ).encode()).hexdigest() != expected_profile_sha256:
+    if expected_profile_sha256 is not None and hashlib.sha256(
+        _compact_json(profile).encode()
+    ).hexdigest() != expected_profile_sha256:
         raise ValueError("Native wheel profile changed after driver admission")
     rows = profile.get("wheels")
     if not isinstance(rows, list) or not rows or len(rows) > 256:
@@ -237,7 +252,7 @@ def wheel_inputs(
                 row["name"], row["version"], row["filename"], row["sha256"],
             ))
         inputs: WheelInstallInputs = engine.WheelInstallInputs(
-            retained, json.dumps(profile, sort_keys=True, separators=(",", ":"), allow_nan=False),
+            retained, _compact_json(profile),
             tuple(distributions),
         )
         inputs.verify()
@@ -373,7 +388,7 @@ def native_current(root: Path, payload: Path, component: str) -> bool:
         ):
             return False
         inputs = WheelReuseInputs(
-            current, json.dumps(record["wheel_inputs"], sort_keys=True, separators=(",", ":"), allow_nan=False),
+            current, _compact_json(record["wheel_inputs"]),
             time.monotonic() + 60,
         )
         receipt = inputs.receipt()
@@ -526,11 +541,9 @@ def install_application(
         require_publication_selection(_member(snapshot, preview.project["application"]) / "install.py")
     _validate_application(declaration)
     install_timeout = application_install_timeout(declaration)
-    retention_options: dict[str, float] = {}
-    if "callback_timeout_seconds" in declaration:
-        # Keep acquisition bounded; reserve construction room before callback work.
-        retention_options["retention_deadline"] = time.monotonic() + 1200 + install_timeout
-    with project_inputs(snapshot, component, **retention_options) as (selected, inputs):
+    with project_inputs(
+        snapshot, component, retention_deadline=time.monotonic() + 1200 + install_timeout,
+    ) as (selected, inputs):
         if sources.read_source_identity(
             payload, selected.identity.package_version, plugin=component,
         ) != selected.identity:
@@ -559,30 +572,28 @@ def install_application(
                 version = current
 
         def validate(slot: Path) -> None:
+            repair_hint = "; select a distinct repair generation"
+            unreusable = "application declaration is not reusable" + repair_hint
             if global_bin is not None:
                 require_publication_selection(slot / "install.py")
             try:
                 installed = _read(slot / "application.json")
             except (FileNotFoundError, ValueError, UnicodeError) as error:
-                raise engine.ContentRepairRequired(
-                    "application declaration is not reusable; select a distinct repair generation"
-                ) from error
+                raise engine.ContentRepairRequired(unreusable) from error
             if installed != declaration:
                 from runtime_application_install import _validate_application
 
                 try:
                     _validate_application(installed)
                 except ValueError as error:
-                    raise engine.ContentRepairRequired(
-                        "application declaration is not reusable; select a distinct repair generation"
-                    ) from error
+                    raise engine.ContentRepairRequired(unreusable) from error
                 if (
                     "runtime_scope" in declaration
                     and "runtime_scope" not in installed
                     and {k: v for k, v in declaration.items() if k != "runtime_scope"} == installed
                 ):
                     raise engine.ContentRepairRequired(
-                        "application declaration gained runtime_scope; select a distinct repair generation"
+                        "application declaration gained runtime_scope" + repair_hint
                     )
                 if (
                     component == "agent-containers"
@@ -592,12 +603,10 @@ def install_application(
                     and {**installed, "start": []} == declaration
                 ):
                     raise engine.ContentRepairRequired(
-                        "agent-containers removed its no-op start callback; "
-                        "select a distinct repair generation"
+                        "agent-containers removed its no-op start callback" + repair_hint
                     )
                 raise _ApplicationDeclarationConflict(
-                    "application declaration differs from its completed slot; "
-                    "select a distinct repair generation"
+                    "application declaration differs from its completed slot" + repair_hint
                 )
 
         candidate_options: dict[str, object] = {"health_module": health_module}
@@ -623,6 +632,7 @@ def install_application(
                         local_packages=tuple(selection["local_packages"]), wheel_inputs=inputs,
                         application=application, process_retention=True, reuse_generations=False,
                         expected_source_identity=selection["identity"], validate_candidate=validate,
+                        diagnostics=_has_diagnostics(selected.payload),
                         **({"closed_wheel_source": True} if selected.closed_wheel_source else {}),
                         **({"short_application_slot": True} if short_stage else {}),
                     ))
@@ -663,6 +673,7 @@ def install_application(
                 ),
                 candidate.payload_hash, wheel_inputs=inputs,
                 closed_wheel_source=selected.closed_wheel_source,
+                diagnostics=_has_diagnostics(candidate.frozen_plugin),
             )
             python = candidate.slot / ".venv" / (
                 "Scripts/python.exe" if os.name == "nt" else "bin/python"
@@ -690,7 +701,7 @@ def install_application(
                 ],
                 inputs=frozen, descriptor=candidate.descriptor,
                 timeout=install_timeout, cwd=cwd, candidate=candidate.slot,
-                allow_breakaway=True,
+                allow_breakaway=True, isolate_wheel_deadline=True,
             )
             inputs.verify()
             receipt = _read(candidate.slot / "install-success.json")
@@ -830,13 +841,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if native_current(args.root, args.payload, args.component) else 1
     if args.install_source is None and args.wheel_profile is None:
         parser.error("select an installation source or closed-wheel profile")
+    construction = (
+        args.root, args.uv, args.base_python, args.health_module,
+        args.expected_runtime_version, args.expected_payload_hash,
+    )
+    common_kwargs: dict[str, Any] = {
+        "uv": args.uv, "base_python": args.base_python, "health_module": args.health_module,
+        "expected_version": args.expected_runtime_version,
+        "expected_hash": args.expected_payload_hash, "repair": args.repair,
+    }
     if args.wheel_profile is not None:
         if args.wheel_directory is None or args.payload is None:
             parser.error("closed wheels require a profile, wheel directory and payload")
-        construction = (
-            args.root, args.uv, args.base_python, args.health_module,
-            args.expected_runtime_version, args.expected_payload_hash,
-        )
         if args.native_session:
             if any(value is None for value in construction):
                 parser.error("native construction requires root, uv, base Python, module and selection")
@@ -845,22 +861,14 @@ def main(argv: list[str] | None = None) -> int:
         with wheel_inputs(args.wheel_profile, args.wheel_directory) as inputs:
             selection = wheel_selection(args.payload, args.component, inputs)
             if args.native_inputs:
-                print(json.dumps(selection, sort_keys=True, separators=(",", ":")))
+                print(_compact_json(selection))
                 return 0
             return _native_candidate_session(
-                args.payload, args.root, inputs, selection,
-                uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-                health_callable=args.health_callable,
-                expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-                repair=args.repair,
-                nested_environment=args.nested_environment,
+                args.payload, args.root, inputs, selection, **common_kwargs,
+                health_callable=args.health_callable, nested_environment=args.nested_environment,
             )
     if args.wheel_directory is not None:
         parser.error("--wheel-directory requires --wheel-profile")
-    construction = (
-        args.root, args.uv, args.base_python, args.health_module,
-        args.expected_runtime_version, args.expected_payload_hash,
-    )
     if args.native_session or args.install_application or args.stage_short_application:
         if args.payload is None or any(value is None for value in construction):
             parser.error("construction requires payload, root, uv, base Python, module and selection")
@@ -873,25 +881,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("invocation payload differs from selected installation source")
     if args.install_application or args.stage_short_application:
         result = install_application(
-            args.install_source, args.component, args.payload, args.root,
-            uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-            expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-            arguments=tuple(args.arguments[1:]), repair=args.repair, short_stage=args.stage_short_application,
+            args.install_source, args.component, args.payload, args.root, **common_kwargs,
+            arguments=tuple(args.arguments[1:]), short_stage=args.stage_short_application,
             **({"global_bin": args.global_bin} if args.global_bin is not None else {}),
         )
         print(json.dumps(result, sort_keys=True))
         return 0
     if args.native_session:
         return native_session(
-            args.install_source, args.component, args.payload, args.root,
-            uv=args.uv, base_python=args.base_python, health_module=args.health_module,
-            expected_version=args.expected_runtime_version, expected_hash=args.expected_payload_hash,
-            repair=args.repair,
+            args.install_source, args.component, args.payload, args.root, **common_kwargs,
             health_callable=args.health_callable,
         )
     if args.native_inputs:
         with project_inputs(args.install_source, args.component) as (selected, inputs):
-            print(json.dumps(native_selection(selected, inputs), sort_keys=True, separators=(",", ":")))
+            print(_compact_json(native_selection(selected, inputs)))
         return 0
     print(json.dumps({
         "identity": sources.manifest_fields(selected.identity),

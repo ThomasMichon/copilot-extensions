@@ -852,22 +852,26 @@ def test_enforcer5_wheel_deadline_isolation_ratchet(
     def _fake_procutil(*_args: Any, **_kwargs: Any) -> Iterator[object]:
         yield object()
 
-    observed_timeouts: list[float] = []
+    observed: list[dict[str, float]] = []
 
     def _ok_run_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        now = time.monotonic()
         effective = float(kwargs["timeout"])
         forwarded_deadline = kwargs.get("deadline")
         if forwarded_deadline is not None:
-            effective = min(effective, float(forwarded_deadline) - time.monotonic())
-        observed_timeouts.append(effective)
+            effective = min(effective, float(forwarded_deadline) - now)
+        observed.append({
+            "timeout": float(kwargs["timeout"]),
+            "deadline": float(forwarded_deadline) if forwarded_deadline is not None else -1.0,
+            "effective": effective,
+        })
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(engine, "retained_procutil", _fake_procutil)
     monkeypatch.setattr(engine, "run_owned", _ok_run_owned)
 
-    # Simulate a prior staging phase consuming wheel_inputs.deadline down to 40 s
-    # while requesting a 180 s dedicated child timeout (reproducing 0a19701a's
-    # 129.109 s starvation of __source-start).
+    # 1. Construction-phase children (default isolate_wheel_deadline=False) still honor
+    #    wheel_inputs.deadline so closed-wheel acquisition/staging stays bounded.
     tight_wheel_inputs = cast(Any, SimpleNamespace(deadline=time.monotonic() + 40.0))
     inputs = engine.FrozenInputs(
         plugin=plugin,
@@ -883,12 +887,214 @@ def test_enforcer5_wheel_deadline_isolation_ratchet(
         timeout=180.0,
         cwd=tmp_path,
     )
-    assert len(observed_timeouts) == 1
+    assert 30.0 <= observed[-1]["effective"] <= 41.0
+
+    # 2. Post-staging activation/startup callbacks (isolate_wheel_deadline=True) must
+    #    never be starved by a consumed wheel_inputs.deadline (0a19701a's 129.109 s kill).
+    engine._child(
+        [str(tmp_path / "python.exe"), "-c", "pass"],
+        inputs=inputs,
+        descriptor=None,
+        timeout=180.0,
+        cwd=tmp_path,
+        allow_breakaway=True,
+        isolate_wheel_deadline=True,
+    )
     clamps_ceiling = _budget_ceiling("deadline", "wheel_deadline_clamps_child_timeout")
-    if clamps_ceiling == 0:
-        assert observed_timeouts[0] >= 179.0, (
-            f"child timeout was starved by prior wheel_inputs.deadline "
-            f"(got {observed_timeouts[0]:.2f}s, expected full 180s)"
+    assert clamps_ceiling == 0
+    assert observed[-1]["timeout"] == pytest.approx(180.0, abs=0.01)
+    assert observed[-1]["effective"] >= 179.0, (
+        f"isolated callback timeout was starved by prior wheel_inputs.deadline "
+        f"(got {observed[-1]['effective']:.2f}s, expected full 180s)"
+    )
+
+    # 3. When wheel_inputs.deadline already exceeds now + timeout (e.g. retention_deadline
+    #    with construction headroom), isolate_wheel_deadline preserves the larger deadline.
+    roomy_deadline = time.monotonic() + 3000.0
+    roomy_inputs = engine.FrozenInputs(
+        plugin=plugin,
+        packages=(plugin,),
+        payload_hash="0" * 64,
+        wheel_inputs=cast(Any, SimpleNamespace(deadline=roomy_deadline)),
+        diagnostics=True,
+    )
+    engine._child(
+        [str(tmp_path / "python.exe"), "-c", "pass"],
+        inputs=roomy_inputs,
+        descriptor=None,
+        timeout=180.0,
+        cwd=tmp_path,
+        allow_breakaway=True,
+        isolate_wheel_deadline=True,
+    )
+    assert observed[-1]["timeout"] == pytest.approx(180.0, abs=0.01)
+    assert observed[-1]["deadline"] == pytest.approx(roomy_deadline, abs=0.01)
+
+
+def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _load_installer_engine(monkeypatch)
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "installer-engine"))
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "versioned-runtime"))
+    import install_source as source
+
+    snapshot = tmp_path / "snapshot"
+    payload = snapshot / "plugin"
+    (payload / "scripts").mkdir(parents=True)
+    (payload / "scripts" / "installer_diagnostics.py").write_text("# fixture\n", encoding="utf-8")
+    application = snapshot / "application"
+    application.mkdir(parents=True)
+    declaration = {
+        "name": "demo-app",
+        "construction": {"fixture": True},
+        "module": "demo_app",
+        "commands": ["demo-app"],
+        "root_environment": "DEMO_APP_HOME",
+        "default_directory": "demo-app",
+        "setup": ["--setup"],
+        "start": ["--start"],
+    }
+    (application / "application.json").write_text(json.dumps(declaration), encoding="utf-8")
+    root = tmp_path / "runtime"
+    version = "1.0.profile.fixture"
+    slot = root / "versions" / version
+    slot.mkdir(parents=True)
+    (slot / "application.json").write_text(json.dumps(declaration), encoding="utf-8")
+
+    selected = SimpleNamespace(
+        payload=payload,
+        identity=SimpleNamespace(package_version="1.0"),
+        project={"application": "application"},
+        closed_wheel_source=False,
+    )
+    inputs = SimpleNamespace(deadline=time.monotonic() + 40.0, verify=lambda: None)
+    payload_hash = "a" * 64
+    selection: dict[str, Any] = {
+        "runtime_version": version,
+        "payload_hash": payload_hash,
+        "extras": [],
+        "local_packages": ["demo-app"],
+        "identity": {"fixture": True},
+    }
+    recorded: dict[str, Any] = {}
+
+    @contextmanager
+    def _fake_project_inputs(
+        *_args: Any, retention_deadline: float | None = None, **_kwargs: Any,
+    ) -> Iterator[tuple[Any, Any]]:
+        recorded["retention_deadline"] = retention_deadline
+        yield selected, inputs
+
+    @contextmanager
+    def _fake_candidate(_home: Path, _ver: str, **options: Any) -> Iterator[Any]:
+        recorded["candidate_diagnostics"] = options.get("diagnostics")
+        yield SimpleNamespace(
+            slot=slot,
+            payload_hash=selection["payload_hash"],
+            frozen_plugin=payload,
+            descriptor=7,
+            reused=False,
         )
-    else:
-        assert 30.0 <= observed_timeouts[0] <= 41.0
+
+    def _fake_child(_argv: list[str], **options: Any) -> None:
+        recorded["child_options"] = options
+        (slot / "install-success.json").write_text(
+            json.dumps({"state": "installed", "version": version}),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(source, "project_inputs", _fake_project_inputs)
+    monkeypatch.setattr(source, "select_project", lambda *_: selected)
+    monkeypatch.setattr(source, "native_selection", lambda *_: selection)
+    monkeypatch.setattr(source, "application_inputs", lambda *_: declaration["construction"])
+    monkeypatch.setattr(source.sources, "read_source_identity", lambda *_a, **_kw: selected.identity)
+    monkeypatch.setattr(source.engine, "numbered_candidate", _fake_candidate)
+    monkeypatch.setattr(source.engine, "_package_roots", lambda *_: ())
+    monkeypatch.setattr(source.engine, "_child", _fake_child)
+
+    result = source.install_application(
+        snapshot, "demo-app", payload, root,
+        uv=tmp_path / "uv", base_python=Path(sys.executable),
+        health_module="demo_app", expected_version=version,
+        expected_hash=payload_hash,
+    )
+    assert result == {"state": "installed", "slot": str(slot)}
+    assert recorded["retention_deadline"] is not None
+    assert recorded["retention_deadline"] >= time.monotonic() + 1300.0
+    assert recorded["candidate_diagnostics"] is True
+    child_opts = recorded["child_options"]
+    assert child_opts["isolate_wheel_deadline"] is True
+    assert child_opts["allow_breakaway"] is True
+    assert child_opts["timeout"] == 180
+    assert child_opts["inputs"].diagnostics is True
+
+
+def test_enforcer5_progress_heartbeats_keep_log_silence_within_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "update-telemetry" / "src"))
+    monkeypatch.syspath_prepend(str(REPO / "libs" / "agent-procutil" / "src"))
+    from update_telemetry.human import HumanOperation
+
+    # Load runtime_source_prepare._preparation_heartbeat and
+    # update_installer_process._human_heartbeat without heavy package imports.
+    prep_path = REPO / "worktree-manager" / "src" / "worktree_manager" / "runtime_source_prepare.py"
+    wm_pkg = ModuleType("_enforcer_wm")
+    wm_pkg.__path__ = [str(prep_path.parent)]
+    monkeypatch.setitem(sys.modules, "_enforcer_wm", wm_pkg)
+    for sub in ("promoted_footprint", "runtime_application_inputs"):
+        stub = ModuleType(f"_enforcer_wm.{sub}")
+        if sub == "runtime_application_inputs":
+            setattr(stub, "prepare_application_inputs", lambda *a, **kw: None)
+        monkeypatch.setitem(sys.modules, f"_enforcer_wm.{sub}", stub)
+        setattr(wm_pkg, sub, stub)
+    prep_spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_enforcer_wm.runtime_source_prepare", prep_path))
+    prep_mod = importlib.util.module_from_spec(prep_spec)
+    monkeypatch.setitem(sys.modules, prep_spec.name, prep_mod)
+    cast(Loader, prep_spec.loader).exec_module(prep_mod)
+
+    inst_path = REPO / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_installer_process.py"
+    aw_pkg = ModuleType("_enforcer_aw_hb")
+    aw_pkg.__path__ = [str(inst_path.parent)]
+    monkeypatch.setitem(sys.modules, "_enforcer_aw_hb", aw_pkg)
+    for sub in ("installer_run", "output", "installer_capabilities"):
+        stub = ModuleType(f"_enforcer_aw_hb.{sub}")
+        if sub == "installer_capabilities":
+            setattr(stub, "HUMAN_UTF8_ENV", "HUMAN_UTF8")
+            setattr(stub, "powershell_file_target", lambda *a, **kw: None)
+            setattr(stub, "powershell_human_utf8_supported", lambda *a, **kw: False)
+        monkeypatch.setitem(sys.modules, f"_enforcer_aw_hb.{sub}", stub)
+        setattr(aw_pkg, sub, stub)
+    inst_spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_enforcer_aw_hb.update_installer_process", inst_path))
+    inst_mod = importlib.util.module_from_spec(inst_spec)
+    monkeypatch.setitem(sys.modules, inst_spec.name, inst_mod)
+    cast(Loader, inst_spec.loader).exec_module(inst_mod)
+
+    assert prep_mod._HEARTBEAT_INTERVAL_S <= 15.0
+    assert inst_mod._HEARTBEAT_INTERVAL_S <= 15.0
+
+    buf = io.StringIO()
+    with HumanOperation("update/manager", stream=buf) as mgr:
+        with prep_mod._preparation_heartbeat("prepare-footprint", interval_s=0.03):
+            time.sleep(0.11)
+        mgr.complete("done", "exit 0")
+    with HumanOperation("update/engine", stream=buf) as eng:
+        with HumanOperation("runtime_reconcile"):
+            with HumanOperation("agent-bridge") as app_op:
+                with inst_mod._human_heartbeat(app_op, interval_s=0.03):
+                    time.sleep(0.11)
+                app_op.complete("done", "OK")
+        eng.complete("done", "exit 0")
+
+    log_text = buf.getvalue()
+    assert "prepare-footprint starting" in log_text
+    assert "prepare-footprint still working" in log_text
+    assert "agent-bridge running still working" in log_text
+    ledger = timings.parse_log_text(log_text)
+    assert ledger["changed_apps"] == ["agent-bridge"]
+    assert ledger["max_log_silence_s"] <= 30.0
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert bloat.check_timings_ledger(ledger, cfg) == []

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
 import subprocess
-from collections.abc import Mapping
+import threading
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 from agent_procutil import no_window_flags
 
@@ -59,9 +62,44 @@ def installer_deadline_status(error: Exception) -> str:
     return f"invalid installer deadline: {error}"
 
 
+_HEARTBEAT_INTERVAL_S = 15.0
+
+
+@contextmanager
+def _human_heartbeat(
+    human: Any, *, interval_s: float = _HEARTBEAT_INTERVAL_S,
+) -> Iterator[None]:
+    """Emit periodic human-operation progress lines while an installer child runs."""
+    if human is None or interval_s <= 0:
+        yield
+        return
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(interval_s):
+            human.progress("still working", state="running")
+
+    thread = threading.Thread(
+        target=_beat, name="update-installer-heartbeat", daemon=True,
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
 def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwargs):
     """Adapt only known-human installer streams, never a parsed JSON command."""
     run = installer_run.run_installer if receipt_owned else subprocess.run
+
+    def run_monitored(human):
+        heartbeat = globals().get("_human_heartbeat")
+        if heartbeat is None:
+            return run(argv, **kwargs)
+        with heartbeat(human):
+            return run(argv, **kwargs)
 
     def complete(human, result):
         if human is not None:
@@ -93,7 +131,7 @@ def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwa
                     "native UTF-8 output contract unavailable; retaining inherited installer streams",
                     state="warning",
                 )
-                result = run(argv, **kwargs)
+                result = run_monitored(human)
                 complete(human, result)
                 return result
             if captured_powershell:
@@ -106,6 +144,6 @@ def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwa
                     kwargs.update(stdout=fd, stderr=fd)
                 if os.name == "nt" and not receipt_owned:
                     kwargs.setdefault("creationflags", no_window_flags())
-            result = run(argv, **kwargs)
+            result = run_monitored(human)
         complete(human, result)
         return result

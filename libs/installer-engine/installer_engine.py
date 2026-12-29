@@ -327,7 +327,7 @@ def _child(
     environment: dict[str, str] | None = None, cwd: Path | None = None,
     candidate: Path | None = None,
     on_progress: Callable[[], None] | None = None,
-    allow_breakaway: bool = False,
+    allow_breakaway: bool = False, isolate_wheel_deadline: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ if environment is None else environment)
     if environment is None:
@@ -359,10 +359,14 @@ def _child(
                 if on_progress is not None:
                     on_progress()
 
-            remaining = timeout
+            remaining, child_deadline = timeout, None
             if inputs.wheel_inputs is not None:
-                _check_deadline(inputs.wheel_inputs.deadline)
-                remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
+                if isolate_wheel_deadline:
+                    child_deadline = max(inputs.wheel_inputs.deadline, time.monotonic() + timeout)
+                else:
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                    child_deadline = inputs.wheel_inputs.deadline
+                    remaining = min(timeout, child_deadline - time.monotonic())
             try:
                 result = run_owned(
                     native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
@@ -374,9 +378,9 @@ def _child(
                         "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
                     } if getattr(inputs, "diagnostics", False) else {}),
                     **guardian_identity(runtime, candidate),
-                    **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
+                    **cast(dict[str, Any], {"deadline": child_deadline} if child_deadline is not None else {}),
                 )
-                if inputs.wheel_inputs is not None:
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline:
                     _check_deadline(inputs.wheel_inputs.deadline)
                 return result
             except subprocess.CalledProcessError as error:
@@ -391,7 +395,7 @@ def _child(
                     f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
                     f"{diagnostic}", file=sys.stderr, flush=True,
                 )
-                if inputs.wheel_inputs is not None and (
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline and (
                     inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
                 ):
                     _check_deadline(inputs.wheel_inputs.deadline)
