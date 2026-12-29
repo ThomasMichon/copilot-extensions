@@ -458,7 +458,13 @@ def test_worktree_sync_genuinely_unpaired_succeeds_on_initial_invocation_and_pai
         return subprocess.CompletedProcess(
             list(argv),
             0,
-            json.dumps({"worktree_id": "wt-unpaired", "updated": True, "reason": "updated", "behind": 2}),
+            json.dumps({
+                "worktree_id": "wt-unpaired",
+                "updated": True,
+                "reason": "updated",
+                "behind": 2,
+                "fetch_verified": True,
+            }),
             "",
         )
 
@@ -474,6 +480,26 @@ def test_worktree_sync_genuinely_unpaired_succeeds_on_initial_invocation_and_pai
     assert res["updated"] is True
     assert len(calls) == 1
     assert "--paired" in calls[0]
+
+    # Legacy unpaired sync lacking fetch_verified MUST fail closed so a swallowed fetch
+    # failure from an older worktrees binary cannot pass as up-to-date against stale refs.
+    def fake_legacy_unverified_runner(argv: Any, _timeout: float) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            json.dumps({"worktree_id": "wt-old", "updated": False, "reason": "up-to-date", "behind": 0}),
+            "",
+        )
+
+    adapter_old = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=fake_legacy_unverified_runner,
+        default_project="demo",
+        project_map={"owner/repo": "demo"},
+    )
+    res_old = adapter_old.sync_workspace("wt-old", repo="owner/repo")
+    assert res_old["ok"] is False
+    assert res_old["reason"] == "sync-fetch-unverified"
 
     # A configured pair returning pair-unavailable (missing sibling / broken binding) MUST
     # fail closed on the initial call and never retry without --paired.
@@ -1005,4 +1031,51 @@ def test_reclaimed_timeout_cancels_refresh_and_unblocks_same_exclusive_key_claim
     ).task
     claimed = store.claim_next("sup-other", repo="owner/repo", now=1022.0)
     assert claimed is not None and claimed.id == replacement.id
+    store.close()
+
+
+def test_mixed_version_supervisor_without_refresh_capability_is_rejected_and_ordinary_suspend_cannot_overwrite_update(
+    tmp_path: Path,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch.coordinator import create_app
+
+    db_path = tmp_path / "mixed.db"
+    queue = TaskQueue(db_path)
+    app = create_app(queue)
+    client = TestClient(app)
+
+    store = TaskStoreV2(db_path)
+    # Simulate an older resident supervisor owning a started task WITHOUT advertising capability.
+    tid_old = store.create_task(repo="owner/repo", prompt="old sup work", now=1000.0).task.id
+    claimed = store.claim_next("legacy-sup-v0", repo="owner/repo", now=1001.0)
+    assert claimed is not None
+    store.attach_session(tid_old, bridge_session_id="sid-old", worktree_id="wt-old", now=1001.5)
+    store.start_task(tid_old, "legacy-sup-v0", now=1002.0)
+
+    r_mixed = client.post(f"/tasks/{tid_old}/refresh", json={"reason": "upgrade"})
+    assert r_mixed.status_code == 409
+    assert "does not advertise cooperative refresh support" in r_mixed.json()["detail"]
+
+    # Once a capable supervisor owns the task and it suspends on monitor_kind='update',
+    # an ordinary same-owner /suspend retry MUST be rejected and preserve monitor_kind='update'.
+    store.record_supervisor_capability("legacy-sup-v0", supports_cooperative_refresh=True, now=1003.0)
+    r_ok = client.post(
+        f"/tasks/{tid_old}/refresh", json={"reason": "upgrade", "request_id": "req-protect"}
+    )
+    assert r_ok.status_code == 200
+    r_ack = client.post(
+        f"/tasks/{tid_old}/suspend-for-update",
+        json={"worker_id": "legacy-sup-v0", "refresh_id": "req-protect", "reason": "ready"},
+    )
+    assert r_ack.status_code == 200
+
+    r_overwrite = client.post(
+        f"/tasks/{tid_old}/suspend",
+        json={"worker_id": "legacy-sup-v0", "reason": "ordinary retry"},
+    )
+    assert r_overwrite.status_code == 409
+    cur = store.get_task(tid_old)
+    assert cur is not None and cur.monitor_kind == "update"
     store.close()

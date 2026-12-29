@@ -99,6 +99,49 @@ class _StoreRefreshMixin:
             ).fetchone()
             return _row_to_refresh(row) if row is not None else None
 
+    def record_supervisor_capability(
+        self,
+        supervisor_id: str,
+        *,
+        supports_cooperative_refresh: bool = True,
+        now: float | None = None,
+    ) -> None:
+        """Advertise that ``supervisor_id`` supports cooperative Pass-1 refresh reconciliation."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                store._conn.execute(
+                    "INSERT INTO v2_supervisor_capabilities "
+                    "(supervisor_id, supports_cooperative_refresh, updated_at) "
+                    "VALUES (?, ?, ?) "
+                    "ON CONFLICT(supervisor_id) DO UPDATE SET "
+                    "supports_cooperative_refresh = excluded.supports_cooperative_refresh, "
+                    "updated_at = excluded.updated_at",
+                    (supervisor_id, 1 if supports_cooperative_refresh else 0, ts),
+                )
+                store._conn.execute("COMMIT")
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _require_supervisor_refresh_support(conn: sqlite3.Connection, owner: str | None) -> None:
+        if not owner:
+            raise TaskStoreError("Task has no owning supervisor; refusing cooperative refresh")
+        row = conn.execute(
+            "SELECT supports_cooperative_refresh FROM v2_supervisor_capabilities "
+            "WHERE supervisor_id = ? LIMIT 1",
+            (owner,),
+        ).fetchone()
+        if row is None or not int(row["supports_cooperative_refresh"] or 0):
+            raise TaskStoreError(
+                f"Owning supervisor {owner!r} does not advertise cooperative refresh support; "
+                "upgrade the resident supervisor before requesting refresh"
+            )
+
     def has_active_refresh(self, task_id: str) -> bool:
         req = self.get_refresh_request(task_id)
         return req is not None and req.phase in ACTIVE_REFRESH_PHASES
@@ -147,6 +190,7 @@ class _StoreRefreshMixin:
                 raise TaskStoreError(
                     f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                 )
+            self._require_supervisor_refresh_support(store._conn, task.owner)
             att_row = store._conn.execute(
                 "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                 "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -224,6 +268,7 @@ class _StoreRefreshMixin:
                     raise TaskStoreError(
                         f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                     )
+                self._require_supervisor_refresh_support(store._conn, task.owner)
                 att_row = store._conn.execute(
                     "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",

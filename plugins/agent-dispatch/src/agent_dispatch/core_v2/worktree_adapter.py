@@ -363,13 +363,23 @@ class WorktreesWorkspaceAuthority:
             }
         # Genuinely unpaired worktree: ``worktree_sync._cmd_sync()`` already ran
         # single-worktree sync on the initial ``--paired`` invocation, emitting a
-        # record without ``ok`` or ``pair_results``.
+        # record without ``ok`` or ``pair_results``. Require ``fetch_verified is True``
+        # so an older worktrees binary that swallowed fetch errors fails closed.
         if (
             "ok" not in payload
             and "pair_results" not in payload
             and reason in {"updated", "up-to-date"}
             and not payload.get("fetch_error")
         ):
+            if payload.get("fetch_verified") is not True:
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "sync-fetch-unverified",
+                    "detail": "unpaired sync output lacked fetch_verified confirmation",
+                    "paired": False,
+                    "raw": payload,
+                }
             return {
                 "ok": True,
                 "updated": bool(payload.get("updated")),

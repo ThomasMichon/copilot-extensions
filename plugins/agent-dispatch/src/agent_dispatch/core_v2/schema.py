@@ -386,6 +386,15 @@ def migrate_core_v2_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_v2_task_refresh_phase "
             "ON v2_task_refresh_requests(phase, updated_at)"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS v2_supervisor_capabilities (
+                supervisor_id TEXT PRIMARY KEY,
+                supports_cooperative_refresh INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
         # When upgrading a shared coordinator DB that already ran an earlier core_v2
         # version (which has ``lease_expires_at`` and no ``core_v2_managed`` yet),
         # backfill identifiable V2 rows without taking over legacy-owned work.

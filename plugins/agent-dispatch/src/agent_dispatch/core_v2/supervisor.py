@@ -171,6 +171,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._max_idle_nudges = 3
         self._idle_nudge_last: dict[str, float] = {}
         self._idle_nudge_counts: dict[tuple[str, int], int] = {}
+        self._refresh_cap_advertised: bool = False
 
     def _is_paused(self) -> bool:
         return bool(self._paused()) if callable(self._paused) else bool(self._paused)
@@ -221,6 +222,11 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         """Execute one idempotent reconcile + dispatch cycle."""
         ts = time.time() if now is None else float(now)
         report = CycleReport()
+        if not self._refresh_cap_advertised:
+            self._store.record_supervisor_capability(
+                self._supervisor_id, supports_cooperative_refresh=True, now=ts
+            )
+            self._refresh_cap_advertised = True
 
         # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
         self._drain_deferred_cleanups(ts=ts, report=report)

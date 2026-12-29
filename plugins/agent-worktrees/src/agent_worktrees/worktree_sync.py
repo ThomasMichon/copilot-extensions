@@ -277,6 +277,8 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                 result = operations._core_helper("_sync_one_record", operations._sync_one_record)(
                     rec, repo, active_paths,
                 )
+                if not result.get("fetch_error"):
+                    result["fetch_verified"] = True
         except Exception as error:
             if progress is None:
                 raise

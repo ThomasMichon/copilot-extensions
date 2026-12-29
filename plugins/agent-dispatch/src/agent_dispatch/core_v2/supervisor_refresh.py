@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .models import BridgeSessionBusyError, TaskRecordV2
@@ -205,11 +206,17 @@ class _SupervisorRefreshMixin:
                     now=ts,
                 )
                 return True
+            # Acquire sync lease using a fresh wall clock (so earlier work in run_cycle
+            # cannot eat into the lease) and size it to cover the configured sync timeout.
+            sync_now = max(ts, time.time()) if ts >= time.time() - 86400.0 else ts
+            raw_timeout = getattr(sup._workspaces, "_timeout_s", 60.0) if sup._workspaces else 60.0
+            sync_timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 60.0
             claim_token = sup._store.claim_refresh_sync(
                 task.id,
                 request_id=req.request_id,
                 owner=sup._supervisor_id,
-                now=ts,
+                lease_seconds=max(120.0, sync_timeout + 60.0),
+                now=sync_now,
             )
             if claim_token is None:
                 return True
