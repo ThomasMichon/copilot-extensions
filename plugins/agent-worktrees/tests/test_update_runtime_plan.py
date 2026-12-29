@@ -63,6 +63,9 @@ def portfolio(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Portfolio:
     monkeypatch.setattr(reconcile, "runtime_deployed_version", lambda *a, **k: "1")
     monkeypatch.setattr(reconcile, "runtime_installer_environment",
                         lambda name, path: ({"PLAN_TARGET": name}, tmp_path / name))
+    from agent_worktrees import update_runtime_plan
+
+    monkeypatch.setattr(update_runtime_plan, "_runtime_footprint_current", lambda _step: True)
     calls: list[Sequence[object]] = []
     monkeypatch.setattr(subprocess, "run",
                         lambda argv, **kw: record(calls, list(argv), SimpleNamespace(

@@ -1,0 +1,9 @@
+{
+  "comment": "Run runtime_preflight activation and footprint checks in-process, eliminating cold Python subprocess spawns and ratcheting preflight spawn budgets to zero.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
