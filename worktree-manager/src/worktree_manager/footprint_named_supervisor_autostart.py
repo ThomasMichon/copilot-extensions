@@ -264,7 +264,7 @@ def finalize_visible_before_registration_handoff(
             profile = match[1]
 
             def validate_profile(
-                witness: str | None, name: str = profile, snapshot: Mapping[str, Any] = entry,
+                witness: str | None, name: str = profile, snapshot: Mapping[str, Any] = captured,
             ) -> None:
                 _require_legacy_hold(
                     backend, old, name, f"agent-dispatch-supervisor-{name}.service", snapshot,

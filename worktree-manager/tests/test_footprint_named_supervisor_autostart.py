@@ -259,7 +259,7 @@ def test_changed_profile_prevents_boot_registration_commit(
     assert not publication.journal_path(home, selected.name).exists()
 
 
-@pytest.mark.parametrize("when", ["renderer", "after-enable"])
+@pytest.mark.parametrize("when", ["renderer", "after-enable", "resume"])
 def test_legacy_reenable_during_publication_rolls_back_only_selected_registration(
     setup: _Setup, monkeypatch: pytest.MonkeyPatch, when: str,
 ) -> None:
@@ -269,11 +269,26 @@ def test_legacy_reenable_during_publication_rolls_back_only_selected_registratio
     old_link, new_link = sd.wants / legacy.name, sd.wants / selected.name
     descriptor: list[int] = []
 
+    def interrupt_before_render(*args: Any) -> bytes:
+        raise _Interrupted()
+
+    with monkeypatch.context() as interrupted, pytest.raises(_Interrupted):
+        interrupted.setattr(named, "_render", interrupt_before_render)
+        execute(migration.apply)
+    held = registrations.read_ledger(home)[f"{backends.SYSTEMD_UNIT}:{legacy.name}"]
+    backend = backends.SystemdBackend(sd.units, systemctl=sd)
+
     def reenable() -> None:
         assert not old_link.is_symlink()
         old_link.symlink_to(f"../{legacy.name}")
         descriptor.append(os.open(old_link, os.O_PATH | os.O_NOFOLLOW))
 
+    def interrupt_after_link(source: Path, destination: Path) -> None:
+        original_move(source, destination)
+        if destination == new_link:
+            raise _Interrupted()
+
+    original_move = publication.move_no_replace
     if when == "renderer":
         render = named._render
 
@@ -283,7 +298,7 @@ def test_legacy_reenable_during_publication_rolls_back_only_selected_registratio
             return body
 
         monkeypatch.setattr(named, "_render", reenable_during_render)
-    else:
+    elif when == "after-enable":
         check_effective = named._check_effective
 
         def reenable_after_publication(*args: Any, **kwargs: Any) -> None:
@@ -293,9 +308,15 @@ def test_legacy_reenable_during_publication_rolls_back_only_selected_registratio
 
         monkeypatch.setattr(named, "_check_effective", reenable_after_publication)
     try:
-        reply = execute(migration.apply)
-        assert reply["outcome"] == "failed"
-        assert "held legacy boot registration changed" in str(reply)
+        if when == "resume":
+            with monkeypatch.context() as interrupted, pytest.raises(_Interrupted):
+                interrupted.setattr(publication, "move_no_replace", interrupt_after_link)
+                named.reconcile(home, backend=backend, migration_id=held["heldBy"])
+            assert new_link.is_symlink()
+            reenable()
+        reply = named.reconcile(home, backend=backend, migration_id=held["heldBy"])
+        assert reply["profiles"][0]["status"] == "unqualified"
+        assert "held legacy boot registration changed" in str(reply["errors"])
         assert not new_link.is_symlink() and not selected.exists()
         assert not publication.journal_path(home, selected.name).exists()
         assert len(descriptor) == 1
