@@ -320,10 +320,19 @@ def test_fold_does_not_publish_idle_before_exact_reconciliation(
     )
 
 
-@pytest.mark.parametrize("completion", ["replay", "expire"])
-@pytest.mark.parametrize("held_tool", [True, False])
+@pytest.mark.parametrize(
+    ("completion", "held_tool", "expected"),
+    [
+        ("replay", True, "running"),
+        ("expire", True, "running"),
+        ("replay", False, "idle"),
+        ("expire", False, "idle"),
+        ("replay-newer", False, None),
+        ("replay-untimed", False, None),
+    ],
+)
 def test_fold_resolves_carried_idle_only_after_held_activity_settles(
-    tmp_db: Database, completion: str, held_tool: bool,
+    tmp_db: Database, completion: str, held_tool: bool, expected: str | None,
 ) -> None:
     client, store, producer = _setup(tmp_db, cli=True, backfill=True)
     app = client.app
@@ -342,13 +351,17 @@ def test_fold_resolves_carried_idle_only_after_held_activity_settles(
     assert client.get(target).json()["turn_state"] == "idle"
     assert _rename(client, tmp_db, producer) == successor
     assert client.get(target).json()["turn_state"] is None
-    if completion == "replay":
-        response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": []})
+    if completion.startswith("replay"):
+        replay = []
+        if completion != "replay":
+            stamp = 300 if completion == "replay-newer" else None
+            replay.append(_event("assistant.turn_start", "unconfirmed-next-turn", stamp))
+        response = client.post(f"{target}/events?replay=true", json={"producer": producer, "events": replay})
         assert response.is_success and response.json()["replay_accepted"] is True
     else:
         app.state.history_backfill.release_expired(store, float("inf"))
     row = client.get(target).json()
-    assert (row["turn_state"], row["last_activity_at"]) == ("running" if held_tool else "idle", 200)
+    assert (row["turn_state"], row["last_activity_at"]) == (expected, 200)
 
 
 def test_a_same_process_legacy_rename_carries_idle_without_qualifying_sdk_time(

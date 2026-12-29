@@ -345,6 +345,13 @@ class ProducerTurnEvidence:
                     self._remember(pin, evidence)
                 return
             projection = _Projection(state, activity, evidence.project(state))
+            anchor = evidence.projection
+            if (
+                replay and not live_confirmed and evidence.awaiting_drain
+                and anchor is not None and anchor.signal == "idle"
+                and (state != "idle" or activity != anchor.activity)
+            ):
+                evidence.projection = None
             if evidence.awaiting_drain and projection.state == "idle":
                 projection = replace(projection, state=None)
             # Only the winning replay signal can borrow authority from an exact held live copy.
