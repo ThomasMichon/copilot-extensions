@@ -73,6 +73,13 @@ def _newer_progress(predecessor: Any, successor: Any) -> Any:
     return succ
 
 
+_INCARNATION_CHANGED = (
+    "((excluded.pid IS NOT NULL AND live_sessions.pid IS NOT NULL "
+    "AND excluded.pid != live_sessions.pid) OR (excluded.process_started_at IS NOT NULL "
+    "AND live_sessions.process_started_at IS NOT NULL AND ABS(excluded.process_started_at "
+    f"- live_sessions.process_started_at) >= {PROCESS_START_TOLERANCE_SECONDS}))"
+)
+
 _REGISTER_SQL = (
     "INSERT INTO live_sessions (session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, "
     "pid, role, driven_by, venue, process_started_at, dispatch_origin_json, status, registered_at, updated_at) "
@@ -146,11 +153,9 @@ _REGISTER_SQL = (
     # now, so a throwaway session the same launch registered moments earlier (a
     # resume first starts a provisional session) can't outrank it. The same
     # process heartbeating keeps its original time.
-    "registered_at=CASE WHEN (excluded.pid IS NOT NULL AND live_sessions.pid IS NOT NULL "
-    "AND excluded.pid != live_sessions.pid) OR (excluded.process_started_at IS NOT NULL "
-    "AND live_sessions.process_started_at IS NOT NULL AND ABS(excluded.process_started_at "
-    f"- live_sessions.process_started_at) >= {PROCESS_START_TOLERANCE_SECONDS}) "
-    "THEN excluded.registered_at ELSE live_sessions.registered_at END, "
+    f"registered_at=CASE WHEN {_INCARNATION_CHANGED} THEN excluded.registered_at ELSE live_sessions.registered_at END, "
+    f"turn_state=CASE WHEN {_INCARNATION_CHANGED} THEN NULL ELSE live_sessions.turn_state END, "
+    f"last_activity_at=CASE WHEN {_INCARNATION_CHANGED} THEN NULL ELSE live_sessions.last_activity_at END, "
     "status='live', updated_at=excluded.updated_at "
     "WHERE live_sessions.status != 'taken-over' "
     # An id-only heartbeat skips the insert guard above but keeps the row's

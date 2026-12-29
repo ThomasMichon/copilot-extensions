@@ -21,6 +21,8 @@ events are released and a late replay is ignored -- it would land out of order.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from threading import Lock
 from typing import Any, cast
 
@@ -30,6 +32,25 @@ REPLAY_HISTORY_CONTROL = "control:replay-history"
 REPLAY_WAIT_SECONDS = 60.0
 #: This daemon generation's start: a session registered before it lost its log.
 GENERATION_STARTED_AT = time.time()
+
+
+@dataclass
+class _Batch:
+    raw: list[dict[str, Any]]
+    current: Callable[[], bool] | None = None
+    observed: Callable[[], None] | None = None
+
+    def land(self, store: Any, sid: str, worktree_id: str | None) -> int:
+        if self.current is not None and not self.current():
+            return 0
+        count = cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
+        if self.observed is not None:
+            self.observed()
+        return count
+
+
+def _registration_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(row.get(field) for field in ("pid", "process_started_at", "registered_at"))
 
 
 class HistoryBackfill:
@@ -45,6 +66,14 @@ class HistoryBackfill:
     def _bump(self, sid: str) -> None:
         self._gen[sid] = self._gen.get(sid, 0) + 1
 
+    def discard_replaced(self, row: dict[str, Any]) -> None:
+        sid = row["session_id"]
+        with self._lock:
+            pending = self._pending.get(sid)
+            if pending is not None and pending["registration"] != _registration_key(row):
+                del self._pending[sid]
+                self._bump(sid)
+
     def maybe_start(self, db: Any, store: Any, row: dict[str, Any], now: float) -> bool:
         """Ask *row*'s extension for its history when it predates this
         generation and has no log in it; once per session per generation."""
@@ -56,7 +85,10 @@ class HistoryBackfill:
         with self._lock:
             if sid in self._done or sid in self._pending:
                 return False
-            self._pending[sid] = {"deadline": now + REPLAY_WAIT_SECONDS, "held": []}
+            self._pending[sid] = {
+                "deadline": now + REPLAY_WAIT_SECONDS, "held": [],
+                "registration": _registration_key(row),
+            }
             self._bump(sid)
         _control_id, reason = db.enqueue_live_message_if_fresh(
             sid, sender="agent-bridge", body="", now=now, kind=REPLAY_HISTORY_CONTROL, delivery="queue")
@@ -81,7 +113,7 @@ class HistoryBackfill:
                 self._bump(sid)
         for sid, p in expired:
             for batch in p["held"]:
-                store.ingest(sid, batch, worktree_id=worktree_of(sid))
+                batch.land(store, sid, worktree_of(sid))
 
     def held_event_ids(self, session_id: str) -> frozenset[str]:
         """Return SDK event IDs currently held while *session_id*'s replay is pending."""
@@ -92,20 +124,22 @@ class HistoryBackfill:
             return frozenset(
                 str(ev["id"])
                 for batch in pending["held"]
-                for ev in batch
+                for ev in batch.raw
                 if isinstance(ev, dict) and isinstance(ev.get("id"), str) and ev["id"]
             )
 
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
-               worktree_id: str | None) -> int:
+               worktree_id: str | None, current: Callable[[], bool] | None = None,
+               observed: Callable[[], None] | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
+        batch = _Batch(raw, current, observed)
         with self._lock:
             pending = self._pending.get(session_id)
             if pending is not None:
-                pending["held"].append(raw)
+                pending["held"].append(batch)
                 self._bump(session_id)
                 return 0
-        return cast(int, store.ingest(session_id, raw, worktree_id=worktree_id))
+        return batch.land(store, session_id, worktree_id)
 
     def replay(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None) -> int:
@@ -113,19 +147,23 @@ class HistoryBackfill:
         return self.replay_with_acceptance(store, session_id, raw, worktree_id=worktree_id)[0]
 
     def replay_with_acceptance(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
-                               worktree_id: str | None) -> tuple[int, bool]:
+                               worktree_id: str | None,
+                               current: Callable[[], bool] | None = None,
+                               observed: Callable[[], None] | None = None) -> tuple[int, bool]:
         """Land a replayed history, then the live events held for it. A replay
         nothing awaits (late, or unsolicited) is ignored: it would land out of
         order after newer events. Acceptance is independent of the event count."""
+        if current is not None and not current():
+            return 0, False
         with self._lock:
             pending = self._pending.pop(session_id, None)
             if pending is None:
                 return 0, False
             self._done.add(session_id)
             self._bump(session_id)
-        count = store.ingest(session_id, raw, worktree_id=worktree_id)
+        count = _Batch(raw, current, observed).land(store, session_id, worktree_id)
         for batch in pending["held"]:
-            count += store.ingest(session_id, batch, worktree_id=worktree_id)
+            count += batch.land(store, session_id, worktree_id)
         return count, True
 
     def snapshot_prune_candidates(self) -> dict[str, int]:
@@ -175,6 +213,7 @@ def on_registration(request: Any, row: dict[str, Any] | None) -> None:
         return
     bf, now = backfill(request.app.state), time.time()
     db = request.app.state.db
+    bf.discard_replaced(row)
     bf.release_expired(store, now, lambda sid: (db.get_live_session(sid) or {}).get("worktree_id"))
     bf.maybe_start(db, store, row, now)
 
@@ -185,14 +224,18 @@ def latest_id(store: Any, session_id: str) -> int:
 
 
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
-           replay: bool) -> tuple[int, bool | None]:
+           replay: bool, current: Callable[[], bool] | None = None,
+           observed: Callable[[], None] | None = None) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store
     db = request.app.state.db
     bf, now, sid = backfill(request.app.state), time.time(), registration["session_id"]
     wid = registration.get("worktree_id")
+    bf.discard_replaced(registration)
     bf.release_expired(store, now, lambda s: (db.get_live_session(s) or {}).get("worktree_id"))
     if replay:
-        return bf.replay_with_acceptance(store, sid, raw, worktree_id=wid)
+        return bf.replay_with_acceptance(
+            store, sid, raw, worktree_id=wid, current=current, observed=observed,
+        )
     bf.maybe_start(db, store, registration, now)
-    return bf.ingest(store, sid, raw, worktree_id=wid), None
+    return bf.ingest(store, sid, raw, worktree_id=wid, current=current, observed=observed), None

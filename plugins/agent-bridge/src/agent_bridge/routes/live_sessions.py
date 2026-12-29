@@ -515,11 +515,24 @@ async def ingest_live_events(
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
+    from ..live_producer_events import ProducerPin
     from ..live_turn_state import (
         apply_live_turn_state,
         apply_replayed_turn_state,
         snapshot_seen_ids,
     )
+    pin = None
+    if body.producer is not None:
+        pin = ProducerPin(
+            session_id, body.producer.pid, body.producer.process_started_at, registration["registered_at"],
+        )
+        if not pin.matches(registration):
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        if replay and ingress_session_id != session_id:
+            return IngestLiveEventsResult(
+                session_id=session_id, ingested=0,
+                last_id=_backfill.latest_id(store, session_id), replay_accepted=False,
+            )
 
     already_seen = (
         snapshot_seen_ids(store, session_id)
@@ -527,19 +540,38 @@ async def ingest_live_events(
         if not replay
         else frozenset()
     )
-    ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
+
+    def current() -> bool:
+        return pin is not None and pin.matches(db.get_live_session_exact(session_id))
+
+    def observe() -> None:
+        if pin is not None and ingress_session_id == session_id:
+            store.producer_turn_evidence.apply(db, pin, raw, already_seen=already_seen, replay=replay)
+
+    ingested, accepted = _backfill.ingest(
+        request, registration, raw, replay=replay,
+        current=current if pin is not None else None, observed=observe if pin is not None else None,
+    )
+    if pin is not None and not current():
+        raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
     record_consumption(db, ingress_session_id, raw)
 
     if replay:  # an older history, replayed: never overwrites live state or latest_progress
-        apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
+        if pin is None:
+            apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
+    if pin is not None and ingress_session_id != session_id:
+        return IngestLiveEventsResult(
+            session_id=session_id, ingested=ingested, last_id=_backfill.latest_id(store, session_id),
+        )
     from ..status_producers import represented
     record_live_subagent_events(session_id, raw, already_seen=already_seen)
     represented(db, session_id, raw)
-    apply_live_turn_state(
-        db, store, session_id, raw, now=time.time(), already_seen=already_seen
-    )
+    if pin is None:
+        apply_live_turn_state(
+            db, store, session_id, raw, now=time.time(), already_seen=already_seen
+        )
     log = store.get(session_id)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),

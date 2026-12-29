@@ -385,6 +385,17 @@ export function modeApplied(result) {
 // its end. Each event keeps its id, so the bridge drops what it already has.
 export const REPLAY_MAX_EVENTS = 1500;
 export const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
+const SDK_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function representedEvent(event) {
+  const item = { type: event.type, id: event.id ?? null, data: event.data ?? {} };
+  if (event.agentId) item.agentId = event.agentId;
+  const stamp = event.timestamp;
+  const seconds = typeof stamp === "string" && SDK_TIMESTAMP.test(stamp)
+    ? Date.parse(stamp) / 1000 : undefined;
+  if (Number.isFinite(seconds) && seconds > 0) item.timestamp = seconds;
+  return item;
+}
 
 export function transcriptTail(text, types, maxEvents = REPLAY_MAX_EVENTS) {
   const out = [];
@@ -393,10 +404,7 @@ export function transcriptTail(text, types, maxEvents = REPLAY_MAX_EVENTS) {
     let ev;
     try { ev = JSON.parse(line); } catch { continue; } // a torn first or last line
     if (!ev || typeof ev.type !== "string" || !types.has(ev.type)) continue;
-    const item = { type: ev.type, id: ev.id ?? null, data: ev.data ?? {} };
-    if (ev.agentId) item.agentId = ev.agentId;
-    if (typeof ev.timestamp === "string") item.timestamp = Date.parse(ev.timestamp) / 1000 || undefined;
-    out.push(item);
+    out.push(representedEvent(ev));
   }
   return out.slice(-maxEvents);
 }

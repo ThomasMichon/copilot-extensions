@@ -222,6 +222,7 @@ async function load(selected, version = 50, {
       if (!historyReplay) throw new Error("real transcript reads forbidden");
       const transcript = JSON.stringify({
         id: "history-one", type: "assistant.message", data: { content: "represented history" },
+        timestamp: "2026-01-01T00:00:00.125Z",
       }) + "\n";
       return {
         stat: async () => ({ size: Buffer.byteLength(transcript) }),
@@ -688,8 +689,32 @@ test("actual retained activation reconstructs represented transcript without sen
   assert.ok(replay, f.logs.join("\n"));
   assert.equal(replay.body.events.length, 1);
   assert.equal(replay.body.events[0].id, "history-one");
+  assert.equal(replay.body.events[0].timestamp, 1767225600.125);
+  const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
+  assert.equal(replay.body.producer.pid, registration.pid);
+  assert.equal(replay.body.producer.process_started_at, registration.process_started_at);
   assert.ok(f.calls.some((call) => call.route.endsWith("/disposition") && call.body.state === "completed"));
   assert.equal(f.calls.some((call) => call.route.endsWith("/begin")), false);
+});
+
+test("the real flusher sends the registration's producer and only SDK event times", async () => {
+  const f = await load(undefined, 50);
+  const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions").body;
+  f.handlers[0]({
+    id: "timestamped", type: "assistant.turn_start", timestamp: "2026-01-01T01:00:00.125+01:00",
+    sessionId: f.nativeSession.sessionId,
+  });
+  f.handlers[0]({
+    id: "no-timezone", type: "assistant.turn_end", timestamp: "2026-01-01T01:00:00",
+    sessionId: f.nativeSession.sessionId,
+  });
+  f.timers.find((timer) => timer.ms === 1_000).fn();
+  await settle();
+  const events = f.calls.find((call) => call.route.endsWith("/events")).body;
+  assert.equal(events.producer.pid, registration.pid);
+  assert.equal(events.producer.process_started_at, registration.process_started_at);
+  assert.equal(events.events[0].timestamp, 1767225600.125);
+  assert.equal("timestamp" in events.events[1], false);
 });
 
 test("accepted empty or deduplicated replay still completes with zero ingested events", async () => {

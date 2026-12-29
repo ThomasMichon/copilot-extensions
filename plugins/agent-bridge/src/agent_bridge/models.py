@@ -6,7 +6,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
 from .decision_config import DecisionRouterConfig
@@ -543,11 +543,22 @@ class SdkEventIn(BaseModel):
     id: str | None = None
     agentId: str | None = None
 
+    @field_validator("timestamp", mode="before")
+    @classmethod
+    def numeric_timestamp(cls, value: Any) -> float | None:
+        return value if type(value) in (int, float) else None
+
+
+class SdkEventProducer(BaseModel):
+    pid: StrictInt = Field(gt=0)
+    process_started_at: float = Field(strict=True, gt=0, allow_inf_nan=False)
+
 
 class IngestLiveEventsRequest(BaseModel):
     """A batch of SDK events pushed by a represented live session's extension."""
 
     events: list[SdkEventIn] = Field(default_factory=list)
+    producer: SdkEventProducer | None = None
 
 
 class IngestLiveEventsResult(BaseModel):

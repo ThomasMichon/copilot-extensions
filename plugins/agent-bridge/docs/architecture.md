@@ -508,10 +508,21 @@ queues a `control:replay-history` control on its next registration or ingest
 posting the tail of the session's own `events.jsonl` to
 `POST .../events?replay=true`. The bridge lands the replay first, keeping each
 event's own timestamp, then the held events, and the store's event-id dedup
-drops the overlap. A replay never re-derives the session's turn state or
-progress. If none arrives within 60 s, the held events are released, and a late
+drops the overlap. Accepted replay can initialize an unset turn state and
+advance a historical completion timestamp, but it cannot replace current
+turn state or progress. If none arrives within 60 s, the held events are released, and a late
 replay is ignored because it would land out of order. An extension that
 predates the control rejects it.
+
+**Event producer identity.** New extensions include their registration's
+process identity with live and replayed batches. Only root events with explicit
+SDK timestamps provide positive turn evidence for that exact registration.
+Untimed live turn signals make the current observation unknown rather than
+using receipt time. The bridge rechecks registration before admitting held
+batches and fences the turn write itself. Aliases still forward represented
+live events for the same process, but do not update the new registration's
+turn state. Older extensions without producer identity retain their existing
+compatibility behavior.
 
 **Session identity: `session_id` vs `durable_session_id`.** Every session
 response also carries `acp_session_id` (the durable Copilot session id) and

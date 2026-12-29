@@ -487,7 +487,10 @@ class LiveEventStore:
     """
 
     def __init__(self, *, telemetry_legacy: bool = True) -> None:
+        from .live_producer_events import ProducerTurnEvidence
+
         self._telemetry_legacy = telemetry_legacy
+        self.producer_turn_evidence = ProducerTurnEvidence()
         self._logs: dict[str, EventLog] = {}
         # Per-session dedup of already-ingested SDK event ids (the set gives O(1)
         # membership; the deque bounds it FIFO). Guarded by ``_lock``.

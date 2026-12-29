@@ -26,7 +26,7 @@ import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import {
   InFlightMessages, MainTurn, PendingInputNotice, REPLAY_MAX_BYTES, adoptSessionId, consumedMessageId,
-  drainControls, drainInbox, isSubAgentEvent, serializedRegister,
+  drainControls, drainInbox, isSubAgentEvent, representedEvent, serializedRegister,
   transcriptTail,
 } from "./delivery.mjs";
 import { firstLoadThisSession } from "./announce.mjs";
@@ -464,7 +464,7 @@ export async function activateBridgeExtension({
       const ok = await bridgeFetch(
         "POST",
         `/api/v1/live-sessions/${encodeURIComponent(sid)}/events`,
-        { events: batch },
+        { events: batch, producer: processIdentity() },
       );
       if (!ok) enqueueEvents(batch.filter(inputReceipt));
     } finally {
@@ -595,6 +595,7 @@ export async function activateBridgeExtension({
   // tail of the session's own transcript (control:replay-history). The bridge
   // lands it before the live events it held meanwhile, and drops duplicates.
   async function replayHistory(sid) {
+    const producer = processIdentity();
     const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
     const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
     const path = join(copilotHome, "session-state", sid, "events.jsonl");
@@ -613,10 +614,10 @@ export async function activateBridgeExtension({
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
     let ok;
     if (RETAINED_INBOX) {
-      const result = await retainedBridgeRequest("POST", route, { events });
+      const result = await retainedBridgeRequest("POST", route, { events, producer });
       ok = result?.session_id === sid && result?.replay_accepted === true;
     } else {
-      ok = await bridgeFetch("POST", route, { events });
+      ok = await bridgeFetch("POST", route, { events, producer });
     }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;
@@ -774,9 +775,7 @@ export async function activateBridgeExtension({
         // The envelope's agentId marks a sub-agent's event (absent for the main
         // agent), so the bridge never mistakes background sub-agent activity
         // for the session's own turn.
-        const forwarded = { type, id: eventId ?? null, data: event.data ?? {} };
-        if (event.agentId) forwarded.agentId = event.agentId;
-        enqueueEvents([forwarded]);
+        enqueueEvents([representedEvent(event)]);
       }
     } catch {
       /* never throw out of an event handler */
