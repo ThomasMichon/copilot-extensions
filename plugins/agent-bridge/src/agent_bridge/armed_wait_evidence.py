@@ -7,9 +7,41 @@ import re
 from typing import Any
 
 Waiter = tuple[str, str, str]
-_TASK_RECEIPT = re.compile(r"^Agent started in background with agent_id: ([A-Za-z0-9][\w-]*)(?=\.|\s|$)")
+_ID = r"[A-Za-z0-9][\w-]*(?:\.[\w-]+)*"
+TASK_RECEIPT_ID = rf"({_ID})(?=\.?(?:\s|$))"
+_TASK_RECEIPT = re.compile(rf"^Agent started in background with agent_id: {TASK_RECEIPT_ID}")
 _SHELLS = frozenset({"bash", "powershell", "pwsh", "shell", "run_in_terminal"})
+_SHELL_TRAILER = (
+    re.compile(rf"^<?(?:Command\s+)?started in background with shellId:\s*({_ID})>?\.?$", re.IGNORECASE),
+    re.compile(rf"^<shellId:\s*({_ID})\s+(?:running|started)[^>]*>$", re.IGNORECASE),
+)
+_TASK_CONTROL = frozenset({"read_agent", "stop_agent"})
+_SHELL_CONTROL = frozenset({"read_bash", "stop_bash", "read_powershell", "stop_powershell"})
 _TERMINAL = frozenset({"completed", "failed", "stopped", "cancelled", "idle", "exited", "terminated"})
+
+
+def last_nonempty_line(text: str) -> str:
+    return next((line.strip() for line in reversed(text.splitlines()) if line.strip()), "")
+
+
+def shell_launch_identity(last_line: str, result: Any) -> str | None:
+    if isinstance(result, Mapping):
+        shell_id = result.get("shellId")
+        if isinstance(shell_id, str) and re.fullmatch(_ID, shell_id) and result.get("status") in ("running", "started"):
+            return shell_id
+    for pattern in _SHELL_TRAILER:
+        if match := pattern.fullmatch(last_line):
+            return match[1]
+    return None
+
+
+def structured_control_kind(tool: str, result: Any) -> str | None:
+    if isinstance(result, Mapping) and "status" in result:
+        if tool in _TASK_CONTROL and "agent_id" in result:
+            return "task"
+        if tool in _SHELL_CONTROL and "shellId" in result:
+            return "shell"
+    return None
 
 
 def _schedule_id(value: Any) -> str | None:
@@ -39,9 +71,8 @@ def attributable_launches(
     if tool == "task" and type(args.get("timeout")) is int and args["timeout"] == 0:
         match = _TASK_RECEIPT.match(text.lstrip())
         return {("task", match[1], call_id)} if match else set()
-    if tool in _SHELLS and args.get("detach") is not True and isinstance(result, Mapping):
-        shell_id = result.get("shellId")
-        if isinstance(shell_id, str) and shell_id and result.get("status") in ("running", "started"):
+    if tool in _SHELLS and args.get("detach") is not True:
+        if shell_id := shell_launch_identity(last_nonempty_line(text), result):
             return {("shell", shell_id, call_id)}
     if tool == "manage_schedule" and isinstance(result, Mapping):
         action = args.get("action")
@@ -78,8 +109,8 @@ def attributable_settlement(waiter: Waiter, tool: str, *, args: Any, result: Any
     status = result.get("status")
     if not isinstance(status, str) or status not in _TERMINAL:
         return False
-    if kind == "task" and tool in ("read_agent", "stop_agent"):
+    if kind == "task" and tool in _TASK_CONTROL:
         return args.get("agent_id") == result.get("agent_id") == identity
-    if kind == "shell" and tool in ("read_bash", "stop_bash", "read_powershell", "stop_powershell"):
+    if kind == "shell" and tool in _SHELL_CONTROL:
         return args.get("shellId") == result.get("shellId") == identity
     return False

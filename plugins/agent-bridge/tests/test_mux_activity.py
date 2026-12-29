@@ -274,6 +274,74 @@ def test_teardown_prose_does_not_establish_public_waiting() -> None:
     assert tracker.armed_waiting is None
 
 
+def test_dotted_task_wait_clears_only_on_exact_structured_completion() -> None:
+    events = []
+    tracker = SessionActivityTracker(lambda kind, data: events.append((kind, data)))
+    tracker.complete_waiter_history = True
+    tracker.scan_settled_tool(
+        "launch", ["Agent started in background with agent_id: review.watch."], None,
+        tool_title="task", raw_input={"timeout": 0}, tool_status="completed",
+    )
+    assert tracker.active_background_tasks == ["review.watch"]
+    assert tracker.armed_waiting is True
+    tracker.scan_settled_tool(
+        "wrong", None, {"agent_id": "review", "status": "completed"},
+        tool_title="read_agent", raw_input={"agent_id": "review.watch"}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is True
+    tracker.scan_settled_tool(
+        "done", None, {"agent_id": "review.watch", "status": "completed"},
+        tool_title="read_agent", raw_input={"agent_id": "review.watch"}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is False and tracker.active_background_tasks == []
+    assert [(kind, data["agent_id"]) for kind, data in events] == [
+        ("background_task_started", "review.watch"), ("background_task_finished", "review.watch"),
+    ]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_attached_shell_wait_accepts_final_receipt_and_exact_structured_completion(wrapped) -> None:
+    events = []
+    tracker = SessionActivityTracker(lambda kind, data: events.append((kind, data)))
+    tracker.complete_waiter_history = True
+    trailer = "stdout\nCommand started in background with shellId: sh-42"
+    tracker.scan_settled_tool(
+        "launch", None, {"content": trailer} if wrapped else trailer, tool_title="bash",
+        raw_input={"command": "fixture", "mode": "async"}, tool_status="completed",
+    )
+    assert tracker.active_background_shells == ["sh-42"]
+    assert tracker.armed_waiting is True
+    tracker.scan_settled_tool(
+        "wrong", None, {"shellId": "sh-other", "status": "exited"},
+        tool_title="read_bash", raw_input={"shellId": "sh-42"}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is True
+    tracker.scan_settled_tool(
+        "done", None, {"shellId": "sh-42", "status": "exited"},
+        tool_title="read_bash", raw_input={"shellId": "sh-42"}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is False and tracker.active_background_shells == []
+    assert [(kind, data["shell_id"]) for kind, data in events] == [
+        ("background_shell_started", "sh-42"), ("background_shell_finished", "sh-42"),
+    ]
+
+
+def test_waiter_launch_ignores_interior_stdout_and_detached_shells() -> None:
+    tracker = SessionActivityTracker(lambda *_: None)
+    tracker.complete_waiter_history = True
+    trailer = "Command started in background with shellId: sh-example"
+    tracker.scan_settled_tool(
+        "detached", None, trailer, tool_title="bash",
+        raw_input={"command": "fixture", "mode": "async", "detach": True}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is False and tracker.active_background_shells == []
+    tracker.scan_settled_tool(
+        "stdout", None, f"{trailer}\nmore output", tool_title="bash",
+        raw_input={"command": "fixture", "mode": "async"}, tool_status="completed",
+    )
+    assert tracker.armed_waiting is None and tracker.active_background_shells == []
+
+
 def _roster_app(
     monkeypatch: pytest.MonkeyPatch, read: Callable[[list[dict[str, Any]]], object],
     *, count: int,
