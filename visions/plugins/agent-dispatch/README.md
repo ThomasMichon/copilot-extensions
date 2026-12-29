@@ -39,6 +39,34 @@ the worktree across suspend/resume cycles (e.g., waiting for PR checks or
 conflict resolution) without holding an idle LLM session open
 ([*process-count-scales-with-services-not-sessions*](../../plugin-services/README.md#process-count-scales-with-services-not-sessions)).
 
+#### Two-pass runtime and guidance refresh
+
+Long-running workers may need a fresh Copilot CLI version or rolled-forward
+worktree guidance mid-task without losing task state or inventing a new task
+lifecycle status. Refresh reuses **`suspended`** as the pause-for-update state
+with an **`update`** wait condition, keeping refresh progress in a durable
+request bound to the exact task attempt and active attachment while preserving
+exclusive-key ownership across the pause:
+
+1. **Pass 1 (Cooperative):** `agent-dispatch` delivers an idempotent nudge
+   asking the live worker to checkpoint cleanly, explicitly acknowledge a
+   capability-gated pause-for-update transition, and go idle. Once quiescent,
+   the supervisor retires the Bridge child process (confirming retirement before
+   any workspace mutation), delegates workspace sync and plugin/instruction
+   preparation to `agent-worktrees` (holding cleanly on dirty, ahead/diverged,
+   detached, or busy workspaces rather than discarding Git work), and
+   atomically clears the update wait condition, enqueues one resume message,
+   and re-queues the task so standard capacity-gated resume launches a fresh
+   process on the retained conversation.
+2. **Pass 2 (Forced fallback):** When Pass 1 cannot complete (for example,
+   guidance corruption prevents the worker from executing the cooperative
+   nudge), an explicitly authorized forced pass persists stop intent first,
+   force-parks the exact child launch once launch-fenced retirement is
+   confirmed (retaining the resumable Bridge session rather than destroying
+   it), handles workspace sync or explicitly authorized commit-preserving
+   rebase without silent work loss, and resumes with a steer-override message
+   after verifying fresh child startup and prepared guidance.
+
 ### Logical machines and local execution authority
 
 Self-contained container and remote environments register explicit supervisor

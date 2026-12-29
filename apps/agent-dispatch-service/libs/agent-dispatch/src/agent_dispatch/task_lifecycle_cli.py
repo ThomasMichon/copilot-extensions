@@ -284,6 +284,26 @@ def _cmd_start(args: argparse.Namespace) -> int:
         )
 
 def _cmd_suspend(args: argparse.Namespace) -> int:
+    if getattr(args, "for_update", False):
+        refresh_id = getattr(args, "refresh_id", None)
+        if not refresh_id or not str(refresh_id).strip():
+            print("agent-dispatch suspend --for-update requires --refresh-id <id>", file=sys.stderr)
+            return 2
+        if args.no_cooldown or args.cooldown_seconds is not None:
+            print("--for-update cannot be combined with --cooldown-seconds or --no-cooldown", file=sys.stderr)
+            return 2
+        worker_id = _core()._resolve_owner(args, verb="suspend")
+        if worker_id is None:
+            return 2
+        with _core()._client(args) as c:
+            return _core()._emit(
+                c.suspend_for_update(
+                    args.task_id,
+                    worker_id,
+                    refresh_id=str(refresh_id).strip(),
+                    reason=args.reason,
+                )
+            )
     worker_id = _core()._resolve_owner(args, verb="suspend")
     if worker_id is None:
         return 2
@@ -297,6 +317,23 @@ def _cmd_suspend(args: argparse.Namespace) -> int:
         kwargs["cooldown_seconds"] = args.cooldown_seconds
     with _core()._client(args) as c:
         return _core()._emit(c.suspend(args.task_id, worker_id, reason=args.reason, **kwargs))
+
+
+def _cmd_refresh(args: argparse.Namespace) -> int:
+    with _core()._client(args) as c:
+        if getattr(args, "status", False):
+            return _core()._emit(c.get_refresh(args.task_id))
+        sender = getattr(args, "sender", None) or _core()._hold_actor(args)
+        return _core()._emit(
+            c.request_refresh(
+                args.task_id,
+                reason=args.reason,
+                grace_seconds=args.grace_seconds,
+                request_id=args.request_id,
+                sender=sender,
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+        )
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     worker_id = _core()._resolve_owner(args, verb="resume")

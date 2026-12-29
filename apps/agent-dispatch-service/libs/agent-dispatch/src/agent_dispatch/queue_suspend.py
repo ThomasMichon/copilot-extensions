@@ -120,6 +120,12 @@ class QueueSuspendMixin:
                 conn.execute("COMMIT")
                 raise
             if current.status == Status.SUSPENDED and current.owner == worker_id:
+                if current.monitor_kind == MonitorKind.UPDATE.value:
+                    conn.execute("COMMIT")
+                    raise TaskError(
+                        f"task {task_id!r} is suspended for an active update refresh; "
+                        "ordinary suspend cannot overwrite the update monitor"
+                    )
                 from .queue_pool_recovery import pause_recovery
                 pause_recovery(conn, task_id)
                 conn.execute(
@@ -237,17 +243,17 @@ class QueueSuspendMixin:
                     wake_suspended=True,
                 )
                 if v2_inbox_id is not None:
+                    resumed_v2 = self._fetch(conn, task_id)
+                    assert resumed_v2 is not None
                     self._audit(
                         conn,
                         task_id,
                         ts=ts,
                         from_status=Status.SUSPENDED,
-                        to_status=Status.QUEUED,
+                        to_status=resumed_v2.status,
                         worker=worker_id,
                         note="resume",
                     )
-                    resumed_v2 = self._fetch(conn, task_id)
-                    assert resumed_v2 is not None
                     conn.commit()
                     self._notify_owned_transition()
                     return resumed_v2

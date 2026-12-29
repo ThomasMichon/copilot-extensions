@@ -690,6 +690,18 @@ class _SupervisorRoundsMixin:
                 next_bridge_session_id=returned_sid or effective_sid,
                 now=ts,
             )
+            active_refresh = sup._store.get_refresh_request(claimed.id)
+            if (
+                active_refresh is not None
+                and active_refresh.phase == "resuming"
+                and (
+                    active_refresh.resume_inbox_id is None
+                    or active_refresh.resume_inbox_id in delivery_inbox_ids
+                )
+            ):
+                sup._store.mark_refresh_resumed(
+                    claimed.id, request_id=active_refresh.request_id, now=ts
+                )
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
             report.dispatched.append(claimed.id)

@@ -186,7 +186,8 @@ def _add_stream_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-color", action="store_true", help="Disable ANSI color/dim in the rendered feed")
 
 
-def _worktrees_get(key: str) -> str | None:
+def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
+    """Run ``agent-worktrees get <key>`` distinguishing absent from probe failure."""
     from .startup_observation import current
     observation = current()
     if observation is not None:
@@ -194,16 +195,16 @@ def _worktrees_get(key: str) -> str | None:
         observation.check()
     exe = shutil.which("agent-worktrees")  # marketplace-isolation: allow agent-worktrees-management
     if not exe:
-        return None
+        return ("absent", None)
     from .provider_process import run_captured
 
     try:
         r = run_captured([exe, "get", key], timeout=8)
-    except (OSError, subprocess.SubprocessError, UnicodeError, RuntimeError) as exc:
+    except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError, RuntimeError) as exc:
         logging.getLogger(__name__).warning(
             "Worktree lookup failed (%s): %s", key, type(exc).__name__,
         )
-        return None
+        return ("error", type(exc).__name__)
     if observation is not None:
         observation.received(event="caller-discovery-response")
         observation.check()
@@ -211,9 +212,17 @@ def _worktrees_get(key: str) -> str | None:
         logging.getLogger(__name__).warning(
             "Worktree lookup failed (%s): exit %s", key, r.returncode,
         )
-        return None
+        return ("error", f"exit-{r.returncode}")
     val = (r.stdout or "").strip()
-    return val or None
+    return ("ok", val) if val else ("absent", None)
+
+
+def _worktrees_get(key: str) -> str | None:
+    status, val = _worktrees_get_probe(key)
+    return val if status == "ok" else None
+
+
+_ORIGINAL_WORKTREES_GET = _worktrees_get
 
 
 _PROJECT_OVERRIDE: str | None = None
@@ -285,22 +294,32 @@ def _get_caller_session_id() -> str | None:
     return caller_session_id_from_env()
 
 
-def _sender_repo() -> str | None:
-    if _PROJECT_OVERRIDE:
-        return _PROJECT_OVERRIDE
+def _verify_caller_custody() -> str | None:
     from .caller_project import CallerProjectContextError, owning_project
 
     try:
-        project = owning_project()
+        return owning_project()
     except CallerProjectContextError as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
+
+
+def _sender_repo() -> str | None:
+    if _PROJECT_OVERRIDE:
+        return _PROJECT_OVERRIDE
+    project = _verify_caller_custody()
     if project:
         return project
     return _worktrees_get("project")
 
 
+_UNSET_CALLER = object()
+
+
 def _caller_id_for(args: argparse.Namespace) -> str | None:
+    pinned = getattr(args, "_pinned_caller_id", _UNSET_CALLER)
+    if pinned is not _UNSET_CALLER:
+        return cast(str | None, pinned)
     explicit = getattr(args, "caller", None)
     if explicit:
         return cast(str, explicit)

@@ -324,6 +324,13 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, reason, expected_attachment_id),
                 )
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'cancelled', "
+                    "hold_detail = ?, sync_claim_owner = NULL, sync_claim_token = NULL, "
+                    "sync_claim_expires_at = NULL, updated_at = ? "
+                    "WHERE task_id = ? AND phase IN ('nudge_pending','nudge_sent','awaiting_park','syncing_worktree','resuming')",
+                    (reason, ts, task_id),
+                )
                 next_failures = (
                     task.failure_count
                     if reason == "resume_max_attempts"

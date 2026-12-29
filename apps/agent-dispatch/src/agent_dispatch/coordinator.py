@@ -56,6 +56,7 @@ from .coordinator_loops import (
 from .coordinator_registries import register_registry_routes
 from .coordinator_execution_scopes import register_execution_scope_routes
 from .coordinator_execution_runtime import coordinator_incarnation, register_execution_runtime_routes
+from .coordinator_refresh import register_refresh_routes
 from .coordinator_spawn import register_spawn_routes
 from .coordinator_status import _slot_descriptor, register_status_routes
 from .coordinator_tasks import register_task_routes
@@ -972,10 +973,7 @@ def create_app(
     )
     register_directory_routes(app, directory)
     register_task_routes(
-        app,
-        queue,
-        bus,
-        control_token=control_token,
+        app, queue, bus, control_token=control_token,
         resolve_owner_session_id=lambda worker_id: _resolve_owner_session_id(worker_id),
         fencing_guard=fencing_guard,
     )
@@ -989,6 +987,7 @@ def create_app(
     )
     register_execution_scope_routes(app, queue, bus, control_token=control_token)
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)
+    register_refresh_routes(app, queue, bus)
     register_worktree_status_routes(app, relay)
     register_worktree_steering_routes(app, Path(queue.db_path).parent / "worktree-steers.sqlite3", bus)
 

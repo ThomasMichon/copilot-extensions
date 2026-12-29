@@ -26,6 +26,7 @@ TASK_SCOPE_ROUTES = CLOSEOUT_ROUTES | frozenset({
     ("POST", "/tasks/{task_id}/heartbeat"),
     ("POST", "/tasks/{task_id}/complete"),
     ("POST", "/tasks/{task_id}/abandon"),
+    ("POST", "/tasks/{task_id}/suspend-for-update"),
 })
 
 

@@ -58,13 +58,38 @@ def _caller_head(worktree_id: str, *, project: str) -> HeadInfo:
     )
 
 
+def _managed_env_present() -> bool:
+    return (
+        os.environ.get("COPILOT_AGENT_SESSION_ID") is not None
+        or os.environ.get("AGENT_WORKTREES_OWNER_REF") is not None
+    )
+
+
 def owning_project() -> str | None:
     """Resolve the CWD's project and validate a native caller against its head."""
     from . import __main__ as cli
 
-    raw_reference = cli._worktrees_get("owner-ref")
+    use_probe = cli._worktrees_get is getattr(cli, "_ORIGINAL_WORKTREES_GET", None)
+    if use_probe:
+        owner_status, owner_value = cli._worktrees_get_probe("owner-ref")
+        if owner_status == "error" and _managed_env_present():
+            raise CallerProjectContextError(
+                "Managed caller custody lookup failed; rebind or retry before dispatch."
+            )
+        raw_reference = owner_value if owner_status == "ok" else None
+    else:
+        raw_reference = cli._worktrees_get("owner-ref")
     if not raw_reference:
-        if cli._worktrees_get("worktree-dir"):
+        if use_probe:
+            dir_status, dir_value = cli._worktrees_get_probe("worktree-dir")
+            if dir_status == "error" and _managed_env_present():
+                raise CallerProjectContextError(
+                    "Managed caller custody lookup failed; rebind or retry before dispatch."
+                )
+            wt_dir = dir_value if dir_status == "ok" else None
+        else:
+            wt_dir = cli._worktrees_get("worktree-dir")
+        if wt_dir:
             raise CallerProjectContextError(
                 "Managed caller has no resolved owner; rebind the worktree before dispatch."
             )

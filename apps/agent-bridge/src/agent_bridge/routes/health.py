@@ -130,6 +130,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "bridge_activity": 1,
             "bridge_archive": 1,
             "bridge_fleet": 1,
+            "bridge_uuid_resolution": 1,
             "live_exact_send": 1,
             "result_native_identity": 1,
             "remote_native_result": 1,

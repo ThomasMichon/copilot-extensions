@@ -22,6 +22,8 @@ from .models import (
     normalize_labels,
 )
 
+from .store_refresh import has_update_refresh_barrier, settle_refresh_on_resume_locked
+
 if TYPE_CHECKING:
     from .store import TaskStoreV2
 
@@ -529,6 +531,7 @@ class _StoreRoundsMixin:
                         worker=worker,
                         note="resume_start",
                     )
+                settle_refresh_on_resume_locked(store, task, ids, ts)
                 store._sync_legacy_task_fields_locked(
                     task_id,
                     owner_session_id=att.bridge_session_id,
@@ -694,7 +697,9 @@ class _StoreRoundsMixin:
                         note="emitter_update_queued",
                     )
                     action = "updated_queued"
-                elif task.status is TaskStatusV2.SUSPENDED:
+                elif task.status is TaskStatusV2.SUSPENDED and not has_update_refresh_barrier(
+                    store._conn, task
+                ):
                     body_text = effective_steer or next_prompt or "head_update"
                     cur = store._conn.execute(
                         "INSERT INTO task_inbox (task_id, kind, sender, body, created_at) "
@@ -702,14 +707,9 @@ class _StoreRoundsMixin:
                         (task.id, sender, body_text, ts),
                     )
                     inbox_entry = InboxEntryV2(
-                        id=int(cur.lastrowid or 0),
-                        task_id=task.id,
-                        kind="head_update",
-                        sender=sender,
-                        body=body_text,
-                        created_at=ts,
-                        consumed_at=None,
-                        consumed_by=None,
+                        id=int(cur.lastrowid or 0), task_id=task.id, kind="head_update",
+                        sender=sender, body=body_text, created_at=ts,
+                        consumed_at=None, consumed_by=None,
                     )
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
@@ -720,24 +720,11 @@ class _StoreRoundsMixin:
                         "pending_launch_worktree_dir = NULL, prompt = ?, "
                         "recovery_prompt = NULL, payload = ?, title = ?, labels = ?, "
                         "evaluator_ref = ?, exclusive_key = ?, updated_at = ? WHERE id = ?",
-                        (
-                            next_prompt,
-                            payload_json,
-                            next_title,
-                            labels_json,
-                            next_evaluator,
-                            next_exclusive,
-                            ts,
-                            task.id,
-                        ),
+                        (next_prompt, payload_json, next_title, labels_json, next_evaluator, next_exclusive, ts, task.id),
                     )
                     store._audit(
-                        task.id,
-                        ts=ts,
-                        from_status=TaskStatusV2.SUSPENDED.value,
-                        to_status=TaskStatusV2.QUEUED.value,
-                        worker=sender,
-                        note="wake_head_update",
+                        task.id, ts=ts, from_status=TaskStatusV2.SUSPENDED.value,
+                        to_status=TaskStatusV2.QUEUED.value, worker=sender, note="wake_head_update",
                     )
                     action = "woke_suspended"
                 else:
@@ -905,7 +892,9 @@ class _StoreRoundsMixin:
                     consumed_at=None,
                     consumed_by=None,
                 )
-                if task.status is TaskStatusV2.SUSPENDED:
+                if task.status is TaskStatusV2.SUSPENDED and not has_update_refresh_barrier(
+                    store._conn, task
+                ):
                     store._conn.execute(
                         "UPDATE tasks SET status = 'queued', owner = NULL, lease_until = NULL, "
                         "suspended_at = NULL, resume_started_at = NULL, "
@@ -917,12 +906,8 @@ class _StoreRoundsMixin:
                         (prompt_text, payload_json, ts, task_id),
                     )
                     store._audit(
-                        task_id,
-                        ts=ts,
-                        from_status=TaskStatusV2.SUSPENDED.value,
-                        to_status=TaskStatusV2.QUEUED.value,
-                        worker=sender,
-                        note=f"wake_closeout:{reason}",
+                        task_id, ts=ts, from_status=TaskStatusV2.SUSPENDED.value,
+                        to_status=TaskStatusV2.QUEUED.value, worker=sender, note=f"wake_closeout:{reason}",
                     )
                     action = "woke_for_closeout"
                 else:
