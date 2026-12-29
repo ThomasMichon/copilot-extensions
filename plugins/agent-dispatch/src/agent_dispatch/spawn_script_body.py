@@ -257,7 +257,11 @@ def _tracking() -> _Tracking:
 
 def _scope_revision(startup: dict[str, Any]) -> int:
     # Publishing a new handle over a carried one advances the queue's revision.
-    return int(startup["revision"]) + int(startup.get("carried_handle") is True)
+    return int(startup["revision"]) + int(startup.get("carried_handle") is not None)
+
+
+def _handle_digest(handle: str | None) -> str | None:
+    return None if handle is None else hashlib.sha256(handle.encode()).hexdigest()
 
 
 def _start_scoped_script(
@@ -277,6 +281,8 @@ def _start_scoped_script(
     scope = {
         "scope": f"agent-daemon-{instance}.scope", "task": str(task["id"]), "worker": worker_id,
         "reservation": startup["key"], "revision": revision,
+        "publication_base": startup["revision"],
+        "antecedent_sha256": _handle_digest(startup.get("carried_handle")),
     }
     prep = prepare_worker(task_file, scope, argv, env)
     command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())

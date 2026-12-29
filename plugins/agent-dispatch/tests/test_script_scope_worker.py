@@ -284,7 +284,32 @@ def test_ambiguous_scoped_publication_proves_nonlaunch_without_releasing_another
     assert current is not None and not current.startup_complete
     if publication == "uncommitted":
         assert current == reservation
+        staged = list((tmp_path / "run" / "script-worker-scopes").glob("*/launch-failed.json"))
+        assert len(staged) == 1
+        receipt = staged[0]
+        payload = receipt.with_name("task.json")
         assert sup.release_requested_bodies() == 0
+        assert receipt.exists() and payload.exists()
+        assert queue.get_reservation(reservation.key) == reservation
+        independently_closed = queue.fail_spawn(reservation.key, detail="carried handle resolved")
+        replacement = Supervisor(
+            client, spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+            machine="fixture",
+        )
+        original_unlink = Path.unlink
+
+        def interrupt_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+            if path == payload:
+                raise OSError("payload unlink interrupted")
+            original_unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(Path, "unlink", interrupt_unlink)
+            assert replacement.release_requested_bodies() == 0
+            assert receipt.exists() and payload.exists()
+        assert replacement.release_requested_bodies() == 0
+        assert not receipt.parent.exists()
+        assert queue.get_reservation(reservation.key) == independently_closed
         return
     assert current.startup_revision == 2
     if publication == "readback-unavailable":

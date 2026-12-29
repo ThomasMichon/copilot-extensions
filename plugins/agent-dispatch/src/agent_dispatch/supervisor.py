@@ -363,6 +363,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         self._dormant_body: dict[str, tuple[Any, Any, Any]] = {}
         self._resume_retry_after: dict[str, float] = {}
         self._conclusion_scan_after: tuple[float, str] | None = None
+        self._scope_failure_scan_after: Path | None = None
         #: Nudge sender used by :meth:`nudge_stalled`. Injectable for tests.
         self.nudge_fn = nudge_fn or _default_nudge
         #: Idle-confirm sender used by :meth:`nudge_idle_headless_tasks`.
@@ -680,7 +681,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
                 return {
                     **task, "_script_scope_startup": {
                         "key": reservation["key"], "revision": reservation["startup_revision"],
-                        "carried_handle": reservation.get("session_handle") is not None,
+                        "carried_handle": reservation.get("session_handle"),
                         "client": self.client,
                     },
                 }
@@ -1379,10 +1380,11 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
 
     def release_requested_bodies(self, *, now: float | None = None) -> int:
         """Retire proven-absent bodies and preserve cleanup obligations."""
-        from .script_scope_settlement import is_scoped, release_scoped
+        from .script_scope_settlement import is_scoped, release_scoped, sweep_unpublished
 
         now = time.time() if now is None else now
         released = 0
+        sweep_unpublished(self)
         try:
             rearm_claim_held_cleanup(self)
         except (DispatchError, httpx.TransportError):

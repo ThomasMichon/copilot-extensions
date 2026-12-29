@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import sys
+from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +15,12 @@ import httpx
 
 from .client import DispatchError
 from .queue_records import SpawnState
-from .spawn_script_body import _parse_script_body_handle, _scope_binding, script_body_verdict
+from .spawn_script_body import (
+    _handle_digest,
+    _parse_script_body_handle,
+    _scope_binding,
+    script_body_verdict,
+)
 
 if TYPE_CHECKING:
     from .supervisor import Supervisor
@@ -33,38 +40,45 @@ def _pending(row: dict[str, Any]) -> bool:
     return isinstance(data, dict) and all(data.get(k) == v for k, v in _CONTRACT.items())
 
 
-def _binding(row: dict[str, Any]) -> tuple[Path, dict[str, Any]] | None:
+def _scope_roots() -> tuple[Path, ...]:
     from .install_paths import install_dir, legacy_install_dir
 
+    root = install_dir()
+    current = root / "run" / "script-worker-scopes"
+    if root == legacy_install_dir() and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        suite = Path.home() / ".copilot-extensions"
+        selector = suite / "install-footprint"
+        try:
+            marker = selector.lstat()
+            if (stat.S_ISREG(marker.st_mode) and marker.st_size <= 8
+                    and selector.resolve() == selector
+                    and selector.read_bytes() in {b"legacy", b"legacy\n", b"legacy\r\n"}):
+                return current, suite / "apps" / "agent-dispatch" / "run" / "script-worker-scopes"
+        except OSError:
+            pass
+    return (current,)
+
+
+def _expected_scope(path: Path, scope: dict[str, Any]) -> bool:
+    attempt = json.dumps([scope.get("task"), scope.get("reservation"), scope.get("revision")])
+    return path.parent.name == hashlib.sha256(attempt.encode()).hexdigest()[:32]
+
+
+def _binding(row: dict[str, Any]) -> tuple[Path, dict[str, Any]] | None:
     handle = row.get("session_handle")
     parsed, scope = _parse_script_body_handle(handle), _scope_binding(handle)
     if parsed is None or scope is None or not parsed[3]:
         return None
     path = Path(parsed[3])
-    root = install_dir()
     parent = path.parent.parent
     if (
         scope.get("reservation") != row.get("key") or scope.get("task") != row.get("task_id")
         or scope.get("revision") != row.get("startup_revision") or scope.get("worker") != parsed[0]
     ):
         return None
-    if parent != root / "run" / "script-worker-scopes":
-        suite = Path.home() / ".copilot-extensions"
-        selector = suite / "install-footprint"
-        if (root != legacy_install_dir() or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
-                or parent != suite / "apps" / "agent-dispatch" / "run" / "script-worker-scopes"):
-            return None
-        try:
-            marker = selector.lstat()
-            if (not stat.S_ISREG(marker.st_mode) or marker.st_size > 8
-                    or selector.resolve() != selector
-                    or selector.read_bytes() not in {b"legacy", b"legacy\n", b"legacy\r\n"}):
-                return None
-        except OSError:
-            return None
-        attempt = json.dumps([row["task_id"], row["key"], row["startup_revision"]])
-        if path.parent.name != hashlib.sha256(attempt.encode()).hexdigest()[:32]:
-            return None
+    roots = _scope_roots()
+    if parent not in roots or (parent != roots[0] and not _expected_scope(path, scope)):
+        return None
     return path, scope
 
 
@@ -144,6 +158,72 @@ def _retire_receipt(path: Path, scope: dict[str, Any]) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def _sweep_unpublished_failure(owner: Supervisor, receipt_path: Path) -> None:
+    from .script_scope_worker import _directory, _read_receipt, launch_failed
+
+    path = receipt_path.with_name("task.json")
+    try:
+        _directory(path)
+        scope = _read_receipt(receipt_path).get("binding")
+        if not isinstance(scope, dict):
+            return
+        task, key = scope.get("task"), scope.get("reservation")
+        base, revision = scope.get("publication_base"), scope.get("revision")
+        antecedent = scope.get("antecedent_sha256")
+        if (
+            not isinstance(task, str) or not isinstance(key, str)
+            or type(base) is not int or type(revision) is not int or base < 1
+            or revision != base + int(antecedent is not None)
+            or not _expected_scope(path, scope)
+            or scope.get("scope") != f"agent-daemon-{path.parent.name}.scope"
+            or not launch_failed(path, scope)
+        ):
+            return
+        row = owner.client.get_reservation(key)
+        if row.get("key") != key or row.get("task_id") != task:
+            return
+        current = row.get("session_handle")
+        if current is not None and not isinstance(current, str):
+            return
+        parsed = _parse_script_body_handle(current)
+        if parsed is not None and parsed[3] == str(path):
+            return  # The published reservation owns its receipt and cleanup.
+        actual = row.get("startup_revision")
+        if type(actual) is not int or actual < base:
+            return
+        if actual == base and (
+            row.get("state") not in SpawnState.RELEASABLE or _handle_digest(current) != antecedent
+        ):
+            return  # A delayed publication can still commit against the original revision.
+        if path.parent.parent in _scope_roots() and owner._matches_pool(owner.client.get(task)):
+            _retire_receipt(path, scope)
+    except (OSError, ValueError, DispatchError, httpx.TransportError):
+        return
+
+
+def sweep_unpublished(owner: Supervisor) -> None:
+    if sys.platform != "linux":
+        return
+    from .script_scope_worker import _FAILED
+
+    receipts: list[Path] = []
+    for root in _scope_roots():
+        try:
+            receipts.extend(root.glob(f"*/{_FAILED}"))
+        except OSError:
+            continue
+    receipts.sort()
+    if not receipts:
+        owner._scope_failure_scan_after = None
+        return
+    after = owner._scope_failure_scan_after
+    start = bisect_right(receipts, after) % len(receipts) if after is not None else 0
+    batch = (receipts[start:] + receipts[:start])[:8]
+    for path in batch:
+        _sweep_unpublished_failure(owner, path)
+    owner._scope_failure_scan_after = batch[-1]
 
 
 def retry_scoped_cleanup(owner: Supervisor, row: dict[str, Any]) -> None:
