@@ -404,6 +404,20 @@ def test_enforcer4_rejects_empty_and_ambiguous_logs_and_clears_retried_failures(
     explicit = timings.parse_log_text(ambiguous, update_kind="full_suite")
     assert explicit["update_kind"] == "full_suite"
 
+    # Delayed/buffered child timestamps (out-of-order by a few seconds) must NOT
+    # trigger a false 86,400 s midnight rollover or fail timing budgets.
+    delayed_log = "\n".join([
+        "[08:00:00.000Z] update/engine starting [elapsed 0.0s]",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 10.0s]",
+        "[08:00:08.000Z] update/engine/runtime_reconcile/agent-bridge delayed child line",
+        "[08:00:14.000Z] update/engine done exit 0 [duration 14.0s]",
+    ])
+    delayed = timings.parse_log_text(delayed_log)
+    assert delayed["total_s"] == pytest.approx(14.0, abs=0.01)
+    assert delayed["max_log_silence_s"] == pytest.approx(10.0, abs=0.01)
+    cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
+    assert bloat.check_timings_ledger(delayed, cfg) == []
+
     # Retried app that succeeds clears prior failure from failed_apps (no double count).
     retry_log = "\n".join([
         "[10:10:00.000Z] update/engine/module_update/agent-bridge starting [elapsed 0.0s]",
@@ -510,7 +524,11 @@ def test_enforcer5_wheel_deadline_isolation_ratchet(
     observed_timeouts: list[float] = []
 
     def _ok_run_owned(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        observed_timeouts.append(float(kwargs["timeout"]))
+        effective = float(kwargs["timeout"])
+        forwarded_deadline = kwargs.get("deadline")
+        if forwarded_deadline is not None:
+            effective = min(effective, float(forwarded_deadline) - time.monotonic())
+        observed_timeouts.append(effective)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(engine, "retained_procutil", _fake_procutil)

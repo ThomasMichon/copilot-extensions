@@ -103,8 +103,9 @@ def _parse_timestamp_seconds(
     frac = int(frac_str) / (10 ** len(frac_str))
     sec_of_day = hours * 3600 + minutes * 60 + seconds + frac
     candidate = sec_of_day + day_offset
-    # Handle UTC midnight rollover while ignoring sub-second out-of-order jitter.
-    if prev_sec is not None and candidate + 1.0 < prev_sec:
+    # Treat only a >12h backward jump (e.g. 23:xx -> 00:xx) as UTC midnight
+    # rollover; smaller backward steps are delayed/buffered child timestamps.
+    if prev_sec is not None and (prev_sec - candidate) > 43200.0:
         day_offset += 86400.0
         candidate = sec_of_day + day_offset
     raw_ts = line[1 : line.index("]")]
@@ -168,9 +169,9 @@ def parse_log_text(
         if parsed is not None:
             ts_sec, day_offset, raw_ts, body = parsed
             body_for_diag = body
-            if first_ts is None:
+            if first_ts is None or ts_sec < first_ts:
                 first_ts = ts_sec
-            if prev_ts is not None:
+            if prev_ts is not None and ts_sec >= prev_ts:
                 gap = ts_sec - prev_ts
                 if gap > max_silence_s:
                     max_silence_s = gap
@@ -180,9 +181,10 @@ def parse_log_text(
                         "gap_s": round(gap, 3),
                         "last_line": prev_line[:200],
                     }
-            prev_ts = ts_sec
-            prev_raw_ts = raw_ts
-            prev_line = body
+            if prev_ts is None or ts_sec >= prev_ts:
+                prev_ts = ts_sec
+                prev_raw_ts = raw_ts
+                prev_line = body
 
             start_match = _APP_START_RE.match(body)
             if start_match:
