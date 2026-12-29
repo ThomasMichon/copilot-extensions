@@ -149,13 +149,7 @@ def _resolve_local_verified_target(
     return cfg.url, False
 
 
-def resolve_forwarded_client_target(
-    args: argparse.Namespace,
-    *,
-    resolve_default: Callable[..., tuple[str, str | None]],
-    read_only: bool = False,
-) -> tuple[str, str | None, bool]:
-    """Resolve ``(url, token, instance_verified)`` in one pass without duplicate probes."""
+def _forwarded_bound_root(args: argparse.Namespace) -> Path | None:
     from . import config as cfg_mod
     from .client_authority import client_authority
     from .install_paths import (
@@ -167,8 +161,7 @@ def resolve_forwarded_client_target(
 
     bound_raw = (_get_env_key(os.environ, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV) or "").strip()
     if (
-        read_only
-        or not bound_raw
+        not bound_raw
         or getattr(args, "control_token", None)
         or os.environ.get("AGENT_DISPATCH_CONTROL_TOKEN")
         or not os.environ.get("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND")
@@ -176,19 +169,58 @@ def resolve_forwarded_client_target(
         or getattr(args, "shared", False)
         or client_authority(args) != "local"
     ):
+        return None
+    bound_root = Path(bound_raw).expanduser()
+    if (
+        normalized_path(install_dir()) != normalized_path(bound_root)
+        or normalized_path(cfg_mod.routing_dir()) != normalized_path(bound_root)
+        or normalized_path(cfg_mod.run_dir()) != normalized_path(bound_root / "run")
+        or (os.environ.get(cfg_mod.ENDPOINT_ENV) or "").strip()
+    ):
+        return None
+    return bound_root
+
+
+def ensure_or_resolve_forwarded_target(
+    args: argparse.Namespace,
+    *,
+    ensure_local: Callable[[argparse.Namespace], None],
+) -> tuple[str, str | None, bool] | None:
+    """Reuse ownership-aware readiness on healthy forwarded ticks; start and rediscover if needed."""
+    from . import config as cfg_mod
+    from .windows_application_endpoint import OwnerUnresolved
+
+    bound_root = _forwarded_bound_root(args)
+    if bound_root is None:
+        ensure_local(args)
+        return None
+    token = getattr(args, "token", None) or cfg_mod.client_token()
+    try:
+        url, verified = _resolve_local_verified_target(bound_root, token=token)
+    except OwnerUnresolved:
+        verified = False
+        url = ""
+    if verified:
+        return url, token, True
+    ensure_local(args)
+    url, verified = _resolve_local_verified_target(bound_root, token=token)
+    return url, token, verified
+
+
+def resolve_forwarded_client_target(
+    args: argparse.Namespace,
+    *,
+    resolve_default: Callable[..., tuple[str, str | None]],
+    read_only: bool = False,
+) -> tuple[str, str | None, bool]:
+    """Resolve ``(url, token, instance_verified)`` in one pass without duplicate probes."""
+    from . import config as cfg_mod
+
+    bound_root = None if read_only else _forwarded_bound_root(args)
+    if bound_root is None:
         url, tok = resolve_default(args, read_only=True) if read_only else resolve_default(args)
         return url, tok, False
     token = getattr(args, "token", None) or cfg_mod.client_token()
-    bound_root = Path(bound_raw).expanduser()
-    dirs_match = (
-        normalized_path(install_dir()) == normalized_path(bound_root)
-        and normalized_path(cfg_mod.routing_dir()) == normalized_path(bound_root)
-        and normalized_path(cfg_mod.run_dir()) == normalized_path(bound_root / "run")
-        and not (os.environ.get(cfg_mod.ENDPOINT_ENV) or "").strip()
-    )
-    if not dirs_match:
-        url, tok = resolve_default(args)
-        return url, tok, False
     url, verified = _resolve_local_verified_target(bound_root, token=token)
     return url, token, verified
 

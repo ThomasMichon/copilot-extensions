@@ -8,49 +8,24 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import stat
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .emitter_control_env import (
+    CONTROL_TOKEN_COMMAND_ENV as CONTROL_TOKEN_COMMAND_ENV,
+    CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV as CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
+    INSTALL_DIR_ENV as INSTALL_DIR_ENV,
+    resolve_emitter_control_token_command as _resolve_emitter_control_token_command,
+    resolve_overlay_control_command as _resolve_overlay_control_command,
+    strip_control_credential_env as _strip_control_credential_env,
+    windows_handle_owner_trusted as _windows_handle_owner_trusted,
+)
+
 if TYPE_CHECKING:
     from .windows_wsl_adapter import WslAdapterPoller
 
-INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
-CONTROL_TOKEN_COMMAND_ENV = "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"
-CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV = "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT"
-_CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
-    "AGENT_DISPATCH_CONTROL_TOKEN",
-    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
-    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
-    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
-    CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
-})
-_MAX_SERVICE_ENV_BYTES = 64 * 1024
-_MAX_EXPANDED_VALUE_LEN = 8 * 1024
-_MAX_TOTAL_EXPANDED_BYTES = 64 * 1024
-_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_WINDOWS_PERCENT_ENV_REFERENCE = re.compile(r"%([^%]+)%")
-_SYSTEMD_DQ_ESCAPES = {'"': '"', "\\": "\\", "'": "'", "$": "$", "`": "`"}
-_DISALLOWED_COMMAND_EXPANSION_KEYS = frozenset({
-    "AGENT_DISPATCH_TOKEN",
-    "AGENT_DISPATCH_TOKEN_COMMAND",
-    "AGENT_DISPATCH_CONTROL_TOKEN",
-    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
-    "AGENT_DISPATCH_SHARED_TOKEN",
-    "AGENT_DISPATCH_SHARED_TOKEN_COMMAND",
-    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
-    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
-    "AGENT_DISPATCH_PRODUCER_CAPABILITY",
-    "AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND",
-})
-_DISALLOWED_CREDENTIAL_REF_RE = re.compile(
-    r"(?:\$\{?|%)(?:"
-    + "|".join(sorted(_DISALLOWED_COMMAND_EXPANSION_KEYS, key=len, reverse=True))
-    + r")(?:[}%]|(?![A-Za-z0-9_]))",
-    re.IGNORECASE,
-)
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
 SCOPED_SERVICE_HASH_LENGTH = 12
 
@@ -212,32 +187,6 @@ def installation_suffix(path: Path | None = None) -> str:
     ]
 
 
-def _apply_service_env_entry(
-    env: dict[str, str], key: str, raw_value: str, *, strict: bool,
-) -> None:
-    windows = os.name == "nt"
-    norm_key = key.upper() if windows else key
-    if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-        if windows:
-            expanded = _expand_windows_percent_bounded(
-                raw_value, env, max_len=_MAX_EXPANDED_VALUE_LEN,
-            )
-            if expanded is None:
-                if strict:
-                    raise ValueError("control-token command exceeds expansion bounds in service.env")
-                return
-            env[norm_key] = expanded
-        else:
-            parsed = _parse_systemd_env_value(raw_value)
-            if parsed is None:
-                if strict:
-                    raise ValueError("unsupported control-token command quoting in service.env")
-                return
-            env[norm_key] = parsed
-        return
-    env[norm_key] = _expand_service_env_value(raw_value, env)
-
-
 def apply_service_env_overlay(
     env: dict[str, str], install_dir_path: Path, *, strict: bool = False,
 ) -> dict[str, str]:
@@ -264,7 +213,8 @@ def apply_service_env_overlay(
     Returns ``env`` for convenient chaining; mutates it in place.
     """
     env_file = install_dir_path / "service.env"
-    encoding = "utf-8-sig" if os.name == "nt" else "utf-8"
+    windows = os.name == "nt"
+    pre_overlay = dict(env)
     if strict:
         try:
             env_file.lstat()
@@ -272,22 +222,42 @@ def apply_service_env_overlay(
             return env
         from .registrar_discovery import _parse_env_file
 
-        raw_bytes = env_file.read_bytes() if (os.name == "nt" and env_file.is_file()) else None
-        if raw_bytes is not None and raw_bytes.startswith(b"\xef\xbb\xbf"):
-            raw_bytes = raw_bytes[3:]
-        for key, value in _parse_env_file(env_file, strict=True, content=raw_bytes).items():
-            _apply_service_env_entry(env, key, value, strict=True)
+        raw_bytes = env_file.read_bytes() if env_file.is_file() else None
+        parse_bytes = raw_bytes
+        if windows and parse_bytes is not None and parse_bytes.startswith(b"\xef\xbb\xbf"):
+            parse_bytes = parse_bytes[3:]
+        for key, value in _parse_env_file(env_file, strict=True, content=parse_bytes).items():
+            norm_key = key.upper() if windows else key
+            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                continue
+            env[norm_key] = _expand_service_env_value(value, env)
+        if raw_bytes is not None:
+            found, resolved_cmd = _resolve_overlay_control_command(
+                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
+            )
+            if found and resolved_cmd is not None:
+                env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
         return env
     if env_file.is_file():
         try:
-            for line in env_file.read_text(encoding=encoding, errors="replace").splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                _apply_service_env_entry(env, k.strip(), v.strip(), strict=False)
+            raw_bytes = env_file.read_bytes()
         except OSError:
-            pass
+            return env
+        text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            norm_key = k.strip().upper() if windows else k.strip()
+            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                continue
+            env[norm_key] = _expand_service_env_value(v.strip(), env)
+        found, resolved_cmd = _resolve_overlay_control_command(
+            raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
+        )
+        if found and resolved_cmd is not None:
+            env[CONTROL_TOKEN_COMMAND_ENV] = resolved_cmd
     return env
 
 
@@ -650,219 +620,7 @@ def successor_supervisor_environment(
 
 def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
     """Return a copy of ``env`` with Dispatch control-bearer variables removed."""
-    if os.name == "nt":
-        return {k: v for k, v in env.items() if k.upper() not in _CONTROL_CREDENTIAL_ENV_KEYS}
-    return {k: v for k, v in env.items() if k not in _CONTROL_CREDENTIAL_ENV_KEYS}
-
-
-def _parse_service_env_assignments(
-    raw_bytes: bytes, *, windows: bool,
-) -> list[tuple[str, str]] | None:
-    encoding = "utf-8-sig" if windows else "utf-8"
-    try:
-        text = raw_bytes.decode(encoding, errors="strict")
-    except UnicodeDecodeError:
-        return None
-    lines = text.splitlines()
-    if not windows and any(line.rstrip().endswith("\\") for line in lines):
-        return None
-    assignments: list[tuple[str, str]] = []
-    for line in lines:
-        s = line.strip()
-        if not s or s.startswith("#"):
-            continue
-        if "=" not in s:
-            return None
-        key, value = s.split("=", 1)
-        clean_key = key.strip()
-        if _ENV_KEY_RE.fullmatch(clean_key) is None:
-            return None
-        assignments.append((clean_key.upper() if windows else clean_key, value.strip()))
-    return assignments
-
-
-def _parse_systemd_env_value(raw_value: str) -> str | None:
-    """Parse one systemd ``EnvironmentFile=`` value (no variable expansion; strict unquoting)."""
-    if not raw_value:
-        return ""
-    if raw_value[0] == "'":
-        if len(raw_value) < 2 or raw_value[-1] != "'" or "'" in raw_value[1:-1]:
-            return None
-        return raw_value[1:-1]
-    if raw_value[0] == '"':
-        out: list[str] = []
-        idx = 1
-        end = len(raw_value)
-        while idx < end:
-            ch = raw_value[idx]
-            if ch == "\\":
-                if idx + 1 >= end:
-                    return None
-                mapped = _SYSTEMD_DQ_ESCAPES.get(raw_value[idx + 1])
-                if mapped is None:
-                    return None
-                out.append(mapped)
-                idx += 2
-            elif ch == '"':
-                return "".join(out) if idx == end - 1 else None
-            else:
-                out.append(ch)
-                idx += 1
-        return None
-    if "\\" in raw_value:
-        return None
-    return raw_value
-
-
-def _expand_windows_percent_bounded(
-    value: str, env: Mapping[str, str], *, max_len: int,
-) -> str | None:
-    """Expand ``%VAR%`` references identically to .NET ``ExpandEnvironmentVariables``."""
-    parts: list[str] = []
-    pos = 0
-    total_len = 0
-    for match in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(value):
-        start, end = match.span()
-        if start > pos:
-            chunk = value[pos:start]
-            total_len += len(chunk)
-            if total_len > max_len:
-                return None
-            parts.append(chunk)
-        token = match.group(0)
-        replacement = env.get(match.group(1).upper(), token)
-        total_len += len(replacement)
-        if total_len > max_len:
-            return None
-        parts.append(replacement)
-        pos = end
-    if pos < len(value):
-        tail = value[pos:]
-        total_len += len(tail)
-        if total_len > max_len:
-            return None
-        parts.append(tail)
-    return "".join(parts)
-
-
-def _utf8_byte_length(text: str) -> int | None:
-    try:
-        return len(text.encode("utf-8"))
-    except UnicodeEncodeError:
-        return None
-
-
-def _stat_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_size, info.st_mtime_ns)
-
-
-def _ordinary_regular_file(info: os.stat_result) -> bool:
-    return (
-        stat.S_ISREG(info.st_mode)
-        and not stat.S_ISLNK(info.st_mode)
-        and not (getattr(info, "st_file_attributes", 0) & 0x400)
-    )
-
-
-def _windows_handle_owner_trusted(fd: int) -> bool:
-    if sys.platform != "win32":
-        return True
-    import ctypes
-    from ctypes import wintypes
-    import msvcrt
-    from agent_procutil import _daemon_instance_owner
-
-    try:
-        handle = msvcrt.get_osfhandle(fd)
-        advapi, kernel = _daemon_instance_owner._apis()
-        advapi.GetSecurityInfo.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            wintypes.DWORD,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        advapi.GetSecurityInfo.restype = wintypes.DWORD
-        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
-        error = advapi.GetSecurityInfo(
-            wintypes.HANDLE(handle),
-            1,
-            1,
-            ctypes.byref(owner),
-            None,
-            None,
-            None,
-            ctypes.byref(descriptor),
-        )
-        if error:
-            return False
-        try:
-            owner_sid = _daemon_instance_owner._sid_text(owner)
-        finally:
-            kernel.LocalFree(descriptor)
-        return bool(owner_sid) and owner_sid in _daemon_instance_owner._current_sids(os.getpid())
-    except (OSError, ValueError):
-        return False
-
-
-def _read_trusted_service_env_bytes(env_file: Path) -> bytes | None:
-    try:
-        before = env_file.lstat()
-    except OSError:
-        return None
-    if not _ordinary_regular_file(before) or before.st_size > _MAX_SERVICE_ENV_BYTES:
-        return None
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    getuid = getattr(os, "getuid", None)
-    try:
-        fd = os.open(env_file, flags)
-    except OSError:
-        return None
-    try:
-        stream = os.fdopen(fd, "rb")
-    except OSError:
-        os.close(fd)
-        return None
-    try:
-        with stream:
-            actual = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(actual.st_mode)
-                or actual.st_size > _MAX_SERVICE_ENV_BYTES
-                or _stat_stamp(before) != _stat_stamp(actual)
-                or (getuid is not None and actual.st_uid != getuid())
-                or not _windows_handle_owner_trusted(stream.fileno())
-            ):
-                return None
-            raw = stream.read(_MAX_SERVICE_ENV_BYTES + 1)
-            after = os.fstat(stream.fileno())
-    except OSError:
-        return None
-    if (
-        len(raw) > _MAX_SERVICE_ENV_BYTES
-        or _stat_stamp(actual) != _stat_stamp(after)
-        or actual.st_ctime_ns != after.st_ctime_ns
-    ):
-        return None
-    try:
-        named_after = env_file.lstat()
-    except OSError:
-        return None
-    if (
-        not _ordinary_regular_file(named_after)
-        or _stat_stamp(before) != _stat_stamp(named_after)
-        or before.st_ctime_ns != named_after.st_ctime_ns
-    ):
-        return None
-    return raw
+    return _strip_control_credential_env(env, windows=os.name == "nt")
 
 
 def resolve_emitter_control_token_command(
@@ -870,94 +628,13 @@ def resolve_emitter_control_token_command(
     *,
     base_env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Read and validate ONLY ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from ``<root>/service.env``.
-
-    Fail-closed: returns ``None`` when ``service.env`` is absent, redirected,
-    untrusted, unreadable, malformed, exceeds size/expansion bounds, lacks
-    ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND``, references credential env keys,
-    or declares an empty/unparseable command. Never executes the command, never
-    logs its value, never copies plaintext ``AGENT_DISPATCH_CONTROL_TOKEN``,
-    and never mutates ``base_env`` or ``os.environ``.
-    """
-    env_file = root / "service.env"
-    raw_bytes = _read_trusted_service_env_bytes(env_file)
-    if raw_bytes is None:
-        return None
-    windows = os.name == "nt"
-    items = _parse_service_env_assignments(raw_bytes, windows=windows)
-    if items is None:
-        return None
-    target_idx = -1
-    for idx, (norm_key, _value) in enumerate(items):
-        if norm_key == CONTROL_TOKEN_COMMAND_ENV:
-            target_idx = idx
-    if target_idx < 0:
-        return None
-    expanded: str | None = None
-    if windows:
-        needed_keys: set[str] = {CONTROL_TOKEN_COMMAND_ENV}
-        needed_indices: list[int] = []
-        for idx in range(target_idx, -1, -1):
-            norm_key, raw_value = items[idx]
-            if norm_key not in needed_keys:
-                continue
-            needed_keys.discard(norm_key)
-            if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_value):
-                return None
-            needed_indices.append(idx)
-            for match in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(raw_value):
-                ref = match.group(1).upper()
-                if ref in _DISALLOWED_COMMAND_EXPANSION_KEYS:
-                    return None
-                needed_keys.add(ref)
-        needed_indices.reverse()
-        source = os.environ if base_env is None else base_env
-        scratch = {
-            k.upper(): v
-            for k, v in source.items()
-            if k.upper() not in _DISALLOWED_COMMAND_EXPANSION_KEYS
-        }
-        scratch[INSTALL_DIR_ENV] = str(root)
-        total_expanded_bytes = 0
-        for idx in needed_indices:
-            norm_key, raw_value = items[idx]
-            val = _expand_windows_percent_bounded(
-                raw_value, scratch, max_len=_MAX_EXPANDED_VALUE_LEN,
-            )
-            if val is None:
-                return None
-            encoded_len = _utf8_byte_length(val)
-            if encoded_len is None:
-                return None
-            total_expanded_bytes += encoded_len
-            if total_expanded_bytes > _MAX_TOTAL_EXPANDED_BYTES:
-                return None
-            scratch[norm_key] = val
-            if idx == target_idx:
-                expanded = val
-    else:
-        raw_target = items[target_idx][1]
-        if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_target):
-            return None
-        parsed = _parse_systemd_env_value(raw_target)
-        if parsed is None or _DISALLOWED_CREDENTIAL_REF_RE.search(parsed):
-            return None
-        if len(parsed) > _MAX_EXPANDED_VALUE_LEN:
-            return None
-        encoded_len = _utf8_byte_length(parsed)
-        if encoded_len is None or encoded_len > _MAX_TOTAL_EXPANDED_BYTES:
-            return None
-        expanded = parsed
-    if not isinstance(expanded, str):
-        return None
-    cleaned = expanded.strip()
-    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\0")):
-        return None
-    try:
-        argv = shlex.split(cleaned)
-    except ValueError:
-        return None
-    return cleaned if (argv and argv[0].strip()) else None
+    """Read and validate ONLY ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from ``<root>/service.env``."""
+    return _resolve_emitter_control_token_command(
+        root,
+        base_env=base_env,
+        windows=os.name == "nt",
+        owner_check=_windows_handle_owner_trusted,
+    )
 
 
 def resolve_plan_supervisor_environment(

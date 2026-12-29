@@ -18,6 +18,7 @@ import pytest
 from agent_dispatch import (
     __main__ as main_cli,
     config as dispatch_config,
+    emitter_control_env,
     install_paths,
     pr_service_client,
     procutil,
@@ -166,20 +167,23 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     bom_service_env = (
         "\ufeff# BOM-prefixed comment\n"
+        "LITERAL=expanded-if-dollar-used\n"
         "Helper=%AGENT_DISPATCH_CONTROL_TOKEN%\n"
-        "HELPER=C:/Sentinel/Clean\n"
+        "HELPER=C:/Sentinel/$LITERAL\n"
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" --dir "%HELPER%" --home "%USERPROFILE%/bin" --lit "$USERPROFILE"\n'
+        "HELPER=C:/Reassigned/After/Command\n"
     )
     (tmp_path / "service.env").write_bytes(bom_service_env.encode("utf-8"))
     resolved_win = install_paths.resolve_emitter_control_token_command(
         tmp_path,
         base_env={"SystemRoot": "C:/Windows", "UserProfile": "C:/Users/sentinel"},
     )
-    assert resolved_win == '"C:/Windows/tool.exe" --dir "C:/Sentinel/Clean" --home "C:/Users/sentinel/bin" --lit "$USERPROFILE"'
+    assert resolved_win == '"C:/Windows/tool.exe" --dir "C:/Sentinel/$LITERAL" --home "C:/Users/sentinel/bin" --lit "$USERPROFILE"'
     assert shlex.split(resolved_win) == [
-        "C:/Windows/tool.exe", "--dir", "C:/Sentinel/Clean", "--home", "C:/Users/sentinel/bin", "--lit", "$USERPROFILE",
+        "C:/Windows/tool.exe", "--dir", "C:/Sentinel/$LITERAL", "--home", "C:/Users/sentinel/bin", "--lit", "$USERPROFILE",
     ]
-    # Coordinator lazy-startup/cutover overlay produces identical argv on Windows (including BOM).
+    # Coordinator lazy-startup/cutover overlay produces identical argv on Windows
+    # (including BOM, indirect $LITERAL in helper var, and post-command reassignment).
     for strict_mode in (False, True):
         overlay_win: dict[str, str] = {
             "SYSTEMROOT": "C:/Windows",
@@ -282,7 +286,7 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
 
     # 4d. Windows/handle owner rejection fails closed.
     _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
-    orig_owner_check = install_paths._windows_handle_owner_trusted
+    orig_owner_check = emitter_control_env.windows_handle_owner_trusted
     monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", lambda _fd: False)
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
     monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", orig_owner_check)
@@ -595,6 +599,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
     monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
     monkeypatch.setenv("AGENT_DISPATCH_HOME", str(tmp_path))
     for var in (
+        "AGENT_DISPATCH_TOKEN",
         "AGENT_DISPATCH_CONTROL_TOKEN",
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_URL",
@@ -642,6 +647,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
     own_birth = process_start_time(own_pid)
     assert own_birth
     seen_auth: list[tuple[str, str | None]] = []
+    health_calls: list[int] = []
     active_entry: dict[str, Any] = {}
 
     class _Handler(BaseHTTPRequestHandler):
@@ -659,6 +665,7 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         def do_GET(self) -> None:
             path_only = self.path.split("?", 1)[0]
             if path_only == "/health":
+                health_calls.append(1)
                 self._send_json({
                     "status": "ok",
                     "version": "0.1.0",
@@ -785,8 +792,19 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
 
         emitter._append_receipts("cmd-emitter", [{"id": "t-1", "dedup_key": "dk-1", "status": "queued"}])
 
-        # Case A: Verified coordinator instance -> tick attaches the control bearer on relevance!
-        with main_cli._client(tick_args, ensure=False) as client:
+        # Case A: Verified coordinator instance with autostart enabled (ensure=True) and ambient
+        # HTTP_PROXY set -> bypasses proxy, skips redundant _ensure_local_coordinator probe, and
+        # attaches the control bearer on relevance!
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+        monkeypatch.delenv("AGENT_DISPATCH_NO_AUTOSTART", raising=False)
+        ensure_calls: list[int] = []
+        monkeypatch.setattr(main_cli, "_ensure_local_coordinator", lambda _a: ensure_calls.append(1))
+        health_calls.clear()
+        with main_cli._client(tick_args, ensure=True) as client:
+            assert client._http._trust_env is False
+            assert ensure_calls == []
+            assert len(health_calls) <= 1  # 0 on Windows (kernel listener PID), 1 on POSIX
             emitter.run_tick(
                 client,
                 cmd_reg["spec"],
@@ -799,14 +817,18 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         assert relevance_auth and all(auth == "Bearer sentinel-control-bearer" for auth in relevance_auth)
 
         # Case B: Unrelated process / mismatched birth on stale route port -> withheld without running resolver!
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+        monkeypatch.delenv("ALL_PROXY", raising=False)
         resolver_calls.clear()
         seen_auth.clear()
+        ensure_calls.clear()
         stale_entry = {**active_entry, "process_start_time": "mismatch-birth-token"}
         (tmp_path / "active.json").write_text(
             json.dumps({"schema_version": 1, "active": stale_entry}),
             encoding="utf-8",
         )
-        with main_cli._client(tick_args, ensure=False) as client:
+        with main_cli._client(tick_args, ensure=True) as client:
+            assert ensure_calls == [1]  # unverified route triggers ensure + single rediscovery
             assert client._control_token_source is None
             emitter.run_tick(
                 client,
@@ -822,8 +844,10 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         # Case C: Discovery falls back to default host:port (no active.json) -> withheld without running resolver!
         resolver_calls.clear()
         seen_auth.clear()
+        ensure_calls.clear()
         (tmp_path / "active.json").unlink()
-        with main_cli._client(tick_args, ensure=False) as client:
+        with main_cli._client(tick_args, ensure=True) as client:
+            assert ensure_calls == [1]
             assert client._control_token_source is None
         assert resolver_calls == []
     finally:

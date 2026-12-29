@@ -28,7 +28,7 @@ import httpx
 
 from . import __version__
 from .client import DispatchClient, DispatchError
-from .client_control import control_token_source, resolve_forwarded_client_target
+from .client_control import control_token_source, ensure_or_resolve_forwarded_target, resolve_forwarded_client_target
 from .config import Config as Config  # noqa: F401 -- compatibility export for callers/tests
 from .config import producer_capability as producer_capability_value  # noqa: F401 -- compatibility export
 from .config import (
@@ -332,8 +332,7 @@ def _client(
     worker = task_worker(args)
     if worker is not None:
         return worker.client()
-    if ensure and not read_only:
-        _ensure_local_coordinator(args)
+    prefetched = ensure_or_resolve_forwarded_target(args, ensure_local=_ensure_local_coordinator) if ensure and not read_only else None
     # SSH-transport failover: local coordinator down + a peer configured -> open
     # an SSH port-forward to the peer's loopback coordinator (per-machine key =
     # identity, tokenless) and run this command against it, keeping local context.
@@ -356,9 +355,8 @@ def _client(
             control_token=control_token_source(args, client_control_token),
             tunnel=tunnel,
         )
-    url, token, verified = resolve_forwarded_client_target(
-        args, resolve_default=_resolve_client_target, read_only=read_only,
-    )
+    url, token, verified = prefetched or resolve_forwarded_client_target(
+        args, resolve_default=_resolve_client_target, read_only=read_only)
     from .client_authority import client_authority
 
     authority = client_authority(args)
@@ -369,7 +367,8 @@ def _client(
         args, shared_control_token if use_shared_control else client_control_token,
         shared=use_shared_control, instance_verified=verified,
     )
-    return DispatchClient(url, token=token, control_token=control)
+    extra: dict[str, Any] = {"transport": httpx.HTTPTransport(trust_env=False)} if verified else {}
+    return DispatchClient(url, token=token, control_token=control, **extra)
 
 
 _AUTOSTART_ENV_OPT_OUT = "AGENT_DISPATCH_NO_AUTOSTART"

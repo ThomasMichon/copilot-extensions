@@ -109,7 +109,12 @@ service user's effective policy refuses the launcher.
    cutover, not a no-restart reload. A reconciliation that reports `reused`
    leaves the incumbent's command in place. Keep the prior configuration
    under the same access controls and confirm that the intended generation is
-   serving before treating the edit as applied.
+   serving before treating the edit as applied. Running supervisor-managed
+   relevance emitters also keep their launch-time forwarded command until the
+   supervisor relaunches them; after the coordinator cutover succeeds, restart
+   the installation's supervisor (or relaunch the affected relevance emitter
+   registrations) so emitters pick up the updated command before their next
+   relevance tick.
 4. From an independently authorized control client for that same coordinator,
    run `agent-dispatch control-readiness`. Require `ready: true` and
    `authorized: true` before retrying any protected operation. A cold helper
