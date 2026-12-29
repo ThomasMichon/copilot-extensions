@@ -103,7 +103,7 @@ class Publication:
         return data
 
     def prepare(self) -> None:
-        if sys.platform != "linux" or self.body is None:
+        if sys.platform != "linux" or self.body is None or self.profile_digest is None:
             raise ValueError("named systemd publication requires Linux")
         self.validate()
         if not _ordinary_dir(self.fragment.parent):
@@ -175,6 +175,8 @@ class Publication:
     ) -> None:
         data = self._entry()
         profile = data.get("profileDigest")
+        if profile is None:
+            raise ValueError("unwitnessed registration publication must be rolled back")
         if data["phase"] != "pending":
             raise ValueError("registration rollback must be completed before publication")
         entries = (

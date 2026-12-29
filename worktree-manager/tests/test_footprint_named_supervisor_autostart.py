@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -432,6 +433,45 @@ def test_rollback_handoff_resumes_interrupted_visible_rollback(
     assert (sd.wants / legacy.name).resolve(strict=True) == legacy
     assert execute(migration.apply)["outcome"] == "applied"
     assert link.resolve(strict=True) == target and not record.exists()
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_visible_witnessless_journal_is_rolled_back_before_qualification(
+    setup: _Setup, monkeypatch: pytest.MonkeyPatch, handoff: bool,
+) -> None:
+    home, sd, rendered, execute = setup
+    legacy = sd.legacy("alpha")
+    target = sd.selected("alpha")
+    link = sd.wants / target.name
+    record = publication.journal_path(home, target.name)
+    original_move = publication.move_no_replace
+
+    def interrupt(source: Path, destination: Path) -> None:
+        original_move(source, destination)
+        if destination == link:
+            raise _Interrupted()
+
+    with monkeypatch.context() as injected, pytest.raises(_Interrupted):
+        injected.setattr(publication, "move_no_replace", interrupt)
+        execute(migration.apply)
+    journal = json.loads(record.read_text())
+    assert journal.pop("profileDigest")
+    record.write_text(json.dumps(journal))
+    for root in (home / ".agent-dispatch", home / ".copilot-extensions" / "apps" / "agent-dispatch"):
+        (root / "supervisors" / "alpha.env").write_text("AGENT_DISPATCH_SUPERVISE_LABELS=edited\n")
+
+    backend = backends.SystemdBackend(sd.units, systemctl=sd)
+    with target.open("rb") as prior:
+        if handoff:
+            named.finalize_visible_before_registration_handoff(home, backend)
+            assert not link.is_symlink() and not target.exists() and rendered == ["alpha"]
+        else:
+            held = registrations.read_ledger(home)[f"{backends.SYSTEMD_UNIT}:{legacy.name}"]
+            report = named.reconcile(home, backend=backend, migration_id=held["heldBy"])
+            assert report["errors"] == [] and report["profiles"][0]["status"] == "enabled"
+            assert link.resolve(strict=True) == target and rendered == ["alpha", "alpha"]
+            assert not os.path.samestat(os.fstat(prior.fileno()), target.stat())
+    assert not record.exists()
 
 
 def test_old_selected_dispatch_payload_cannot_claim_new_registration_support(

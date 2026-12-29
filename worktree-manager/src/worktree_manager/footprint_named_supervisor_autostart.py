@@ -231,7 +231,7 @@ def finalize_visible_before_registration_handoff(
                 raise ValueError("footprint or legacy hold changed before registration handoff")
 
         publication = Publication(home, fragment, link, body, entry, validate)
-        if publication.rolling_back():
+        if publication.rolling_back() or publication.profile_witness() is None:
             publication.rollback(lambda: backend._call("daemon-reload"))
         else:
             profile = match[1]
@@ -267,7 +267,7 @@ def _publish(
         home, fragment, link, body, entry, validate, profile_digest=profile_digest,
     )
 
-    if publication.rolling_back():
+    if publication.rolling_back() or (publication.pending() and publication.profile_witness() is None):
         publication.rollback(lambda: backend._call("daemon-reload"))
         initial = _show(backend, name)
     pending = publication.pending()
@@ -294,7 +294,7 @@ def _publish(
     try:
         publication.publish(
             lambda: _check_effective(backend, fragment, link, body),
-            validate_profile=lambda witness: validate_profile(witness or profile_digest),
+            validate_profile=validate_profile,
         )
     except (OSError, ValueError, backends.RegistrationError):
         publication.rollback(lambda: backend._call("daemon-reload"))
@@ -377,9 +377,12 @@ def reconcile(
                 None, entry, validate,
             )
             try:
-                snapshot = _profile_witness(
-                    old, root, profile, recovery.profile_witness() if pending else None,
-                )
+                witness = recovery.profile_witness() if pending else None
+                if pending and (witness is None or recovery.rolling_back()):
+                    recovery.rollback(lambda: backend._call("daemon-reload"))
+                    pending, witness = False, None
+                    new_state = _show(backend, target)
+                snapshot = _profile_witness(old, root, profile, witness)
                 body = _render(home, root, profile)
                 validate_profile(snapshot)
             except _ProfileChanged:
