@@ -499,11 +499,11 @@ def _external_command_env(spec: dict[str, Any]) -> dict[str, str]:
     """Build an external command environment without forwarding Dispatch control credentials."""
     from ..install_paths import strip_control_credential_env
 
-    return {
-        **strip_control_credential_env(os.environ),
+    return strip_control_credential_env({
+        **os.environ,
         **(spec.get("env") or {}),
         RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-    }
+    })
 
 
 def run_side_load(

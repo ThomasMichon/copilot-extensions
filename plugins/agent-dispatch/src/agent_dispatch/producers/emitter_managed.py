@@ -66,7 +66,7 @@ def load_grant(
         completed = runner(
             command,
             cwd=cwd,
-            env={**strip_control_credential_env(os.environ), **(spec.get("env") or {})},
+            env=strip_control_credential_env({**os.environ, **(spec.get("env") or {})}),
             timeout=config.get("timeout_seconds", 30),
             check=False,
             capture_output=True,

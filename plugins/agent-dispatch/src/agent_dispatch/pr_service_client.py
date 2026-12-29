@@ -494,9 +494,12 @@ class PRServiceClient:
             if self._credential_runner is not None:
                 proc = self._credential_runner(self.config.credential_command, timeout)
             else:
+                from .install_paths import strip_control_credential_env
+
                 proc = subprocess.run(
                     list(self.config.credential_command),
                     stdin=subprocess.DEVNULL,
+                    env=strip_control_credential_env(os.environ),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

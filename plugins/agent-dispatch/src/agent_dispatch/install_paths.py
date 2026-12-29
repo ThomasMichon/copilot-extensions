@@ -26,6 +26,26 @@ _CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
     "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
 })
 _MAX_SERVICE_ENV_BYTES = 64 * 1024
+_MAX_EXPANDED_VALUE_LEN = 8 * 1024
+_MAX_TOTAL_EXPANDED_BYTES = 64 * 1024
+_DISALLOWED_COMMAND_EXPANSION_KEYS = frozenset({
+    "AGENT_DISPATCH_TOKEN",
+    "AGENT_DISPATCH_TOKEN_COMMAND",
+    "AGENT_DISPATCH_CONTROL_TOKEN",
+    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+    "AGENT_DISPATCH_SHARED_TOKEN",
+    "AGENT_DISPATCH_SHARED_TOKEN_COMMAND",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
+    "AGENT_DISPATCH_PRODUCER_CAPABILITY",
+    "AGENT_DISPATCH_PRODUCER_CAPABILITY_COMMAND",
+})
+_DISALLOWED_CREDENTIAL_REF_RE = re.compile(
+    r"(?:\$\{?|%)(?:"
+    + "|".join(sorted(_DISALLOWED_COMMAND_EXPANSION_KEYS, key=len, reverse=True))
+    + r")(?:[}%]|(?![A-Za-z0-9_]))",
+    re.IGNORECASE,
+)
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
 SCOPED_SERVICE_HASH_LENGTH = 12
 
@@ -600,6 +620,184 @@ def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k not in _CONTROL_CREDENTIAL_ENV_KEYS}
 
 
+def _extract_service_env_refs(value: str, *, windows: bool) -> list[str]:
+    pattern = _WINDOWS_ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
+    refs: list[str] = []
+    for match in pattern.finditer(value):
+        token = match.group(0)
+        if windows:
+            if token.startswith("'") or match.group("unclosed") is not None or token in ("$$", "%%"):
+                continue
+            name = next(group for group in match.groups() if group is not None).upper()
+        else:
+            if match.lastgroup == "unclosed":
+                continue
+            name = match.group(1)
+            if name.startswith("{"):
+                name = name[1:-1]
+        refs.append(name)
+    return refs
+
+
+def _expand_service_env_value_bounded(
+    value: str, env: Mapping[str, str], *, windows: bool, max_len: int,
+) -> str | None:
+    pattern = _WINDOWS_ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
+    parts: list[str] = []
+    pos = 0
+    total_len = 0
+    for match in pattern.finditer(value):
+        start, end = match.span()
+        if start > pos:
+            chunk = value[pos:start]
+            total_len += len(chunk)
+            if total_len > max_len:
+                return None
+            parts.append(chunk)
+        token = match.group(0)
+        if windows:
+            if token.startswith("'") or match.group("unclosed") is not None:
+                replacement = token
+            elif token in ("$$", "%%"):
+                replacement = token[0]
+            else:
+                name = next(group for group in match.groups() if group is not None).upper()
+                replacement = env.get(name, token)
+        else:
+            if match.lastgroup == "unclosed":
+                replacement = token
+            else:
+                name = match.group(1)
+                if name.startswith("{"):
+                    name = name[1:-1]
+                replacement = env.get(name, token)
+        total_len += len(replacement)
+        if total_len > max_len:
+            return None
+        parts.append(replacement)
+        pos = end
+    if pos < len(value):
+        tail = value[pos:]
+        total_len += len(tail)
+        if total_len > max_len:
+            return None
+        parts.append(tail)
+    return "".join(parts)
+
+
+def _stat_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_size, info.st_mtime_ns)
+
+
+def _ordinary_regular_file(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
+
+
+def _windows_handle_owner_trusted(fd: int) -> bool:
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    from agent_procutil import _daemon_instance_owner
+
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+        advapi, kernel = _daemon_instance_owner._apis()
+        advapi.GetSecurityInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi.GetSecurityInfo.restype = wintypes.DWORD
+        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        error = advapi.GetSecurityInfo(
+            wintypes.HANDLE(handle),
+            1,
+            1,
+            ctypes.byref(owner),
+            None,
+            None,
+            None,
+            ctypes.byref(descriptor),
+        )
+        if error:
+            return False
+        try:
+            owner_sid = _daemon_instance_owner._sid_text(owner)
+        finally:
+            kernel.LocalFree(descriptor)
+        return bool(owner_sid) and owner_sid in _daemon_instance_owner._current_sids(os.getpid())
+    except (OSError, ValueError):
+        return False
+
+
+def _read_trusted_service_env_bytes(env_file: Path) -> bytes | None:
+    try:
+        before = env_file.lstat()
+    except OSError:
+        return None
+    if not _ordinary_regular_file(before) or before.st_size > _MAX_SERVICE_ENV_BYTES:
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    getuid = getattr(os, "getuid", None)
+    try:
+        fd = os.open(env_file, flags)
+    except OSError:
+        return None
+    try:
+        stream = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with stream:
+            actual = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(actual.st_mode)
+                or actual.st_size > _MAX_SERVICE_ENV_BYTES
+                or _stat_stamp(before) != _stat_stamp(actual)
+                or (getuid is not None and actual.st_uid != getuid())
+                or not _windows_handle_owner_trusted(stream.fileno())
+            ):
+                return None
+            raw = stream.read(_MAX_SERVICE_ENV_BYTES + 1)
+            after = os.fstat(stream.fileno())
+    except OSError:
+        return None
+    if (
+        len(raw) > _MAX_SERVICE_ENV_BYTES
+        or _stat_stamp(actual) != _stat_stamp(after)
+        or actual.st_ctime_ns != after.st_ctime_ns
+    ):
+        return None
+    try:
+        named_after = env_file.lstat()
+    except OSError:
+        return None
+    if (
+        not _ordinary_regular_file(named_after)
+        or _stat_stamp(before) != _stat_stamp(named_after)
+        or before.st_ctime_ns != named_after.st_ctime_ns
+    ):
+        return None
+    return raw
+
+
 def resolve_emitter_control_token_command(
     root: Path,
     *,
@@ -608,50 +806,65 @@ def resolve_emitter_control_token_command(
     """Read and validate ONLY ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from ``<root>/service.env``.
 
     Fail-closed: returns ``None`` when ``service.env`` is absent, redirected,
-    unreadable, malformed, lacks ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND``, or
-    declares an empty/unparseable command. Never executes the command, never
+    untrusted, unreadable, malformed, exceeds size/expansion bounds, lacks
+    ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND``, references credential env keys,
+    or declares an empty/unparseable command. Never executes the command, never
     logs its value, never copies plaintext ``AGENT_DISPATCH_CONTROL_TOKEN``,
     and never mutates ``base_env`` or ``os.environ``.
     """
     env_file = root / "service.env"
-    try:
-        info = env_file.lstat()
-    except OSError:
-        return None
-    getuid = getattr(os, "getuid", None)
-    if (
-        stat.S_ISLNK(info.st_mode)
-        or getattr(info, "st_file_attributes", 0) & 0x400
-        or not stat.S_ISREG(info.st_mode)
-        or info.st_size > _MAX_SERVICE_ENV_BYTES
-        or (getuid is not None and info.st_uid != getuid())
-    ):
+    raw_bytes = _read_trusted_service_env_bytes(env_file)
+    if raw_bytes is None:
         return None
     from .registrar_discovery import _parse_env_file
 
     try:
-        raw_service = _parse_env_file(env_file, strict=True)
+        raw_service = _parse_env_file(env_file, strict=True, content=raw_bytes)
     except (OSError, ValueError, UnicodeDecodeError):
         return None
     windows = os.name == "nt"
-    if not any(
-        (key.upper() if windows else key) == CONTROL_TOKEN_COMMAND_ENV
-        for key in raw_service
-    ):
-        return None
-    source = os.environ if base_env is None else base_env
-    scratch = (
-        {k.upper(): v for k, v in source.items()}
-        if windows
-        else dict(source)
-    )
-    scratch[INSTALL_DIR_ENV] = str(root)
-    expanded: str | None = None
-    for key, raw_value in raw_service.items():
-        norm_key = key.upper() if windows else key
-        val = _expand_service_env_value(raw_value, scratch)
-        scratch[norm_key] = val
+    items = [(key.upper() if windows else key, value) for key, value in raw_service.items()]
+    target_idx = -1
+    for idx, (norm_key, _value) in enumerate(items):
         if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+            target_idx = idx
+    if target_idx < 0:
+        return None
+    needed_keys: set[str] = {CONTROL_TOKEN_COMMAND_ENV}
+    needed_indices: list[int] = []
+    for idx in range(target_idx, -1, -1):
+        norm_key, raw_value = items[idx]
+        if norm_key not in needed_keys:
+            continue
+        if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_value):
+            return None
+        needed_indices.append(idx)
+        for ref in _extract_service_env_refs(raw_value, windows=windows):
+            if ref.upper() in _DISALLOWED_COMMAND_EXPANSION_KEYS:
+                return None
+            needed_keys.add(ref)
+    needed_indices.reverse()
+    source = os.environ if base_env is None else base_env
+    scratch = {
+        (k.upper() if windows else k): v
+        for k, v in source.items()
+        if k.upper() not in _DISALLOWED_COMMAND_EXPANSION_KEYS
+    }
+    scratch[INSTALL_DIR_ENV] = str(root)
+    total_expanded_bytes = 0
+    expanded: str | None = None
+    for idx in needed_indices:
+        norm_key, raw_value = items[idx]
+        val = _expand_service_env_value_bounded(
+            raw_value, scratch, windows=windows, max_len=_MAX_EXPANDED_VALUE_LEN,
+        )
+        if val is None:
+            return None
+        total_expanded_bytes += len(val.encode("utf-8"))
+        if total_expanded_bytes > _MAX_TOTAL_EXPANDED_BYTES:
+            return None
+        scratch[norm_key] = val
+        if idx == target_idx:
             expanded = val
     if not isinstance(expanded, str):
         return None

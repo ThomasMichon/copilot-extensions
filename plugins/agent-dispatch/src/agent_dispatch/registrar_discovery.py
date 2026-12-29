@@ -716,7 +716,7 @@ def _parse_env_file(path: Path, *, strict: bool = False, content: bytes | None =
     """Parse a simple ``KEY=VALUE`` env file (``#`` comments + blanks skipped)."""
     out: dict[str, str] = {}
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
+        if content is None and not stat.S_ISREG(path.stat().st_mode):
             if strict:
                 raise RegistrarError("legacy profile requires a regular file")
             return out

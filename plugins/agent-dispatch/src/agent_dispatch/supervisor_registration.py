@@ -701,9 +701,16 @@ def _emitter_entitled_to_local_control_command(
             found_reg_id = arg.split("=", 1)[1]
     if found_reg_id != reg_id:
         return False
-    if (_get_env_key(env, "AGENT_DISPATCH_TASK_AUTHORITY") or "").strip().lower() == "central":
+    authority = (_get_env_key(env, "AGENT_DISPATCH_TASK_AUTHORITY") or "").strip().lower()
+    if authority not in {"", "local"}:
         return False
     if (_get_env_key(env, "AGENT_DISPATCH_URL") or "").strip():
+        return False
+    if (_get_env_key(env, "AGENT_DISPATCH_ENDPOINT") or "").strip():
+        return False
+    if (_get_env_key(env, "AGENT_DISPATCH_WSL_WINDOWS_CLIENT") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }:
         return False
     if (_get_env_key(env, "AGENT_DISPATCH_CONTROL_TOKEN") or "").strip():
         return False
@@ -734,6 +741,7 @@ def _registration_child_env(
         return None
     child_env = dict(source_env)
     _set_env_key(child_env, CONTROL_TOKEN_COMMAND_ENV, command_ref)
+    _set_env_key(child_env, "AGENT_DISPATCH_TASK_AUTHORITY", "local")
     return child_env
 
 
@@ -771,23 +779,14 @@ class SubprocessLauncher:
             Path(__file__).resolve(),
         )
         cwd_arg = str(root) if self.cwd else self.cwd
-        if child_env is not None:
-            handle: ProcHandle = spawn_instance(
-                command,
-                instance=spec,
-                stdin=subprocess.DEVNULL,
-                cwd=cwd_arg,
-                env=child_env,
-                **no_window_kwargs(),
-            )
-        else:
-            handle = spawn_instance(
-                command,
-                instance=spec,
-                stdin=subprocess.DEVNULL,
-                cwd=cwd_arg,
-                **no_window_kwargs(),
-            )
+        handle: ProcHandle = spawn_instance(
+            command,
+            instance=spec,
+            stdin=subprocess.DEVNULL,
+            cwd=cwd_arg,
+            env=child_env,
+            **no_window_kwargs(),
+        )
         return handle
 
 

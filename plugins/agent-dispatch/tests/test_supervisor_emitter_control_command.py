@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agent_dispatch import install_paths, supervisor_registration
+from agent_dispatch import install_paths, pr_service_client, procutil, supervisor_registration
 from agent_dispatch.producers import emitter, emitter_managed, emitter_relevance
 from agent_dispatch.registrations import RegistrationKind
 from agent_dispatch.task_relevance_contract import emitter_spec_revision
@@ -27,10 +28,13 @@ def _pr_reviewer_emitter_reg(
         "id": "pr-review-emitter",
         "interval_seconds": 60,
         "pr_service_reviewer": {
-            "provider": "ado",
-            "repo": "org/project/repo",
-            "review_labels": ["review-lane"],
-            "task_repo": "org/project/repo",
+            "target": "ado-review-target",
+            "reviewer": "reviewer-sentinel",
+            "provider": "azure-devops",
+            "endpoint": "https://dev.azure.com/example-org",
+            "expected_repo": "ExampleProject/example-repo",
+            "task_label": "review-lane",
+            "dispatch_repo": "dev.azure.com/example-org/ExampleProject/example-repo",
             "evaluator_ref": "declared:test-plugin:review-eval",
         },
     }
@@ -116,10 +120,57 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         base_env={"SystemRoot": "C:/Windows", "UserProfile": "C:/Users/sentinel"},
     )
     assert resolved_win == '"C:/Windows/tool.exe" --home "C:/Users/sentinel/bin"'
+    monkeypatch.setattr(install_paths, "os", os)
 
     # 4. Plaintext AGENT_DISPATCH_CONTROL_TOKEN alone (no _COMMAND) -> None!
     _write_service_env(tmp_path, "AGENT_DISPATCH_CONTROL_TOKEN=sentinel-plaintext-only\n")
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+
+    # 4b. Direct or indirect expansion of plaintext credential keys -> fail closed (None)!
+    for tainted_content, base in (
+        (
+            "AGENT_DISPATCH_CONTROL_TOKEN=sentinel-secret\n"
+            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=printf %s "$AGENT_DISPATCH_CONTROL_TOKEN"\n',
+            {},
+        ),
+        (
+            "AGENT_DISPATCH_TOKEN=sentinel-data\n"
+            "STEP1=$AGENT_DISPATCH_TOKEN\n"
+            "STEP2=$STEP1\n"
+            "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo $STEP2\n",
+            {},
+        ),
+        (
+            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo "${AGENT_DISPATCH_SHARED_CONTROL_TOKEN}"\n',
+            {"AGENT_DISPATCH_SHARED_CONTROL_TOKEN": "sentinel-shared-secret"},
+        ),
+    ):
+        _write_service_env(tmp_path, tainted_content)
+        assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env=base) is None
+
+    # 4c. Bounded transitive expansion: reject expansion bombs, ignore unrelated huge vars!
+    bomb_lines = ["B0=" + ("x" * 128)]
+    for i in range(1, 10):
+        bomb_lines.append(f"B{i}=$B{i - 1}$B{i - 1}")
+    # Unrelated bomb does not affect a clean command.
+    _write_service_env(
+        tmp_path,
+        "\n".join([*bomb_lines, "SAFE_BIN=/opt/sentinel", 'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="$SAFE_BIN/helper" get\n']),
+    )
+    assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) == '"/opt/sentinel/helper" get'
+    # Bomb referenced by AGENT_DISPATCH_CONTROL_TOKEN_COMMAND fails closed.
+    _write_service_env(
+        tmp_path,
+        "\n".join([*bomb_lines, "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo $B9\n"]),
+    )
+    assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+
+    # 4d. Windows/handle owner rejection fails closed.
+    _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
+    orig_owner_check = install_paths._windows_handle_owner_trusted
+    monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", lambda _fd: False)
+    assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+    monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", orig_owner_check)
 
     # 5. Empty, unparseable quotes, and malformed service.env lines -> fail closed (None).
     for bad_content in (
@@ -167,6 +218,8 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         "AGENT_DISPATCH_CONTROL_TOKEN",
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
         "AGENT_DISPATCH_TASK_AUTHORITY",
         "UNRELATED_SERVICE_VAR",
     ):
@@ -182,8 +235,9 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     monkeypatch.setattr(supervisor_registration, "spawn_instance", _fake_spawn)
     launcher = supervisor_registration.SubprocessLauncher(cwd=str(tmp_path))
 
-    # 1. Entitled local pr_service_reviewer emitter with relevance -> receives ONLY the command ref!
+    # 1. Entitled local pr_service_reviewer emitter with relevance -> valid spec + pinned local authority!
     pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
+    emitter.validate_spec(pr_reg["spec"], resolve_resources=False)
     pr_cmd = supervisor_registration.build_command(
         pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
     )
@@ -191,14 +245,16 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     env1 = launched[-1][1].get("env")
     assert isinstance(env1, dict)
     assert env1["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
+    assert env1["AGENT_DISPATCH_TASK_AUTHORITY"] == "local"
     assert "AGENT_DISPATCH_HOST" not in env1
     assert "AGENT_DISPATCH_TOKEN" not in env1
     assert "UNRELATED_SERVICE_VAR" not in env1
     assert "AGENT_DISPATCH_CONTROL_TOKEN" not in env1
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in os.environ
 
-    # 2. Entitled local command emitter with relevance -> receives ONLY the command ref!
+    # 2. Entitled local command emitter with relevance -> valid spec + pinned local authority!
     cmd_reg = _command_emitter_reg(with_relevance=True)
+    emitter.validate_spec(cmd_reg["spec"], resolve_resources=False)
     cmd_argv = supervisor_registration.build_command(
         cmd_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "cmd.emitter.json"),
     )
@@ -206,6 +262,7 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     env2 = launched[-1][1].get("env")
     assert isinstance(env2, dict)
     assert env2["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
+    assert env2["AGENT_DISPATCH_TASK_AUTHORITY"] == "local"
     assert "UNRELATED_SERVICE_VAR" not in env2
 
     # 3. Non-entitled units MUST NOT receive env injection from service.env!
@@ -324,23 +381,24 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     ]
     for reg, cmd in non_entitled:
         launcher.launch(reg, cmd)
-        assert "env" not in launched[-1][1], f"unexpected env injection for {reg['id']} / {cmd}"
+        assert launched[-1][1].get("env") is None, f"unexpected env injection for {reg['id']} / {cmd}"
 
-    # 4. Central task authority or explicit AGENT_DISPATCH_URL in ambient env -> no local injection!
-    monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
-    launcher.launch(pr_reg, pr_cmd)
-    assert "env" not in launched[-1][1]
-    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY")
-
-    monkeypatch.setenv("AGENT_DISPATCH_URL", "http://remote.example:9847")
-    launcher.launch(pr_reg, pr_cmd)
-    assert "env" not in launched[-1][1]
-    monkeypatch.delenv("AGENT_DISPATCH_URL")
+    # 4. Non-local authority, explicit URL/ENDPOINT, or WSL Windows-client mode -> no local injection!
+    for env_key, env_val in (
+        ("AGENT_DISPATCH_TASK_AUTHORITY", "central"),
+        ("AGENT_DISPATCH_URL", "http://remote.example:9847"),
+        ("AGENT_DISPATCH_ENDPOINT", "http://127.0.0.1:9999"),
+        ("AGENT_DISPATCH_WSL_WINDOWS_CLIENT", "1"),
+    ):
+        monkeypatch.setenv(env_key, env_val)
+        launcher.launch(pr_reg, pr_cmd)
+        assert launched[-1][1].get("env") is None, f"unexpected injection when {env_key}={env_val}"
+        monkeypatch.delenv(env_key)
 
     # 5. Explicit ambient operator override is preserved (never overwritten by service.env).
     monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "explicit-operator-sentinel")
     launcher.launch(pr_reg, pr_cmd)
-    assert "env" not in launched[-1][1]
+    assert launched[-1][1].get("env") is None
 
 
 def test_emitter_external_subprocesses_strip_control_credentials(
@@ -420,6 +478,11 @@ def test_emitter_external_subprocesses_strip_control_credentials(
         "interval_seconds": 60,
         "command": ["sentinel-producer", "--emit"],
         "task_output": "json",
+        "env": {
+            "AGENT_DISPATCH_CONTROL_TOKEN": "spec-injected-direct",
+            "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "spec-injected-cmd",
+            "SPEC_SAFE_VAR": "keep-spec",
+        },
         "side_load": {"command": ["sentinel-producer", "--side-load", "{change_ref}"]},
         "relevance": {
             "command": ["sentinel-check", "--reconcile"],
@@ -459,6 +522,26 @@ def test_emitter_external_subprocesses_strip_control_credentials(
     with pytest.raises(ValueError, match="grant resolution failed"):
         emitter_managed.load_grant(client, spec, runner=_recording_runner)
 
+    # 5. PRServiceClient._bearer_token (external PR-service credential_command)
+    pr_client_envs: list[dict[str, str]] = []
+
+    def _fake_pr_subprocess_run(_cmd: list[str], **kwargs: Any) -> Any:
+        pr_client_envs.append(dict(kwargs.get("env") or {}))
+        return SimpleNamespace(returncode=0, stdout="sentinel-pr-bearer\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_pr_subprocess_run)
+    helper_path = tmp_path / "pr-cred-helper"
+    conn = pr_service_client.PRServiceConnectionConfig(
+        url="https://pr-service.example",
+        credential_command=(str(helper_path), "--get"),
+    )
+    pr_client = pr_service_client.PRServiceClient(conn)
+    assert pr_client._bearer_token() == "sentinel-pr-bearer"
+    assert len(pr_client_envs) == 1
+
+    # 6. procutil.agent_worktrees_environment (used by resolve_execution_resources)
+    wt_env = procutil.agent_worktrees_environment()
+
     assert len(captured_envs) == 4
     forbidden = {
         "AGENT_DISPATCH_CONTROL_TOKEN",
@@ -469,4 +552,9 @@ def test_emitter_external_subprocesses_strip_control_credentials(
     for seen in captured_envs:
         upper_keys = {k.upper() for k in seen}
         assert not (upper_keys & forbidden), f"control credential leaked to external command: {upper_keys & forbidden}"
+        assert seen.get("SAFE_AMBIENT_VAR") == "keep-me"
+        assert seen.get("SPEC_SAFE_VAR") == "keep-spec"
+    for seen in [*pr_client_envs, wt_env]:
+        upper_keys = {k.upper() for k in seen}
+        assert not (upper_keys & forbidden), f"control credential leaked to helper subprocess: {upper_keys & forbidden}"
         assert seen.get("SAFE_AMBIENT_VAR") == "keep-me"
