@@ -69,16 +69,22 @@ class ProducerTurnEvidence:
                 signal, _ = derive_turn_state([event])
                 if signal is None:
                     continue
-                stamp = event.get("timestamp")
-                timed = isinstance(stamp, (int, float)) and math.isfinite(stamp) and stamp > 0
+                raw_stamp = event.get("timestamp")
+                stamp = (
+                    float(raw_stamp)
+                    if isinstance(raw_stamp, (int, float))
+                    and math.isfinite(raw_stamp)
+                    and raw_stamp > 0
+                    else None
+                )
                 kind = event["type"]
                 tool_id = event["data"].get("toolCallId")
                 if kind == "tool.execution_complete" and isinstance(tool_id, str):
                     started = open_tools.get(tool_id)
-                    if started is not None and (not timed or stamp >= started):
+                    if started is not None and (stamp is None or stamp >= started):
                         del open_tools[tool_id]
                         tools_changed = True
-                if not timed:
+                if stamp is None:
                     if not replay:
                         state, observed = None, True
                     continue

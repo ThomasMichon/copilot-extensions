@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 from fastapi import FastAPI
@@ -18,7 +18,12 @@ SID = "producer"
 ROOT = f"/api/v1/live-sessions/{SID}"
 
 
-def _setup(db: Database, *, backfill: bool = False) -> tuple[TestClient, LiveEventStore, dict]:
+class _Producer(TypedDict):
+    pid: int
+    process_started_at: float
+
+
+def _setup(db: Database, *, backfill: bool = False) -> tuple[TestClient, LiveEventStore, _Producer]:
     app = FastAPI()
     app.include_router(live_sessions.router)
     app.state.db = db
@@ -26,19 +31,19 @@ def _setup(db: Database, *, backfill: bool = False) -> tuple[TestClient, LiveEve
     now = time.time()
     app.state.history_backfill = HistoryBackfill(started_at=now + 10 if backfill else 0)
     client = TestClient(app)
-    producer = {"pid": 123, "process_started_at": now - 10}
+    producer = _Producer(pid=123, process_started_at=now - 10)
     assert client.post("/api/v1/live-sessions", json={"session_id": SID, **producer}).is_success
     return client, store, producer
 
 
-def _event(kind: str, key: str, timestamp: Any = None, **fields: Any) -> dict:
+def _event(kind: str, key: str, timestamp: Any = None, **fields: Any) -> dict[str, Any]:
     return {"type": kind, "id": key, "timestamp": timestamp, **fields}
 
 
 def test_only_ordered_root_sdk_events_are_positive_turn_evidence(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
 
-    def send(*events: dict) -> tuple[Any, ...]:
+    def send(*events: dict[str, Any]) -> tuple[Any, ...]:
         result = client.post(f"{ROOT}/events", json={"producer": producer, "events": events})
         assert result.is_success, result.text
         row = client.get(ROOT).json()
@@ -101,11 +106,13 @@ def test_replaced_producer_cannot_update_the_same_session_id(tmp_db: Database) -
 def test_only_proven_tools_keep_a_qualified_turn_running(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db)
 
-    def send(*events: dict) -> str | None:
+    def send(*events: dict[str, Any]) -> str | None:
         assert client.post(
             f"{ROOT}/events", json={"producer": producer, "events": events}
         ).is_success
-        return client.get(ROOT).json()["turn_state"]
+        state = client.get(ROOT).json()["turn_state"]
+        assert state is None or isinstance(state, str)
+        return state
 
     tool = {"toolCallId": "root-call", "toolName": "example"}
     assert (
@@ -227,7 +234,9 @@ def test_replacement_does_not_inherit_a_predecessors_held_events(tmp_db: Databas
     )
     replacement = {"pid": 123, "process_started_at": original["process_started_at"] + 1}
     # The replacement is registered in this daemon generation, not its predecessor's.
-    client.app.state.history_backfill.started_at = time.time()
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.started_at = time.time()
     assert client.post("/api/v1/live-sessions", json={"session_id": SID, **replacement}).is_success
     assert (
         client.post(
