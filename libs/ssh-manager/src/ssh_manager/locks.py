@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import atexit
 import json
 import logging
 import math
@@ -34,11 +35,14 @@ import os
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 log = logging.getLogger("ssh-manager")
+_PENDING_LOCK = threading.Lock()
+_PENDING_RELEASES: dict[Path, TargetLock] = {}
 
 # Windows GetExitCodeProcess sentinel for a process that is still running.
 _STILL_ACTIVE = 259
@@ -467,6 +471,7 @@ class TargetLock:
 
     def acquire(self, *, force: bool = False) -> TargetLock:
         """Acquire the lock, refusing ``--force`` eviction of protected/ambiguous holders."""
+        drain_pending_releases()
         self._dir.mkdir(parents=True, exist_ok=True)
         empty_waits = 0
         for _ in range(50):
@@ -475,6 +480,8 @@ class TargetLock:
             empty_reservation = False
             with self._mutation_guard():
                 if self._publish_self():
+                    with _PENDING_LOCK:
+                        _PENDING_RELEASES.pop(self.path, None)
                     self._held = True
                     return self
                 holder, holder_stat, raw = self._read_lock_state()
@@ -490,6 +497,8 @@ class TargetLock:
                 elif holder.pid <= 0:
                     raise TargetBusyError(self.target, holder, force_refused=force) from None
                 elif holder.pid == os.getpid():
+                    with _PENDING_LOCK:
+                        _PENDING_RELEASES.pop(self.path, None)
                     self._held = True
                     return self
                 elif not pid_alive(holder.pid):
@@ -529,10 +538,12 @@ class TargetLock:
         except OSError:
             pass
 
-    def release(self) -> None:
+    def release(self, *, _draining: bool = False) -> None:
         """Release the lock if this process holds it."""
         if not self._held:
             return
+        if not _draining:
+            drain_pending_releases(exclude=self.path)
         last_error: OSError | None = None
         for attempt in range(3):
             try:
@@ -543,11 +554,15 @@ class TargetLock:
                     remaining = self.read_holder()
                     if remaining is None or remaining.pid != os.getpid():
                         self._held = False
-                    return
+                        with _PENDING_LOCK:
+                            _PENDING_RELEASES.pop(self.path, None)
+                        return
             except OSError as exc:
                 last_error = exc
-                if attempt < 2:
-                    time.sleep(0.05)
+            if attempt < 2:
+                time.sleep(0.05)
+        with _PENDING_LOCK:
+            _PENDING_RELEASES[self.path] = self
         if last_error is not None:
             raise last_error
 
@@ -556,3 +571,20 @@ class TargetLock:
 
     def __exit__(self, *exc: object) -> None:
         self.release()
+
+
+def drain_pending_releases(*, exclude: Path | None = None) -> None:
+    """Retry any previously failed guarded releases retained by this process."""
+    with _PENDING_LOCK:
+        items = [
+            lock for path, lock in list(_PENDING_RELEASES.items())
+            if path != exclude
+        ]
+    for lock in items:
+        try:
+            lock.release(_draining=True)
+        except OSError:
+            pass
+
+
+atexit.register(drain_pending_releases)

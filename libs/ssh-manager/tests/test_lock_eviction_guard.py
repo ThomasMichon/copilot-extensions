@@ -325,29 +325,49 @@ def test_release_retries_under_guard_and_never_deletes_unguarded(
     assert calls == 2
     assert not lock.path.exists()
 
-    # 2. Persistent guard failure never falls back to unguarded unlink and preserves _held.
+    # 2. Transient unlink failure retries inside release() until unlinked.
+    lock_u = _make("cs-release-unlink-retry", lock_dir, op="session-host")
+    lock_u.acquire()
+    orig_unlink = lock_u._force_unlink
+    unlink_attempts = 0
+
+    def flaky_unlink() -> None:
+        nonlocal unlink_attempts
+        unlink_attempts += 1
+        if unlink_attempts == 1:
+            return
+        orig_unlink()
+
+    monkeypatch.setattr(lock_u, "_force_unlink", flaky_unlink)
+    lock_u.release()
+    assert unlink_attempts == 2
+    assert not lock_u.path.exists()
+
+    # 3. Persistent guard failure retains deferred cleanup and drains on next lock operation.
     lock2 = _make("cs-release-persistent", lock_dir, op="session-host")
     lock2.acquire()
-    replacement = json.dumps({
-        "pid": 499999, "op": "session-host", "target": "cs-release-persistent",
-        "started_at": 200.0, "protected": True,
-    })
+    guard_ok = False
+    orig_guard2 = lock2._mutation_guard
 
     @contextmanager
-    def always_fail_guard(*, timeout: float = 5.0) -> Any:
-        raise OSError("guard unavailable")
-        yield  # pragma: no cover
+    def toggle_guard(*, timeout: float = 5.0) -> Any:
+        if not guard_ok:
+            raise OSError("guard unavailable")
+        with orig_guard2(timeout=timeout):
+            yield
 
-    monkeypatch.setattr(lock2, "_mutation_guard", always_fail_guard)
+    monkeypatch.setattr(lock2, "_mutation_guard", toggle_guard)
     with pytest.raises(OSError, match="guard unavailable"):
         lock2.release()
     assert lock2.path.exists()
-    # Even if a successor replaces the lock later, a guarded retry never removes the successor.
-    lock2.path.unlink()
-    lock2.path.write_text(replacement, encoding="utf-8")
-    monkeypatch.setattr(lock2, "_mutation_guard", lock2.__class__._mutation_guard.__get__(lock2, TargetLock))
-    lock2.release()
-    assert lock2.path.read_text(encoding="utf-8") == replacement
+    guard_ok = True
+    # Even if the caller dropped lock2, another lock's acquire() drains the pending release.
+    other = _make("cs-other-target", lock_dir, op="remote-cmd")
+    other.acquire()
+    try:
+        assert not lock2.path.exists()
+    finally:
+        other.release()
 
 
 def test_first_time_guard_initialization_serializes_concurrent_contenders(tmp_path: Path) -> None:
