@@ -17,12 +17,17 @@ from .queue import TaskQueue
 from .task_authority import resolve_task_authority
 
 
+_REFRESH_ID_PATTERN = r"^[A-Za-z0-9._:-]+$"
+
+
 class RefreshRequestBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="runtime/guidance refresh", min_length=1, max_length=500)
     grace_seconds: float = Field(default=DEFAULT_REFRESH_GRACE_SECONDS, gt=0, le=86400)
-    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    request_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_REFRESH_ID_PATTERN
+    )
     sender: str = Field(default="operator", min_length=1, max_length=128)
     dry_run: bool = False
 
@@ -31,7 +36,7 @@ class SuspendForUpdateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     worker_id: str | None = Field(default=None, min_length=1, max_length=256)
-    refresh_id: str = Field(min_length=1, max_length=128)
+    refresh_id: str = Field(min_length=1, max_length=128, pattern=_REFRESH_ID_PATTERN)
     reason: str = Field(default="ready for runtime/guidance refresh", min_length=1, max_length=500)
     expected_attempt: int | None = Field(default=None, ge=0)
     expected_attachment_id: int | None = Field(default=None, ge=1)

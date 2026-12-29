@@ -693,6 +693,7 @@ async def test_conditional_reaping_stop_idempotent_after_reap_and_rejects_detach
 ) -> None:
     """Crash-boundary idempotency: retrying quiescent reaping stop succeeds once Host is reaped,
     while rejecting a non-reaping detach whose live Host still exists (V2 HTTP + V1 parity)."""
+    import asyncio
     from types import SimpleNamespace
 
     from agent_bridge.session_activity import assert_not_busy_for_stop
@@ -734,6 +735,45 @@ async def test_conditional_reaping_stop_idempotent_after_reap_and_rejects_detach
         )
         assert r_detached.status_code == 409
         assert len(transport.live_regs) == 1
+
+        # Child-exit with retained live Host: even if on_child_exit() set _confirmed_stopped=True,
+        # transport still reports a live Host -> MUST return 409!
+        det_actor = await facade._ensure_actor_for_record(facade._require_record(sid_detached))
+        det_actor._confirmed_stopped = True
+        r_child_exit = await client.post(
+            f"/api/v1/sessions/{sid_detached}/stop?force=false&reap_host=true&if_quiescent=true"
+        )
+        assert r_child_exit.status_code == 409
+
+        # Concurrent launch in progress (actor STOPPED while _ensure_lock/_in_flight_launch active):
+        # MUST return 409 (starting) and MUST NOT falsely confirm retirement!
+        reaped_actor = await facade._ensure_actor_for_record(facade._require_record(sid_reaped))
+        launch_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        reaped_actor._in_flight_launch = launch_fut
+        try:
+            r_launching = await client.post(
+                f"/api/v1/sessions/{sid_reaped}/stop?force=false&reap_host=true&if_quiescent=true"
+            )
+            assert r_launching.status_code == 409
+        finally:
+            reaped_actor._in_flight_launch = None
+            launch_fut.set_result(None)
+
+        # Retry after interrupted _sync_record(): registry still records RUNNING + bg_recovery=True
+        # while actor is STOPPED and Host is gone -> retry MUST return 204 AND persist STOPPED
+        # with background_recovery_enabled=False!
+        sid_interrupted = "v2-stop-interrupted-sync"
+        _seed_record(reg, tmp_path, sid_interrupted, state=SessionState.RUNNING, bg_recovery=True)
+        int_actor = await facade._ensure_actor_for_record(facade._require_record(sid_interrupted))
+        int_actor._state = SessionState.STOPPED
+        r_settled = await client.post(
+            f"/api/v1/sessions/{sid_interrupted}/stop?force=false&reap_host=true&if_quiescent=true"
+        )
+        assert r_settled.status_code == 204
+        persisted = reg.get(sid_interrupted)
+        assert persisted is not None
+        assert persisted.state is SessionState.STOPPED
+        assert persisted.background_recovery_enabled is False
 
     # V1 parity: assert_not_busy_for_stop accepts STOPPED with no live Host, rejects live Host.
     stopped_session = SimpleNamespace(

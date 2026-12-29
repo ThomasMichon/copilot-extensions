@@ -1071,3 +1071,53 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
         assert captured[0]["ok"] is False
         assert captured[0]["reason"] == "plugin-preparation-failed"
         assert captured[0]["plugins"] == "failed"
+
+        # Reloaded post-sync config MUST be passed to prepare_for_launch (not stale pre-sync config).
+        captured.clear()
+        seen_configs: list[Any] = []
+        reloaded_cfg = SimpleNamespace(default_repo=fake_repo, marker="reloaded-after-sync")
+        load_calls = {"n": 0}
+
+        def _load_config_advancing() -> Any:
+            load_calls["n"] += 1
+            return fake_cfg if load_calls["n"] == 1 else reloaded_cfg
+
+        monkeypatch.setattr(cfg, "load_config", _load_config_advancing)
+        monkeypatch.setattr(
+            local_cache_refresh,
+            "prepare_for_launch",
+            lambda _path, config=None: (seen_configs.append(config), SimpleNamespace(status="ready", detail=""))[1],
+        )
+        rc_reload = worktree_sync.cmd_sync(
+            argparse.Namespace(
+                worktree_id="wt-narrow", paired=False, require_verified_sync=True, json=True, stream=False,
+            )
+        )
+        assert rc_reload == 0
+        assert seen_configs == [reloaded_cfg]
+
+        # When per-worktree launch_admission is occupied, unpaired verified sync MUST return
+        # a typed launch-admission-busy refusal without mutating Git.
+        from contextlib import contextmanager
+        from agent_worktrees import launch_admission
+
+        guarded_paths: list[Path] = []
+
+        @contextmanager
+        def _busy_guard(path: Path, **_kw: Any) -> Any:
+            guarded_paths.append(path)
+            raise launch_admission.LaunchAdmissionBusy("occupied by concurrent launch")
+            yield
+
+        captured.clear()
+        monkeypatch.setattr(launch_admission, "guard", _busy_guard)
+        rc_busy = worktree_sync.cmd_sync(
+            argparse.Namespace(
+                worktree_id="wt-narrow", paired=False, require_verified_sync=True, json=True, stream=False,
+            )
+        )
+        assert guarded_paths == [rec.yaml_path]
+        assert rc_busy == 1
+        assert len(captured) == 1
+        assert captured[0]["ok"] is False
+        assert captured[0]["reason"] == "launch-admission-busy"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
@@ -410,6 +411,22 @@ def expire_refresh_grace_locked(
     return _row_to_refresh(updated) if updated is not None else None
 
 
+_SAFE_REFRESH_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def validate_refresh_request_id(request_id: str | None, *, required: bool = False) -> str | None:
+    """Validate that a caller-supplied refresh request ID is shell-safe and argument-safe."""
+    if request_id is None:
+        if required:
+            raise TaskStoreError("refresh_id is required to acknowledge suspend-for-update")
+        return None
+    if not _SAFE_REFRESH_ID_RE.fullmatch(request_id):
+        raise TaskStoreError(
+            f"Invalid refresh request_id {request_id!r}: must match ^[A-Za-z0-9._:-]{{1,128}}$"
+        )
+    return request_id
+
+
 def format_cooperative_refresh_nudge(
     task_id: str,
     *,
@@ -418,9 +435,11 @@ def format_cooperative_refresh_nudge(
     grace_seconds: float,
 ) -> str:
     """Build the Pass-1 cooperative refresh nudge prompt delivered to a live worker."""
+    safe_req_id = validate_refresh_request_id(request_id, required=True)
+    assert safe_req_id is not None
     return (
         f"Runtime and guidance refresh requested for task {task_id} "
-        f"(refresh_id={request_id}; reason: {reason}).\n\n"
+        f"(refresh_id={safe_req_id}; reason: {reason}).\n\n"
         "Please execute a cooperative pause-for-update within "
         f"{int(round(grace_seconds))}s:\n"
         "1. Reach a clean checkpoint and leave the worktree clean (commit any "
@@ -428,7 +447,7 @@ def format_cooperative_refresh_nudge(
         "or rebase the branch manually — `agent-dispatch` delegates workspace sync to "
         "`agent-worktrees` once your session is parked).\n"
         "2. Explicitly acknowledge the refresh by running:\n"
-        f"   `agent-dispatch suspend {task_id} --for-update --refresh-id {request_id} "
+        f"   `agent-dispatch suspend {task_id} --for-update --refresh-id {safe_req_id} "
         '--reason "ready for runtime/guidance refresh"`\n'
         "3. Immediately stop making tool calls and go idle so the supervisor can park "
         "this session, sync the worktree, and restart you on the updated runtime and "

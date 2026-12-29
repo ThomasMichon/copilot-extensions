@@ -1519,4 +1519,38 @@ def test_dead_letter_task_cancels_active_refresh_on_terminal_cleanup(tmp_path: P
     store.close()
 
 
+def test_unsafe_refresh_request_ids_rejected_at_store_and_http(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch.coordinator import create_app
+
+    db_path = tmp_path / "unsafe_ids.db"
+    queue = TaskQueue(db_path)
+    app = create_app(queue)
+    client = TestClient(app)
+
+    store = TaskStoreV2(db_path)
+    sup = SupervisorV2(
+        store=store, bridge=_FakeRefreshBridge(), workspaces=_FakeRefreshWorkspaces(),
+        supervisor_id="sup-safe-id", repo="owner/repo",
+    )
+    tid = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    sup.run_cycle(now=1001.0)
+
+    for bad_id in ("upgrade 1", "req;rm -rf /", "req$(whoami)", "req`id`", "a/b"):
+        with pytest.raises(TaskStoreError, match="Invalid refresh request_id"):
+            store.preview_cooperative_refresh(tid, request_id=bad_id)
+        with pytest.raises(TaskStoreError, match="Invalid refresh request_id"):
+            store.request_cooperative_refresh(tid, request_id=bad_id, now=1002.0)
+        with pytest.raises(TaskStoreError, match="Invalid refresh request_id"):
+            store.acknowledge_refresh_update(tid, "w", refresh_id=bad_id, now=1002.0)
+        r_http = client.post(f"/tasks/{tid}/refresh", json={"request_id": bad_id})
+        assert r_http.status_code == 422
+        r_ack = client.post(
+            f"/tasks/{tid}/suspend-for-update", json={"worker_id": "w", "refresh_id": bad_id}
+        )
+        assert r_ack.status_code == 422
+    store.close()
+
+
 

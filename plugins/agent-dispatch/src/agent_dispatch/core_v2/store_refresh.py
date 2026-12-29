@@ -31,6 +31,7 @@ from .store_refresh_helpers import (
     mark_refresh_resumed_locked,
     require_supervisor_refresh_support,
     settle_refresh_on_resume_locked as settle_refresh_on_resume_locked,
+    validate_refresh_request_id,
     verify_task_incarnation_locked,
 )
 
@@ -95,6 +96,7 @@ class _StoreRefreshMixin:
         """Side-effect-free dry-run preview validating whether Pass-1 refresh can be admitted."""
         if not math.isfinite(grace_seconds) or grace_seconds <= 0:
             raise TaskStoreError("grace_seconds must be a positive finite number")
+        validated_req_id = validate_refresh_request_id(request_id)
         cleaned_reason = reason.strip() or "runtime/guidance refresh"
         store = cast("TaskStoreV2", self)
         with store._lock:
@@ -142,7 +144,7 @@ class _StoreRefreshMixin:
                 "dry_run": True,
                 "would_request": True,
                 "task_id": task_id,
-                "request_id": (request_id or "").strip() or None,
+                "request_id": validated_req_id,
                 "attachment_id": int(att_row["id"]),
                 "bridge_session_id": str(att_row["bridge_session_id"]),
                 "worktree_id": str(att_row["worktree_id"]) if att_row["worktree_id"] is not None else None,
@@ -165,6 +167,7 @@ class _StoreRefreshMixin:
         """Record a Pass-1 cooperative refresh request and enqueue one nudge prompt."""
         if not math.isfinite(grace_seconds) or grace_seconds <= 0:
             raise TaskStoreError("grace_seconds must be a positive finite number")
+        validated_req_id = validate_refresh_request_id(request_id)
         cleaned_reason = reason.strip() or "runtime/guidance refresh"
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
@@ -216,7 +219,7 @@ class _StoreRefreshMixin:
                     raise TaskStoreError(
                         f"Task {task_id!r} has no active bridge session attachment"
                     )
-                req_id = (request_id or "").strip() or uuid.uuid4().hex[:16]
+                req_id = validated_req_id or uuid.uuid4().hex[:16]
                 nudge_body = format_cooperative_refresh_nudge(
                     task_id,
                     request_id=req_id,
@@ -328,9 +331,8 @@ class _StoreRefreshMixin:
         now: float | None = None,
     ) -> tuple[TaskRecordV2, RefreshRequestV2]:
         """Atomically acknowledge a Pass-1 refresh and suspend the task on ``MonitorKind.UPDATE``."""
-        cleaned_refresh = refresh_id.strip()
-        if not cleaned_refresh:
-            raise TaskStoreError("refresh_id is required to acknowledge suspend-for-update")
+        cleaned_refresh = validate_refresh_request_id(refresh_id, required=True)
+        assert cleaned_refresh is not None
         cleaned_reason = reason.strip() or "ready for runtime/guidance refresh"
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
