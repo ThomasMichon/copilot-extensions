@@ -438,7 +438,7 @@ def test_publish_records_rejects_project_refresh_on_partial_unobserved_mux(
         rt.shutdown()
 
 
-def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
+def test_emit_current_project_refresh_excludes_final_read_and_enrichment_from_wait_s(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
 ) -> None:
     from agent_worktrees import bridge_turn_evidence, list_cache
@@ -446,6 +446,7 @@ def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
 
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(aw_cfg, "project_name", lambda: "demo")
     monkeypatch.setattr(aw_cfg, "detect_platform", lambda: "windows")
     monkeypatch.setattr(list_cache, "cache_key", lambda *a, **kw: "k")
@@ -454,9 +455,15 @@ def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
     monkeypatch.setattr(client, "read_health", lambda: {"capabilities": [refresh.PROJECT_REFRESH_CAPABILITY]})
 
     gen = "a" * 32
+    calls = 0
 
-    def fake_read(req: dict[str, Any], **_kw: Any) -> dict[str, Any]:
-        clock[0] += 2.0  # producer wait
+    def fake_resident(req: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            clock[0] += 1.95  # waiting while producer sweep runs
+            raise client._ResidentUnready("unready: requested project refresh is awaiting publication")
+        clock[0] += 0.6  # final socket read/validation latency must NOT enter wait_s
         return {
             "ok": True,
             "contract_version": 1,
@@ -476,7 +483,7 @@ def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
     def slow_annotate(*_a: Any, **_kw: Any) -> None:
         clock[0] += 3.0  # post-read enrichment delay must NOT enter wait_s
 
-    monkeypatch.setattr(client, "read_current", fake_read)
+    monkeypatch.setattr(client, "_resident", fake_resident)
     monkeypatch.setattr(bridge_turn_evidence, "annotate_list", slow_annotate)
 
     parser = argparse.ArgumentParser(prog="agent-worktrees")
@@ -484,6 +491,7 @@ def test_emit_current_project_refresh_excludes_post_read_enrichment_from_wait_s(
     args = parser.parse_args(["list", "--json", "--current", "--refresh"])
     assert client.emit_current(args) == 0
     emitted = json.loads(capfd.readouterr().out)
+    # 1.95s unready call + 0.05s backoff sleep = 2.0s; excludes both 0.6s final read & 3.0s annotate.
     assert emitted["project_refresh"]["wait_s"] == pytest.approx(2.0)
 
 
@@ -549,7 +557,7 @@ def test_emit_current_mux_details_project_refresh_skips_bridge_subprocess_on_hea
     assert observe_calls == 1
 
 
-def test_project_refresh_refuses_acknowledgement_when_custom_managed_mux_cache_is_overlaid(
+def test_project_refresh_observes_custom_managed_mux_sessions_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
@@ -558,15 +566,6 @@ def test_project_refresh_refuses_acknowledgement_when_custom_managed_mux_cache_i
 
     rt, _wake = _runtime(tmp_path)
     try:
-        req_id = "6" * 32
-        payload: dict[str, Any] = {
-            "contract_version": 1,
-            "project": "demo",
-            "include_missing": False,
-            "project_refresh_id": req_id,
-        }
-        assert rt.handle(payload)["error"]["code"] == "unready"
-
         record = SimpleNamespace(worktree_id="wt-custom")
         monkeypatch.setattr(
             sessions, "mux_status_for_display",
@@ -592,14 +591,32 @@ def test_project_refresh_refuses_acknowledgement_when_custom_managed_mux_cache_i
         assert mux_map_ord["wt-custom"].exists is True
         assert mux_map_ord["wt-custom"].clients == 2
 
-        # Project refresh (bypass_display_scope=True) keeps ordinary overlay data
-        # but flags wt-custom unobserved so no receipt is minted from stale cache.
-        mux_map_pr, ok_pr, unobs_pr = producer._observe_mux_state(
+        # Project refresh with live custom-named session uses fresh client count and stays observed.
+        monkeypatch.setattr(sessions, "_list_mux_sessions", lambda **_kw: {"manager-custom-name": 1})
+        mux_live, ok_live, unobs_live = producer._observe_mux_state(
             cast(Any, [record]), "demo", rt, _FakeManagedMuxCache(), set(), bypass_display_scope=True,
         )
-        assert ok_pr is True
-        assert unobs_pr == {"wt-custom"}
-        assert mux_map_pr["wt-custom"].exists is True
+        assert ok_live is True
+        assert unobs_live == set()
+        assert mux_live["wt-custom"].exists is True
+        assert mux_live["wt-custom"].clients == 1
+
+        # Project refresh when custom-named session exited does not overlay stale cached live state.
+        monkeypatch.setattr(sessions, "_list_mux_sessions", lambda **_kw: {})
+        mux_gone, ok_gone, unobs_gone = producer._observe_mux_state(
+            cast(Any, [record]), "demo", rt, _FakeManagedMuxCache(), set(), bypass_display_scope=True,
+        )
+        assert ok_gone is True
+        assert unobs_gone == set()
+        assert mux_gone["wt-custom"].exists is False
+        assert mux_gone["wt-custom"].clients == 0
+
+        # Project refresh when native mux probe fails marks wt-custom unobserved (refuses receipt).
+        monkeypatch.setattr(sessions, "_list_mux_sessions", lambda **_kw: None)
+        _mux_fail, _ok_fail, unobs_fail = producer._observe_mux_state(
+            cast(Any, [record]), "demo", rt, _FakeManagedMuxCache(), set(), bypass_display_scope=True,
+        )
+        assert unobs_fail == {"wt-custom"}
     finally:
         rt.shutdown()
 

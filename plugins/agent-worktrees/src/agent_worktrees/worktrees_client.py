@@ -319,6 +319,7 @@ MIN_RECOVERY_REMAINING_SECONDS = 5.0
 
 def _wait_current(
     request: dict[str, Any], *, recover: bool, deadline_at: float | None = None,
+    wait_started: float | None = None,
 ) -> dict[str, Any]:
     """Wait for usable resident data up to :data:`WAIT_TIMEOUT` seconds."""
     request_selection(request)
@@ -332,6 +333,7 @@ def _wait_current(
     while True:
         if list_watchdog.pipe_closed(sys.stdout):
             raise BrokenPipeError("stdout pipe closed while waiting for current roster")
+        attempt_started = time.monotonic()
         try:
             result = _resident(request)
         except (_ResidentRetryable, TimeoutError) as exc:
@@ -355,6 +357,14 @@ def _wait_current(
         else:
             availability = result.get("availability")
             if availability is None:
+                if wait_started is not None and isinstance(result.get("project_refresh"), dict):
+                    result = {
+                        **result,
+                        "project_refresh": {
+                            **result["project_refresh"],
+                            "wait_s": round(max(0.0, attempt_started - wait_started), 3),
+                        },
+                    }
                 return result
             if isinstance(availability, dict) and isinstance(availability.get("reason"), str):
                 last_reason = availability["reason"]
@@ -411,10 +421,10 @@ def _negotiate_project_refresh(deadline: float) -> bool:
 
 def read_current(
     request: dict[str, Any], *, recover: bool = True, wait: bool = False,
-    deadline_at: float | None = None,
+    deadline_at: float | None = None, wait_started: float | None = None,
 ) -> dict[str, Any]:
     if wait or "refresh_id" in request or "project_refresh_id" in request:
-        return _wait_current(request, recover=recover, deadline_at=deadline_at)
+        return _wait_current(request, recover=recover, deadline_at=deadline_at, wait_started=wait_started)
     request_selection(request)
     unavailable = None
     recovery_pending = False
@@ -580,12 +590,13 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
                 "error": {"code": code, "message": str(exc), "retry": retry},
             }), flush=True)
             return 1
-    refresh_wait_s: float | None = None
     try:
         # A passive read makes one bounded resident attempt and otherwise
         # returns the labeled saved roster; it never starts or awaits a resident.
         if passive:
             result = read_current(request, recover=False)
+        elif refresh_wait_started is not None:
+            result = read_current(request, wait=True, deadline_at=deadline_at, wait_started=refresh_wait_started)
         elif deadline_at is not None:
             result = read_current(request, wait=True, deadline_at=deadline_at)
         else:
@@ -594,8 +605,6 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
         return 0
     except (OSError, ValueError, RecursionError, ProjectionError, ProjectionUnavailable) as exc:
         return output._json_error(str(exc))
-    if refresh_wait_started is not None:
-        refresh_wait_s = round(max(0.0, time.monotonic() - refresh_wait_started), 3)
     from . import bridge_turn_evidence, list_inventory
 
     inv_error = list_inventory.validate_inventory_args(args)
@@ -610,11 +619,6 @@ def emit_current(args: Namespace, *, deadline_at: float | None = None) -> int:
     inventory_selection = list_inventory.describe_inventory_selection(args)
     emitted = dict(result)
     emitted["worktrees"] = filtered_rows
-    if refresh_wait_s is not None and isinstance(emitted.get("project_refresh"), dict):
-        emitted["project_refresh"] = {
-            **emitted["project_refresh"],
-            "wait_s": refresh_wait_s,
-        }
     if inventory_selection is not None:
         emitted["inventory_selection"] = inventory_selection
     if isinstance(result.get("projection"), dict):

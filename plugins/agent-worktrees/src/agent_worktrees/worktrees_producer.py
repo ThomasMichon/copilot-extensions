@@ -300,6 +300,7 @@ def _observe_mux_state(
         from .mux_link import MAPPING_STALE_AFTER_SECONDS
 
         now = time.time()
+        custom_candidates: list[tuple[str, str, int]] = []
         for record in records:
             if record.worktree_id in refreshed or record.worktree_id not in mux_map:
                 continue
@@ -309,19 +310,30 @@ def _observe_mux_state(
             ):
                 continue
             received_at = entry.get("received_at") if entry else None
+            mapped_name = entry.get("mux_session") if entry else None
             if (
                 not entry or not entry.get("live")
                 # A confirmed native observation of wt-<id> takes precedence over cached Manager hints.
-                or entry.get("mux_session") == sessions.mux_session_name(record.worktree_id)
+                or mapped_name == sessions.mux_session_name(record.worktree_id)
                 or isinstance(received_at, bool) or not isinstance(received_at, (int, float))
                 or now - received_at > MAPPING_STALE_AFTER_SECONDS
             ):
                 continue
-            mux_map[record.worktree_id] = sessions.MuxInfo(
-                exists=True, clients=entry["attached_clients"],
-            )
-            if bypass_display_scope:
-                unobserved_mux_ids.add(record.worktree_id)
+            if bypass_display_scope and isinstance(mapped_name, str) and mapped_name:
+                custom_candidates.append((record.worktree_id, mapped_name, entry["attached_clients"]))
+            else:
+                mux_map[record.worktree_id] = sessions.MuxInfo(exists=True, clients=entry["attached_clients"])
+        if custom_candidates:
+            try:
+                live_sessions = sessions._list_mux_sessions(strict=True)
+            except MuxObservationUnavailable:
+                live_sessions = None
+            if live_sessions is None:
+                unobserved_mux_ids.update(wid for wid, _, _ in custom_candidates)
+            else:
+                for wid, mapped_name, _ in custom_candidates:
+                    if mapped_name in live_sessions:
+                        mux_map[wid] = sessions.MuxInfo(exists=True, clients=live_sessions[mapped_name])
     return mux_map, mux_observed, unobserved_mux_ids
 
 
