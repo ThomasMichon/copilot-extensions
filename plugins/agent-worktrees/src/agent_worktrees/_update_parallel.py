@@ -12,10 +12,11 @@ import time
 from typing import Any
 
 from . import config as cfg
+from . import config_acquisition
 from . import update_runtime_plan
 
-DEFAULT_RECONCILE_WORKERS = cfg.DEFAULT_UPDATE_PARALLELISM
-MAX_RECONCILE_WORKERS = cfg.MAX_UPDATE_PARALLELISM
+DEFAULT_RECONCILE_WORKERS = config_acquisition.DEFAULT_UPDATE_PARALLELISM
+MAX_RECONCILE_WORKERS = config_acquisition.MAX_UPDATE_PARALLELISM
 
 _CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "agent_worktrees_update_cancel_event", default=None,
@@ -181,8 +182,11 @@ def reconcile_max_workers() -> int:
     global_raw: dict[str, Any] = {}
     machine_raw: dict[str, Any] = {}
     try:
-        if cfg.active_project():
-            global_raw, machine_raw = cfg._machine_config_layers(cfg.default_config_path())
+        project = cfg.active_project()
+        if project:
+            global_raw, machine_raw = cfg._machine_config_layers(
+                cfg.default_config_path(), project=project,
+            )
         else:
             global_raw = cfg.config_migrations.migrate_loaded(
                 cfg._load_yaml_safe(cfg.global_config_path()),
@@ -191,7 +195,7 @@ def reconcile_max_workers() -> int:
     except Exception:
         return DEFAULT_RECONCILE_WORKERS
     raw = machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))
-    return cfg.parse_update_parallelism(raw)
+    return config_acquisition.parse_update_parallelism(raw)
 
 
 def can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:

@@ -123,14 +123,31 @@ def test_planned_reconcile_serializes_duplicate_targets_retirements_and_clamps_p
     _configure_parallelism(monkeypatch, tmp_path, "not-an-int")
     assert update_runtime._reconcile_max_workers() == 3
 
-    # Project machine-local config.yaml overrides global config.yaml.
+    # Project machine-local config.yaml and active project drop-ins override global config.yaml
+    # even when global config.yaml carries a different legacy repo_name.
     global_cfg = _configure_parallelism(monkeypatch, tmp_path, 4)
+    global_cfg.write_text("repo_name: old\nupdate_parallelism: 4\n", encoding="utf-8")
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
     project_cfg = project_dir / "config.yaml"
-    project_cfg.write_text("update_parallelism: 2\n", encoding="utf-8")
+    project_cfg.write_text("{}\n", encoding="utf-8")
+    seen_projects: list[str] = []
+    real_load_config_d = cfg._load_config_d
+
+    def _recording_load_config_d(directory: Path, *, project_name: str = "", **kw: Any) -> dict[str, Any]:
+        seen_projects.append(project_name)
+        if project_name == "demo":
+            return {"update_parallelism": 1}
+        return real_load_config_d(directory, project_name=project_name, **kw)
+
     monkeypatch.setattr(cfg, "active_project", lambda: "demo")
     monkeypatch.setattr(cfg, "default_config_path", lambda: project_cfg)
+    monkeypatch.setattr(cfg, "_load_config_d", _recording_load_config_d)
+    assert update_runtime._reconcile_max_workers() == 1
+    assert seen_projects == ["demo"]
+    monkeypatch.setattr(cfg, "_load_config_d", real_load_config_d)
+
+    project_cfg.write_text("update_parallelism: 2\n", encoding="utf-8")
     assert update_runtime._reconcile_max_workers() == 2
 
     # Config.load_config() exposes the same file-backed update_parallelism field.
