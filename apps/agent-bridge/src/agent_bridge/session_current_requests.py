@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .acp_client import AcpClient
+from .queued_resume import is_session_stopping
 from .session_observation_contract import ObservationError, encode
 from .session_status import SessionStatus
 
@@ -30,6 +31,7 @@ def current_client(known: Any) -> AcpClient | None:
 def snapshot(known: Any) -> dict[str, Any]:
     """Qualify the current owner/transport/session before asserting any waiters."""
     client = current_client(known)
+    body: dict[str, Any]
     if client is None:
         body = {
             "version": 1, "client_incarnation": None, "revision": None,
@@ -44,6 +46,9 @@ def snapshot(known: Any) -> dict[str, Any]:
         elif (
             getattr(known.session, "status", None) not in {SessionStatus.RUNNING, SessionStatus.IDLE}
             or getattr(known.session, "_stop_requested", False)
+            or is_session_stopping(known.session)
+            or getattr(known.session, "stopping", False)
+            or getattr(known.session, "reattach_pending", False)
         ):
             reason = "session-unavailable"
         elif known.source["durable_session_id"] != client.acp_session_id:

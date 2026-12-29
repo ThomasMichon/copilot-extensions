@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import installer, knowledge_plugins, repos, state_root, tracking
-from ._promoted_overlay_discovery import is_local_admitted_record
+from . import installer, knowledge_plugins, output, repos, state_root, tracking
+from ._promoted_overlay_discovery import is_local_admitted_record, load_config_cached, snapshot_reuse
 from .promoted_footprint_ledger import PromotedFootprintOverlayError, _normalize_key
 from .promoted_footprint_overlay import (
     _SETTINGS_REL,
@@ -280,59 +281,78 @@ def refresh_paired_overlays(
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     seen_harnesses: set[str] = set()
+    loaded_configs: dict[str, cfg.Config | None] = {}
+    last_heartbeat = time.monotonic()
+    checked = 0
 
-    for repo_name in _discover_tracked_repo_names():
-        try:
-            project_config = cfg.load_config(
-                cfg.project_dir(repo_name) / "config.yaml",
-                project=repo_name,
-            )
-            records = tracking.list_records(
-                cfg.tracking_dir(repo_name), copy_records=False,
-            )
-        except Exception:
-            continue
-        for record in records:
-            if record.pair_role == "knowledge":
-                continue
-            if not is_local_admitted_record(record, project_config):
-                continue
-            harness_path = Path(record.worktree_path).resolve()
-            if not harness_path.is_dir() or _is_bare_git_repo(harness_path):
-                continue
-            harness_key = _normalize_key(harness_path)
-            if filter_keys is not None and harness_key not in filter_keys:
-                continue
-            if harness_key in seen_harnesses:
-                continue
-            settings_path = harness_path / _SETTINGS_REL
-            if not record.is_paired and not settings_path.is_file():
-                continue
-            seen_harnesses.add(harness_key)
+    with snapshot_reuse():
+        for repo_name in _discover_tracked_repo_names():
             try:
-                _assert_safe_automatic_target(harness_path)
-                # Confirm pair state before writing to avoid touching unpaired ordinary worktrees.
-                resolution = state_root.resolve_pair(project_config, record=record)
-                if not resolution.paired and not knowledge_plugins._is_tracked_harness(
-                    resolution, project_config,
-                ):
-                    continue
-                summary = knowledge_plugins.compose_from_pair(
-                    cwd=record.worktree_path,
-                    config=project_config,
-                    record=record,
-                    timeout=lock_timeout,
+                records = tracking.list_records(
+                    cfg.tracking_dir(repo_name), copy_records=False,
                 )
-                results.append(summary)
-            except (
-                knowledge_plugins.KnowledgePluginError,
-                PromotedFootprintOverlayError,
-                OSError,
-                RuntimeError,
-                ValueError,
-                TimeoutError,
-            ) as exc:
-                errors.append({"checkout": str(harness_path), "error": str(exc)})
+            except Exception:
+                continue
+            if not records:
+                continue
+            project_config: cfg.Config | None = None
+            config_loaded = False
+            for record in records:
+                if record.pair_role == "knowledge" or not record.worktree_path:
+                    continue
+                if record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
+                    continue
+                harness_path = Path(record.worktree_path).resolve()
+                if not harness_path.is_dir() or _is_bare_git_repo(harness_path):
+                    continue
+                harness_key = _normalize_key(harness_path)
+                if filter_keys is not None and harness_key not in filter_keys:
+                    continue
+                if harness_key in seen_harnesses:
+                    continue
+                settings_path = harness_path / _SETTINGS_REL
+                if not record.is_paired and not settings_path.is_file():
+                    continue
+                if not config_loaded:
+                    project_config = load_config_cached(repo_name, loaded_configs)
+                    config_loaded = True
+                if project_config is None:
+                    continue
+                if not is_local_admitted_record(record, project_config):
+                    continue
+                seen_harnesses.add(harness_key)
+                checked += 1
+                now = time.monotonic()
+                if now - last_heartbeat >= 15.0:
+                    output._human(f"Refreshing paired knowledge overlays ({checked} checked)...")
+                    last_heartbeat = now
+                try:
+                    # Confirm pair state before spawning git ls-files on unpaired checkouts.
+                    resolution = state_root.resolve_pair(project_config, record=record)
+                    if not resolution.paired and not knowledge_plugins._is_tracked_harness(
+                        resolution, project_config,
+                    ):
+                        continue
+                    _assert_safe_automatic_target(harness_path)
+                    compose_kwargs: dict[str, Any] = {
+                        "cwd": record.worktree_path,
+                        "config": project_config,
+                        "record": record,
+                        "timeout": lock_timeout,
+                    }
+                    if getattr(knowledge_plugins.compose_from_pair, "__module__", "").endswith(".knowledge_plugins"):
+                        compose_kwargs["_resolution"] = resolution
+                    summary = knowledge_plugins.compose_from_pair(**compose_kwargs)
+                    results.append(summary)
+                except (
+                    knowledge_plugins.KnowledgePluginError,
+                    PromotedFootprintOverlayError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    TimeoutError,
+                ) as exc:
+                    errors.append({"checkout": str(harness_path), "error": str(exc)})
 
     return {
         "processed": len(results),
