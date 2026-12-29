@@ -441,7 +441,7 @@ class _SessionStartMixin:
                 else None
             )
             if (
-                cs_target is not None or container_target is not None or target.local_plugin_preparation
+                cs_target is not None or self._is_codespace_target(target) or container_target is not None or target.local_plugin_preparation
                 or (target.type == "ssh" and target.static_plugin_args is not None) or privileged_relay
                 or (isinstance(target.venue, dict) and target.venue.get("transport") == "driver-exec")
             ):
@@ -449,6 +449,9 @@ class _SessionStartMixin:
                 target = cast(Callable[..., SpawnTarget], with_controller_origin)(
                     target, controller_origin, caller_session_id=session.caller_session_id,
                 )
+                if (cs_target is not None or self._is_codespace_target(target)) and not replace_session_id:
+                    assert target.venue is not None
+                    target.venue[_REQUEST_OVERRIDES_KEY].setdefault("codespace_claim", None)
                 session.target = target
                 self._db.update_session_target(session_id, target.to_json(), target.cwd)
             if parity_fault:

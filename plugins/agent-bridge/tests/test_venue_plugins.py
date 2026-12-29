@@ -727,6 +727,62 @@ async def test_container_context_refusal_precedes_provider_setup(
 
 
 @pytest.mark.asyncio
+async def test_codespace_context_refusal_records_no_claim_and_ends_without_release(
+    monkeypatch, session_manager, controller, hosting_allowed,
+):
+    from unittest.mock import MagicMock
+    from agent_bridge.acquisition_contract import AcquisitionRefused
+    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_manager import _REQUEST_OVERRIDES_KEY, _codespace_claim_key
+    from agent_bridge.transport import SpawnTarget
+
+    caller, owner = controller
+    owner.side_effect = AcquisitionRefused(
+        "owner_refused",
+        "worktree owner exit_code=1: timed out waiting for current roster: current roster refresh overdue (363s > 90s)",
+    )
+    claim = MagicMock()
+    release = MagicMock(return_value=False)
+    acquire_lock = MagicMock()
+    monkeypatch.setattr("agent_bridge.session_manager._claim_codespace", claim)
+    monkeypatch.setattr("agent_bridge.session_manager._release_codespace_claim", release)
+    monkeypatch.setattr(session_manager, "_acquire_codespace_lock", acquire_lock)
+    target = SpawnTarget(type="command", codespace={
+        "name": "synthetic", "repo": "example/project", "provider_command": ["provider"],
+        "workspace_folder": "/workspaces/project",
+        "acp_command": "cd /workspaces/project && copilot --acp --stdio",
+    })
+    failed = await session_manager.start_session(
+        target, caller_id=caller.caller_worktree, caller_owner_ref=caller.caller_owner_ref,
+    )
+    assert failed.status == SessionStatus.FAILED
+    assert failed.target.venue[_REQUEST_OVERRIDES_KEY]["codespace_claim"] is None
+    assert _codespace_claim_key(failed.target) is None
+    claim.assert_not_called()
+    acquire_lock.assert_not_called()
+
+    await session_manager.end_session(failed.session_id)
+    release.assert_not_called()
+    acquire_lock.assert_not_called()
+    assert failed.session_id not in session_manager._sessions
+    assert not session_manager._codespace_locks
+
+
+@pytest.mark.asyncio
+async def test_controller_inventory_refusal_preserves_actionable_reason(controller):
+    from agent_bridge.acquisition_contract import AcquisitionRefused
+    from agent_bridge.venue_plugins import resolve_controller_cwd
+
+    caller, owner = controller
+    owner.side_effect = AcquisitionRefused(
+        "owner_refused",
+        "worktree owner exit_code=1: timed out waiting for current roster: current roster refresh overdue (363s > 90s)",
+    )
+    with pytest.raises(RuntimeError, match="Venue controller context could not be verified.*owner_refused.*current roster refresh overdue"):
+        await resolve_controller_cwd(caller)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("qualified", [False, True])
 async def test_declared_owner_resolves_without_controller_path(controller, qualified):
     from agent_bridge.venue_plugins import resolve_controller_cwd
