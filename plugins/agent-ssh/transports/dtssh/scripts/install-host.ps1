@@ -582,15 +582,85 @@ function Install-ShimFreeDevTunnel {
         return $existing
     }
 }
-function Test-DevTunnelLogin {
+function Get-LauncherStatusPath {
+    param(
+        [string]$Directory = $InstallDir,
+        [string]$AliasName = $Alias,
+        [int]$ListenPort = $Port
+    )
+    $safe = ($AliasName -replace '[^A-Za-z0-9._-]', '_').Trim('_')
+    if (-not $safe) { $safe = 'default' }
+    return Join-Path $Directory "launcher-status-$safe-$ListenPort.json"
+}
+
+function Test-DevTunnelAuthError {
+    param([string]$Text)
+    if (-not $Text) { return $false }
+    return ($Text -match '(?i)(Entra ID login required|Unauthorized tunnel creation access|Anonymous does not have ''(?:create|host)'' access scope|\bLogin required\b|\bNot logged in\b|devtunnel user login|authentication (?:has )?expired|sign-?in (?:is )?required)')
+}
+
+function Get-DevTunnelAuthState {
     # dtssh has no `login --status` subcommand; query the bundled devtunnel CLI.
     param([Parameter(Mandatory)][string]$DtsshPath)
     $devtunnel = Get-DevTunnelExe -DtsshPath $DtsshPath
-    if (-not $devtunnel) { return $false }
+    if (-not $devtunnel) { return [pscustomobject]@{ State = 'unknown'; Detail = 'devtunnel CLI not found' } }
+    $prevPref = $ErrorActionPreference
     try {
-        $json = & $devtunnel user show --json 2>$null | Out-String
-        return ($json -match '"status"\s*:\s*"Logged in"')
-    } catch { return $false }
+        $ErrorActionPreference = 'Continue'
+        $raw = @(& $devtunnel user show --json 2>&1)
+        $exitCode = $LASTEXITCODE
+    } catch {
+        return [pscustomobject]@{ State = 'unknown'; Detail = "$_" }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    $text = ($raw | ForEach-Object { "$_" }) -join "`n"
+    try {
+        $parsed = $text | ConvertFrom-Json -ErrorAction Stop
+        if ($parsed -and $parsed.PSObject.Properties['status']) {
+            $st = "$($parsed.status)".Trim()
+            if ($st -ceq 'Logged in') { return [pscustomobject]@{ State = 'authenticated'; Detail = 'Logged in' } }
+            if ($st -ceq 'Not logged in') { return [pscustomobject]@{ State = 'auth_required'; Detail = 'Not logged in' } }
+        }
+    } catch { }
+    if ($exitCode -ne 0 -and (Test-DevTunnelAuthError -Text $text)) {
+        $single = (($text -replace '[\r\n]+', ' ') -replace '\s+', ' ').Trim()
+        return [pscustomobject]@{ State = 'auth_required'; Detail = $single }
+    }
+    return [pscustomobject]@{ State = 'unknown'; Detail = '' }
+}
+
+function Read-LiveLauncherStatus {
+    $statusPath = Get-LauncherStatusPath
+    if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) { return $null }
+    try {
+        $status = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    $isLive = $false
+    if ($status -and $status.PSObject.Properties['launcher_pid'] -and $status.launcher_pid) {
+        try {
+            $proc = Get-Process -Id ([int]$status.launcher_pid) -ErrorAction Stop
+            if ($proc -and -not $proc.HasExited) {
+                $recordedTicks = if ($status.PSObject.Properties['launcher_start_ticks']) { "$($status.launcher_start_ticks)" } else { '' }
+                if ($recordedTicks) {
+                    $actualTicks = $proc.StartTime.ToUniversalTime().Ticks.ToString()
+                    $isLive = ($actualTicks -ceq $recordedTicks)
+                }
+            }
+        } catch { $isLive = $false }
+    }
+    return [pscustomobject]@{
+        Path   = $statusPath
+        Status = $status
+        IsLive = $isLive
+    }
+}
+
+function Test-DevTunnelLogin {
+    param([Parameter(Mandatory)][string]$DtsshPath)
+    return ((Get-DevTunnelAuthState -DtsshPath $DtsshPath).State -eq 'authenticated')
 }
 
 function Assert-Login {
@@ -896,7 +966,8 @@ function Start-HostLauncher {
             -WindowStyle Hidden `
             -PassThru
         $deadline = (Get-Date).AddSeconds(40)
-        do {
+        $authWaitNoted = $false
+        while ($true) {
             if ($launcherProc.HasExited) {
                 throw "dtssh host did not stay running; check $InstallDir\dtssh-host.log"
             }
@@ -905,8 +976,20 @@ function Start-HostLauncher {
                 $launcherProc.WaitForExit()
                 return
             }
+            $liveStatus = Read-LiveLauncherStatus
+            $waitingForAuth = ($liveStatus -and $liveStatus.IsLive -and $liveStatus.Status.state -ceq 'auth_required')
+            if ($waitingForAuth) {
+                if (-not $authWaitNoted) {
+                    Write-Warning "dtssh host launcher is alive and waiting for Dev Tunnels sign-in; run 'dtssh login' to restore remote SSH access"
+                    $authWaitNoted = $true
+                }
+                $deadline = (Get-Date).AddSeconds(40)
+                Start-Sleep -Seconds 2
+                continue
+            }
+            if ((Get-Date) -ge $deadline) { break }
             Start-Sleep -Seconds 2
-        } while ((Get-Date) -lt $deadline)
+        }
         try {
             if (-not $launcherProc.HasExited) {
                 Stop-Process -Id $launcherProc.Id -Force -ErrorAction SilentlyContinue
@@ -930,6 +1013,11 @@ function Start-HostLauncher {
     $deadline = (Get-Date).AddSeconds(40)
     do {
         if (Get-HostProcess) { Write-Host "dtssh host started for $Alias on port $Port"; return }
+        $liveStatus = Read-LiveLauncherStatus
+        if ($liveStatus -and $liveStatus.IsLive -and $liveStatus.Status.state -ceq 'auth_required') {
+            Write-Warning "dtssh host launcher is waiting for Dev Tunnels sign-in; run 'dtssh login' (host will start automatically once signed in)"
+            return
+        }
         Start-Sleep -Seconds 2
     } while ((Get-Date) -lt $deadline)
     Write-Warning "dtssh host did not stay running; check $InstallDir\dtssh-host.log"
@@ -1043,8 +1131,64 @@ switch ($Action) {
     'stop' { Stop-Launcher; Stop-HostLauncher }
     'status' {
         if (Test-Path $DtsshExe) { Write-Host "dtssh: $(& $DtsshExe version 2>&1 | Select-Object -First 1)" } else { Write-Warning 'dtssh not installed' }
+        $authState = Get-DevTunnelAuthState -DtsshPath $DtsshExe
+        $launcherStatus = Read-LiveLauncherStatus
+        $tid = if ($Tunnel -and $Tunnel.Trim()) {
+            $Tunnel.Trim()
+        } else {
+            $rec = Join-Path $env:LOCALAPPDATA "dtssh\host\service-$Alias.tunnel"
+            if (Test-Path $rec) { (Get-Content $rec -Raw -ErrorAction SilentlyContinue).Trim() } else { '' }
+        }
+        $showAuthError = $false
+        $tunnelStatusLine = $null
+        if ($tid) {
+            $devtunnel = Get-DevTunnelExe -DtsshPath $DtsshExe
+            if ($devtunnel) {
+                $prevPref = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    $showRaw = @(& $devtunnel show $tid 2>&1)
+                    $showCode = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevPref
+                }
+                $showText = ($showRaw | ForEach-Object { "$_" }) -join "`n"
+                if ($showCode -ne 0 -and (Test-DevTunnelAuthError -Text $showText)) {
+                    $showAuthError = $true
+                    $tunnelStatusLine = "tunnel ${tid}: sign-in required (run 'dtssh login')"
+                } elseif ($showCode -eq 0 -and $showText -match 'Host connections\s*:\s*(\d+)') {
+                    $tunnelStatusLine = "tunnel ${tid}: $($Matches[1]) host connection(s)"
+                } else {
+                    $tunnelStatusLine = "tunnel: $tid"
+                }
+            } else {
+                $tunnelStatusLine = "tunnel: $tid (devtunnel CLI not found; cannot report host connections)"
+            }
+        }
+        $authRequired = (
+            $authState.State -ceq 'auth_required' -or
+            $showAuthError -or
+            ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.auth_required -eq $true -and $authState.State -cne 'authenticated')
+        )
+        if ($authRequired) {
+            $authDetail = if ($authState.State -ceq 'auth_required' -and $authState.Detail) {
+                $authState.Detail
+            } elseif ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.reason) {
+                "$($launcherStatus.Status.reason)"
+            } elseif ($showAuthError) {
+                'devtunnel show reported login required'
+            } else {
+                'sign-in expired or missing'
+            }
+            $retryHint = if ($launcherStatus -and $launcherStatus.IsLive -and $launcherStatus.Status.next_retry_at) {
+                "; next launcher check at $($launcherStatus.Status.next_retry_at)"
+            } else { '' }
+            Write-Warning "devtunnel sign-in required ($authDetail): run 'dtssh login' to restore remote SSH access$retryHint"
+        } elseif ($authState.State -ceq 'authenticated') {
+            Write-Host 'devtunnel auth: logged in'
+        }
         $sshd = Get-SshdExe; if ($sshd) { Write-Host "sshd: $sshd" } else { Write-Warning 'sshd not found' }
-        $running = @(Get-HostProcess); if ($running) { Write-Host "host running: $(@($running).ProcessId -join ',')" } else { Write-Warning 'host not running' }
+        $running = @(Get-HostProcess); if ($running) { Write-Host "host running: $(@($running).ProcessId -join ',')" } elseif ($authRequired) { Write-Warning "host not running (waiting for Dev Tunnels sign-in; run 'dtssh login')" } else { Write-Warning 'host not running' }
         $sshdUp = $false
         $c = $null
         try {
@@ -1070,25 +1214,22 @@ switch ($Action) {
             }
         } catch { $sshdUp = $false } finally { if ($c) { $c.Dispose() } }
         if ($sshdUp) { Write-Host "sshd serving: 127.0.0.1:$Port (SSH banner OK)" }
-        else {
+        elseif ($authRequired -and -not $running) {
+            Write-Warning "sshd NOT serving on :$Port -- dtssh host is paused until Dev Tunnels sign-in is restored (run 'dtssh login')"
+        } else {
             $est = @(Get-NetTCPConnection -LocalPort $Port -State Established -ErrorAction SilentlyContinue).Count
             Write-Warning "sshd NOT serving on :$Port -- accepts TCP but no SSH banner (dead sshd child #576, or a MaxStartups wedge: $est established pre-auth connection(s)). Remote reach is broken even if the tunnel shows connected; restart the host (install-host.ps1 stop; start)."
         }
         $wd = @(Get-CimInstance Win32_Process -Filter "Name='pwsh.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like '*agent-ssh-dtssh\dtssh-host-launcher.ps1*' })
         if ($wd) { Write-Host "watchdog running: $($wd.ProcessId -join ',')" } else { Write-Warning 'watchdog not running (host will not self-heal or restart on child exit)' }
-        $rec = Join-Path $env:LOCALAPPDATA "dtssh\host\service-$Alias.tunnel"
-        if (Test-Path $rec) {
-            $tid = (Get-Content $rec -Raw -ErrorAction SilentlyContinue).Trim()
-            if ($tid) {
-                $devtunnel = Get-DevTunnelExe
-                if ($devtunnel) {
-                    $show = & $devtunnel show $tid 2>&1 | Out-String
-                    if ($show -match 'Host connections\s*:\s*(\d+)') { Write-Host "tunnel ${tid}: $($Matches[1]) host connection(s)" } else { Write-Host "tunnel: $tid" }
-                } else {
-                    Write-Host "tunnel: $tid (devtunnel CLI not found; cannot report host connections)"
-                }
+        if ($launcherStatus) {
+            if ($launcherStatus.IsLive) {
+                Write-Host "launcher status: $($launcherStatus.Path) (state=$($launcherStatus.Status.state))"
+            } else {
+                Write-Host "launcher status: $($launcherStatus.Path) (stale/exited; last state=$($launcherStatus.Status.state))"
             }
         }
+        if ($tunnelStatusLine) { Write-Host $tunnelStatusLine }
         if (Test-Path $CompanionConfigPath) {
             Write-Host "dispatch companion config: $CompanionConfigPath"
         } else {
