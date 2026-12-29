@@ -318,7 +318,8 @@ class ProducerTurnEvidence:
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
             if alias_only and (previous is None or previous[0] != pin) and not any(
-                event["type"] == "tool.execution_start" and derive_turn_state([event])[0] is not None
+                event["type"] in {"tool.execution_start", "tool.execution_complete"}
+                and derive_turn_state([event])[0] is not None
                 for event in accepted_events
             ):
                 return

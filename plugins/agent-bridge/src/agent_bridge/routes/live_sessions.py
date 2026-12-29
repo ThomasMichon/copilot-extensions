@@ -164,11 +164,7 @@ def _require_finite_start(started: float | None) -> None:
 async def register_live_session(
     body: QualifiedLiveSessionRegistration, request: Request
 ) -> LiveSessionInfo:
-    """Register (or heartbeat-refresh) a live interactive CLI session.
-
-    Idempotent: a re-POST for the same ``session_id`` upserts the row and
-    refreshes ``updated_at``, which is how the extension heartbeats liveness.
-    """
+    """Register or refresh the lease for a live interactive CLI session."""
     return await asyncio.shield(_register_and_rebind(body, request))
 
 
@@ -560,11 +556,18 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    admitted: list[dict[str, Any]] | None = []
+    admitted: list[dict[str, Any]] | None = None
+    capturing = True
+    def defer() -> None:
+        nonlocal admitted
+        if pin is not None:
+            admitted = []
+            pin.defer_activity(db, raw, already_seen)
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
                 held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
-        if admitted is not None and original == pin and release_id == session_id:
-            admitted.extend(accepted_events)
+        nonlocal admitted
+        if capturing and original == pin and release_id == session_id:
+            admitted = [*(admitted or []), *accepted_events]
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
@@ -575,12 +578,11 @@ async def ingest_live_events(
 
     ingested, accepted = _backfill.ingest(
         request, registration, raw, replay=replay, pin=pin, current=current, observed=observe,
-        deferred=(lambda: pin.defer_activity(db, raw, already_seen))
-        if pin is not None and ingress_session_id == session_id else None,
+        deferred=defer if pin is not None and ingress_session_id == session_id else None,
     )
-    captured, admitted = admitted, None
+    capturing = False
     if pin is not None and not current(pin, session_id):
-        destination = await bf.finish_ingest(db, pin, captured or []) if not replay else None
+        destination = await bf.finish_ingest(db, pin, admitted, raw) if not replay else None
         if destination is None:
             raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
         record_consumption(db, ingress_session_id, raw)

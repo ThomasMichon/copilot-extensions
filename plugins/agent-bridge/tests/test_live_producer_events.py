@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from agent_bridge import live_producer_events
+from agent_bridge import live_backfill, live_producer_events
 from agent_bridge.db import Database
 from agent_bridge.live_backfill import HistoryBackfill
 from agent_bridge.live_exact_end_state import active_live_subagents, register_live_session_fenced
@@ -296,6 +296,18 @@ def test_a_delayed_alias_start_prevents_canonical_idle_without_advancing_the_clo
     )
     _send(client, successor, producer, _event("assistant.idle", "canonical-idle", 200))
     assert client.get(target).json()["turn_state"] == "running"
+
+
+def test_a_cold_alias_census_remembers_a_completion_before_a_delayed_start(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = _rename(client, tmp_db, producer)
+    target = f"/api/v1/live-sessions/{successor}"
+    tool = {"toolCallId": "root"}
+    _send(client, SID, producer, _event("tool.execution_complete", "alias-completion", 200, data=tool))
+    _send(client, SID, producer, _event("tool.execution_start", "alias-start", 100, data=tool))
+    assert client.get(target).json()["last_activity_at"] is None
+    _send(client, successor, producer, _event("assistant.idle", "confirmed-idle", 250))
+    assert client.get(target).json()["turn_state"] == "idle"
 
 
 def test_a_metadata_fold_releases_exact_held_batches_from_both_ids(tmp_db: Database) -> None:
@@ -934,14 +946,19 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
 
 
 @pytest.mark.parametrize("ingress", ["predecessor", "successor"])
+@pytest.mark.parametrize("kind", ["tool", "subagent", "before-admission"])
 def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
-    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str,
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str, kind: str,
 ) -> None:
     client, store, producer = _setup(tmp_db, cli=True)
     successor = "renamed-producer"
     target = f"/api/v1/live-sessions/{successor}"
     payload = {"session_id": successor, **producer}
     assert client.post("/api/v1/live-sessions", json=payload).is_success
+    child = f"child-{ingress}"
+    if kind == "subagent":
+        _send(client, SID, producer, _event("subagent.started", f"{child}-start", 150, agentId=child))
+        assert active_live_subagents(SID) == [child]
     _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
     preparing, write_fold, committed = Event(), Event(), Event()
     original = store.ingest
@@ -959,8 +976,18 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
         assert committed.wait(5)
         return count
 
+    original_backfill = live_backfill.ingest
+
+    def race_before_admission(*args: Any, **kwargs: Any) -> tuple[int, bool | None]:
+        write_fold.set()
+        assert committed.wait(5)
+        return original_backfill(*args, **kwargs)
+
     monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_before_fold)
-    monkeypatch.setattr(store, "ingest", race_after_translation)
+    if kind == "before-admission":
+        monkeypatch.setattr(live_backfill, "ingest", race_before_admission)
+    else:
+        monkeypatch.setattr(store, "ingest", race_after_translation)
 
     async def race() -> None:
         app = client.app
@@ -969,12 +996,27 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
             fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={**payload, **_CLI_REGISTRATION}))
             assert await asyncio.to_thread(preparing.wait, 3)
             source = ROOT if ingress == "predecessor" else target
+            event = (
+                _event("subagent.completed", f"{child}-stop", 180, agentId=child)
+                if kind == "subagent" else
+                _event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})
+            )
             landed = await api.post(f"{source}/events", json={
-                "producer": producer,
-                "events": [_event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})],
+                "producer": producer, "events": [event],
             })
             assert (await fold).is_success
+            if kind == "before-admission":
+                assert landed.status_code == 409
+                assert (await api.get(target)).json()["turn_state"] is None
+                idle = await api.post(f"{target}/events", json={
+                    "producer": producer, "events": [_event("assistant.idle", "unqualified-idle", 250)],
+                })
+                assert idle.is_success and (await api.get(target)).json()["turn_state"] is None
+                return
             assert landed.is_success and landed.json()["session_id"] == successor
+            if kind == "subagent":
+                assert active_live_subagents(successor) == []
+                return
             assert (await api.get(target)).json()["turn_state"] != "idle"
             idle = await api.post(f"{target}/events", json={
                 "producer": producer, "events": [_event("assistant.idle", "canonical-idle", 250)],
