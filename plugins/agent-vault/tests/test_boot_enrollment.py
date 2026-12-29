@@ -13,12 +13,14 @@ from pathlib import Path
 
 import pytest
 
+from agent_procutil import _short_runtime_slot
 from agent_procutil._short_runtime_slot import short_runtime_name
 from agent_vault import boot_enrollment as boot
 from agent_vault import cli, config, configuration, source_start
 from agent_vault._peer_launch import _vault_service_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux user systemd enrollment")
+_real_boot_entry = boot._boot_entry
 
 
 @pytest.fixture
@@ -84,7 +86,7 @@ def deployed(
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setattr(boot, "_directory", lambda path: None)
     monkeypatch.setattr(boot, "_selected", lambda home: (root, home / ".local/bin/agent-vault"))
-    monkeypatch.setattr(boot, "_boot_entry", lambda _root: (Path(sys.executable).resolve(), b"# fixture boot\n"))
+    monkeypatch.setattr(boot, "_boot_entry", lambda _root, _previous=None: (Path(sys.executable).resolve(), b"# fixture boot\n"))
     monkeypatch.setattr(boot, "_native", native)
     monkeypatch.setattr(configuration, "runtime_activation", lambda: True)
     monkeypatch.setattr(configuration, "service_configuration_root", lambda cwd=None: "/example/config")
@@ -133,6 +135,54 @@ def test_refuses_enablement_if_selection_changes_during_reload(
     with pytest.raises(ValueError, match="publication changed before enablement"):
         boot.enroll(dry_run=False, expect_sha256=None)
     assert "enable" not in calls and not (legacy.parent / "default.target.wants").exists()
+
+
+def test_enrollment_keeps_the_original_external_python_across_selection_changes(
+    deployed: tuple[Path, Path, bytes, list[str]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, legacy, _, calls = deployed
+    legacy.unlink()
+    monkeypatch.setattr(boot, "_boot_entry", _real_boot_entry)
+    repo = Path(__file__).resolve().parents[3]
+    renderer = repo / "libs/installer-engine/runtime_application_binstubs.py"
+    reader = tmp_path / "_short_runtime_slot.py"
+    shutil.copyfile(repo / "libs/agent-procutil/src/agent_procutil/_short_runtime_slot.py", reader)
+    reader.chmod(0o600)
+    monkeypatch.setattr(_short_runtime_slot, "__file__", str(reader))
+    interpreter = Path(sys.executable).resolve()
+    bases = [tmp_path / tag / "bin/python3" for tag in ("before", "after")]
+    for base in bases:
+        base.parent.mkdir(parents=True)
+        shutil.copyfile(interpreter, base)
+        base.chmod(0o700)
+
+    def select_slot(label: str, base: Path) -> None:
+        selected = root / "versions" / label
+        selected.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(renderer, selected / renderer.name)
+        (selected / renderer.name).chmod(0o600)
+        monkeypatch.setattr(sys, "prefix", str(selected / ".venv"))
+        monkeypatch.setattr(sys, "_base_executable", str(base), raising=False)
+
+    name = f"agent-vault-{_vault_service_suffix(str(root))}.service"
+    unit = legacy.with_name(name)
+    entry = root / boot.BOOT_SCRIPT
+    select_slot("1.0", bases[0])
+    boot.enroll(dry_run=False, expect_sha256=None)
+    original = unit.read_bytes(), entry.read_bytes()
+    assert str(bases[0]).encode() in original[0]
+    for label, base in (("2.0", bases[1]), ("1.0", bases[0])):
+        select_slot(label, base)
+        calls.clear()
+        boot.enroll(dry_run=False, expect_sha256=None)
+        assert (unit.read_bytes(), entry.read_bytes()) == original
+        assert set(calls) == {"show", "daemon-reload"}
+    select_slot("2.0", bases[1])
+    bases[0].write_bytes(b"replacement")
+    calls.clear()
+    with pytest.raises(ValueError, match="enrolled interpreter is unverified"):
+        boot.enroll(dry_run=False, expect_sha256=None)
+    assert not calls and (unit.read_bytes(), entry.read_bytes()) == original
 
 
 def test_rollback_and_reapply_preserve_both_boot_registrations(

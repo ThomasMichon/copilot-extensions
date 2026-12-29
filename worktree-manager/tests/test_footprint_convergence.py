@@ -580,7 +580,8 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     entry = root / "vault-foreground-boot.py"
     _write(entry, "not the selected boot entry\n").chmod(0o600)
     assert state() == "launcher-unverified"
-    _write(entry, renderers["vault_foreground_boot"](reader)).chmod(0o600)
+    boot_body = renderers["vault_foreground_boot"](reader)
+    _write(entry, renderers["pinned_vault_boot"](root, bootstrap, boot_body)).chmod(0o600)
     assert state() == "launcher-unverified"
     marker = _write(slot / ".install-complete.json", json.dumps({
         "version": "another-version", "completed_at": "fixture", "pid": 1,
@@ -621,6 +622,26 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     assert state() == "launcher-unverified"
     _write(fragment, text)
     metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {wrong}\n")
+    assert state() == "launcher-unverified"
+    replacement = tmp_path / "new base/bin/python3.12"
+    replacement.parent.mkdir(parents=True)
+    shutil.copyfile(bootstrap, replacement)
+    replacement.chmod(0o700)
+    metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {bootstrap}\n")
+    incoming = root / "versions/2.0"
+    shutil.copytree(slot, incoming)
+    _write(incoming / marker.name, json.dumps({"version": "2.0", "completed_at": "fixture", "pid": 1}))
+    _write(
+        incoming / metadata.relative_to(slot),
+        f"home = {replacement.parent}\nversion = 3.12.11\nexecutable = {replacement}\n",
+    ).chmod(0o600)
+    for selected in ("2.0", version, "2.0"):
+        (root / "current-version").write_text(selected + "\n")
+        assert state() == "verified"
+    _write(fragment, text.replace(str(bootstrap), str(replacement)))
+    assert state() == "launcher-unverified"
+    _write(fragment, text)
+    bootstrap.write_bytes(b"replacement")
     assert state() == "launcher-unverified"
 
 

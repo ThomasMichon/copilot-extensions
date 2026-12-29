@@ -130,20 +130,25 @@ def _selected(home: Path) -> tuple[Path, Path]:
     return root, launcher
 
 
-def _boot_entry(root: Path) -> tuple[Path, bytes]:
+def _boot_entry(root: Path, previous: bytes | None = None) -> tuple[Path, bytes]:
+    renderer = Path(sys.prefix).resolve().parent / "runtime_application_binstubs.py"
+    _read(renderer)
+    functions = runpy.run_path(str(renderer))
+    render_boot = functions.get("vault_foreground_boot")
+    reader = _short_runtime_slot.__file__
+    if not callable(render_boot) or reader is None:
+        raise ValueError("Selected Vault publication does not provide the stable boot renderer")
+    body = str(render_boot(_read(Path(reader)).decode("utf-8")))
+    if previous is not None:
+        bootstrap = functions["read_vault_boot_pin"](root, previous.decode("utf-8"), body)
+        if not isinstance(bootstrap, Path):
+            raise ValueError("Same-name Vault boot entry or its enrolled interpreter is unverified")
+        return bootstrap, previous
     base = getattr(sys, "_base_executable", None)
     if not isinstance(base, str) or not Path(base).is_absolute():
         raise ValueError("Vault boot requires the application base interpreter")
     bootstrap = Path(base).resolve(strict=True)
-    if bootstrap.is_relative_to(root) or not bootstrap.is_file() or not os.access(bootstrap, os.X_OK):
-        raise ValueError("Vault boot requires a fixed external interpreter")
-    renderer = Path(sys.prefix).resolve().parent / "runtime_application_binstubs.py"
-    _read(renderer)
-    render_boot = runpy.run_path(str(renderer)).get("vault_foreground_boot")
-    reader = _short_runtime_slot.__file__
-    if not callable(render_boot) or reader is None:
-        raise ValueError("Selected Vault publication does not provide the stable boot renderer")
-    return bootstrap, str(render_boot(_read(Path(reader)).decode("utf-8"))).encode("utf-8")
+    return bootstrap, str(functions["pinned_vault_boot"](root, bootstrap, body)).encode("utf-8")
 
 
 def _native(*argv: str) -> str:
@@ -266,14 +271,12 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Vault boot registration requires a Linux user systemd manager")
     home = Path.home().resolve()
     root, launcher = _selected(home)
-    bootstrap, entry_content = _boot_entry(root)
     entry = root / BOOT_SCRIPT
     try:
         previous_entry = _read(entry)
     except FileNotFoundError:
         previous_entry = None
-    if previous_entry not in (None, entry_content):
-        raise ValueError("Same-name Vault boot entry is not owned by enrollment")
+    bootstrap, entry_content = _boot_entry(root, previous_entry)
     if not configuration.runtime_activation():
         raise ValueError("Vault configuration does not opt in to a local service")
     snapshot = configuration.service_configuration_snapshot()
@@ -342,7 +345,7 @@ def enroll(*, dry_run: bool, expect_sha256: str | None) -> str:
         raise ValueError("Legacy Vault unit changed before enablement")
     if _selected(home) != (root, launcher):
         raise ValueError("Selected Vault publication changed before enablement")
-    if _boot_entry(root) != (bootstrap, entry_content) or _read(entry) != entry_content:
+    if _read(entry) != entry_content or _boot_entry(root, entry_content) != (bootstrap, entry_content):
         raise ValueError("Vault boot entry changed before enablement")
     if properties["UnitFileState"] != "enabled":
         _native("systemctl", "--user", "enable", name)

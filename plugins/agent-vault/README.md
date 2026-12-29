@@ -913,6 +913,8 @@ detach children from their caller or change credential stdin/output handling.
   intact, verifies the separate selected registration, and does not restart Vault.
   The scoped boot entry lives at the application root and invokes the current
   completed slot's foreground service, including after a retained-version rollback.
+  It retains the enrolled external Python across slot changes while that executable
+  is still intact. A missing or changed interpreter is reported, not silently replaced.
 - Windows updates start the incoming generation independently; the old build preferably settles work and retires itself. A bounded, ownership-checked central retirement handles stuck predecessors, but live credential children retain writer exclusion. Compatible private auth handoff preserves unexpired unlocked state without resetting its lifetime. See [runtime replacement](docs/runtime-replacement.md) for the contract, readiness distinction and remaining POSIX/systemd migration.
 - Disabled task autostart is preserved without skipping explicit service-enabled installation/update or installer `start`. Management success requires the selected generation to accept work, not merely an older daemon's healthy ping. POSIX update/start apply the same generation-readiness requirement; existing unit enrollment is preserved.
 - There is **no** `agent-vault doctor` subcommand today. Use `agent-vault ping`, `agent-vault which`, `agent-vault cache-status`, and the installer `status` action for troubleshooting.

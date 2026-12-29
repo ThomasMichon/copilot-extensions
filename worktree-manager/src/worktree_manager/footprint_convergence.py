@@ -345,18 +345,22 @@ def _vault_bootstrap(home: Path) -> Path | None:
         slot = _short_runtime_slot.find_short_runtime_slot(versions, version) or versions / version
         if not _vault_slot_complete(slot, version):
             return None
-        bootstrap = _short_bootstrap(slot, root)
         entry = root / "vault-foreground-boot.py"
         renderer = _launcher_renderer("vault_foreground_boot")
+        pin = _launcher_renderer("read_vault_boot_pin")
         reader_file = _short_runtime_slot.__file__
-        if bootstrap is None or renderer is None or reader_file is None or not _owned_publication_file(entry):
+        if (renderer is None or pin is None or reader_file is None or not _owned_publication_file(entry)
+                or _short_bootstrap(slot, root) is None):
             return None
         reader = _read_file(Path(reader_file), _MAX_FRONTDOOR_BYTES)
-        if reader is None:
+        content = _read_file(entry, _MAX_FRONTDOOR_BYTES)
+        if reader is None or content is None:
             return None
         rendered = renderer(reader.decode("utf-8"))
-        if isinstance(rendered, str) and _read_file(entry, _MAX_FRONTDOOR_BYTES) == rendered.encode("utf-8"):
-            return bootstrap
+        if isinstance(rendered, str):
+            bootstrap = pin(root, content.decode("utf-8"), rendered)
+            if isinstance(bootstrap, Path):
+                return bootstrap
     except (OSError, ValueError):
         pass
     return None
