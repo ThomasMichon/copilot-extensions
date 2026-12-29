@@ -22,8 +22,9 @@ def _unicast(ip: str, *, state: int = 4) -> tuple[native._Unicast, native._Socka
     return unicast, sockaddr
 
 
+@pytest.mark.parametrize("alias", ["vEthernet (WSL (Hyper-V firewall))", "vEthernet (WSL) 2"])
 def test_native_adapter_list_ignores_lan_and_nonpreferred_wsl_addresses(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, alias: str,
 ) -> None:
     lan, lan_addr = _unicast("192.0.2.4")
     tentative, tentative_addr = _unicast("192.0.2.9", state=1)
@@ -31,7 +32,8 @@ def test_native_adapter_list_ignores_lan_and_nonpreferred_wsl_addresses(
     keep_alive = (lan_addr, tentative_addr, preferred_addr)
     tentative.Next = ctypes.pointer(preferred)
     wsl = native._Adapter(
-        FriendlyName="vEthernet (WSL (Hyper-V firewall))", FirstUnicastAddress=ctypes.pointer(tentative),
+        FriendlyName=alias, Description="Hyper-V Virtual Ethernet Adapter #2",
+        FirstUnicastAddress=ctypes.pointer(tentative),
     )
     sizes: list[int] = []
 
@@ -79,9 +81,24 @@ def test_native_failure_is_not_treated_as_an_absent_adapter(
 
 
 def test_unrecognized_wsl_alias_is_not_treated_as_absent() -> None:
-    adapter = native._Adapter(FriendlyName="vEthernet (WSL) 2")
+    adapter = native._Adapter(FriendlyName="vEthernet (WSL) 2", Description="Ethernet device")
     with pytest.raises(native.WslAdapterError, match="unrecognized WSL virtual Ethernet adapter alias"):
         native._find_wsl_ipv4(ctypes.pointer(adapter))
+
+
+def test_lan_only_scan_does_not_supply_a_nat_bind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    lan, sockaddr = _unicast("192.0.2.4")
+    adapter = native._Adapter(FriendlyName="Ethernet", FirstUnicastAddress=ctypes.pointer(lan))
+    result = native._find_wsl_ipv4(ctypes.pointer(adapter))
+    assert result == (False, None)
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", lambda _timeout: result)
+    profile = tmp_path / ".wslconfig"
+    assert netinfo.resolve_bind_host(profile, probe_timeout=2.0) == "127.0.0.1"
+    profile.write_text("[wsl2]\nnetworkingMode=nat\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="vEthernet query status: absent"):
+        netinfo.resolve_bind_host(profile, probe_timeout=2.0)
+    del sockaddr
 
 
 def test_startup_passes_the_first_native_failure_to_its_retry_owner(
@@ -126,3 +143,4 @@ def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pyte
         if pending is not None:
             assert pending.done.wait(1)
     assert native.query_wsl_adapter(1) == (True, "192.0.2.17")
+    assert len(attempts) == 2

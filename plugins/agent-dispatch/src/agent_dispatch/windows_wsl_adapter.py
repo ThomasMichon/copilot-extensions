@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ipaddress
+import re
 import socket
 import sys
 import threading
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Protocol, cast
 
 _WSL_ALIASES = frozenset({"vethernet (wsl)", "vethernet (wsl (hyper-v firewall))"})
+_HYPER_V_DESCRIPTION = re.compile(r"hyper-v virtual ethernet adapter(?: #[1-9][0-9]*)?")
 _ADDRESS_FLAGS = 0x0100 | 0x0002 | 0x0004 | 0x0008  # All interfaces, unicast only; no DNS servers.
 _INITIAL_BUFFER_SIZE = 15 * 1024
 _MAX_BUFFER_SIZE = 1024 * 1024
@@ -113,7 +115,12 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
         adapter = adapters.contents
         adapters = adapter.Next
         alias = (adapter.FriendlyName or "").casefold()
-        if alias not in _WSL_ALIASES:
+        base, _, suffix = alias.rpartition(" ")
+        verified_suffix = (
+            base in _WSL_ALIASES and re.fullmatch(r"[1-9][0-9]*", suffix) is not None
+            and _HYPER_V_DESCRIPTION.fullmatch((adapter.Description or "").casefold()) is not None
+        )
+        if alias not in _WSL_ALIASES and not verified_suffix:
             unrecognized |= alias.startswith("vethernet (wsl")
             continue
         seen = True

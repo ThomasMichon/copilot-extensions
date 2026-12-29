@@ -223,7 +223,7 @@ def test_source_start_skips_bind_when_no_service_needs_starting(
 def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_dispatch import installation_policy, netinfo, windows_coordinator_owner
+    from agent_dispatch import installation_policy, netinfo, windows_coordinator_owner, windows_wsl_adapter
 
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -234,11 +234,11 @@ def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
     ))
     probes: list[float] = []
 
-    def slow_probe(*, timeout: float) -> tuple[str, str | None]:
+    def slow_probe(timeout: float) -> tuple[bool, str | None]:
         probes.append(timeout)
-        return "unknown", None
+        raise windows_wsl_adapter.WslAdapterError("GetAdaptersAddresses timed out after 2s")
 
-    monkeypatch.setattr(netinfo, "_query_vethernet_wsl", slow_probe)
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", slow_probe)
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(windows_coordinator_owner, "require_routed_owner", lambda _root: None)
     monkeypatch.setattr(installation_policy, "windows_policy", lambda _root, **_kw: {
@@ -246,7 +246,7 @@ def test_source_start_does_not_spend_its_cutover_budget_on_network_retries(
         "start_supervisor": False, "primary_start_supervisor": False,
     })
     monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_kw: None)
-    with pytest.raises(RuntimeError, match="no resolvable IPv4 address"):
+    with pytest.raises(windows_wsl_adapter.WslAdapterError, match="GetAdaptersAddresses timed out after 2s"):
         source_start.command(argparse.Namespace(json=True))
     assert probes == [2.0]
 
@@ -286,6 +286,7 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_dispatch import install_paths, netinfo, self_update, supervisor_daemon, supervisor_source
+    from agent_dispatch.windows_wsl_adapter import WslAdapterError
 
     version = "fixture"
     monkeypatch.setattr(self_update, "read_current_version", lambda _root: version)
@@ -310,18 +311,18 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
         _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=10,
     )
 
-    def probe(*, timeout: float) -> tuple[str, str | None]:
+    def probe(timeout: float) -> tuple[bool, str]:
         assert timeout == 2.0
         attempt_times.append(now[0])
         if len(attempt_times) == 1:
-            return "unknown", None
-        return "present", "192.0.2.17"
+            raise WslAdapterError("GetAdaptersAddresses timed out after 2s")
+        return True, "192.0.2.17"
 
     def spawn(*_a: object, **_kw: object) -> SimpleNamespace:
         spawn_times.append(now[0])
         return SimpleNamespace(instance_receipt=object())
 
-    monkeypatch.setattr(netinfo, "_query_vethernet_wsl", probe)
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", probe)
     monkeypatch.setattr(supervisor_source, "spawn_candidate", spawn)
     for tick in (0.0, 5.0, 10.0):
         now[0] = tick
