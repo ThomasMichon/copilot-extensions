@@ -1,6 +1,6 @@
 {
   "captured_from": {
-    "commit": "76cb73ded9b7a6712f9798f6baeea0c214cbec27",
+    "commit": "887b1cb929cfc15588064fd893c473dbe7bfd5ea",
     "plugin_version": "0.4.1-dev3",
     "protocol_generation": 1,
     "source_path": "libs/copilot-driver-core/src/agent_remote_driver/preference_attestation.py",
