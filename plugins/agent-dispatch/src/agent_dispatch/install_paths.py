@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -17,6 +18,14 @@ if TYPE_CHECKING:
     from .windows_wsl_adapter import WslAdapterPoller
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
+CONTROL_TOKEN_COMMAND_ENV = "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"
+_CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
+    "AGENT_DISPATCH_CONTROL_TOKEN",
+    "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+    "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
+})
+_MAX_SERVICE_ENV_BYTES = 64 * 1024
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
 SCOPED_SERVICE_HASH_LENGTH = 12
 
@@ -582,6 +591,78 @@ def successor_supervisor_environment(
         service_env=service_env,
         coordinator_identity=coord_id,
     )
+
+
+def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of ``env`` with Dispatch control-bearer variables removed."""
+    if os.name == "nt":
+        return {k: v for k, v in env.items() if k.upper() not in _CONTROL_CREDENTIAL_ENV_KEYS}
+    return {k: v for k, v in env.items() if k not in _CONTROL_CREDENTIAL_ENV_KEYS}
+
+
+def resolve_emitter_control_token_command(
+    root: Path,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Read and validate ONLY ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` from ``<root>/service.env``.
+
+    Fail-closed: returns ``None`` when ``service.env`` is absent, redirected,
+    unreadable, malformed, lacks ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND``, or
+    declares an empty/unparseable command. Never executes the command, never
+    logs its value, never copies plaintext ``AGENT_DISPATCH_CONTROL_TOKEN``,
+    and never mutates ``base_env`` or ``os.environ``.
+    """
+    env_file = root / "service.env"
+    try:
+        info = env_file.lstat()
+    except OSError:
+        return None
+    getuid = getattr(os, "getuid", None)
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size > _MAX_SERVICE_ENV_BYTES
+        or (getuid is not None and info.st_uid != getuid())
+    ):
+        return None
+    from .registrar_discovery import _parse_env_file
+
+    try:
+        raw_service = _parse_env_file(env_file, strict=True)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    windows = os.name == "nt"
+    if not any(
+        (key.upper() if windows else key) == CONTROL_TOKEN_COMMAND_ENV
+        for key in raw_service
+    ):
+        return None
+    source = os.environ if base_env is None else base_env
+    scratch = (
+        {k.upper(): v for k, v in source.items()}
+        if windows
+        else dict(source)
+    )
+    scratch[INSTALL_DIR_ENV] = str(root)
+    expanded: str | None = None
+    for key, raw_value in raw_service.items():
+        norm_key = key.upper() if windows else key
+        val = _expand_service_env_value(raw_value, scratch)
+        scratch[norm_key] = val
+        if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+            expanded = val
+    if not isinstance(expanded, str):
+        return None
+    cleaned = expanded.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\0")):
+        return None
+    try:
+        argv = shlex.split(cleaned)
+    except ValueError:
+        return None
+    return cleaned if argv else None
 
 
 def resolve_plan_supervisor_environment(

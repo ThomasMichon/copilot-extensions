@@ -22,7 +22,7 @@ import os
 import platform
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -636,6 +636,107 @@ def settle_exited_registration_instance(proc: object) -> None:
         pass
 
 
+def _emitter_entitled_to_local_control_command(
+    reg: Mapping[str, Any],
+    cmd: Sequence[str],
+    env: Mapping[str, str],
+) -> bool:
+    """True only for local relevance-enabled ``emitter serve`` registrations needing control authority."""
+    from .install_paths import CONTROL_TOKEN_COMMAND_ENV, _get_env_key
+
+    if reg.get("kind") != RegistrationKind.EMITTER:
+        return False
+    spec = reg.get("spec")
+    if not isinstance(spec, dict) or not isinstance(spec.get("relevance"), dict):
+        return False
+    reg_id = reg.get("id")
+    if not isinstance(reg_id, str) or not reg_id.strip():
+        return False
+    from .producers.emitter import EmitterError
+    from .producers.emitter_relevance import validate_config as validate_relevance
+
+    try:
+        validate_relevance(spec)
+    except EmitterError:
+        return False
+    # Parse CLI arguments after ``-m agent_dispatch`` (or direct executable).
+    tokens = list(cmd)
+    if not tokens:
+        return False
+    idx = 1
+    if "-m" in tokens:
+        mod_idx = tokens.index("-m")
+        if mod_idx + 1 >= len(tokens) or tokens[mod_idx + 1] != "agent_dispatch":
+            return False
+        idx = mod_idx + 2
+    # Walk top-level options before subcommand; refuse shared/explicit-URL/explicit-token invocations.
+    while idx < len(tokens) and tokens[idx].startswith("-"):
+        flag = tokens[idx]
+        opt, has_eq, _val = flag.partition("=")
+        if opt == "--shared" or opt in {"--url", "--control-token"}:
+            return False
+        if opt in {"--token"}:
+            idx += 1 if has_eq else 2
+            continue
+        if opt in {"--local"} and not has_eq:
+            idx += 1
+            continue
+        return False
+    sub = tokens[idx:]
+    if len(sub) < 3 or sub[0] != "emitter" or sub[1] != "serve":
+        return False
+    sub_args = sub[2:]
+    if any(
+        arg == "--shared"
+        or arg in {"--url", "--control-token"}
+        or arg.startswith(("--url=", "--control-token="))
+        for arg in sub_args
+    ):
+        return False
+    found_reg_id: str | None = None
+    for pos, arg in enumerate(sub_args):
+        if arg == "--registration-id" and pos + 1 < len(sub_args):
+            found_reg_id = sub_args[pos + 1]
+        elif arg.startswith("--registration-id="):
+            found_reg_id = arg.split("=", 1)[1]
+    if found_reg_id != reg_id:
+        return False
+    if (_get_env_key(env, "AGENT_DISPATCH_TASK_AUTHORITY") or "").strip().lower() == "central":
+        return False
+    if (_get_env_key(env, "AGENT_DISPATCH_URL") or "").strip():
+        return False
+    if (_get_env_key(env, "AGENT_DISPATCH_CONTROL_TOKEN") or "").strip():
+        return False
+    if (_get_env_key(env, CONTROL_TOKEN_COMMAND_ENV) or "").strip():
+        return False
+    return True
+
+
+def _registration_child_env(
+    reg: Mapping[str, Any],
+    cmd: Sequence[str],
+    *,
+    root: Path,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Forward ONLY the declared local control-command reference to entitled relevance emitters."""
+    from .install_paths import (
+        CONTROL_TOKEN_COMMAND_ENV,
+        _set_env_key,
+        resolve_emitter_control_token_command,
+    )
+
+    source_env = os.environ if base_env is None else base_env
+    if not _emitter_entitled_to_local_control_command(reg, cmd, source_env):
+        return None
+    command_ref = resolve_emitter_control_token_command(root, base_env=source_env)
+    if not command_ref:
+        return None
+    child_env = dict(source_env)
+    _set_env_key(child_env, CONTROL_TOKEN_COMMAND_ENV, command_ref)
+    return child_env
+
+
 class SubprocessLauncher:
     """Run argv as a windowless child, lexically pinning its supplied cwd."""
 
@@ -645,6 +746,7 @@ class SubprocessLauncher:
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
         from .install_paths import install_dir
 
+        dispatch_root = Path(os.path.abspath(install_dir()))
         root = Path(os.path.abspath(self.cwd or Path(__file__).parent))
         command = list(cmd)
         if (
@@ -661,18 +763,31 @@ class SubprocessLauncher:
             if module_index + 1 < len(command) and command[module_index + 1] == "agent_dispatch":
                 command[1:1] = [
                     "-X",
-                    "agent_dispatch_install_dir=" + str(Path(os.path.abspath(install_dir()))),
+                    "agent_dispatch_install_dir=" + str(dispatch_root),
                 ]
-        handle: ProcHandle = spawn_instance(
-            command,
-            instance=DaemonInstanceSpec(
-                "agent-dispatch-registration", root,
-                Path(__file__).resolve(),
-            ),
-            stdin=subprocess.DEVNULL,
-            cwd=str(root) if self.cwd else self.cwd,
-            **no_window_kwargs(),
+        child_env = _registration_child_env(reg, command, root=dispatch_root)
+        spec = DaemonInstanceSpec(
+            "agent-dispatch-registration", root,
+            Path(__file__).resolve(),
         )
+        cwd_arg = str(root) if self.cwd else self.cwd
+        if child_env is not None:
+            handle: ProcHandle = spawn_instance(
+                command,
+                instance=spec,
+                stdin=subprocess.DEVNULL,
+                cwd=cwd_arg,
+                env=child_env,
+                **no_window_kwargs(),
+            )
+        else:
+            handle = spawn_instance(
+                command,
+                instance=spec,
+                stdin=subprocess.DEVNULL,
+                cwd=cwd_arg,
+                **no_window_kwargs(),
+            )
         return handle
 
 

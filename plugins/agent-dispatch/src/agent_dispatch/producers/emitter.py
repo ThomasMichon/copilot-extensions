@@ -495,6 +495,17 @@ def read_receipts(
 RECEIPTS_PATH_ENV = "AGENT_DISPATCH_EMITTER_RECEIPTS_PATH"
 
 
+def _external_command_env(spec: dict[str, Any]) -> dict[str, str]:
+    """Build an external command environment without forwarding Dispatch control credentials."""
+    from ..install_paths import strip_control_credential_env
+
+    return {
+        **strip_control_credential_env(os.environ),
+        **(spec.get("env") or {}),
+        RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
+    }
+
+
 def run_side_load(
     client: TaskAuthor,
     registration: dict[str, Any],
@@ -549,11 +560,7 @@ def run_side_load(
     completed = runner(
         command,
         cwd=cwd,
-        env={
-            **os.environ,
-            **(spec.get("env") or {}),
-            RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-        },
+        env=_external_command_env(spec),
         timeout=spec.get("timeout_seconds"),
         check=False,
         capture_output=True,
@@ -602,11 +609,7 @@ def run_tick(
             "created": [],
         }
 
-    env = {
-        **os.environ,
-        **(spec.get("env") or {}),
-        RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-    }
+    env = _external_command_env(spec)
     started_at = clock()
     relevance = {}
     try:

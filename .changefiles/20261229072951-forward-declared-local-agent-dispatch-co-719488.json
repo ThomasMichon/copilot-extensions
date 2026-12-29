@@ -1,0 +1,9 @@
+{
+  "comment": "Forward declared local AGENT_DISPATCH_CONTROL_TOKEN_COMMAND from service.env strictly to entitled relevance-enabled emitter serve subprocesses and strip control credentials from external emitter commands",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

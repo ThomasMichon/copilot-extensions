@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import subprocess
 import uuid
 from collections.abc import Callable
@@ -258,10 +257,7 @@ def reconcile_receipts(
                     )
                     completed = runner(
                         command, cwd=cwd,
-                        env={
-                            **os.environ, **(spec.get("env") or {}),
-                            emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
-                        },
+                        env=emitter._external_command_env(spec),
                         input=json.dumps({"version": 2 if task_snapshots else 1, "tasks": tasks}),
                         capture_output=True, text=True, check=False,
                         timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
