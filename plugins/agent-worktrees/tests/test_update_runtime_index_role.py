@@ -516,3 +516,32 @@ def test_preflight_inprocess_enforces_positive_deadlines_during_reader_hashing_a
     finally:
         setattr(threading.Thread, "start", orig_thread_start)
     assert started_threads == []
+
+    # 7. CPU-only infinite loop inside footprint is_complete() aborts promptly at deadline_s.
+    cpu_fp_scripts = tmp_path / "cpu-fp-scripts"
+    cpu_fp_scripts.mkdir()
+    (cpu_fp_scripts / "versioned_runtime.py").write_text(
+        "SLOT_PYTHON_SUBPATHS = ()\n"
+        "def is_complete(*_a, **_kw):\n"
+        "    n = 0\n"
+        "    while True:\n"
+        "        n += 1\n"
+        "def slot_python(*_a, **_kw): return 'ok'\n",
+        encoding="utf-8",
+    )
+    (cpu_fp_scripts / "versioned_runtime_readiness.py").write_text(
+        "def deployment_runtime_version(*_a, **_kw): return '1.0.0'\n", encoding="utf-8",
+    )
+    t_fp = time.monotonic()
+    assert _preflight_inprocess.runtime_footprint_current(
+        scripts_dir=cpu_fp_scripts,
+        payload=tmp_path,
+        root=comp_root,
+        package="1.0.0",
+        plugin="agent-example",
+        prepared=False,
+        promoted_commit="",
+        environment={},
+        deadline_s=0.1,
+    ) is False
+    assert (time.monotonic() - t_fp) < 1.5

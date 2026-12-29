@@ -374,6 +374,7 @@ def runtime_footprint_current(
         with (
             isolated_preflight_context((scripts_dir,), environment=environment),
             _bounded_blocking_operations(deadline),
+            _deadline_cpu_trace(deadline),
         ):
             runtime = importlib.import_module("versioned_runtime")
             readiness = importlib.import_module("versioned_runtime_readiness")
