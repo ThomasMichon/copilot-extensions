@@ -1,5 +1,5 @@
 {
-  "comment": "Resolve adopted projects for the Dispatch POSIX installer from the selected Worktrees registry, preserving explicit registry inputs.",
+  "comment": "Resolve Dispatch installer machine identity from the same selected Worktrees runtime and project registry on POSIX and Windows.",
   "changes": [
     {"plugin": "agent-dispatch", "type": "patch"}
   ]

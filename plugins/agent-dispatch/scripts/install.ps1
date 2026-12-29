@@ -1870,15 +1870,84 @@ function New-PluginBuildSnapshot {
     }
 }
 
-function Get-AdoptedProjects {
-    <# The adopted-project names from agent-worktrees' adoption registry (empty
-       when the registry is absent). Used only to give `agent-worktrees get
-       machine` a project so it resolves the machine registry from any CWD. #>
-    $reg = Join-Path $HOME '.agent-worktrees/projects.yaml'
-    if (-not (Test-Path $reg)) { return @() }
+function Get-DispatchRegistryPathKey([string]$Path) {
+    if (-not $Path -or $Path -match '[\r\n]' -or $Path -match '(^|[\\/])\.\.([\\/]|$)') { return }
+    if ($Path -notmatch '^(?:/|[A-Za-z]:[\\/]|\\\\[^\\])') { return }
+    try { $full = [IO.Path]::GetFullPath($Path) } catch { return }
+    return $full.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+}
+
+function Get-DispatchOrdinaryEntry([string]$Path) {
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { return }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Worktrees footprint contains a redirected path'
+    }
+    return $item
+}
+
+function Get-DispatchSelectedWorktreesRegistry {
+    if ($env:AGENT_WORKTREES_PROJECTS_YAML) { return $env:AGENT_WORKTREES_PROJECTS_YAML }
+    if ($env:AGENT_WORKTREES_HOME) { return (Join-Path $env:AGENT_WORKTREES_HOME 'projects.yaml') }
+    if ($env:COPILOT_EXTENSIONS_CONTEXT -or $env:COPILOT_EXTENSIONS_INSTALL_CONTEXT) { return }
+    $profileDir = Get-DispatchRegistryPathKey $(if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME })
+    $registryHome = Get-DispatchRegistryPathKey $(if ($env:AGENT_HOME) { $env:AGENT_HOME } else { $profileDir })
+    if (-not $registryHome -or -not [IO.Directory]::Exists($registryHome)) { return }
+    $suite = Join-Path $registryHome '.copilot-extensions'
+    $root = Get-DispatchRegistryPathKey $InstallDir
+    try {
+        if ($InstallDir -and -not $root) { return }
+        if ($registryHome -eq $profileDir -and $root -match '^(.*)[\\/]apps[\\/]agent-dispatch$' -and
+                $Matches[1] -ne $suite) {
+            $suite = $Matches[1]
+            $selected = 'new'
+        } else {
+            $suiteItem = Get-DispatchOrdinaryEntry $suite
+            if ($suiteItem -and -not $suiteItem.PSIsContainer) { return }
+            $selector = Get-DispatchOrdinaryEntry (Join-Path $suite 'install-footprint')
+            $selected = 'legacy'
+            if ($selector) {
+                if ($selector.PSIsContainer -or $selector.Length -gt 8) { return }
+                $stream = [IO.File]::OpenRead($selector.FullName)
+                try {
+                    $buffer = New-Object byte[] 9
+                    $count = 0
+                    while ($count -lt $buffer.Length) {
+                        $read = $stream.Read($buffer, $count, $buffer.Length - $count)
+                        if (-not $read) { break }
+                        $count += $read
+                    }
+                    $marker = [Text.Encoding]::ASCII.GetString($buffer, 0, $count)
+                } finally { $stream.Dispose() }
+                if ($marker.IndexOf([char]0) -ge 0) { return }
+                if (@('new', "new`n", "new`r`n").Where({ [string]::Equals($_, $marker, 'Ordinal') })) {
+                    $selected = 'new'
+                } elseif (-not @('legacy', "legacy`n", "legacy`r`n").Where({
+                    [string]::Equals($_, $marker, 'Ordinal')
+                })) { return }
+            }
+        }
+        if ($selected -eq 'new') {
+            $suiteItem = Get-DispatchOrdinaryEntry $suite
+            if ($suiteItem -and -not $suiteItem.PSIsContainer) { return }
+            $registryDir = Join-Path $suite 'registry'
+        } else { $registryDir = Join-Path $registryHome '.agent-worktrees' }
+        $dir = Get-DispatchOrdinaryEntry $registryDir
+        if ($dir -and -not $dir.PSIsContainer) { return }
+        $registry = Join-Path $registryDir 'projects.yaml'
+        $file = Get-DispatchOrdinaryEntry $registry
+        if ($file -and $file.PSIsContainer) { return }
+        return $registry
+    } catch { return }
+}
+
+function Get-AdoptedProjects([string]$Registry) {
+    if (-not $Registry) { $Registry = Get-DispatchSelectedWorktreesRegistry }
+    if (-not $Registry -or -not [IO.File]::Exists($Registry)) { return }
     $names = @()
     $inProjects = $false
-    foreach ($line in [System.IO.File]::ReadAllLines($reg)) {
+    try { $lines = [IO.File]::ReadAllLines($Registry) } catch { return }
+    foreach ($line in $lines) {
         if ($line -match '^projects:\s*$') { $inProjects = $true; continue }
         if ($line -match '^[^\s#]') { $inProjects = $false }
         if ($inProjects -and $line -match '^  ([A-Za-z0-9._-]+):\s*$') {
@@ -1886,6 +1955,76 @@ function Get-AdoptedProjects {
         }
     }
     return $names
+}
+
+function Invoke-DispatchWorktreesMachineQuery([string]$Python, [string[]]$ProjectArgs) {
+    try {
+        $output = @(& $Python -IB -m agent_worktrees @ProjectArgs get machine 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $output.Count) { return $output[0] }
+    } catch { return }
+}
+
+function Get-DispatchWorktreesMachine {
+    if ($env:COPILOT_EXTENSIONS_CONTEXT -or $env:COPILOT_EXTENSIONS_INSTALL_CONTEXT) { return }
+    $selected = Get-DispatchSelectedWorktreesRegistry
+    $registry = Get-DispatchRegistryPathKey $selected
+    if (-not $registry) { return }
+    $peerHome = $env:AGENT_HOME
+    $app = $false
+    try {
+        $null = Get-DispatchOrdinaryEntry $registry
+        $null = Get-DispatchOrdinaryEntry (Split-Path -Parent $registry)
+        if ($registry -match '^(.*[\\/]\.agent-worktrees)[\\/]projects\.yaml$') {
+            $root = $Matches[1]
+            $peerHome = Split-Path -Parent $root
+        } elseif ($registry -match '^(.*)[\\/]registry[\\/]projects\.yaml$') {
+            $app = $true
+            $suite = $Matches[1]
+            $apps = Join-Path $suite 'apps'
+            $null = Get-DispatchOrdinaryEntry $suite
+            $null = Get-DispatchOrdinaryEntry $apps
+            $root = Join-Path $apps 'agent-worktrees'
+        } else { return }
+        $null = Get-DispatchOrdinaryEntry $root
+        $bin = Join-Path $root 'bin'
+        $null = Get-DispatchOrdinaryEntry $bin
+        $resolver = Get-DispatchOrdinaryEntry (Join-Path $bin 'resolve-runtime.ps1')
+        if (-not $resolver -or $resolver.PSIsContainer) { return }
+        $priorRoot, $priorFollow, $priorHome = $env:AGENT_RT_ROOT, $env:AGENT_RT_FOLLOW, $env:AGENT_HOME
+        try {
+            $env:AGENT_RT_ROOT = $root
+            $env:AGENT_RT_FOLLOW = '1'
+            . $resolver.FullName -TraceMode read-only # marketplace-isolation: allow installer-management
+            if ($AwFenced -or -not $AwPy) { return }
+            $versionsRoot = (Join-Path $root 'versions') + [IO.Path]::DirectorySeparatorChar
+            $python = Get-DispatchRegistryPathKey $AwPy
+            if (-not $python -or -not $python.StartsWith($versionsRoot, [StringComparison]::OrdinalIgnoreCase)) { return }
+            $parts = $python.Substring($versionsRoot.Length) -split '[\\/]'
+            $slot = Join-Path $versionsRoot $parts[0]
+            $null = Get-DispatchOrdinaryEntry $versionsRoot
+            $null = Get-DispatchOrdinaryEntry $slot
+            if ($app) {
+                if ($parts.Length -ne 4 -or $parts[1] -cne '.venv') { return }
+                $binding = Get-DispatchOrdinaryEntry (Join-Path $slot 'application.json')
+                if (-not $binding -or $binding.PSIsContainer) { return }
+                $null = Get-DispatchOrdinaryEntry (Join-Path $slot '.venv')
+            }
+            $null = Get-DispatchOrdinaryEntry (Split-Path -Parent $python)
+            $env:AGENT_HOME = $peerHome
+            $machine = Invoke-DispatchWorktreesMachineQuery $python
+            if (-not $machine) {
+                foreach ($project in (Get-AdoptedProjects $registry)) {
+                    $machine = Invoke-DispatchWorktreesMachineQuery $python @('--project', $project)
+                    if ($machine) { break }
+                }
+            }
+        } finally {
+            $env:AGENT_HOME = $priorHome
+            $env:AGENT_RT_ROOT = $priorRoot
+            $env:AGENT_RT_FOLLOW = $priorFollow
+        }
+        if ($machine -and $selected -ceq (Get-DispatchSelectedWorktreesRegistry)) { return $machine }
+    } catch { return }
 }
 
 function Deploy-SelfProvisioningBinstub {
@@ -1920,25 +2059,7 @@ function Deploy-SelfProvisioningBinstub {
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $machine = $env:AGENT_DISPATCH_SUPERVISE_MACHINE
-    if (-not $machine) {
-        try {
-            $aw = Get-Command agent-worktrees -ErrorAction Stop # marketplace-isolation: allow installer-management
-            $machine = (& $aw.Source get machine 2>$null | Select-Object -First 1)
-            # `get machine` resolves the machine registry THROUGH a project and
-            # discovers context from the CWD, so it yields nothing when the
-            # installer runs outside an adopted repo/worktree. Falling straight
-            # through to the OS name then pins an identity that need not equal the
-            # registry key the Picker substitutes for `{machine}` (a key may be
-            # decoupled from COMPUTERNAME). Every adopted project resolves the
-            # same identity, so retry with an explicit --project first.
-            if (-not $machine) {
-                foreach ($p in (Get-AdoptedProjects)) {
-                    $machine = (& $aw.Source --project $p get machine 2>$null | Select-Object -First 1) # marketplace-isolation: allow installer-management
-                    if ($machine) { break }
-                }
-            }
-        } catch {}
-    }
+    if (-not $machine) { $machine = Get-DispatchWorktreesMachine }
     if (-not $machine) { $machine = [Environment]::MachineName.ToLowerInvariant() }
     if ($machine) {
         [System.IO.File]::WriteAllText(

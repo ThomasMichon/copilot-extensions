@@ -880,11 +880,13 @@ a separate `AGENT_HOME` follows its own footprint selector, and the default
 profile follows the selected installation rather than watching legacy files
 after a migration.
 
-The POSIX installer's machine-name fallback also reads the selected Worktrees
-`projects.yaml` when a direct machine lookup lacks project context. An explicit
-projects file or registry directory takes precedence. A scoped application
-uses its sibling registry. With no usable project list, the installer retains
-its hostname fallback rather than reading the opposite footprint.
+Both installers use the selected Worktrees runtime for machine identity. If
+the current directory supplies no project context, they try project names
+from the same runtime's `projects.yaml`. An explicit projects file or registry
+directory takes precedence; a scoped application uses its sibling registry.
+If the runtime cannot be bound to the selected registry or returns no machine
+identity, the installers retain their hostname fallback rather than trying
+another Worktrees footprint.
 
 Plugin candidates are isolated from trusted discovery. The existing fail-loud
 duplicate-name rule remains within the trusted `pointers.json` tier. Trusted
