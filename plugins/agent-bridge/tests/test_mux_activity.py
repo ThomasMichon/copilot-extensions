@@ -7,9 +7,11 @@ import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
+from agent_procutil.owned_process import OwnedCleanupError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -154,6 +156,41 @@ async def test_mux_batch_coalesces_readers_and_reuses_only_verified_fingerprints
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_failed", [False, True])
+async def test_focused_reader_gets_a_bounded_batch_after_an_unrelated_owner_read(
+    first_failed: bool,
+) -> None:
+    first, focused = ("native-a", "tree-a"), ("native-b", "tree-b")
+    entered, release = Event(), Event()
+    batches: list[list[tuple[str, str]]] = []
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any] | None:
+        batches.append([(row["session_id"], row["worktree_id"]) for row in batch])
+        if len(batches) == 1:
+            entered.set()
+            assert release.wait(3)
+            if first_failed:
+                return None
+        return _owner_rows(batch)
+
+    observer = _observer(read)
+    broad = asyncio.create_task(observer.observe({first}, registrations={}))
+    exact = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        exact = asyncio.create_task(observer.observe({focused}, registrations={}, focused=True))
+        await asyncio.sleep(0)
+        assert not exact.done() and batches == [[first]]
+    finally:
+        release.set()
+    assert exact is not None
+    broad_result, exact_result = await asyncio.wait_for(asyncio.gather(broad, exact), 3)
+    assert set(broad_result) == (set() if first_failed else {first})
+    assert set(exact_result) == (set() if first_failed else {focused})
+    assert batches == ([[first]] if first_failed else [[first], [focused]])
+
+
+@pytest.mark.asyncio
 async def test_owner_refusal_backs_off_without_falling_back_to_expired_success() -> None:
     calls = []
     now = [1.0]
@@ -174,6 +211,36 @@ async def test_owner_refusal_backs_off_without_falling_back_to_expired_success()
     now[0] += 13.0
     assert await observer.observe({key}, registrations={})
     assert "prior" not in calls[2][0]
+
+
+@pytest.mark.asyncio
+async def test_no_focused_or_broad_read_launches_before_exact_owner_cleanup_settles() -> None:
+    now, launches, cleanups = [1.0], [], []
+    key = ("native-a", "tree-a")
+    peer = ("native-b", "tree-b")
+
+    def retry(deadline: float) -> None:
+        assert 0 < deadline - time.monotonic() <= 1.0
+        cleanups.append(deadline)
+        if len(cleanups) == 1:
+            raise TimeoutError("still owned")
+
+    retained = OwnedCleanupError(None, cleanup_retry=retry)
+
+    def read(batch: list[dict[str, Any]]) -> dict[str, Any]:
+        launches.append(batch)
+        if len(launches) == 1:
+            raise retained
+        return _owner_rows(batch)
+
+    observer = _observer(read, clock=lambda: now[0])
+    assert not await observer.observe({key}, registrations={})
+    now[0] += 13
+    assert not await observer.observe({peer}, registrations={}, focused=True)
+    assert len(launches) == 1 and len(cleanups) == 1
+    now[0] += 13
+    assert await observer.observe({peer}, registrations={})
+    assert len(launches) == 2 and len(cleanups) == 2
 
 
 @pytest.mark.asyncio

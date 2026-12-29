@@ -13,7 +13,7 @@ import time
 from typing import Any
 
 import psutil
-from agent_procutil.owned_process import run_caller_owned
+from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
 from agent_remote_driver.session_host.osutil import process_start_time
 
 from .bridge_native_activity import activity_instant, activity_stamp
@@ -28,6 +28,7 @@ _MAX_BATCH = 24
 _MAX_CACHE = 512
 _SUCCESS_TTL = 2.0
 _FAILURE_TTL = 12.0
+_CLEANUP_TIMEOUT = 0.5
 
 
 def mux_key(native: object, worktree: object) -> MuxKey | None:
@@ -175,10 +176,17 @@ class LocalMuxActivityObserver:
         self._pending: OrderedDict[MuxKey, MuxPin | None] = OrderedDict()
         self._cache: OrderedDict[MuxKey, _CacheEntry] = OrderedDict()
         self._retry_after = 0.0
+        self._retained_cleanup: OwnedCleanupError | None = None
 
     def _probe(
         self, requests: dict[MuxKey, MuxPin | None], prior: dict[MuxKey, MuxActivity | None],
     ) -> dict[MuxKey, MuxActivity | None] | None:
+        if (retained := self._retained_cleanup) is not None:
+            try:
+                retained.retry_cleanup(deadline=time.monotonic() + _CLEANUP_TIMEOUT)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return None
+            self._retained_cleanup = None
         try:
             raw = self._read([
                 {
@@ -209,6 +217,9 @@ class LocalMuxActivityObserver:
                         value = None
                 observations[key] = value
             return observations
+        except OwnedCleanupError as error:
+            self._retained_cleanup = error
+            return None
         except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             return None
 
@@ -256,6 +267,13 @@ class LocalMuxActivityObserver:
             if self._flight is None or self._flight.done():
                 self._flight = asyncio.create_task(self._refresh())
             await asyncio.shield(self._flight)
+            now = self._clock()
+            if focused and now >= self._retry_after and any(
+                key in self._pending and fresh(key, now) is None for key in missing
+            ):
+                if self._flight.done():
+                    self._flight = asyncio.create_task(self._refresh())
+                await asyncio.shield(self._flight)
         now = self._clock()
         return {
             key: entry.activity for key in keys
