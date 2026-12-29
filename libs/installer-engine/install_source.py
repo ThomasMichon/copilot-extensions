@@ -666,6 +666,9 @@ def install_application(
                     inputs.verify()
                     validate(candidate.slot)
                     return {"state": "installed", "slot": str(candidate.slot)}
+            extend = getattr(inputs, "extend_retention", None)
+            if callable(extend):
+                extend(time.monotonic() + install_timeout + 60)
             frozen = engine.FrozenInputs(
                 candidate.frozen_plugin, engine._package_roots(
                     candidate.frozen_plugin,

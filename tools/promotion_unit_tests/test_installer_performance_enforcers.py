@@ -934,16 +934,23 @@ def test_enforcer5_wheel_deadline_isolation_ratchet(
 def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_diagnostics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import hashlib
+
     _load_installer_engine(monkeypatch)
     monkeypatch.syspath_prepend(str(REPO / "libs" / "installer-engine"))
     monkeypatch.syspath_prepend(str(REPO / "libs" / "versioned-runtime"))
     import install_source as source
+    import installer_wheel_inputs as wheel_inputs_mod
+    import installer_wheel_snapshot as snapshot_mod
 
-    snapshot = tmp_path / "snapshot"
-    payload = snapshot / "plugin"
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+
+    snapshot_dir = tmp_path / "snapshot"
+    payload = snapshot_dir / "plugin"
     (payload / "scripts").mkdir(parents=True)
     (payload / "scripts" / "installer_diagnostics.py").write_text("# fixture\n", encoding="utf-8")
-    application = snapshot / "application"
+    application = snapshot_dir / "application"
     application.mkdir(parents=True)
     declaration = {
         "name": "demo-app",
@@ -962,13 +969,23 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
     slot.mkdir(parents=True)
     (slot / "application.json").write_text(json.dumps(declaration), encoding="utf-8")
 
+    # Build a real WheelSnapshot + WheelInstallInputs over an ordinary fixture wheel file
+    # so both post-callback inputs.verify() and enclosing snapshot.verify() execute for real.
+    wheel_file = tmp_path / "demo_app-1.0.0-py3-none-any.whl"
+    wheel_bytes = b"PK\x05\x06" + b"\x00" * 18
+    wheel_file.write_bytes(wheel_bytes)
+    wheel_digest = "sha256:" + hashlib.sha256(wheel_bytes).hexdigest()
+    binding_json = json.dumps(
+        {"wheels": [{"name": "demo-app", "version": "1.0.0", "filename": wheel_file.name, "sha256": wheel_digest}]},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+
     selected = SimpleNamespace(
         payload=payload,
         identity=SimpleNamespace(package_version="1.0"),
         project={"application": "application"},
         closed_wheel_source=False,
     )
-    inputs = SimpleNamespace(deadline=time.monotonic() + 40.0, verify=lambda: None)
     payload_hash = "a" * 64
     selection: dict[str, Any] = {
         "runtime_version": version,
@@ -978,20 +995,45 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
         "identity": {"fixture": True},
     }
     recorded: dict[str, Any] = {}
+    held_snapshot: list[Any] = []
 
     @contextmanager
     def _fake_project_inputs(
         *_args: Any, retention_deadline: float | None = None, **_kwargs: Any,
     ) -> Iterator[tuple[Any, Any]]:
         recorded["retention_deadline"] = retention_deadline
-        yield selected, inputs
+        acq_deadline = clock[0] + 600.0
+        retained_dir = tmp_path / "retained-wheels"
+        retained_dir.mkdir(exist_ok=True)
+        with snapshot_mod.open_wheel_snapshot(
+            retained_dir,
+            {wheel_file.name: wheel_file},
+            {wheel_file.name: wheel_digest},
+            max_wheels=8,
+            max_archive_bytes=1 << 20,
+            max_total_bytes=1 << 20,
+            max_snapshot_bytes=1 << 20,
+            deadline=acq_deadline,
+            retention_deadline=retention_deadline,
+        ) as snap:
+            held_snapshot.append(snap)
+            real_inputs = snapshot_mod.WheelInstallInputs(
+                snap,
+                binding_json,
+                (("demo-app", "1.0.0", wheel_file.name, wheel_digest),),
+            )
+            yield selected, real_inputs
+            real_inputs.verify()
 
     @contextmanager
     def _fake_candidate(_home: Path, _ver: str, **options: Any) -> Iterator[Any]:
         recorded["candidate_diagnostics"] = options.get("diagnostics")
+        # Simulate slow staging consuming retention_deadline down to only 40 s left.
+        original_deadline = float(recorded["retention_deadline"])
+        clock[0] = original_deadline - 40.0
         yield SimpleNamespace(
             slot=slot,
-            payload_hash=selection["payload_hash"],
+            payload_hash=payload_hash,
             frozen_plugin=payload,
             descriptor=7,
             reused=False,
@@ -999,6 +1041,11 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
 
     def _fake_child(_argv: list[str], **options: Any) -> None:
         recorded["child_options"] = options
+        recorded["deadline_before_callback"] = options["inputs"].wheel_inputs.deadline
+        # Simulate a 100 s callback (within its 180 s allowance, but 60 s PAST the
+        # original retention_deadline): post-callback inputs.verify() and enclosing
+        # open_wheel_snapshot() exit must succeed cleanly.
+        clock[0] += 100.0
         (slot / "install-success.json").write_text(
             json.dumps({"state": "installed", "version": version}),
             encoding="utf-8",
@@ -1014,14 +1061,16 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
     monkeypatch.setattr(source.engine, "_child", _fake_child)
 
     result = source.install_application(
-        snapshot, "demo-app", payload, root,
+        snapshot_dir, "demo-app", payload, root,
         uv=tmp_path / "uv", base_python=Path(sys.executable),
         health_module="demo_app", expected_version=version,
         expected_hash=payload_hash,
     )
     assert result == {"state": "installed", "slot": str(slot)}
-    assert recorded["retention_deadline"] is not None
-    assert recorded["retention_deadline"] >= time.monotonic() + 1300.0
+    original_deadline = float(recorded["retention_deadline"])
+    assert original_deadline == pytest.approx(100.0 + 1200.0 + 180.0, abs=0.01)
+    assert clock[0] == pytest.approx(original_deadline + 60.0, abs=0.01)
+    assert recorded["deadline_before_callback"] >= original_deadline + 180.0
     assert recorded["candidate_diagnostics"] is True
     child_opts = recorded["child_options"]
     assert child_opts["isolate_wheel_deadline"] is True
@@ -1029,72 +1078,211 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
     assert child_opts["timeout"] == 180
     assert child_opts["inputs"].diagnostics is True
 
+    # Already-expired snapshots must still fail closed and refuse extension.
+    clock[0] = float(recorded["deadline_before_callback"]) + 1.0
+    with pytest.raises(wheel_inputs_mod.WheelDeadlineError):
+        held_snapshot[0].extend_retention(clock[0] + 600.0)
+
 
 def test_enforcer5_progress_heartbeats_keep_log_silence_within_budget(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from datetime import datetime, timedelta, timezone
     import io
 
     monkeypatch.syspath_prepend(str(REPO / "libs" / "update-telemetry" / "src"))
     monkeypatch.syspath_prepend(str(REPO / "libs" / "agent-procutil" / "src"))
     from update_telemetry.human import HumanOperation
 
-    # Load runtime_source_prepare._preparation_heartbeat and
-    # update_installer_process._human_heartbeat without heavy package imports.
+    # Deterministic virtual-clock Event/Thread pair (no real OS threads or sleeps,
+    # keeping this test UnitRun-eligible while validating real default 15 s cadence
+    # over a simulated > 30 s operation through the real production entrypoints).
+    base_utc = datetime(2026, 12, 29, 8, 0, 0, tzinfo=timezone.utc)
+    clock = [0.0]
+
+    def _wall() -> datetime:
+        return base_utc + timedelta(seconds=clock[0])
+
+    def _mono() -> float:
+        return clock[0]
+
+    active_beats: list[tuple[Callable[[], None], _VirtualEvent]] = []
+
+    class _VirtualEvent:
+        def __init__(self) -> None:
+            self.stopped = False
+            self.intervals: list[float] = []
+            self.remaining_beats = 0
+
+        def wait(self, timeout: float | None = None) -> bool:
+            if self.stopped:
+                return True
+            assert timeout is not None and timeout > 0
+            self.intervals.append(timeout)
+            if self.remaining_beats <= 0:
+                return True
+            self.remaining_beats -= 1
+            clock[0] += timeout
+            return False
+
+        def set(self) -> None:
+            self.stopped = True
+
+    class _VirtualThread:
+        def __init__(self, *, target: Callable[[], None], **_kwargs: Any) -> None:
+            self._target = target
+            self.started = False
+            self.joined = False
+
+        def start(self) -> None:
+            self.started = True
+            active_beats.append((self._target, last_event[0]))
+
+        def join(self, timeout: float | None = None) -> None:
+            self.joined = True
+
+    last_event: list[_VirtualEvent] = []
+
+    def _make_event() -> _VirtualEvent:
+        ev = _VirtualEvent()
+        last_event[:] = [ev]
+        return ev
+
+    fake_threading = SimpleNamespace(Event=_make_event, Thread=_VirtualThread)
+
+    def _simulate_silent_work(duration_s: float) -> None:
+        assert active_beats, "production entrypoint did not start a heartbeat"
+        target, ev = active_beats.pop()
+        # Drive beats at the production helper's actual default interval until duration_s.
+        start_t = clock[0]
+        # Peek default interval by letting the loop run exact ticks covering duration_s.
+        ev.remaining_beats = 3
+        target()
+        assert ev.intervals, "heartbeat loop did not wait on its default interval"
+        elapsed = clock[0] - start_t
+        if elapsed < duration_s:
+            clock[0] = start_t + duration_s
+
+    # 1. Exercise production runtime_source_prepare.prepare_footprint() with default cadence.
     prep_path = REPO / "worktree-manager" / "src" / "worktree_manager" / "runtime_source_prepare.py"
     wm_pkg = ModuleType("_enforcer_wm")
     wm_pkg.__path__ = [str(prep_path.parent)]
     monkeypatch.setitem(sys.modules, "_enforcer_wm", wm_pkg)
-    for sub in ("promoted_footprint", "runtime_application_inputs"):
+    for sub in ("promoted_footprint", "runtime_application_inputs", "engine_environment", "application_footprints"):
         stub = ModuleType(f"_enforcer_wm.{sub}")
         if sub == "runtime_application_inputs":
             setattr(stub, "prepare_application_inputs", lambda *a, **kw: None)
+        elif sub == "engine_environment":
+            setattr(stub, "_engine_environment", lambda env=None: dict(env or {}))
+        elif sub == "application_footprints":
+            setattr(stub, "install_footprint", lambda: "legacy")
         monkeypatch.setitem(sys.modules, f"_enforcer_wm.{sub}", stub)
         setattr(wm_pkg, sub, stub)
     prep_spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_enforcer_wm.runtime_source_prepare", prep_path))
     prep_mod = importlib.util.module_from_spec(prep_spec)
     monkeypatch.setitem(sys.modules, prep_spec.name, prep_mod)
     cast(Loader, prep_spec.loader).exec_module(prep_mod)
+    monkeypatch.setattr(prep_mod, "threading", fake_threading)
+    monkeypatch.setattr(prep_mod.time, "monotonic", _mono)
+    monkeypatch.setattr(prep_mod, "_ensure_private_parent", lambda *_a, **_kw: None)
 
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    tool_file = tool_dir / "prepare_runtime_source.py"
+    tool_file.write_text("# stub\n", encoding="utf-8")
+    (tool_dir / "application_footprint.py").write_text("# stub\n", encoding="utf-8")
+    prep_out = tmp_path / "prep-out"
+
+    def _fake_prep_run_owned(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _simulate_silent_work(50.0)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"footprint": str(prep_out / "footprint")}), stderr="",
+        )
+
+    fake_engine = SimpleNamespace(
+        _native_retained_path=lambda p: str(p),
+        run_owned=_fake_prep_run_owned,
+    )
+    monkeypatch.setattr(prep_mod, "_runtime_installer", lambda: SimpleNamespace(engine=fake_engine))
+
+    # 2. Exercise production update_installer_process._run_human_installer() with default cadence.
     inst_path = REPO / "plugins" / "agent-worktrees" / "src" / "agent_worktrees" / "update_installer_process.py"
     aw_pkg = ModuleType("_enforcer_aw_hb")
     aw_pkg.__path__ = [str(inst_path.parent)]
     monkeypatch.setitem(sys.modules, "_enforcer_aw_hb", aw_pkg)
-    for sub in ("installer_run", "output", "installer_capabilities"):
+    output_stub = ModuleType("_enforcer_aw_hb.output")
+
+    @contextmanager
+    def _stub_human_op(label: str, *, enabled: bool = True) -> Iterator[Any]:
+        if not enabled:
+            yield None
+            return
+        with HumanOperation(label) as op:
+            yield op
+
+    @contextmanager
+    def _stub_native_output() -> Iterator[None]:
+        yield None
+
+    from update_telemetry.human import current_operation as _current_op
+
+    setattr(output_stub, "human_operation", _stub_human_op)
+    setattr(output_stub, "current_operation", _current_op)
+    setattr(output_stub, "native_output", _stub_native_output)
+    monkeypatch.setitem(sys.modules, "_enforcer_aw_hb.output", output_stub)
+    setattr(aw_pkg, "output", output_stub)
+
+    for sub in ("installer_run", "installer_capabilities"):
         stub = ModuleType(f"_enforcer_aw_hb.{sub}")
         if sub == "installer_capabilities":
             setattr(stub, "HUMAN_UTF8_ENV", "HUMAN_UTF8")
             setattr(stub, "powershell_file_target", lambda *a, **kw: None)
             setattr(stub, "powershell_human_utf8_supported", lambda *a, **kw: False)
+        elif sub == "installer_run":
+            setattr(stub, "run_installer", lambda *a, **kw: None)
         monkeypatch.setitem(sys.modules, f"_enforcer_aw_hb.{sub}", stub)
         setattr(aw_pkg, sub, stub)
+
     inst_spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_enforcer_aw_hb.update_installer_process", inst_path))
     inst_mod = importlib.util.module_from_spec(inst_spec)
     monkeypatch.setitem(sys.modules, inst_spec.name, inst_mod)
     cast(Loader, inst_spec.loader).exec_module(inst_mod)
+    monkeypatch.setattr(inst_mod, "threading", fake_threading)
 
-    assert prep_mod._HEARTBEAT_INTERVAL_S <= 15.0
-    assert inst_mod._HEARTBEAT_INTERVAL_S <= 15.0
+    def _fake_subprocess_run(argv: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _simulate_silent_work(50.0)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(inst_mod.subprocess, "run", _fake_subprocess_run)
 
     buf = io.StringIO()
-    with HumanOperation("update/manager", stream=buf) as mgr:
-        with prep_mod._preparation_heartbeat("prepare-footprint", interval_s=0.03):
-            time.sleep(0.11)
+    resolved = SimpleNamespace(
+        checkout=tmp_path,
+        commit="a" * 40,
+        main_head="b" * 40,
+        selection=SimpleNamespace(branch="main", repo="ThomasMichon/copilot-extensions"),
+    )
+    with HumanOperation("update/manager", stream=buf, wall=_wall, monotonic=_mono) as mgr:
+        fp = prep_mod.prepare_footprint(
+            tool_file, resolved, prep_out, deadline=clock[0] + 600.0,
+        )
+        assert fp == prep_out / "footprint"
         mgr.complete("done", "exit 0")
-    with HumanOperation("update/engine", stream=buf) as eng:
+
+    clock[0] += 1.0
+    with HumanOperation("update/engine", stream=buf, wall=_wall, monotonic=_mono) as eng:
         with HumanOperation("runtime_reconcile"):
-            with HumanOperation("agent-bridge") as app_op:
-                with inst_mod._human_heartbeat(app_op, interval_s=0.03):
-                    time.sleep(0.11)
-                app_op.complete("done", "OK")
+            res = inst_mod._run_human_installer(["python", "-c", "pass"], label="agent-bridge")
+            assert res.returncode == 0
         eng.complete("done", "exit 0")
 
     log_text = buf.getvalue()
     assert "prepare-footprint starting" in log_text
     assert "prepare-footprint still working" in log_text
     assert "agent-bridge running still working" in log_text
-    ledger = timings.parse_log_text(log_text)
+    ledger = timings.parse_log_text(log_text, update_kind="full_suite")
     assert ledger["changed_apps"] == ["agent-bridge"]
-    assert ledger["max_log_silence_s"] <= 30.0
+    assert ledger["total_s"] >= 100.0
+    assert ledger["max_log_silence_s"] <= 15.01
     cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
     assert bloat.check_timings_ledger(ledger, cfg) == []

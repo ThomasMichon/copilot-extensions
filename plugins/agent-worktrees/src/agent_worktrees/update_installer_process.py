@@ -8,7 +8,7 @@ import os
 import re
 import subprocess
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -90,18 +90,20 @@ def _human_heartbeat(
         thread.join(timeout=1.0)
 
 
-def _run_human_installer(argv, *, label: str, receipt_owned: bool = False, **kwargs):
+def _run_human_installer(
+    argv: Sequence[str], *, label: str, receipt_owned: bool = False, **kwargs: Any,
+) -> Any:
     """Adapt only known-human installer streams, never a parsed JSON command."""
     run = installer_run.run_installer if receipt_owned else subprocess.run
 
-    def run_monitored(human):
+    def run_monitored(human: Any) -> Any:
         heartbeat = globals().get("_human_heartbeat")
         if heartbeat is None:
             return run(argv, **kwargs)
         with heartbeat(human):
             return run(argv, **kwargs)
 
-    def complete(human, result):
+    def complete(human: Any, result: Any) -> None:
         if human is not None:
             status = result.status if receipt_owned else f"exit {result.returncode}"
             succeeded = status == "OK" if receipt_owned else result.returncode == 0
