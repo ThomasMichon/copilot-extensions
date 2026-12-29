@@ -1187,3 +1187,148 @@ def test_public_update_or_wake_and_wake_or_abandon_obsolete_respect_refresh_barr
     kinds = [e.kind for e in store.peek_unconsumed_inbox(tid)]
     assert "head_update" in kinds and "closeout" in kinds
     store.close()
+
+
+def test_scoped_suspend_for_update_rejects_ownership_transfer_between_auth_and_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from agent_dispatch import coordinator_refresh
+    from agent_dispatch.coordinator import create_app
+    from agent_dispatch.task_authority import resolve_task_authority as real_resolve
+    from agent_dispatch.task_scope import TASK_SCOPE_HEADER, mint_task_scope_token
+
+    db_path = tmp_path / "transfer_race.db"
+    queue = TaskQueue(db_path)
+    control_secret = "ctrl-secret-transfer-test"
+    app = create_app(queue, token="shared-secret-transfer-test", control_token=control_secret)
+    client = TestClient(app)
+
+    store = TaskStoreV2(db_path)
+    tid = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    store.claim_next("worker-A", repo="owner/repo", now=1001.0)
+    store.attach_session(tid, bridge_session_id="sid-A", worktree_id="wt-A", now=1001.5)
+    store.start_task(tid, "worker-A", now=1002.0)
+    store.record_supervisor_capability("worker-A", supports_cooperative_refresh=True, now=1003.0)
+    with store._lock:
+        store._conn.execute(
+            "UPDATE tasks SET owner_session_id = 'sess-A', generation = 1 WHERE id = ?",
+            (tid,),
+        )
+        store._conn.commit()
+    req = store.request_cooperative_refresh(tid, request_id="req-race", now=1004.0)
+    epoch = app.state.task_fencing_guard.current_epoch()
+    tok = mint_task_scope_token(
+        control_secret,
+        task_id=tid,
+        worker_id="worker-A",
+        owner_session_id="sess-A",
+        generation=1,
+        epoch=epoch,
+    )
+
+    def _transfer_after_auth(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
+        res = real_resolve(*args, **kwargs)
+        # Simulate lease adoption transferring ownership AFTER HTTP auth passes,
+        # while refresh_id, attachment_id, and attempt remain unchanged.
+        with store._lock:
+            store._conn.execute(
+                "UPDATE tasks SET owner = 'worker-B', owner_session_id = 'sess-B', "
+                "generation = 2 WHERE id = ?",
+                (tid,),
+            )
+            store._conn.commit()
+        return res
+
+    monkeypatch.setattr(coordinator_refresh, "resolve_task_authority", _transfer_after_auth)
+    resp = client.post(
+        f"/tasks/{tid}/suspend-for-update",
+        headers={TASK_SCOPE_HEADER: tok},
+        json={"refresh_id": req.request_id, "reason": "stale ack"},
+    )
+    assert resp.status_code == 409
+    assert "ownership incarnation changed" in resp.json()["detail"]
+    cur = store.get_task(tid)
+    assert cur is not None and cur.status is TaskStatusV2.STARTED
+    assert store.get_refresh_request(tid).phase == "nudge_pending"  # type: ignore[union-attr]
+    store.close()
+
+
+def test_overlapping_supervisor_revalidates_before_parking_fresh_resumed_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "overlap_park.db"
+    store = TaskStoreV2(db_path)
+    bridge_a = _FakeRefreshBridge()
+    bridge_b = _FakeRefreshBridge()
+    ws_a = _FakeRefreshWorkspaces()
+    ws_b = _FakeRefreshWorkspaces()
+    sup_a = SupervisorV2(
+        store=store, bridge=bridge_a, workspaces=ws_a, supervisor_id="sup-A", repo="owner/repo"
+    )
+    sup_b = SupervisorV2(
+        store=store, bridge=bridge_b, workspaces=ws_b, supervisor_id="sup-B", repo="owner/repo"
+    )
+    tid = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    sup_a.run_cycle(now=1001.0)
+    sid = f"sid-{tid}"
+    bridge_b.states[sid] = "idle"
+    req = store.request_cooperative_refresh(tid, request_id="req-ov", now=1002.0)
+    store.acknowledge_refresh_update(tid, "w", refresh_id=req.request_id, now=1003.0)
+
+    # While sup-A is probing bridge status on attempt 1, sup-B finishes park, sync,
+    # and resume so attempt 2 is now live on the same bridge session.
+    interleaved = {"done": False}
+    orig_get_status = bridge_a.get_session_status
+
+    def _interleaving_status(session_id: str) -> Any:
+        snap = orig_get_status(session_id)
+        if not interleaved["done"] and session_id == sid:
+            interleaved["done"] = True
+            sup_b.run_cycle(now=1004.0)
+            assert store.get_task(tid).status is TaskStatusV2.STARTED  # type: ignore[union-attr]
+            assert store.get_task(tid).attempt == 2  # type: ignore[union-attr]
+        return snap
+
+    monkeypatch.setattr(bridge_a, "get_session_status", _interleaving_status)
+    sup_a.run_cycle(now=1005.0)
+    # sup-A MUST NOT park the freshly resumed child of attempt 2!
+    assert bridge_a.park_calls == []
+    cur = store.get_task(tid)
+    assert cur is not None and cur.status is TaskStatusV2.STARTED and cur.attempt == 2
+
+    # Separately verify park lease exclusion: while sup-A holds claim_refresh_park,
+    # sup-B cannot acquire claim_refresh_park or mark_refresh_parked.
+    req2 = store.request_cooperative_refresh(tid, request_id="req-ov-2", now=1010.0)
+    store.acknowledge_refresh_update(tid, "w", refresh_id=req2.request_id, now=1011.0)
+    att = store.active_attachment(tid)
+    assert att is not None
+    park_tok = store.claim_refresh_park(
+        tid,
+        request_id=req2.request_id,
+        owner="sup-A",
+        expected_attachment_id=att.id,
+        expected_bridge_session_id=sid,
+        expected_attempt=2,
+        lease_seconds=60.0,
+        now=1012.0,
+    )
+    assert park_tok is not None
+    assert (
+        store.claim_refresh_park(
+            tid,
+            request_id=req2.request_id,
+            owner="sup-B",
+            expected_attachment_id=att.id,
+            expected_bridge_session_id=sid,
+            expected_attempt=2,
+            lease_seconds=60.0,
+            now=1020.0,
+        )
+        is None
+    )
+    assert store.mark_refresh_parked(tid, request_id=req2.request_id, now=1020.0) is None
+    assert store.release_refresh_claim(tid, request_id=req2.request_id, claim_token=park_tok, now=1021.0)
+    store.close()
+

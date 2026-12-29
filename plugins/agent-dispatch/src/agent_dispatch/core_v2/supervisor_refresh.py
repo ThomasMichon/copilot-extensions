@@ -129,12 +129,18 @@ class _SupervisorRefreshMixin:
             sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
             return True
 
+        park_claim_token: str | None = None
         if req.phase == "awaiting_park":
             if state == "stopped":
                 sup._park_failures.pop(att_id, None)
                 sup._suspended_next_probe.pop(att_id, None)
                 updated = sup._store.mark_refresh_parked(
-                    task.id, request_id=req.request_id, now=ts
+                    task.id,
+                    request_id=req.request_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    expected_attempt=task.attempt,
+                    now=ts,
                 )
                 if updated is None or updated.phase != "syncing_worktree":
                     return True
@@ -157,6 +163,22 @@ class _SupervisorRefreshMixin:
                         now=ts,
                     )
                     return True
+                # Revalidate request/attachment/attempt and claim exclusive park ownership
+                # right after RPC probes so an overlapping supervisor that already resumed a
+                # fresh child cannot have its new attempt parked by a stale snapshot.
+                park_now = max(ts, time.time()) if ts >= time.time() - 86400.0 else ts
+                park_claim_token = sup._store.claim_refresh_park(
+                    task.id,
+                    request_id=req.request_id,
+                    owner=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    expected_attempt=task.attempt,
+                    lease_seconds=60.0,
+                    now=park_now,
+                )
+                if park_claim_token is None:
+                    return True
                 try:
                     sup._invoke_park_session(
                         park_fn,
@@ -165,10 +187,16 @@ class _SupervisorRefreshMixin:
                         if_quiescent=True,
                     )
                 except BridgeSessionBusyError as exc:
+                    sup._store.release_refresh_claim(
+                        task.id, request_id=req.request_id, claim_token=park_claim_token, now=ts
+                    )
                     _schedule_backoff()
                     log.info("Deferred refresh park for busy session %s (%s)", bridge_session_id, exc)
                     return True
                 except Exception as exc:
+                    sup._store.release_refresh_claim(
+                        task.id, request_id=req.request_id, claim_token=park_claim_token, now=ts
+                    )
                     _schedule_backoff()
                     log.warning("Refresh park failed for %s: %s", task.id, exc)
                     report.errors.append(f"refresh_park:{task.id}:{exc}")
@@ -177,19 +205,34 @@ class _SupervisorRefreshMixin:
                 try:
                     post = sup._bridge.get_session_status(bridge_session_id)
                 except Exception as exc:
+                    sup._store.release_refresh_claim(
+                        task.id, request_id=req.request_id, claim_token=park_claim_token, now=ts
+                    )
                     _schedule_backoff()
                     report.errors.append(f"refresh_probe_post_park:{task.id}:{exc}")
                     return True
                 if post is None or post.state.lower() != "stopped":
+                    sup._store.release_refresh_claim(
+                        task.id, request_id=req.request_id, claim_token=park_claim_token, now=ts
+                    )
                     sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
                     return True
                 state = post.state.lower()
                 sup._park_failures.pop(att_id, None)
                 sup._suspended_next_probe.pop(att_id, None)
                 updated = sup._store.mark_refresh_parked(
-                    task.id, request_id=req.request_id, now=ts
+                    task.id,
+                    request_id=req.request_id,
+                    expected_claim_token=park_claim_token,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    expected_attempt=task.attempt,
+                    now=ts,
                 )
                 if updated is None or updated.phase != "syncing_worktree":
+                    sup._store.release_refresh_claim(
+                        task.id, request_id=req.request_id, claim_token=park_claim_token, now=ts
+                    )
                     return True
                 req = updated
                 report.parked_sessions.append(task.id)
@@ -216,6 +259,7 @@ class _SupervisorRefreshMixin:
                 request_id=req.request_id,
                 owner=sup._supervisor_id,
                 lease_seconds=max(120.0, sync_timeout + 60.0),
+                existing_claim_token=park_claim_token,
                 now=sync_now,
             )
             if claim_token is None:

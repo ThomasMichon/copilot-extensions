@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 import time
 import uuid
 from collections.abc import Mapping
@@ -23,9 +22,12 @@ from .store_refresh_helpers import (
     ACTIVE_REFRESH_PHASES as ACTIVE_REFRESH_PHASES,
     DEFAULT_REFRESH_GRACE_SECONDS as DEFAULT_REFRESH_GRACE_SECONDS,
     _row_to_refresh,
+    active_attachment_matches,
     format_cooperative_refresh_nudge as format_cooperative_refresh_nudge,
     has_update_refresh_barrier as has_update_refresh_barrier,
+    require_supervisor_refresh_support,
     settle_refresh_on_resume_locked as settle_refresh_on_resume_locked,
+    verify_task_incarnation_locked,
 )
 
 if TYPE_CHECKING:
@@ -73,42 +75,6 @@ class _StoreRefreshMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
-
-    @staticmethod
-    def _require_supervisor_refresh_support(conn: sqlite3.Connection, task: TaskRecordV2) -> None:
-        owner = task.owner
-        if not owner:
-            raise TaskStoreError("Task has no owning supervisor; refusing cooperative refresh")
-        row = conn.execute(
-            "SELECT supports_cooperative_refresh, last_lease_until, updated_at "
-            "FROM v2_supervisor_capabilities WHERE supervisor_id = ? LIMIT 1",
-            (owner,),
-        ).fetchone()
-        if row is None or not int(row["supports_cooperative_refresh"] or 0):
-            raise TaskStoreError(
-                f"Owning supervisor {owner!r} does not advertise cooperative refresh support; "
-                "upgrade the resident supervisor before requesting refresh"
-            )
-        # Bind capability proof to the current supervisor incarnation: if a capable supervisor
-        # was rolled back to an older binary under the same supervisor_id, that older binary
-        # claims/starts new rounds (advancing claimed_at/round_started_at) OR renews leases
-        # on already-started tasks (advancing lease_until) without updating capabilities.
-        cap_ts = float(row["updated_at"] or 0.0)
-        incarnation_floor = max(
-            float(task.claimed_at or 0.0),
-            float(task.round_started_at or 0.0),
-        )
-        cap_lease_horizon = row["last_lease_until"]
-        lease_exceeded = (
-            cap_lease_horizon is not None
-            and task.lease_until is not None
-            and float(task.lease_until) > float(cap_lease_horizon)
-        )
-        if cap_ts < incarnation_floor or lease_exceeded:
-            raise TaskStoreError(
-                f"Owning supervisor {owner!r} capability advertisement is stale for the current "
-                "task incarnation (possible same-ID rollback); refusing cooperative refresh"
-            )
 
     def has_active_refresh(self, task_id: str) -> bool:
         req = self.get_refresh_request(task_id)
@@ -158,7 +124,7 @@ class _StoreRefreshMixin:
                 raise TaskStoreError(
                     f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                 )
-            self._require_supervisor_refresh_support(store._conn, task)
+            require_supervisor_refresh_support(store._conn, task)
             att_row = store._conn.execute(
                 "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                 "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -236,7 +202,7 @@ class _StoreRefreshMixin:
                     raise TaskStoreError(
                         f"Task {task_id!r} is held ({task.hold_reason!r}); refusing refresh"
                     )
-                self._require_supervisor_refresh_support(store._conn, task)
+                require_supervisor_refresh_support(store._conn, task)
                 att_row = store._conn.execute(
                     "SELECT id, bridge_session_id, worktree_id FROM task_attachments "
                     "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
@@ -352,6 +318,9 @@ class _StoreRefreshMixin:
         reason: str = "ready for runtime/guidance refresh",
         expected_attempt: int | None = None,
         expected_attachment_id: int | None = None,
+        expected_owner: str | None = None,
+        expected_owner_session_id: str | None = None,
+        expected_generation: int | None = None,
         now: float | None = None,
     ) -> tuple[TaskRecordV2, RefreshRequestV2]:
         """Atomically acknowledge a Pass-1 refresh and suspend the task on ``MonitorKind.UPDATE``."""
@@ -371,6 +340,13 @@ class _StoreRefreshMixin:
                     raise TaskStoreError(
                         f"Task {task_id!r} is not V2-managed; cannot acknowledge update"
                     )
+                verify_task_incarnation_locked(
+                    store._conn,
+                    task_id,
+                    expected_owner=expected_owner,
+                    expected_owner_session_id=expected_owner_session_id,
+                    expected_generation=expected_generation,
+                )
                 req_row = store._conn.execute(
                     "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
                     (task_id,),
@@ -392,19 +368,11 @@ class _StoreRefreshMixin:
                         f"Stale attempt for task {task_id!r} "
                         f"(task={task.attempt}, refresh={req.attempt}, expected={expected_attempt})"
                     )
-                att_row = store._conn.execute(
-                    "SELECT id, bridge_session_id FROM task_attachments "
-                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if (
-                    att_row is None
-                    or int(att_row["id"]) != req.attachment_id
-                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
-                    or (
-                        expected_attachment_id is not None
-                        and int(att_row["id"]) != expected_attachment_id
-                    )
+                if not active_attachment_matches(
+                    store._conn,
+                    task_id,
+                    req,
+                    expected_attachment_id=expected_attachment_id,
                 ):
                     raise LeaseOwnershipError(
                         f"Active attachment changed for task {task_id!r}; refusing update ack"
@@ -505,6 +473,10 @@ class _StoreRefreshMixin:
         task_id: str,
         *,
         request_id: str,
+        expected_claim_token: str | None = None,
+        expected_attachment_id: int | None = None,
+        expected_bridge_session_id: str | None = None,
+        expected_attempt: int | None = None,
         now: float | None = None,
     ) -> RefreshRequestV2 | None:
         """Record confirmed Bridge session retirement (``stopped``) and enter workspace sync."""
@@ -529,7 +501,29 @@ class _StoreRefreshMixin:
                     req.phase != "awaiting_park"
                     or task.status is not TaskStatusV2.SUSPENDED
                     or task.monitor_kind != "update"
+                    or task.hold_reason is not None
                     or task.attempt != req.attempt
+                    or (expected_attempt is not None and task.attempt != expected_attempt)
+                    or not active_attachment_matches(
+                        store._conn,
+                        task_id,
+                        req,
+                        expected_attachment_id=expected_attachment_id,
+                        expected_bridge_session_id=expected_bridge_session_id,
+                    )
+                ):
+                    store._conn.execute("COMMIT")
+                    return None
+                existing_token = row["sync_claim_token"]
+                existing_exp = row["sync_claim_expires_at"]
+                if expected_claim_token is not None:
+                    if str(existing_token or "") != expected_claim_token:
+                        store._conn.execute("COMMIT")
+                        return None
+                elif (
+                    existing_token is not None
+                    and existing_exp is not None
+                    and float(existing_exp) > ts
                 ):
                     store._conn.execute("COMMIT")
                     return None
@@ -554,16 +548,20 @@ class _StoreRefreshMixin:
                     store._conn.execute("ROLLBACK")
                 raise
 
-    def claim_refresh_sync(
+    def _claim_refresh_phase(
         self,
         task_id: str,
         *,
         request_id: str,
+        phase: str,
         owner: str,
-        lease_seconds: float = 120.0,
+        lease_seconds: float,
+        existing_claim_token: str | None = None,
+        expected_attachment_id: int | None = None,
+        expected_bridge_session_id: str | None = None,
+        expected_attempt: int | None = None,
         now: float | None = None,
     ) -> str | None:
-        """Atomically claim crash-recoverable exclusive ownership of workspace sync-and-wake."""
         store = cast("TaskStoreV2", self)
         ts = time.time() if now is None else float(now)
         expires = ts + max(5.0, float(lease_seconds))
@@ -581,11 +579,19 @@ class _StoreRefreshMixin:
                     return None
                 req = _row_to_refresh(row)
                 if (
-                    req.phase != "syncing_worktree"
+                    req.phase != phase
                     or task.status is not TaskStatusV2.SUSPENDED
                     or task.monitor_kind != "update"
                     or task.hold_reason is not None
                     or task.attempt != req.attempt
+                    or (expected_attempt is not None and task.attempt != expected_attempt)
+                    or not active_attachment_matches(
+                        store._conn,
+                        task_id,
+                        req,
+                        expected_attachment_id=expected_attachment_id,
+                        expected_bridge_session_id=expected_bridge_session_id,
+                    )
                 ):
                     store._conn.execute("COMMIT")
                     return None
@@ -595,14 +601,15 @@ class _StoreRefreshMixin:
                     existing_token is not None
                     and existing_exp is not None
                     and float(existing_exp) > ts
+                    and (existing_claim_token is None or str(existing_token) != existing_claim_token)
                 ):
                     store._conn.execute("COMMIT")
                     return None
                 store._conn.execute(
                     "UPDATE v2_task_refresh_requests SET sync_claim_owner = ?, "
                     "sync_claim_token = ?, sync_claim_expires_at = ?, updated_at = ? "
-                    "WHERE task_id = ? AND request_id = ? AND phase = 'syncing_worktree'",
-                    (owner, token, expires, ts, task_id, request_id),
+                    "WHERE task_id = ? AND request_id = ? AND phase = ?",
+                    (owner, token, expires, ts, task_id, request_id, phase),
                 )
                 store._conn.execute("COMMIT")
                 return token
@@ -610,6 +617,79 @@ class _StoreRefreshMixin:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
                 raise
+
+    def claim_refresh_park(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        owner: str,
+        expected_attachment_id: int,
+        expected_bridge_session_id: str,
+        expected_attempt: int,
+        lease_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> str | None:
+        """Atomically revalidate request/attachment/attempt and claim exclusive park ownership."""
+        return self._claim_refresh_phase(
+            task_id,
+            request_id=request_id,
+            phase="awaiting_park",
+            owner=owner,
+            lease_seconds=lease_seconds,
+            expected_attachment_id=expected_attachment_id,
+            expected_bridge_session_id=expected_bridge_session_id,
+            expected_attempt=expected_attempt,
+            now=now,
+        )
+
+    def release_refresh_claim(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        claim_token: str,
+        now: float | None = None,
+    ) -> bool:
+        """Release an active refresh execution lease after a deferred/failed RPC."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET sync_claim_owner = NULL, "
+                    "sync_claim_token = NULL, sync_claim_expires_at = NULL, updated_at = ? "
+                    "WHERE task_id = ? AND request_id = ? AND sync_claim_token = ?",
+                    (ts, task_id, request_id, claim_token),
+                )
+                store._conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def claim_refresh_sync(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        owner: str,
+        lease_seconds: float = 120.0,
+        existing_claim_token: str | None = None,
+        now: float | None = None,
+    ) -> str | None:
+        """Atomically claim crash-recoverable exclusive ownership of workspace sync-and-wake."""
+        return self._claim_refresh_phase(
+            task_id,
+            request_id=request_id,
+            phase="syncing_worktree",
+            owner=owner,
+            lease_seconds=lease_seconds,
+            existing_claim_token=existing_claim_token,
+            now=now,
+        )
 
     def complete_refresh_sync_and_wake(
         self,
@@ -655,16 +735,7 @@ class _StoreRefreshMixin:
                 ):
                     store._conn.execute("COMMIT")
                     return None
-                att_row = store._conn.execute(
-                    "SELECT id, bridge_session_id FROM task_attachments "
-                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if (
-                    att_row is None
-                    or int(att_row["id"]) != req.attachment_id
-                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
-                ):
+                if not active_attachment_matches(store._conn, task_id, req):
                     store._conn.execute("COMMIT")
                     return None
                 cur = store._conn.execute(
@@ -849,16 +920,7 @@ class _StoreRefreshMixin:
                 ):
                     store._conn.execute("COMMIT")
                     return None
-                att_row = store._conn.execute(
-                    "SELECT id, bridge_session_id FROM task_attachments "
-                    "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
-                    (task_id,),
-                ).fetchone()
-                if (
-                    att_row is None
-                    or int(att_row["id"]) != req.attachment_id
-                    or str(att_row["bridge_session_id"]) != req.bridge_session_id
-                ):
+                if not active_attachment_matches(store._conn, task_id, req):
                     store._conn.execute("COMMIT")
                     return None
                 # Preserve any pre-existing operator hold reason and keep ``phase`` in its

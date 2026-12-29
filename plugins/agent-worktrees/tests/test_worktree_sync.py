@@ -858,7 +858,8 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     monkeypatch.setattr(tracking, "load_record", lambda _p: rec)
     monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: True)
 
-    def _boom(_remote: str, cwd: Path | None = None) -> None:
+    def _boom(_remote: str, cwd: Path | None = None, branch: str | None = None) -> None:
+        assert branch == "main"
         raise git_ops.GitError(["git", "fetch"], 128, "network unreachable")
 
     monkeypatch.setattr(git_ops, "fetch", _boom)
@@ -928,7 +929,7 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     captured.clear()
     called_sync_one.clear()
     monkeypatch.setattr(git_ops, "has_remote", lambda _r, cwd=None: True)
-    monkeypatch.setattr(git_ops, "fetch", lambda _r, cwd=None: None)
+    monkeypatch.setattr(git_ops, "fetch", lambda _r, cwd=None, branch=None: None)
     monkeypatch.setattr(
         git_ops,
         "classify_worktree",
@@ -941,3 +942,109 @@ def test_unpaired_sync_propagates_fetch_failure_instead_of_reporting_stale_up_to
     assert called_sync_one == []
     assert len(captured) == 1
     assert captured[0]["ok"] is False and captured[0]["reason"] == "branch-drift"
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deleted: bool,
+) -> None:
+    from agent_worktrees import local_cache_refresh, output as aw_output, worktree_identity
+
+    remote_dir = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(remote_dir))
+    seed_dir = tmp_path / "seed"
+    _git(tmp_path, "clone", str(remote_dir), str(seed_dir))
+    _git(seed_dir, "config", "user.email", "test@example.com")
+    _git(seed_dir, "config", "user.name", "Test")
+    (seed_dir / "file.txt").write_text("v1\n", encoding="utf-8")
+    _git(seed_dir, "add", "file.txt")
+    _git(seed_dir, "commit", "-m", "v1")
+    _git(seed_dir, "push", "-u", "origin", "main")
+
+    anchor_dir = tmp_path / "anchor"
+    _git(tmp_path, "clone", str(remote_dir), str(anchor_dir))
+    _git(anchor_dir, "config", "user.email", "test@example.com")
+    _git(anchor_dir, "config", "user.name", "Test")
+    wt_dir = tmp_path / "wt-narrow"
+    _git(anchor_dir, "worktree", "add", "-b", "worktree/wt-narrow", str(wt_dir), "origin/main")
+
+    def _rev_parse_head(path: Path) -> str:
+        import subprocess
+
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    initial_head = _rev_parse_head(wt_dir)
+
+    # Configure a narrow fetch refspec that EXCLUDES the default branch `main`.
+    _git(anchor_dir, "config", "remote.origin.fetch", "+refs/heads/worktree/*:refs/remotes/origin/worktree/*")
+    if deleted:
+        _git(seed_dir, "checkout", "--orphan", "other")
+        (seed_dir / "other.txt").write_text("keep\n", encoding="utf-8")
+        _git(seed_dir, "add", "other.txt")
+        _git(seed_dir, "commit", "-m", "other")
+        _git(seed_dir, "push", "-u", "origin", "other")
+        _git(tmp_path, "--git-dir", str(remote_dir), "symbolic-ref", "HEAD", "refs/heads/other")
+        _git(seed_dir, "push", "origin", ":main")
+        target_sha = initial_head
+    else:
+        (seed_dir / "file.txt").write_text("v2\n", encoding="utf-8")
+        _git(seed_dir, "add", "file.txt")
+        _git(seed_dir, "commit", "-m", "v2")
+        _git(seed_dir, "push", "origin", "main")
+        target_sha = _rev_parse_head(seed_dir)
+
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-narrow",
+        branch="worktree/wt-narrow",
+        worktree_path=str(wt_dir),
+        repo="demo",
+        machine="test",
+        platform=cast(Callable[[], str], getattr(cfg, "detect_platform"))(),
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="",
+        resume_count=0,
+        title=None,
+        status="active",
+        completed_at=None,
+    )
+    (tracking_dir / "wt-narrow.yaml").write_text("id: wt-narrow\n", encoding="utf-8")
+    fake_repo = SimpleNamespace(remote="origin", anchor=anchor_dir, default_branch="main")
+    fake_cfg = SimpleNamespace(default_repo=fake_repo)
+    monkeypatch.setattr(cfg, "load_config", lambda: fake_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *_a: tracking_dir)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: rec)
+    monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", lambda _r: None)
+    monkeypatch.setattr(
+        sessions,
+        "scan_sessions_fast",
+        lambda _recs: SimpleNamespace(unavailable_paths=set()),
+    )
+    monkeypatch.setattr(worktree_ops_cli, "_build_active_paths", lambda *_a, **_kw: set())
+    monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda value: value)
+    monkeypatch.setattr(
+        local_cache_refresh,
+        "prepare_for_launch",
+        lambda *_a, **_kw: SimpleNamespace(status="ready", detail=""),
+    )
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(aw_output, "_json_output", captured.append)
+
+    rc = worktree_sync.cmd_sync(
+        argparse.Namespace(worktree_id="wt-narrow", paired=True, json=True, stream=False)
+    )
+    assert len(captured) == 1
+    res = captured[0]
+    if deleted:
+        assert rc == 1
+        assert res["ok"] is False and res["reason"] == "fetch-failed"
+        assert res.get("fetch_verified") is not True
+        assert _rev_parse_head(wt_dir) == initial_head
+    else:
+        assert rc == 0, res
+        assert res.get("fetch_verified") is True
+        assert res["updated"] is True and res["reason"] == "updated"
+        assert _rev_parse_head(wt_dir) == target_sha

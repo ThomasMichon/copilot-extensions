@@ -96,6 +96,7 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
         worker_id, _ = resolve_task_authority(
             request, queue, fencing_guard, task_id, body.worker_id
         )
+        scope = getattr(request.state, "task_scope", None)
         try:
             task, req = _get_store().acknowledge_refresh_update(
                 task_id,
@@ -104,6 +105,9 @@ def register_refresh_routes(app: FastAPI, queue: TaskQueue, bus: EventBus) -> No
                 reason=body.reason,
                 expected_attempt=body.expected_attempt,
                 expected_attachment_id=body.expected_attachment_id,
+                expected_owner=scope.worker_id if scope is not None else None,
+                expected_owner_session_id=scope.owner_session_id if scope is not None else None,
+                expected_generation=scope.generation if scope is not None else None,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None

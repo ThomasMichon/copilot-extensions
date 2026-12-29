@@ -5,7 +5,13 @@ from __future__ import annotations
 import sqlite3
 from typing import TYPE_CHECKING
 
-from .models import RefreshRequestV2, TaskRecordV2, TaskStatusV2
+from .models import (
+    LeaseOwnershipError,
+    RefreshRequestV2,
+    TaskRecordV2,
+    TaskStatusV2,
+    TaskStoreError,
+)
 
 if TYPE_CHECKING:
     from .store import TaskStoreV2
@@ -85,6 +91,105 @@ def settle_refresh_on_resume_locked(
             worker="agent-dispatch-refresh",
             note=f"refresh_completed:{rr['request_id']}",
         )
+
+
+def require_supervisor_refresh_support(conn: sqlite3.Connection, task: TaskRecordV2) -> None:
+    """Reject refresh admission unless ``task.owner`` advertises live refresh capability."""
+    owner = task.owner
+    if not owner:
+        raise TaskStoreError("Task has no owning supervisor; refusing cooperative refresh")
+    row = conn.execute(
+        "SELECT supports_cooperative_refresh, last_lease_until, updated_at "
+        "FROM v2_supervisor_capabilities WHERE supervisor_id = ? LIMIT 1",
+        (owner,),
+    ).fetchone()
+    if row is None or not int(row["supports_cooperative_refresh"] or 0):
+        raise TaskStoreError(
+            f"Owning supervisor {owner!r} does not advertise cooperative refresh support; "
+            "upgrade the resident supervisor before requesting refresh"
+        )
+    # Bind capability proof to the current supervisor incarnation: if a capable supervisor
+    # was rolled back to an older binary under the same supervisor_id, that older binary
+    # claims/starts new rounds (advancing claimed_at/round_started_at) OR renews leases
+    # on already-started tasks (advancing lease_until) without updating capabilities.
+    cap_ts = float(row["updated_at"] or 0.0)
+    incarnation_floor = max(
+        float(task.claimed_at or 0.0),
+        float(task.round_started_at or 0.0),
+    )
+    cap_lease_horizon = row["last_lease_until"]
+    lease_exceeded = (
+        cap_lease_horizon is not None
+        and task.lease_until is not None
+        and float(task.lease_until) > float(cap_lease_horizon)
+    )
+    if cap_ts < incarnation_floor or lease_exceeded:
+        raise TaskStoreError(
+            f"Owning supervisor {owner!r} capability advertisement is stale for the current "
+            "task incarnation (possible same-ID rollback); refusing cooperative refresh"
+        )
+
+
+def verify_task_incarnation_locked(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_owner: str | None = None,
+    expected_owner_session_id: str | None = None,
+    expected_generation: int | None = None,
+) -> None:
+    """Revalidate task-scoped ownership incarnation inside a write transaction."""
+    if (
+        expected_owner is None
+        and expected_owner_session_id is None
+        and expected_generation is None
+    ):
+        return
+    row = conn.execute(
+        "SELECT owner, owner_session_id, generation FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if (
+        row is None
+        or (expected_owner is not None and row["owner"] != expected_owner)
+        or (
+            expected_owner_session_id is not None
+            and row["owner_session_id"] != expected_owner_session_id
+        )
+        or (
+            expected_generation is not None
+            and int(row["generation"] or 0) != expected_generation
+        )
+    ):
+        raise LeaseOwnershipError(
+            f"Task ownership incarnation changed for task {task_id!r}; refusing update ack"
+        )
+
+
+def active_attachment_matches(
+    conn: sqlite3.Connection,
+    task_id: str,
+    req: RefreshRequestV2,
+    *,
+    expected_attachment_id: int | None = None,
+    expected_bridge_session_id: str | None = None,
+) -> bool:
+    """Return True when the task's active attachment still matches ``req`` and any expectations."""
+    att_row = conn.execute(
+        "SELECT id, bridge_session_id FROM task_attachments "
+        "WHERE task_id = ? AND detached_at IS NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return (
+        att_row is not None
+        and int(att_row["id"]) == req.attachment_id
+        and str(att_row["bridge_session_id"]) == req.bridge_session_id
+        and (expected_attachment_id is None or int(att_row["id"]) == expected_attachment_id)
+        and (
+            expected_bridge_session_id is None
+            or str(att_row["bridge_session_id"]) == expected_bridge_session_id
+        )
+    )
 
 
 def format_cooperative_refresh_nudge(

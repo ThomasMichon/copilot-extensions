@@ -242,7 +242,7 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
     fetch_error: str | None = None
     if git_ops.has_remote(repo.remote, cwd=repo.anchor):
         try:
-            git_ops.fetch(repo.remote, cwd=repo.anchor)
+            git_ops.fetch(repo.remote, cwd=repo.anchor, branch=repo.default_branch or None)
         except Exception as exc:
             fetch_error = str(exc) or type(exc).__name__
         else:
