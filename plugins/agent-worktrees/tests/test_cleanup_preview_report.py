@@ -740,12 +740,90 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
     )
     assert st_bin == "unmerged"
 
-    # 5. cleanup --capabilities advertises read_only_json_preview without loading config or Git.
+    # 5. cleanup --capabilities works via main() from a neutral directory with no project or Git.
+    from agent_worktrees import __main__ as main_mod
+
+    neutral_dir = tmp_path / "neutral-no-git"
+    neutral_dir.mkdir()
+    monkeypatch.chdir(neutral_dir)
     monkeypatch.setattr(cfg, "load_config", lambda *a, **k: pytest.fail("must not load config"))
-    cap_ns = argparse.Namespace(capabilities=True)
+    monkeypatch.setattr(git_ops, "git", lambda *a, **k: pytest.fail("must not invoke git"))
     with output.capture_json_output() as buf:
-        assert cleanup_gc_cli.cmd_cleanup(cap_ns) == 0
+        assert main_mod.main(["cleanup", "--capabilities"]) == 0
     cap = json.loads(buf.getvalue())
     assert cap["schema"] == cleanup_preview_report.CAPABILITIES_SCHEMA
     assert cap["preview_schema"] == cleanup_preview_report.SCHEMA
     assert cap["read_only_json_preview"] is True
+
+    # Invalid extra flags still fail closed with exit 2.
+    with output.capture_json_output() as err_buf:
+        assert main_mod.main(["cleanup", "--capabilities", "--clean"]) == 2
+    assert "error" in json.loads(err_buf.getvalue())
+
+    # 6. Rename detection disabled: branch renames a.txt->b.txt while upstream adds b.txt
+    #    but keeps a.txt -> deletion never landed, so branch must stay unmerged.
+    monkeypatch.undo()
+    ren_anchor = tmp_path / "rename-anchor"
+    _init_git_repo(ren_anchor)
+    (ren_anchor / "a.txt").write_text("identical body for rename detection\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=ren_anchor, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add a"], cwd=ren_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "-b", "worktree/wt-ren"],
+        cwd=ren_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "mv", "a.txt", "b.txt"], cwd=ren_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "rename"], cwd=ren_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "checkout", "main"], cwd=ren_anchor, check=True, capture_output=True)
+    (ren_anchor / "b.txt").write_text("identical body for rename detection\n", encoding="utf-8")
+    subprocess.run(["git", "add", "b.txt"], cwd=ren_anchor, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "add b"], cwd=ren_anchor, check=True, capture_output=True,
+    )
+    st_ren, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-ren", "main", anchor=str(ren_anchor),
+    )
+    assert st_ren == "unmerged"
+
+    # 7. Submodule ignore=all overridden: unmerged gitlink change stays unmerged.
+    sub_anchor = tmp_path / "submod-anchor"
+    _init_git_repo(sub_anchor)
+    subprocess.run(
+        ["git", "config", "diff.ignoreSubmodules", "all"],
+        cwd=sub_anchor, check=True, capture_output=True,
+    )
+    commit1 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=sub_anchor, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "update-index", "--add", "--cacheinfo", f"160000,{commit1},sub"],
+        cwd=sub_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "add sub"], cwd=sub_anchor, check=True, capture_output=True,
+    )
+    commit2 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=sub_anchor, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "checkout", "-b", "worktree/wt-sub"],
+        cwd=sub_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "update-index", "--cacheinfo", f"160000,{commit2},sub"],
+        cwd=sub_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "bump sub"], cwd=sub_anchor, check=True, capture_output=True,
+    )
+    subprocess.run(["git", "checkout", "main"], cwd=sub_anchor, check=True, capture_output=True)
+    st_sub, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-sub", "main", anchor=str(sub_anchor),
+    )
+    assert st_sub == "unmerged"

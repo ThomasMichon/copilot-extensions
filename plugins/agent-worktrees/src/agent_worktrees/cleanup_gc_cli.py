@@ -405,7 +405,7 @@ def _revalidate_cleanup_safety(
 def cmd_cleanup(args: argparse.Namespace) -> int:
     if getattr(args, "capabilities", False):
         from . import cleanup_preview_report
-        return cleanup_preview_report.run_cleanup_capabilities()
+        return cleanup_preview_report.run_cleanup_capabilities(args)
     from . import paired_cleanup_bulk
 
     try:

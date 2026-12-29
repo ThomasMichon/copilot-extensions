@@ -174,7 +174,8 @@ def _gone_branch_merge_status(
             return "unknown", "unable to resolve merge base for missing worktree branch"
 
         changed = git_ops.git(
-            "diff", "--no-ext-diff", "--no-textconv", "-z", "--name-only",
+            "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--ignore-submodules=none", "-z", "--name-only",
             mb_sha, branch_ref, cwd=anchor, check=False,
         )
         if changed.returncode != 0:
@@ -186,7 +187,8 @@ def _gone_branch_merge_status(
         # Content equivalence (squash-merge): exit 0 = identical, 1 = differs, >1 = error.
         literal_paths = [f":(literal){path}" for path in touched]
         eq = git_ops.git(
-            "diff", "--no-ext-diff", "--no-textconv", "--quiet",
+            "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--ignore-submodules=none", "--quiet",
             upstream, branch_ref, "--", *literal_paths,
             cwd=anchor, check=False,
         )
@@ -563,8 +565,20 @@ def run_cleanup_preview_json(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
-def run_cleanup_capabilities() -> int:
+def run_cleanup_capabilities(args: argparse.Namespace | None = None) -> int:
     """Emit static read-only cleanup preview capability JSON without config or Git I/O."""
+    if args is not None and (
+        getattr(args, "clean", False)
+        or getattr(args, "paired", False)
+        or getattr(args, "worktree_id", None)
+        or getattr(args, "force", False)
+        or getattr(args, "automatic", False)
+        or getattr(args, "reconcile_prs", False)
+    ):
+        return output._json_error(
+            "--capabilities cannot be combined with cleanup execution or target flags",
+            2,
+        )
     output._json_output({
         "schema": CAPABILITIES_SCHEMA,
         "version": VERSION,
