@@ -49,6 +49,8 @@ def test_installer_uses_only_the_selected_default_registry(tmp_path: Path) -> No
     _projects(projects, "new-project")
 
     assert _read(tmp_path) == ["legacy-project"]
+    default_app = str(suite / "apps" / "agent-dispatch")
+    assert _read(tmp_path, INSTALL_DIR=default_app) == []
     selector.write_bytes(b"new\r\n")
     assert _read(tmp_path) == ["new-project"]
     assert _read(tmp_path, INSTALL_DIR=str(suite / "apps" / "agent-dispatch")) == ["new-project"]
@@ -71,6 +73,7 @@ def test_installer_uses_only_the_selected_default_registry(tmp_path: Path) -> No
             suite.chmod(0o700)
     selector.write_bytes(b"legacy\n")
     assert _read(tmp_path) == ["legacy-project"]
+    assert _read(tmp_path, INSTALL_DIR=default_app) == []
     indirect = tmp_path / "other-selector"
     indirect.write_bytes(b"legacy\n")
     selector.unlink()
@@ -258,11 +261,15 @@ def test_powershell_registry_does_not_fall_back_on_invalid_selected_marker(tmp_p
     _projects(tmp_path / ".agent-worktrees" / "projects.yaml", "legacy-project")
     _projects(suite / "registry" / "projects.yaml", "new-project")
     marker = suite / "install-footprint"
+    default_app = str(suite / "apps" / "agent-dispatch")
     assert _ps_helper(tmp_path, "Get-AdoptedProjects") == ["legacy-project"]
+    assert _ps_helper(tmp_path, "Get-AdoptedProjects", INSTALL_DIR=default_app) == []
     marker.write_bytes(b"new\r\n")
     assert _ps_helper(tmp_path, "Get-AdoptedProjects") == ["new-project"]
     marker.write_bytes(b"new\0")
     assert _ps_helper(tmp_path, "Get-AdoptedProjects") == []
+    marker.write_bytes(b"legacy\n")
+    assert _ps_helper(tmp_path, "Get-AdoptedProjects", INSTALL_DIR=default_app) == []
 
 
 @bash_only
@@ -296,4 +303,5 @@ def test_shipped_resolver_cannot_redirect_explicit_legacy_registry_lookup(tmp_pa
     calls.write_bytes(b"")
     marker.write_bytes(b"new\n")
     assert _shell_helper(tmp_path, "_worktrees_machine", **env) == []
+    assert _shell_helper(tmp_path, "_worktrees_machine", HOME=f"{tmp_path}/.", **env) == []
     assert calls.read_bytes() == b""

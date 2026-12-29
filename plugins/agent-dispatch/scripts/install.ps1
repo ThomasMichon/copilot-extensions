@@ -1925,11 +1925,20 @@ function Get-DispatchSelectedWorktreesRegistry {
     $root = Get-DispatchRegistryPathKey $InstallDir
     try {
         if ($InstallDir -and -not $root) { return }
-        if ($registryHome -eq $profileDir -and $root -match '^(.*)[\\/]apps[\\/]agent-dispatch$' -and
-                $Matches[1] -ne $suite) {
-            $suite = $Matches[1]
-            $selected = 'new'
-        } else {
+        $selected = $null
+        if ($root -match '^(.*)[\\/]apps[\\/]agent-dispatch$') {
+            $appSuite = $Matches[1]
+            $defaultSuite = Join-Path $profileDir '.copilot-extensions'
+            if ($appSuite -eq $defaultSuite -and
+                    (Get-DispatchWorktreesFootprint $defaultSuite) -ne 'new') {
+                return
+            }
+            if ($registryHome -eq $profileDir -or $appSuite -eq $defaultSuite) {
+                $suite = $appSuite
+                $selected = 'new'
+            }
+        }
+        if (-not $selected) {
             $selected = Get-DispatchWorktreesFootprint $suite
             if (-not $selected) { return }
         }
@@ -2001,9 +2010,11 @@ function Get-DispatchWorktreesMachine {
         $resolver = Get-DispatchOrdinaryEntry (Join-Path $bin 'resolve-runtime.ps1')
         if (-not $resolver -or $resolver.PSIsContainer) { return }
         $priorRoot, $priorFollow, $priorHome = $env:AGENT_RT_ROOT, $env:AGENT_RT_FOLLOW, $env:AGENT_HOME
+        $priorProfile = $env:USERPROFILE
         try {
             $env:AGENT_RT_ROOT = $root
             $env:AGENT_RT_FOLLOW = '1'
+            $env:USERPROFILE = $profileDir
             . $resolver.FullName -TraceMode read-only # marketplace-isolation: allow installer-management
             if ($AwFenced -or -not $AwPy) { return }
             $versionsRoot = (Join-Path $root 'versions') + [IO.Path]::DirectorySeparatorChar
@@ -2029,6 +2040,7 @@ function Get-DispatchWorktreesMachine {
                 }
             }
         } finally {
+            $env:USERPROFILE = $priorProfile
             $env:AGENT_HOME = $priorHome
             $env:AGENT_RT_ROOT = $priorRoot
             $env:AGENT_RT_FOLLOW = $priorFollow

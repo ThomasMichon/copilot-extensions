@@ -961,14 +961,20 @@ _selected_worktrees_registry() {
         home="$(_registry_path_key "${AGENT_HOME:-${HOME:-}}")" || return 1
         [[ "$home" == /* && -d "$home" && -x "$home" ]] || return 1
         suite="$home/.copilot-extensions"
-        local default_home
+        local default_home app_suite
         default_home="$(_registry_path_key "${HOME:-}")" || return 1
-        if [[ "$home" == "$default_home" && -n "$root" ]]; then
+        if [[ -n "$root" ]]; then
             root="$(_registry_path_key "$root")" || return 1
-            if [[ "$root" == /*/apps/agent-dispatch && "${root%/apps/agent-dispatch}" != "$suite" ]]; then
-                suite="${root%/apps/agent-dispatch}"
-                [[ ! -L "$suite" ]] || return 1
-                reg="$suite/registry/projects.yaml"
+            if [[ "$root" == /*/apps/agent-dispatch ]]; then
+                app_suite="${root%/apps/agent-dispatch}"
+                if [[ "$app_suite" == "$default_home/.copilot-extensions" ]]; then
+                    [[ "$(_worktrees_footprint "$app_suite")" == new ]] || return 1
+                fi
+                if [[ "$home" == "$default_home" || "$app_suite" == "$default_home/.copilot-extensions" ]]; then
+                    suite="$app_suite"
+                    [[ ! -L "$suite" ]] || return 1
+                    reg="$suite/registry/projects.yaml"
+                fi
             fi
         fi
         if [[ -z "${reg:-}" ]]; then
@@ -1022,7 +1028,8 @@ _worktrees_machine() {
     esac
     resolver="$root/bin/resolve-runtime.sh"
     [[ ! -L "$root" && ! -L "$root/bin" && ! -L "$resolver" && -f "$resolver" ]] || return 1
-    export AGENT_RT_ROOT="$root" AGENT_RT_FOLLOW=1 AGENT_RT_RESOLVE_TRACE_MODE=read-only
+    export HOME="$default_home" AGENT_RT_ROOT="$root" AGENT_RT_FOLLOW=1
+    export AGENT_RT_RESOLVE_TRACE_MODE=read-only
     set +u
     . "$resolver" >/dev/null 2>&1 || return 1 # marketplace-isolation: allow installer-management
     [[ -z "${AW_FENCED:-}" && "${AW_PY:-}" == "$root"/versions/* ]] || return 1
@@ -1040,7 +1047,10 @@ _worktrees_machine() {
             [[ -z "$machine" ]] || break
         done < <(_adopted_projects "$reg")
     fi
-    [[ -n "$machine" && "$(_selected_worktrees_registry)" == "$selected" ]] || return 1
+    [[ -n "$machine" ]] || return 1
+    local reread
+    reread="$(_selected_worktrees_registry)" || return 1
+    [[ "$(_registry_path_key "$reread")" == "$reg" ]] || return 1
     if [[ "$app" == 1 ]]; then
         [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
     fi
