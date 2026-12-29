@@ -50,17 +50,22 @@ class _FakeHttpResponse:
 class _FakeBridge:
     """In-memory KeyedBridgeClient exercising SupervisorV2 transitions without sockets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, model: str | None = None, effort: str | None = None) -> None:
         self._seq = 0
+        self._model = model
+        self._effort = effort
         self.statuses: dict[str, Any] = {}
+        self.receipts: dict[tuple[str, str], dict[str, Any]] = {}
         self.ensure_calls: list[dict[str, Any]] = []
         self.park_calls: list[tuple[str, bool]] = []
         self.resume_calls: list[str] = []
+        self.resume_kwargs: list[dict[str, Any]] = []
         self.send_calls: list[tuple[str, str]] = []
         self.stop_calls: list[str] = []
         self.next_ensure_error: Exception | None = None
         self.park_raises_busy = False
         self.send_error_once: Exception | None = None
+        self.accept_before_send_error_once: bool = False
 
     def ensure_session(
         self,
@@ -117,9 +122,16 @@ class _FakeBridge:
             quiescent=False,
         )
 
-    def resume_session(self, bridge_session_id: str, *, dedup_key: str | None = None) -> Any:
+    def resume_session(
+        self,
+        bridge_session_id: str,
+        *,
+        dedup_key: str | None = None,
+        allow_already_active: bool = False,
+    ) -> Any:
         types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
         self.resume_calls.append(bridge_session_id)
+        self.resume_kwargs.append({"allow_already_active": allow_already_active, "dedup_key": dedup_key})
         self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
             session_id=bridge_session_id,
             state="idle",
@@ -127,6 +139,37 @@ class _FakeBridge:
             quiescent=True,
         )
         return types_mod.BridgeSessionRef(session_id=bridge_session_id, worktree_id=None)
+
+    def get_managed_message_receipt(
+        self,
+        bridge_session_id: str,
+        *,
+        idempotency_key: str,
+        prompt: str | None = None,
+        caller_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        receipt = self.receipts.get((bridge_session_id, idempotency_key))
+        if receipt is None:
+            return None
+        if prompt is not None:
+            import hashlib
+
+            expected = hashlib.sha256(
+                json.dumps(
+                    {
+                        "caller_id": caller_id,
+                        "expected_native_session_id": None,
+                        "prompt": prompt,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            if receipt.get("request_digest") != expected:
+                models = _mod("agent_dispatch.core_v2.models")
+                raise models.BridgeAdapterError("managed_message_key_conflict")
+        return receipt
 
     def submit_prompt(
         self,
@@ -137,11 +180,51 @@ class _FakeBridge:
         queue: bool = True,
         caller_id: str | None = None,
     ) -> None:
+        import hashlib
+
         types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+        digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "caller_id": caller_id,
+                    "expected_native_session_id": None,
+                    "prompt": prompt,
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
         if self.send_error_once is not None:
             err = self.send_error_once
             self.send_error_once = None
+            if self.accept_before_send_error_once:
+                self.accept_before_send_error_once = False
+                if idempotency_key is not None:
+                    self.receipts[(bridge_session_id, idempotency_key)] = {
+                        "session_id": bridge_session_id,
+                        "idempotency_key": idempotency_key,
+                        "delivery_state": "handoff_committed",
+                        "duplicate": True,
+                        "request_digest": digest,
+                    }
+                self.send_calls.append((bridge_session_id, prompt))
+                self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
+                    session_id=bridge_session_id,
+                    state="running",
+                    pending_queue_count=0,
+                    quiescent=False,
+                    busy_reasons=("running_turn",),
+                )
             raise err
+        if idempotency_key is not None:
+            self.receipts[(bridge_session_id, idempotency_key)] = {
+                "session_id": bridge_session_id,
+                "idempotency_key": idempotency_key,
+                "delivery_state": "handoff_committed",
+                "duplicate": False,
+                "request_digest": digest,
+            }
         self.send_calls.append((bridge_session_id, prompt))
         self.statuses[bridge_session_id] = types_mod.BridgeSessionStatus(
             session_id=bridge_session_id,
@@ -458,3 +541,366 @@ def test_preadmission_error_resume_required_dead_letter_supersession_and_stalled
         now=600.0,
     )
     assert s_obs.id in rearmed
+
+
+def test_supervisor_defers_follow_up_delivery_for_overrides_until_idle_verification(
+    tmp_path: Path,
+) -> None:
+    models = _mod("agent_dispatch.core_v2.models")
+    store = _mod("agent_dispatch.core_v2.store").TaskStoreV2(tmp_path / "tasks.db")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+    Status = models.TaskStatusV2
+
+    bridge = _FakeBridge(model="gpt-6.2-sol", effort="high")
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-pref",
+        repo="o/r",
+        max_attempts=2,
+    )
+
+    task = store.create_task(repo="o/r", prompt="initial review", dedup_key="pr-pref-1", now=100.0).task
+    sup.run_cycle(now=101.0)
+    assert len(bridge.ensure_calls) == 1
+    sid = next(iter(bridge.statuses))
+
+    # Suspend once idle, then wake with a follow-up steer.
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+    store.suspend_task(task.id, "sup-pref", reason="awaiting_updates", now=110.0)
+    wake = store.update_or_wake_task(
+        repo="o/r",
+        dedup_key="pr-pref-1",
+        steer_body="re-review head abc123",
+        sender="watcher",
+        now=115.0,
+    )
+    assert wake is not None and wake.action == "woke_suspended"
+
+    # While session is running or stopping, delivery MUST defer with no send/resume and no attempt loss.
+    for busy_state in ("running", "stopping"):
+        bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+            session_id=sid,
+            state=busy_state,
+            pending_queue_count=0,
+            quiescent=False,
+            busy_reasons=(busy_state,),
+        )
+        sup.run_cycle(now=120.0)
+        assert bridge.send_calls == []
+        assert bridge.resume_calls == []
+        row = store.get_task(task.id)
+        assert row is not None and row.status is Status.QUEUED
+
+    # Once idle, SupervisorV2 verifies preferences via resume_session(..., allow_already_active=True)
+    # and only then delivers the follow-up prompt. Simulate Bridge accepting the keyed
+    # send (worker starts running + receipt recorded) followed by a lost HTTP response!
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+    bridge.accept_before_send_error_once = True
+    bridge.send_error_once = models.BridgeAdapterError("connection reset after accept")
+    sup.run_cycle(now=130.0)
+    assert bridge.resume_calls == [sid]
+    assert bridge.resume_kwargs == [{"allow_already_active": True, "dedup_key": None}]
+    assert len(bridge.send_calls) == 1
+    assert bridge.send_calls[0][0] == sid
+    assert "re-review head abc123" in bridge.send_calls[0][1]
+    # Lost response left task QUEUED/pending_delivery while worker is already running.
+    row = store.get_task(task.id)
+    assert row is not None and row.status is Status.QUEUED
+    assert row.pending_delivery_key is not None
+    assert bridge.statuses[sid].state == "running"
+
+    # Next eligible cycle MUST reconcile the existing receipt while worker is running instead
+    # of blocking on idle-only preference verification or sending a duplicate prompt.
+    sup.run_cycle(now=200.0)
+    assert len(bridge.resume_calls) == 1
+    assert len(bridge.send_calls) == 1
+    row = store.get_task(task.id)
+    assert row is not None and row.status is Status.STARTED
+    assert row.pending_delivery_key is None
+
+
+def test_core_v2_cooperative_refresh_invariants(tmp_path: Path) -> None:
+    """Promotion-gated invariants for MonitorKind.UPDATE, park-before-sync, steering barrier,
+    exclusive-key claim blocking, and capacity-gated atomic resume."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    types_mod = _mod("agent_dispatch.core_v2.supervisor_types")
+    sync_mod = _mod("agent_dispatch.core_v2.bridge_sync")
+    monitors_mod = _mod("agent_dispatch.monitors")
+    Status = store_mod.TaskStatusV2
+
+    assert monitors_mod.MonitorKind.UPDATE.value == "update"
+    assert monitors_mod.is_resolved(monitors_mod.UpdateMonitor(refresh_id="p1"), now=1e12) is False
+
+    class _SyncWorkspaces:
+        def __init__(self) -> None:
+            self.sync_calls: list[str] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, dedup_key)
+            return f"wt-{task_id}"
+
+        def sync_workspace(self, worktree_id: str, *, repo: str | None = None) -> dict[str, Any]:
+            _ = repo
+            self.sync_calls.append(worktree_id)
+            return {"ok": True, "updated": True, "reason": "updated", "detail": "", "paired": True}
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    store = store_mod.TaskStoreV2(tmp_path / "refresh.db")
+    bridge = _FakeBridge()
+    workspaces = _SyncWorkspaces()
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-refresh-gate",
+        repo="org/repo",
+        max_concurrent=1,
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    task = store.create_task(
+        repo="org/repo", prompt="Review PR", exclusive_key="pr:42", now=100.0
+    ).task
+    sup.run_cycle(now=101.0)
+    att = store.active_attachment(task.id)
+    assert att is not None
+    sid = att.bridge_session_id
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+
+    req = store.request_cooperative_refresh(task.id, request_id="promo-r1", grace_seconds=60.0, now=105.0)
+    sup.run_cycle(now=106.0)
+    # Auto-suspend must stay suppressed while refresh nudge is outstanding.
+    assert store.get_task(task.id).status is Status.STARTED
+    assert store.get_refresh_request(task.id).phase == "nudge_sent"
+
+    store.acknowledge_refresh_update(task.id, "worker", refresh_id=req.request_id, now=108.0)
+    # Park-before-sync: busy 409 must block workspace sync.
+    bridge.park_raises_busy = True
+    sup.run_cycle(now=109.0)
+    assert workspaces.sync_calls == []
+    assert store.get_refresh_request(task.id).phase == "awaiting_park"
+
+    # Exclusive key must block V2 claim_next() while parked for sync, and concurrent steer
+    # must stay retained without waking prematurely out of monitor_kind='update'.
+    bridge.park_raises_busy = False
+    store.mark_refresh_parked(task.id, request_id=req.request_id, now=110.0)
+    store.create_task(repo="org/repo", prompt="Competing PR work", exclusive_key="pr:42", now=110.5)
+    assert store.claim_next("sup-other", repo="org/repo", now=111.0) is None
+    with store._lock:
+        store._conn.execute("BEGIN IMMEDIATE")
+        sync_mod.enqueue_core_v2_inbox_and_wake(
+            store._conn, task.id, body="Steer while parked", kind="steer",
+            sender="observer", ts=111.5, wake_suspended=True,
+        )
+        store._conn.execute("COMMIT")
+    assert store.get_task(task.id).status is Status.SUSPENDED
+    assert store.get_task(task.id).monitor_kind == "update"
+
+    # Within the 15s backoff window (109 + 15 = 124), supervisor defers probing.
+    bridge.statuses[sid] = types_mod.BridgeSessionStatus(
+        session_id=sid, state="stopped", pending_queue_count=0, quiescent=True,
+    )
+    sup.run_cycle(now=115.0)
+    assert workspaces.sync_calls == []
+
+    # After backoff elapses, Bridge confirms stopped, sync runs once, and task wakes for resume.
+    rep = sup.run_cycle(now=130.0)
+    assert workspaces.sync_calls == [f"wt-{task.id}"]
+    assert rep.refreshed_tasks == [task.id]
+    assert rep.resumed_tasks == [task.id]
+    final_task = store.get_task(task.id)
+    assert final_task is not None and final_task.status is Status.STARTED
+    assert final_task.monitor_kind is None
+    assert store.get_refresh_request(task.id).phase == "completed"
+    assert "Steer while parked" in bridge.send_calls[-1][1]
+    store.close()
+
+
+def test_supervisor_v2_reject_labels_excludes_rejected_tasks_and_cleanups(
+    tmp_path: Path,
+) -> None:
+    """Promotion-gated invariant: SupervisorV2 with reject_labels never claims, counts, or cleans rejected tasks."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    Status = store_mod.TaskStatusV2
+
+    class _SimpleWorkspaces:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, dedup_key)
+            return f"wt-{task_id}"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return True
+
+    store = store_mod.TaskStoreV2(tmp_path / "reject.db")
+    bridge = _FakeBridge()
+    workspaces = _SimpleWorkspaces()
+    repo = "forge.example/org/app"
+
+    t_rev = store.create_task(
+        repo=repo, prompt="Review PR", labels=["review-lane", "recipe:reviewer"], now=10.0
+    ).task
+    t_gen = store.create_task(
+        repo=repo, prompt="Manual work", labels=["manual-work"], now=11.0
+    ).task
+    store.enqueue_workspace_cleanup("wt-rev-owned", task_id=t_rev.id, repo=repo, now=12.0)
+
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="general-task-worker",
+        repo=repo,
+        reject_labels=("host-health", "host-maintenance", "recipe:reviewer"),
+        max_concurrent=2,
+    )
+    rep = sup.run_cycle(now=15.0)
+    assert rep.dispatched == [t_gen.id]
+    assert rep.cleaned_attachments == []
+    rev_cur = store.get_task(t_rev.id)
+    assert rev_cur is not None and rev_cur.status is Status.QUEUED
+    assert rev_cur.attempt == 0
+    assert store.list_workspace_cleanups(repo=repo) == [("wt-rev-owned", t_rev.id)]
+    store.close()
+
+
+def test_supervisor_v2_workspace_creation_pending_vs_terminal_and_launched_cleanup_invariants(
+    tmp_path: Path,
+) -> None:
+    """Socket-free promotion-gate invariants for WorkspaceCreationPendingError vs
+    WorkspaceCreationTerminalError transitions and already-attempted launch cleanup retention."""
+    store_mod = _mod("agent_dispatch.core_v2.store")
+    sup_mod = _mod("agent_dispatch.core_v2.supervisor")
+    wa_mod = _mod("agent_dispatch.core_v2.worktree_adapter")
+    Status = store_mod.TaskStatusV2
+
+    class _ControlledWorkspaces:
+        def __init__(self) -> None:
+            self.behavior: str = "pending"
+            self.seen_keys: list[str] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id)
+            self.seen_keys.append(dedup_key)
+            if self.behavior == "pending":
+                raise wa_mod.WorkspaceCreationPendingError("still pending", worktree_id="wt-orig-1")
+            if self.behavior == "terminal":
+                raise wa_mod.WorkspaceCreationTerminalError("retired", worktree_id="wt-dead-1")
+            return f"wt-ok-{len(self.seen_keys)}"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str) -> bool:
+            _ = (worktree_id, task_id)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str) -> bool:
+            _ = (dedup_key, task_id)
+            return False
+
+    store = store_mod.TaskStoreV2(tmp_path / "ws_states.db")
+    bridge = _FakeBridge()
+    workspaces = _ControlledWorkspaces()
+    repo = "forge.example/org/app"
+    sup = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-ws-sm",
+        repo=repo,
+        target="worker-a",
+        max_concurrent=2,
+        max_attempts=3,
+    )
+
+    # 1. Pending preserves pending_dedup_key without prematurely setting pending_worktree_id or
+    #    queuing keyed cleanup; subsequent recovery reuses the exact preserved dedup_key.
+    t_pend = store.create_task(repo=repo, prompt="pending ws", target="worker-a", now=10.0).task
+    workspaces.behavior = "pending"
+    sup.run_cycle(now=10.0)
+    r_pend = store.get_task(t_pend.id)
+    assert r_pend is not None and r_pend.status is Status.QUEUED
+    assert r_pend.pending_dedup_key is not None and r_pend.pending_worktree_id is None
+    assert store.list_workspace_key_cleanups(repo=repo) == []
+    saved_key = r_pend.pending_dedup_key
+
+    workspaces.behavior = "ok"
+    rep_rec = sup.run_cycle(now=100.0)
+    assert rep_rec.dispatched == [t_pend.id]
+    assert workspaces.seen_keys[-1] == saved_key
+    store.complete_task(t_pend.id, worker="sup-ws-sm", now=105.0)
+    sup.run_cycle(now=110.0)
+
+    # 2. Unlaunched terminal creation immediately reclaims without keyed cleanup and gives the
+    #    next attempt a fresh dedup_key!
+    t_term = store.create_task(repo=repo, prompt="terminal ws", target="worker-a", now=200.0).task
+    workspaces.behavior = "terminal"
+    rep_term = sup.run_cycle(now=200.0)
+    assert rep_term.timed_out_rounds == [t_term.id]
+    r_term = store.get_task(t_term.id)
+    assert r_term is not None and r_term.status is Status.QUEUED
+    assert r_term.pending_dedup_key is None
+    assert store.list_workspace_key_cleanups(repo=repo) == []
+    dead_key = workspaces.seen_keys[-1]
+
+    workspaces.behavior = "ok"
+    rep_next = sup.run_cycle(now=230.0)
+    assert rep_next.dispatched == [t_term.id]
+    assert workspaces.seen_keys[-1] != dead_key
+    store.complete_task(t_term.id, worker="sup-ws-sm", now=235.0)
+    sup.run_cycle(now=240.0)
+
+    # 3. Already-attempted launch (pending_launch_attempted=1) retains BOTH session and keyed
+    #    workspace cleanup obligations even if a subsequent workspace lookup returns terminal!
+    t_launched = store.create_task(repo=repo, prompt="launched ws", target="worker-a", now=300.0).task
+    claimed = store.claim_next("sup-ws-sm", repo=repo, target="worker-a", now=300.0)
+    assert claimed is not None and claimed.id == t_launched.id
+    store.yield_claimed_attempt(
+        t_launched.id,
+        "sup-ws-sm",
+        expected_attempt=claimed.attempt,
+        retry_after=0.0,
+        preserve_pending=True,
+        launch_attempted=True,
+        note="bridge_timeout",
+        now=301.0,
+    )
+    t_la_row = store.get_task(t_launched.id)
+    assert t_la_row is not None and t_la_row.pending_launch_attempted and t_la_row.pending_dedup_key
+    launched_key = t_la_row.pending_dedup_key
+    # Exhaust retries while launched=True and ensure_workspace returns terminal -> cleanup MUST be retained!
+    workspaces.behavior = "terminal"
+    sup_exhaust = sup_mod.SupervisorV2(
+        store=store,
+        bridge=bridge,
+        workspaces=workspaces,
+        supervisor_id="sup-ws-sm",
+        repo=repo,
+        target="worker-a",
+        max_concurrent=2,
+        max_attempts=1,
+    )
+    rep_la = sup_exhaust.run_cycle(now=310.0)
+    assert rep_la.timed_out_rounds == [t_launched.id]
+    assert any(dk == launched_key for dk, _tid in store.list_workspace_key_cleanups(repo=repo))
+    store.close()
+

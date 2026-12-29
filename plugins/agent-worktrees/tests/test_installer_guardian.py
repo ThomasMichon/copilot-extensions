@@ -104,7 +104,7 @@ def test_optional_capture_import_failure_does_not_catch_native_body(
     monkeypatch.delenv("COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING", raising=False)
     primary = RuntimeError("native body failure")
     with pytest.raises(RuntimeError) as caught:
-        with guardian._diagnostic_capture(helper) as (destinations, warn):
+        with guardian._diagnostic_capture(helper, agent_procutil) as (destinations, warn):
             assert destinations == {}
             warn()
             raise primary
@@ -124,6 +124,7 @@ def test_guardian_checks_archive_status_only_for_requested_archives(
         wait=lambda *_args, **_kwargs: None,
         finish=lambda _: ("child output", "child error"),
         deliver=lambda: events.append("delivered"),
+        with_presentation_notice=lambda text, _notice: text,
     )
     if archive_failed is not None:
         capture.archive_failed = archive_failed
@@ -1367,7 +1368,7 @@ def test_retained_guardian_unread_parent_keeps_large_archives_and_native_exit(
                 )
             assert caught.value.returncode == 37
             assert caught.value.stdout == "o" * size
-            assert caught.value.stderr == "e" * size
+            assert caught.value.stderr == "e" * size + "\nWARNING: installer output forwarding was incomplete.\n"
             assert any(path.read_bytes() == b"o" * size for path in directory.glob("*.stdout.raw"))
             assert any(path.read_bytes() == b"e" * size for path in directory.glob("*.stderr.raw"))
             with runtime._cleanup_lease(root, "probe", allow_construction_owner=True) as admitted:

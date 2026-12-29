@@ -1,9 +1,0 @@
-{
-  "comment": "Route explicitly profiled standalone Worktrees installs through retained admission",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -53,6 +53,17 @@ test("an unchanged endpoint is not retried: the failure surfaces as before", asy
   assert.equal(seen.length, 1);
 });
 
+test("a negotiated event request is never replayed on a moved Bridge", async () => {
+  const older = "http://127.0.0.1:1";
+  const newer = "http://127.0.0.1:2";
+  const { ep, seen } = setup({ bases: [older, newer], responses: [503, 200] });
+  await assert.rejects(ep.call("POST", "/events", {}, { expectedBase: older }), /endpoint changed/);
+  assert.deepEqual(seen.map((entry) => entry.url), [`${older}/events`]);
+  const health = await ep.call("GET", "/health");
+  assert.equal(health.status, 200);
+  assert.equal(seen.at(-1).url, `${newer}/health`);
+});
+
 test("a rotated token (401) is re-read and the call retried with it", async () => {
   const { ep, seen } = setup({
     bases: ["http://127.0.0.1:1"],
@@ -62,6 +73,16 @@ test("a rotated token (401) is re-read and the call retried with it", async () =
   const res = await ep.call("GET", "/x");
   assert.equal(res.status, 200);
   assert.deepEqual(seen.map((s) => s.auth), ["Bearer old", "Bearer new"]);
+});
+
+test("an attempted replay is not repeated even when authentication refreshes", async () => {
+  const base = "http://127.0.0.1:1";
+  const { ep, seen } = setup({ bases: [base], tokens: ["before", "after"], responses: [503, 200] });
+  const response = await ep.call("POST", "/events?replay=true", {},
+    { expectedBase: base, retryOnRefresh: false });
+  assert.equal(response.status, 503);
+  assert.equal(seen.length, 1);
+  assert.equal(ep.ep.token, "after");
 });
 
 test("ordinary answers from the right bridge are returned without re-resolving", async () => {

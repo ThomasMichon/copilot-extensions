@@ -106,6 +106,8 @@ def test_scheduling_policy_is_task_only_and_repeatable(
         " $script:task=[pscustomobject]@{Actions=$actions; State=$(if ($script:kind -eq 'disabled') {'Disabled'} else {'Running'}); Principal=[pscustomobject]@{LogonType='S4U'}}\n"
         "}\n"
         + _function_body("Assert-OwnedBridgeTask")
+        + _function_body("Test-BridgeTaskDisabled")
+        + _function_body("Get-BridgeScheduledTask")
         + _function_body("Get-SchedulingPolicyTask")
         + _function_body("Ensure-ScheduledTask")
         + "\n$result='unchanged'; try { Ensure-ScheduledTask; Ensure-ScheduledTask } "
@@ -157,6 +159,8 @@ def test_scheduling_policy_distinguishes_missing_from_unknown(
         "function Write-Ok { param($m) $script:reportedAbsent=$true }\n"
         "function Write-Skip { param($m) }\n"
         "function Unregister-ScheduledTask { throw 'unexpected removal' }\n"
+        + _function_body("Test-BridgeTaskDisabled")
+        + _function_body("Get-BridgeScheduledTask")
         + _function_body("Get-SchedulingPolicyTask")
         + _function_body("Ensure-ScheduledTask")
         + "\n$succeeded=$false; try { Ensure-ScheduledTask; $succeeded=$true } catch {}\n"
@@ -298,6 +302,7 @@ def test_provision_serializes_policy_and_hands_repair_back_to_lock_owner(
         "function Invoke-Start { throw 'direct ensure forbidden' }\n"
         "function Invoke-Install { throw 'task repair must not build incoming runtime' }\n"
         + _text()[_text().index("$script:InstallLockHandle = $null"):_text().index("function Invoke-VersionedGc")]
+        + _function_body("Test-BridgeTaskDisabled")
         + body
         + "\n$failed=$false; try { Invoke-Provision } catch { if ($_.Exception.Message -ne 'CIM unavailable') { throw }; $failed=$true }\n"
         "$probe=[IO.File]::Open((Join-Path $InstallDir '.install.lock'),'OpenOrCreate','ReadWrite','None'); $probe.Dispose()\n"

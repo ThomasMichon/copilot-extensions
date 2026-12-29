@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, cast
 from agent_remote_driver.session_host.child_io import stderr_tail as _read_stderr_tail
 
 from . import hosted_cleanup_pending
-from .hosted_transport_launch import HostedLaunchCustody, launch_overlay
+from .hosted_transport_launch import HostedLaunchCustody, exact_hosted_index_record, launch_overlay
 
 if TYPE_CHECKING:
     from .acp_client import AcpClient
@@ -287,7 +287,7 @@ def spawner_stderr_tail(spawner: Any) -> str:
 # before its index record existed and whose cleanup hold could not be written,
 # or a relaunch whose retirement did not confirm its stop (a committed retiring
 # marker does not refuse a launch by itself), has no
-# other obligation, so the next launch of the session settles it first. Each
+# other obligation, so admission refuses while the holder remains. Each
 # holder is an ``async reap(manager, session_id, reason)`` with ``reaped``
 # left ``None`` until nothing more is owed.
 _UNSETTLED: dict[str, Any] = {}
@@ -297,6 +297,12 @@ async def _settle_unsettled(
     manager: Any, session_id: str, *, allow_reap: bool = True,
 ) -> None:
     """Finish an earlier failed launch's reap; refuse while it is unsettled."""
+    from .hosted_relaunch import LocalRetirement
+    from .local_retirement_evidence import (
+        keep_empty_slot_guard, observe_absent_retirement, settle_observed_local_retirement,
+    )
+    from .session_host_launch_fence import LaunchFencePendingError
+
     custody = _UNSETTLED.get(session_id)
     if custody is None:
         return
@@ -305,29 +311,196 @@ async def _settle_unsettled(
     try:
         if custody.reaped is None:
             with contextlib.suppress(Exception):
-                await custody.reap(manager, session_id, "settling an earlier failed launch")
+                try:
+                    if (isinstance(custody, LocalRetirement) and custody.identity is None
+                            and custody.members is not None and custody.members.group is not None):
+                        await settle_observed_local_retirement(manager, session_id, custody)
+                    else:
+                        await custody.reap(manager, session_id, "settling an earlier failed launch")
+                except LaunchFencePendingError as exc:
+                    if (not isinstance(custody, LocalRetirement) or custody.identity is None
+                            or exc.reason != "superseded" or exc.standing is not None
+                            or _UNSETTLED.get(session_id) is not custody):
+                        raise
+                    result = await observe_absent_retirement(manager, session_id, custody.identity)
+                    if result is not None and _UNSETTLED.get(session_id) is custody:
+                        custody.accept_retirement(result)
     finally:
         if custody.reaped is not None and _UNSETTLED.get(session_id) is custody:
+            if isinstance(custody, LocalRetirement) and custody.settled_for_admission():
+                keep_empty_slot_guard(session_id)
             del _UNSETTLED[session_id]
-    if custody.reaped is None:
+    if custody.reaped is None or _UNSETTLED.get(session_id) is not None:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
+
+
+async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> bool:
+    """Require positive evidence; report if a cleared holder required an empty index."""
+    from .hosted_relaunch import LocalRetirement
+    from .local_retirement_evidence import (
+        LocalRetirementIdentity, LocalRetirementMembers, empty_slot_guard, keep_empty_slot_guard,
+    )
+    from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
+    from .session_host.pinned_host import PinnedSpawnedHost
+    from .session_host_launch_fence import LaunchFencePendingError
+
+    custody = _UNSETTLED.get(session_id)
+    spawned = getattr(custody, "spawned", None)
+    original = custody.identity if isinstance(custody, LocalRetirement) else None
+    members = custody.members if isinstance(custody, LocalRetirement) else None
+    observed_exit = False
+
+    def verify_holder() -> None:
+        current = _UNSETTLED.get(session_id)
+        if current is not custody or getattr(current, "spawned", None) is not spawned:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+
+    async def read_or_record_pins() -> None:
+        if members is None:
+            return
+        try:
+            record = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError):
+            record = None
+        verify_holder()
+        if (LocalRetirementMembers.from_record(record) != members
+                or LocalRetirementIdentity.from_record(record) != original
+                or (original is None and members.group is not None)):
+            try:
+                await members.retain(session_id)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+
+    if isinstance(custody, LocalRetirement) and not custody.settled_for_admission():
+        await read_or_record_pins()
+    if isinstance(custody, HostedLaunchCustody) and custody.reaped is None:
+        if (
+            isinstance(spawned, PinnedSpawnedHost) and spawned.boundary == "local" and spawned.nonce
+            and (spawned.host_pid > 0 or spawned.child_pid > 0)
+        ):
+            try:
+                record = await manager._admitted_record_off_loop(session_id)
+            except (LaunchFencePendingError, IndexWriterStoppedError):
+                record = None
+            verify_holder()
+            if not exact_hosted_index_record(record, spawned):
+                host_start, child_start = spawned.host_start, spawned.child_start
+                group = (
+                    (spawned.host_pid, host_start)
+                    if spawned.host_group_leader and spawned.host_pid > 0 else None
+                )
+                job = LedgerJob("incomplete-index", session_id, (
+                    spawned.nonce, (spawned.host_pid, host_start), (spawned.child_pid, child_start), group,
+                ))
+                try:
+                    pending = await run_index_job(job, f"Hosted cleanup evidence for {session_id}")
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+                if pending:
+                    raise hosted_cleanup_pending.HostedCleanupPendingError()
+                verify_holder()
+                observed_exit = record is None
+    try:
+        clear = await run_index_job(
+            LedgerJob("check-incomplete-index", session_id),
+            f"Hosted cleanup evidence for {session_id}",
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+    if not clear:
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    verify_holder()
+    def exit_settled() -> bool:
+        return observed_exit or (isinstance(custody, LocalRetirement) and custody.settled_for_admission())
+
+    if exit_settled():
+        try:
+            current = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError) as exc:
+            raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+        verify_holder()
+        if current is None and exit_settled():
+            keep_empty_slot_guard(session_id)
+            del _UNSETTLED[session_id]
+            return True
+    if custody is not None:
+        if isinstance(custody, LocalRetirement):
+            raise hosted_cleanup_pending.HostedCleanupPendingError(
+                "A retained LocalRetirement holder blocks admission; "
+                "the existing session owner must settle it through explicit retirement"
+            )
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    if empty_slot_guard(session_id) is not None:
+        try:
+            current = await manager._admitted_record_off_loop(session_id)
+        except (LaunchFencePendingError, IndexWriterStoppedError) as exc:
+            raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+        verify_holder()
+        if current is not None:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        return True
+    return False
 
 
 async def settle_local_launch_for_session_end(
     manager: SessionManager, session_id: str, *, exact: bool,
 ) -> None:
     """Do not treat an empty Host index as settlement of a cancelled launch."""
+    from .local_retirement_evidence import empty_slot_guard
+    from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
+    from .session_host_launch_fence import LaunchFencePendingError
     from .session_manager import RemoteHostRecoveryPendingError
 
     try:
         await _settle_unsettled(manager, session_id, allow_reap=not exact)
-    except hosted_cleanup_pending.HostedCleanupPendingError as exc:
+        guard = empty_slot_guard(session_id) if exact else None
+        clear = await run_index_job(LedgerJob("check-incomplete-index", session_id),
+                                    f"Hosted cleanup evidence before ending {session_id}")
+        if not clear or _UNSETTLED.get(session_id) is not None:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        if guard is not None:
+            if (
+                manager._host_index is None or await manager._admitted_record_off_loop(session_id) is not None
+                or empty_slot_guard(session_id) is not guard or _UNSETTLED.get(session_id) is not None
+            ):
+                raise hosted_cleanup_pending.HostedCleanupPendingError()
+    except (hosted_cleanup_pending.HostedCleanupPendingError, LaunchFencePendingError,
+            IndexWriterStoppedError, OSError, ValueError) as exc:
         message = "Session Host cleanup is unconfirmed; retained session and ownership"
         if exact:
             from .runtime_custody import RuntimeCustodyError
 
             raise RuntimeCustodyError(message) from exc
         raise RemoteHostRecoveryPendingError(message) from exc
+
+
+async def require_hosted_spawn_slot(
+    manager: SessionManager, session_id: str, *, recheck: bool = False, expected_guard: object | None = None,
+) -> None:
+    from .local_retirement_evidence import empty_slot_guard
+    from .session_host.host_index import is_retiring
+    from .session_host.index_writer import IndexWriterStoppedError
+    from .session_host_launch_fence import LaunchFencePendingError
+
+    if recheck:
+        if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not expected_guard:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+    else:
+        await settle_local_launch_for_admission(manager, session_id)
+    guard = empty_slot_guard(session_id)
+    try:
+        await hosted_cleanup_pending.require_settled_async(session_id)
+        previous = await manager._admitted_record_off_loop(session_id)
+    except IndexWriterStoppedError as exc:
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+    except (LaunchFencePendingError, OSError, ValueError) as exc:
+        if not recheck:
+            raise
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+    if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not guard or (
+        previous is not None and (guard is not None or is_retiring(previous) or previous.extra.get("hosted_transport"))
+    ):
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
 
 
 class _HostedTransportMixin:
@@ -373,26 +546,14 @@ class _HostedTransportMixin:
         :meth:`_admitted_record`) carries a committed ``retiring`` decision.
         A failure or cancellation retires whatever Host this call started,
         through its custody; a reap that does not finish keeps that custody
-        for the session, and the next call settles it before admitting
-        another launch.
+        for the session, and admission refuses until the holder is settled.
         """
         from .connect import ConnectTracker
         from .owned_workspace import prepare_session as prepare_owned_workspace
-        from .session_host.host_index import is_retiring
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
-        await _settle_unsettled(manager, session.session_id)
-        await hosted_cleanup_pending.require_settled_async(session.session_id)
-        # A strict fresh read: another writer's committed ``retiring`` marker
-        # must not hide behind this process's cache, and unreadable storage
-        # refuses (``LaunchFencePendingError``) instead of reading as none.
-        # On the index writer: the read waits on the cross-process index lock.
-        previous = await manager._admitted_record_off_loop(session.session_id)
-        if previous is not None and is_retiring(previous):
-            # A committed reap whose exit is not yet confirmed: a launch now
-            # would run a second agent beside the stopping one.
-            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        await require_hosted_spawn_slot(manager, session.session_id)
         await prepare_owned_workspace(session, manager._db)
         target = target if target is not None else session.target
         tracker = tracker if tracker is not None else ConnectTracker(session_id=session.session_id)
@@ -424,6 +585,9 @@ class _HostedTransportMixin:
                 with contextlib.suppress(Exception):
                     await custody.reap(manager, session.session_id, "hosted launch failed")
             finally:
-                if custody.spawned is not None and custody.reaped is None:
+                if (
+                    custody.spawned is not None and custody.reaped is None
+                    and not custody.startup_recovery_owns
+                ):
                     _UNSETTLED[session.session_id] = custody
             raise

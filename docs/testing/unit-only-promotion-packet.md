@@ -970,6 +970,10 @@ resolution on every audited path. Candidate coverage
 correspondence is validated in place (`validate_projection`) without deep-copying
 raw coverage when no explicit `development_projection` is attached, and
 `coverage.json` is serialized and hashed once.
+Release-helper actor fingerprinting copies only AST branches affected by the
+empty type-parameter normalization. It uses the same canonical dump and
+leaves the inspected tree, nonempty type parameters, and pinned digests
+unchanged.
 After pytest returns and the effect guards are off, a commit-bound run
 recomputes each read file's statement analysis from the recorded lines. On
 Linux and macOS, up to eight freshly spawned worker processes parse the files;

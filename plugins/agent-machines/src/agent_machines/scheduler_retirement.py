@@ -482,22 +482,23 @@ def owned_linux_service_bodies(
     *,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> set[str]:
     """Render supported complete definitions, not merely matching actions."""
-    current = (
-        tasks.render_linux_service_unit(tier, home=home, machine=machine)
-        if kind == "self"
-        else tasks.render_linux_service_unit(tier, home=home)
-    )
-    bodies = {current}
     if kind == "fleet":
-        return bodies | historical_linux_bodies(tasks, home=home)
-    bodies.update(
-        "".join(
-            line for line in body.splitlines(keepends=True) if not line.startswith("Environment=")
+        return {tasks.render_linux_service_unit(tier, home=home)} | historical_linux_bodies(
+            tasks, home=home,
         )
-        for body in tuple(bodies)
-    )
+    selectors = (machine, None) if allow_unscoped and machine is not None else (machine,)
+    bodies: set[str] = set()
+    for selector in selectors:
+        bodies.add(tasks.render_linux_service_unit(tier, home=home, machine=selector))
+        legacy = tasks.render_linux_service_unit(tier, home=home, machine=selector, legacy=True)
+        bodies.add(legacy)
+        bodies.add("".join(
+            line for line in legacy.splitlines(keepends=True)
+            if not line.startswith("Environment=")
+        ))
     return bodies
 
 
@@ -520,6 +521,7 @@ def _inspect_linux_definition_proof(
     directory: Path,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
     if tier not in tasks.TIER_SPECS:
@@ -544,6 +546,7 @@ def _inspect_linux_definition_proof(
                     machine if machine is not None
                     else definition_machine(text) if kind == "self" else None
                 ),
+                allow_unscoped=allow_unscoped,
             )
             if path == service
             else {tasks.render_linux_timer_unit(tier)}
@@ -569,6 +572,7 @@ def inspect_linux_definition(
     *,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> tuple[bool, Path, str]:
     """Recognize captured service/timer definitions; grant no inactivity proof."""
     if tier not in tasks.TIER_SPECS:
@@ -580,6 +584,7 @@ def inspect_linux_definition(
     ))
     return _inspect_linux_definition_proof(
         kind, tasks, tier, proof, directory=directory, home=home, machine=machine,
+        allow_unscoped=allow_unscoped,
     )
 
 
@@ -590,6 +595,7 @@ def owned_windows_arguments(
     *,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> tuple[str, ...]:
     """Render supported actions; an action alone is not full task ownership."""
     current = (
@@ -598,6 +604,8 @@ def owned_windows_arguments(
         else tasks.task_action_arguments(tier, home=home)
     )
     if kind != "fleet":
+        if kind == "self" and allow_unscoped and machine is not None:
+            return (current, tasks.task_action_arguments(tier, home=home, machine=None))
         return (current,)
     quoted_auto = (
         (current.removesuffix(" --auto") + ' "--auto"',)
@@ -685,6 +693,7 @@ def windows_definition_owned(
     home: Path | None,
     machine: str | None = None,
     expected_user: str | None = None,
+    allow_unscoped: bool = False,
 ) -> bool:
     """Match complete query evidence, not inactivity or scheduler-mutation authority."""
     if tier not in tasks.TIER_SPECS:
@@ -722,7 +731,9 @@ def windows_definition_owned(
         and snapshot.description == tasks.task_description(tier)
         and arguments in {
             windows_action_key(item)
-            for item in owned_windows_arguments(kind, tasks, tier, home=home, machine=machine)
+            for item in owned_windows_arguments(
+                kind, tasks, tier, home=home, machine=machine, allow_unscoped=allow_unscoped,
+            )
         }
         and (snapshot.working_directory or "").replace("/", "\\").casefold()
         == tasks.task_working_directory(home).replace("/", "\\").casefold()
@@ -749,6 +760,7 @@ def require_windows_retirement(
     home: Path | None,
     machine: str | None = None,
     expected_user: str | None = None,
+    allow_unscoped: bool = False,
 ) -> None:
     """Check supplied definition/activity evidence and a recorded lock, without mutation.
 
@@ -771,7 +783,8 @@ def require_windows_retirement(
         return
     try:
         owned = windows_definition_owned(
-            kind, tasks, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+            kind, tasks, snapshot, tier, home=home, machine=machine,
+            expected_user=expected_user, allow_unscoped=allow_unscoped,
         )
     except AttributeError as exc:
         raise RetirementRefused("legacy task definition evidence is incomplete") from exc
@@ -793,6 +806,7 @@ def windows_mutation_guard_script(
     *,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> str:
     from . import fleet_update_state, self_update_state
     from .windows_scheduler_guard import windows_present_task_guard_script
@@ -803,6 +817,7 @@ def windows_mutation_guard_script(
         raise RetirementRefused("current scheduler principal cannot be verified")
     require_windows_retirement(
         kind, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+        allow_unscoped=allow_unscoped,
     )
     state = fleet_update_state if kind == "fleet" else self_update_state
     path = state.lock_path(tier, home)
@@ -818,6 +833,7 @@ def windows_mutation_guard_script(
     definition_guard = (
         windows_present_task_guard_script(
             kind, snapshot, tier, home=home, machine=machine, expected_user=expected_user,
+            allow_unscoped=allow_unscoped,
         )
         if snapshot.present else ""
     )
@@ -910,9 +926,10 @@ def windows_retirement_script(
     *,
     home: Path | None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> str:
     guard = windows_mutation_guard_script(
-        kind, tasks, tier, snapshot, home=home, machine=machine,
+        kind, tasks, tier, snapshot, home=home, machine=machine, allow_unscoped=allow_unscoped,
     )
     return windows_mutation_script(
         kind, tier,

@@ -12,12 +12,11 @@ if TYPE_CHECKING:
     from .db import Database
     from .result_snapshot import _TextBudget
 
-_MESSAGE_ID = re.compile(r'<agent-message\b[^>]*\bmsg-id="(\d+)"')
 _LEADING_AGENT_MESSAGE_TAG = re.compile(
-    r"^(?:\s*<current_datetime>[^<]*</current_datetime>)*\s*<agent-message\b([^>]*)>",
+    r"^(?:\s*<current_datetime>[^<]*</current_datetime>)*\s*<agent-message(?=\s|>)([^>]*)>",
     re.DOTALL,
 )
-_ATTR_RE = re.compile(r'\b([a-zA-Z0-9_-]+)="([^"]*)"')
+_ATTR_RE = re.compile(r'(?:^|\s)([a-zA-Z0-9_-]+)="([^"]*)"(?=\s|$)')
 
 
 def _root_bridge_envelope(event: dict[str, Any]) -> str | None:
@@ -30,15 +29,21 @@ def _root_bridge_envelope(event: dict[str, Any]) -> str | None:
         or data.get("source") != "agent-bridge"
     ):
         return None
-    return str(data.get("transformedContent") or data.get("content") or "")
+    text = data.get("transformedContent")
+    if text is None:
+        text = data.get("content")
+    return text if isinstance(text, str) else None
 
 
 def consumed_message_id(event: dict[str, Any]) -> int | None:
     text = _root_bridge_envelope(event)
     if text is None:
         return None
-    match = _MESSAGE_ID.search(text)
-    return int(match[1]) if match else None
+    tag = _LEADING_AGENT_MESSAGE_TAG.match(text)
+    if tag is None:
+        return None
+    ids = [value for key, value in _ATTR_RE.findall(tag.group(1)) if key == "msg-id"]
+    return int(ids[0]) if len(ids) == 1 and re.fullmatch(r"[0-9]+", ids[0]) else None
 
 
 def consumed_retained_handoff(

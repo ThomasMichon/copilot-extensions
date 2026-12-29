@@ -80,18 +80,17 @@ class _SessionHostConnectionMixin(
         or cancellation of the spawn, connection setup, ACP start or
         registration, a cancellation of this task directly -- leaves it
         indexed, reaped, or retained with the pending-cleanup classification.
-        An earlier launch of the session left retained is settled before any
-        launch other than a hosted one (whose preparation settles it), and
-        refuses this one while its stop cannot be confirmed.
+        Admission refuses while an earlier launch remains retained; hosted
+        launch preparation checks the same fence.
         ``on_registered`` receives such a launch's index record (``None``
         without an index) once it is registered, so a caller can retire
         exactly that launch if it fails later.
         """
         session_id = options["session_id"]
         if options.get("hosted_launch") is None:
-            from .hosted_transport_prepare import _settle_unsettled
+            from .hosted_transport_prepare import settle_local_launch_for_admission
 
-            await _settle_unsettled(self, session_id)
+            await settle_local_launch_for_admission(cast("SessionManager", self), session_id)
         custody = None if any(
             options.get(owner) is not None
             for owner in ("hosted_launch", "acquisition_launch", "recovery_operation")
@@ -120,8 +119,8 @@ class _SessionHostConnectionMixin(
         remote_child_argv: list[str] | None = None,
         remote_cwd: str | None = None,
         load_session_id: str | None = None,
-        model: str | None = None,
-        effort: str | None = None,
+        model: str | None = None, effort: str | None = None,
+        resume_preferences: dict[str, str] | None = None,
         parity_fault_result: dict[str, Any] | None = None,
         prepared_local_launch: PreparedLocalLaunch | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
@@ -284,12 +283,6 @@ class _SessionHostConnectionMixin(
                 preference_options.update(
                     local_target_settings=True, launch_preferences={}, provider_intent=False,
                 )
-            # Bootstrap the Session Host through the boundary Spawner seam (P2a).
-            # The seam is boundary-agnostic: LocalSpawner binds a loopback port
-            # directly; CodeSpaceSpawner ships+launches the Host on the CS and
-            # stands up an -L forward so the frontend below still dials
-            # 127.0.0.1:<local_port>. spawn() blocks briefly on host readiness,
-            # so it is already off-loop.
             step_started = time.monotonic()
             if remote_child_argv is None and hosted_launch is None:
                 require_path_hosting(work_dir)
@@ -318,6 +311,13 @@ class _SessionHostConnectionMixin(
                 # cancellation returns at once, leaving the launch in the
                 # drain census until it is reconciled.
                 host_options["journaled_launch"] = True
+            if hosted_launch is not None:
+                from .hosted_transport_prepare import require_hosted_spawn_slot
+                from .local_retirement_evidence import empty_slot_guard
+
+                guard = empty_slot_guard(session_id)
+                await cast("HostedLaunchCustody", spawner).prepare_stderr(session_id)
+                await require_hosted_spawn_slot(self, session_id, recheck=True, expected_guard=guard)
             spawning = spawner.spawn(
                 args, cwd=work_dir, env=child_env, session_id=session_id,
                 **host_options,
@@ -395,18 +395,15 @@ class _SessionHostConnectionMixin(
                 client_opts = await prepare_caller_acp_options(preference_options, repo_hint)
             client = core.AcpClient(
                 on_event=on_acp_event, on_permission=permission_callback,
-                model_override=model, effort_override=effort,
+                model_override=model, effort_override=effort, resume_preferences=resume_preferences,
                 target_preferences=(local_preferences if local_preferences is not None else getattr(hello, "preference_receipt", None)),
                 **client_opts,
             )
-            # Surface a mid-session transport drop (loopback socket down, host +
-            # child alive) as ``disconnected`` so the reattach driver fires (P1).
+            # Surface mid-session transport drop (loopback down, host+child alive) as disconnected (P1).
             streams.on_transport_lost = client.mark_transport_lost
             stderr_log = getattr(spawner, "stderr_log", None) if hosted_launch is not None else None
             on_child_exit = child_exit_handler(client, stderr_log, on_acp_event)
             streams.on_child_exit = on_child_exit
-            # Retain the host control channel so the manager can push STATUS
-            # (reapable) / DETACH (graceful) for host self-reap (#51).
             client.session_host_client = sock
             if acquisition_launch is not None:
                 acquisition_launch.retain_client(client)
@@ -464,6 +461,9 @@ class _SessionHostConnectionMixin(
                         session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
+                    if resume_preferences:
+                        from .resume_preferences import bound_resume_preferences_timeout
+                        bound_resume_preferences_timeout(client, self._timeouts.session_new)
                     if load_session_id:
                         step_started = time.monotonic()
                         if recovery_operation is not None:
@@ -590,10 +590,12 @@ class _SessionHostConnectionMixin(
                 # A later reattach (a restart has no callback) keeps this posture.
                 **({"manual_permissions": True} if manual_permissions else {}),
             }
-            # A hosted launch's custody reaps it on cancellation; an unowned
-            # launch's custody keeps a committed record to reap it through.
+            startup_custody = cast("HostedLaunchCustody", spawner) if hosted_launch is not None else None
             record = await (
-                self._register_host_launch_off_loop(spawned, session_id, extra)
+                self._register_host_launch_off_loop(
+                    spawned, session_id, extra,
+                    **({"startup_custody": startup_custody} if startup_custody is not None else {}),
+                )
                 if custody is None else custody.register(extra)
             )
             if on_registered is not None and hosted_launch is None:
@@ -606,8 +608,6 @@ class _SessionHostConnectionMixin(
                 with contextlib.suppress(Exception):
                     on_acp_event("host_launch_bound", {"launch_id": bound_key})
         if hosted_launch is not None:
-            # A transport child is not a local copilot: no local privileged
-            # launch evidence or worktree bridge lock describes it.
             return client, acp_sid
         if record is not None:
             from .privileged_plugins import remember_host_launch

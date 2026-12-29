@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable
 import hashlib
 from itertools import dropwhile
@@ -17,6 +18,7 @@ import subprocess
 import sys
 from typing import Any, cast
 
+from agent_procutil import _short_runtime_slot
 from plugin_resolve import resolve_promoted_marketplace_override
 from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS, REMOTE_MARKETPLACE_SOURCE_KINDS, SETTINGS_RELS
 from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
@@ -222,7 +224,7 @@ def _frontdoor(path: Path, expected: bytes | None, app: Path, cache: Path) -> di
         return {**result, "state": "unknown", "reason": "frontdoor-unreadable"}
 
 
-def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str, str]] | None:
+def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., Any] | None:
     # Load code from the running Manager's own resources, not the diagnosed slot.
     packaged = _runtime_scripts() / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
     repo = Path(__file__).resolve().parents[3]
@@ -231,21 +233,153 @@ def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str,
     if path is not None:
         try:
             promoted._ordinary(path)
-            return cast(Callable[..., dict[str, str]], runpy.run_path(str(path))[name])
+            return cast(Callable[..., Any], runpy.run_path(str(path))[name])
         except (OSError, ValueError, ImportError, SyntaxError, KeyError):
             return None
     return None
 
 
+def _short_frontdoor_selector(slot: Path) -> str | None:
+    source = _short_runtime_slot.__file__
+    if source is None:
+        return None
+    reader = _read_file(Path(source), _MAX_FRONTDOOR_BYTES)
+    retained = _read_file(slot / ".runtime-bootstrap/_short_runtime_slot.py", _MAX_FRONTDOOR_BYTES)
+    if reader is None or retained != reader:
+        return None
+    return reader.decode("utf-8")
+
+
+def _short_bootstrap(slot: Path, app: Path) -> Path | None:
+    path = slot / ".venv/pyvenv.cfg"
+    if not _owned_publication_file(path):
+        return None
+    data = _read_file(path, 4096)
+    if data is None:
+        return None
+    fields: dict[str, str] = {}
+    for line in data.decode("utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        key = key.strip().lower()
+        if key in {"home", "version_info", "version", "executable"}:
+            if not separator or key in fields:
+                return None
+            fields[key] = value.strip()
+    version = re.fullmatch(r"(3\.[0-9]+)\.[0-9]+", fields.get("version_info", fields.get("version", "")))
+    home = Path(fields.get("home", ""))
+    if version is None or not home.is_absolute() or ".." in home.parts:
+        return None
+    home = home.resolve(strict=True)
+    # The slot interpreter may be a copy. Its environment records the base
+    # Python independently of the global launcher under inspection.
+    bootstrap = (home / f"python{version[1]}").resolve(strict=True)
+    if (
+        bootstrap.parent != home or bootstrap.is_relative_to(app) or not bootstrap.is_file()
+        or not os.access(bootstrap, os.X_OK)
+    ):
+        return None
+    if "executable" in fields:
+        recorded = Path(fields["executable"])
+        if not recorded.is_absolute() or ".." in recorded.parts or recorded.resolve(strict=True) != bootstrap:
+            return None
+    return bootstrap
+
+
+def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
+    getuid = getattr(os, "getuid", None)
+    info = path.lstat()
+    return (
+        getuid is not None and stat.S_ISREG(info.st_mode)
+        and info.st_uid == getuid() and not info.st_mode & 0o022
+        and (not executable or os.access(path, os.X_OK))
+    )
+
+
+def _vault_slot_complete(slot: Path, version: str) -> bool:
+    marker = slot / ".install-complete.json"
+    if (
+        not _owned_publication_file(slot / "agent-vault.sh", executable=True)
+        or not _owned_publication_file(slot / ".venv/bin/python", executable=True)
+        or not _owned_publication_file(marker) or marker.lstat().st_nlink != 1
+    ):
+        return False
+    required = "_complete_at" if _short_runtime_slot.is_short_runtime_name(slot.name) else "is_complete"
+    try:
+        prerequisites = {
+            "versioned_runtime": {required},
+            "versioned_runtime_leases": {"construction_lease", "normalize_version"},
+            "versioned_runtime_construction": {"native_path", "read_completion"},
+        }
+        for module, functions in prerequisites.items():
+            helper = slot / ".runtime-bootstrap" / f"{module}.py"
+            if not _owned_publication_file(helper):
+                return False
+            script = _read_file(helper, 1 << 20)
+            if not script or not functions <= {
+                node.name for node in ast.parse(script).body if isinstance(node, ast.FunctionDef)
+            }:
+                return False
+    except (SyntaxError, RecursionError):
+        return False
+    payload = _read_file(marker, 65536)
+    if payload is None:
+        return False
+    data = json.loads(payload, object_pairs_hook=promoted._unique_object_pairs)
+    return (
+        isinstance(data, dict)
+        and {"version", "completed_at", "pid"} <= data.keys() <= {"version", "completed_at", "pid", "payload_hash"}
+        and data["version"] == version and isinstance(data["completed_at"], str)
+        and type(data["pid"]) is int and data["pid"] >= 0
+        and ("payload_hash" not in data or isinstance(data["payload_hash"], str))
+    )
+
+
+def _vault_bootstrap(home: Path) -> Path | None:
+    root = suite_root(home) / "apps/agent-vault"
+    try:
+        current = _selector(root / "current-version", _SLOT)
+        if current["state"] != "observed":
+            return None
+        version = current["value"]
+        versions = root / "versions"
+        slot = _short_runtime_slot.find_short_runtime_slot(versions, version) or versions / version
+        if not _vault_slot_complete(slot, version):
+            return None
+        entry = root / "vault-foreground-boot.py"
+        renderer = _launcher_renderer("vault_foreground_boot")
+        pin = _launcher_renderer("read_vault_boot_pin")
+        reader_file = _short_runtime_slot.__file__
+        if (renderer is None or pin is None or reader_file is None or not _owned_publication_file(entry)
+                or _short_bootstrap(slot, root) is None):
+            return None
+        reader = _read_file(Path(reader_file), _MAX_FRONTDOOR_BYTES)
+        content = _read_file(entry, _MAX_FRONTDOOR_BYTES)
+        if reader is None or content is None:
+            return None
+        rendered = renderer(reader.decode("utf-8"))
+        if isinstance(rendered, str):
+            bootstrap = pin(root, content.decode("utf-8"), rendered)
+            if isinstance(bootstrap, Path):
+                return bootstrap
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _expected_frontdoors(
     app: Path, current: dict[str, Any], renderer: Callable[..., dict[str, str]] | None,
+    global_bin: Path | None = None,
 ) -> tuple[set[str], dict[str, bytes]]:
     commands: set[str] = {app.name}
     if current["state"] != "observed":
         return commands, {}
-    declaration = app / "versions" / current["value"] / "application.json"
     try:
-        data = _read_file(declaration, promoted.MAX_METADATA_BYTES)
+        versions = app / "versions"
+        version = current["value"]
+        use_short = sys.platform == "linux" and app.name in ("agent-bridge", "agent-vault")
+        short = _short_runtime_slot.find_short_runtime_slot(versions, version) if use_short else None
+        slot = short if short is not None else versions / version
+        data = _read_file(slot / "application.json", promoted.MAX_METADATA_BYTES)
         if data is None:
             return commands, {}
         record = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
@@ -263,11 +397,32 @@ def _expected_frontdoors(
         commands.update(declared)
         if renderer is None or not isinstance(environment, str) or not isinstance(default, str):
             return commands, {}
-        return commands, {
-            filename: content.encode("utf-8")
-            for command in declared
-            for filename, content in renderer(command, environment, default, root=app).items()
-        }
+        reader = _short_frontdoor_selector(short) if short is not None else None
+        bootstrap = _short_bootstrap(short, app) if short is not None else None
+        if short is not None and (reader is None or bootstrap is None or global_bin is None):
+            return commands, {}
+        rendered: dict[str, bytes] = {}
+        for command in declared:
+            if reader is None:
+                publication = renderer(command, environment, default, root=app)
+            else:
+                assert global_bin is not None and bootstrap is not None
+                helper = f"{command}-select-slot.py"
+                try:
+                    publication = renderer(
+                        command, environment, default, root=app, short_selector=(bootstrap, reader),
+                    )
+                    companion = global_bin / helper
+                    if (
+                        not _owned_publication_file(companion)
+                        or _read_file(companion, _MAX_FRONTDOOR_BYTES) != publication[helper].encode("utf-8")
+                        or not _owned_publication_file(slot / f"{command}.sh", executable=True)
+                    ):
+                        continue
+                except (KeyError, OSError, ValueError):
+                    continue
+            rendered.update((filename, content.encode("utf-8")) for filename, content in publication.items())
+        return commands, rendered
     except (OSError, ValueError):
         return commands, {}
 
@@ -287,7 +442,7 @@ def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, A
         app = root / "apps" / name
         found, slots_complete = _directories(app / "versions", _SLOT)
         current = _selector(app / "current-version", _SLOT)
-        commands, rendered = _expected_frontdoors(app, current, renderer)
+        commands, rendered = _expected_frontdoors(app, current, renderer, global_bin)
         aliases = {global_bin / (command + suffix) for command in commands for suffix in _FRONTDOORS}
         selected = {command: shutil.which(command) for command in sorted(commands)}
         aliases.update(Path(path).absolute() for path in selected.values() if path)
@@ -547,7 +702,15 @@ def plan(
         if sys.platform != "linux" or selector.get("value") != "new":
             autostart = {"state": "unavailable", "reason": "requires-linux-new-footprint"}
         else:
-            autostart = footprint_posix_autostart.inspect(home, read_unit=_read_file)
+            qualified = frozenset(
+                (Path(door["path"]), Path(app["root"]))
+                for app in applications
+                for door in app["global_frontdoors"]
+                if door["state"] == "matches-application-frontdoor" and door.get("target") == app["root"]
+            )
+            autostart = footprint_posix_autostart.inspect(
+                home, read_unit=_read_file, qualified_frontdoors=qualified, vault_bootstrap=_vault_bootstrap(home),
+            )
     return {
         "schema": SCHEMA,
         "version": 1,

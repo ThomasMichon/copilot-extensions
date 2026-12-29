@@ -83,7 +83,12 @@ class _SupervisorRoundsMixin:
         sup = cast("SupervisorV2", self)
         stop_key_params = inspect.signature(sup._bridge.stop_session_by_dedup_key).parameters
         for pending_dk, tid, known_sid in sup._store.list_session_cleanups(
-            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+            reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
         ):
             try:
                 if known_sid is not None:
@@ -131,7 +136,12 @@ class _SupervisorRoundsMixin:
 
         if sup._workspaces is not None:
             for wt_id, tid, cleanup_repo in sup._store.list_workspace_cleanups_with_repo(
-                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+                repo=sup._repo,
+                target=sup._scope_target,
+                machine=sup._machine,
+                labels=sup._labels,
+                reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ):
                 try:
                     if sup._release_workspace_scoped(wt_id, task_id=tid, repo=cleanup_repo):
@@ -140,16 +150,48 @@ class _SupervisorRoundsMixin:
                 except Exception as exc:
                     log.warning("Deferred workspace release failed for %s: %s", wt_id, exc)
                     report.errors.append(f"workspace_cleanup:{tid}:{exc}")
-            for ws_dk, tid, cleanup_repo in sup._store.list_workspace_key_cleanups_with_repo(
-                repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
-            ):
+            ws_key_entries = sup._store.list_workspace_key_cleanups_with_repo(
+                repo=sup._repo,
+                target=sup._scope_target,
+                machine=sup._machine,
+                labels=sup._labels,
+                reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
+            )
+            active_keys = {ws_dk for ws_dk, _tid, _repo in ws_key_entries}
+            for stale_dk in list(sup._ws_key_cleanup_failures):
+                if stale_dk not in active_keys:
+                    sup._ws_key_cleanup_failures.pop(stale_dk, None)
+                    sup._ws_key_cleanup_next_retry.pop(stale_dk, None)
+            due_entries = sorted(
+                (e for e in ws_key_entries if ts >= sup._ws_key_cleanup_next_retry.get(e[0], 0.0)),
+                key=lambda e: e[0],
+            )
+            after_cursor = [e for e in due_entries if e[0] > sup._ws_key_cleanup_cursor]
+            ordered_due = after_cursor + [e for e in due_entries if e[0] <= sup._ws_key_cleanup_cursor]
+            cleanup_start = sup._mono_clock()
+            for ws_dk, tid, cleanup_repo in ordered_due[: sup._ws_key_cleanup_max_per_cycle]:
+                remaining = sup._ws_key_cleanup_budget - max(0.0, sup._mono_clock() - cleanup_start)
+                if remaining <= 0.0:
+                    break
+                sup._ws_key_cleanup_cursor = ws_dk
                 try:
-                    if sup._release_workspace_by_key_scoped(ws_dk, task_id=tid, repo=cleanup_repo):
+                    if sup._release_workspace_by_key_scoped(
+                        ws_dk, task_id=tid, repo=cleanup_repo, timeout_budget_s=remaining,
+                    ):
+                        sup._ws_key_cleanup_failures.pop(ws_dk, None)
+                        sup._ws_key_cleanup_next_retry.pop(ws_dk, None)
                         sup._store.complete_workspace_key_cleanup(ws_dk)
                         report.cleaned_attachments.append(tid)
+                        continue
                 except Exception as exc:
                     log.warning("Deferred keyed workspace release failed for %s: %s", ws_dk, exc)
                     report.errors.append(f"workspace_key_cleanup:{tid}:{exc}")
+                done_ts = ts + max(0.0, sup._mono_clock() - cleanup_start)
+                fails = sup._ws_key_cleanup_failures.get(ws_dk, 0) + 1
+                sup._ws_key_cleanup_failures[ws_dk] = fails
+                delay = min(300.0, sup._ws_key_cleanup_retry_base * (2 ** min(fails - 1, 5)))
+                sup._ws_key_cleanup_next_retry[ws_dk] = done_ts + delay
 
     def _require_idempotent_delivery_support(self) -> None:
         """Fail closed before resuming or marking delivery if receiver-side deduplication is unavailable."""
@@ -189,6 +231,14 @@ class _SupervisorRoundsMixin:
         """
         sup = cast("SupervisorV2", self)
         state = bridge_state.lower()
+        has_pref_override = bool(getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None))
+        if has_pref_override and (
+            state == "stopping" or (state not in _NEEDS_RESUME_STATES and state != "idle")
+        ):
+            raise BridgeSessionResumePendingError(
+                f"session {bridge_session_id!r} is {state!r}; deferring send until idle for model/effort verification",
+                session_id=bridge_session_id,
+            )
         if state not in _NEEDS_RESUME_STATES and state != "idle":
             return bridge_session_id
         self._require_resume_support(state)
@@ -296,6 +346,35 @@ class _SupervisorRoundsMixin:
             if isinstance(raw_sid, str) and raw_sid.strip():
                 return raw_sid.strip()
         return current_sid if current_sid != bridge_session_id else None
+
+    def _deliver_with_receipt_reconciliation(
+        self,
+        bridge_session_id: str,
+        bridge_state: str,
+        prompt: str,
+        *,
+        delivery_key: str,
+        caller_id: str,
+    ) -> tuple[str, str | None]:
+        """Reconcile an already-accepted receipt before gating new delivery on idle preference checks."""
+        from .bridge_resume import reconcile_existing_delivery_receipt
+
+        sup = cast("SupervisorV2", self)
+        if getattr(sup._bridge, "_model", None) or getattr(sup._bridge, "_effort", None):
+            found, receipt_sid = reconcile_existing_delivery_receipt(
+                sup._bridge, bridge_session_id,
+                delivery_key=delivery_key, prompt=prompt, caller_id=caller_id,
+            )
+            if found:
+                resolved_sid = receipt_sid or bridge_session_id
+                if bridge_state.lower() not in {"running", "busy", "starting"}:
+                    resolved_sid = self._ensure_live_transport_for_delivery(resolved_sid, bridge_state)
+                return resolved_sid, resolved_sid
+        effective_sid = self._ensure_live_transport_for_delivery(bridge_session_id, bridge_state)
+        returned_sid = self._submit_idempotent_prompt(
+            effective_sid, prompt, delivery_key=delivery_key, caller_id=caller_id,
+        )
+        return effective_sid, returned_sid
 
     def _has_pending_receiver_work(
         self,
@@ -637,11 +716,9 @@ class _SupervisorRoundsMixin:
             wake_prompt = persisted.pending_delivery_prompt or wake_prompt
             delivery_inbox_ids = persisted.pending_delivery_inbox_ids
 
-            effective_sid = self._ensure_live_transport_for_delivery(
-                bridge_session_id, cur_status.state
-            )
-            returned_sid = self._submit_idempotent_prompt(
-                effective_sid,
+            effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                cur_status.state,
                 wake_prompt,
                 delivery_key=delivery_key,
                 caller_id=delivery_key,
@@ -655,6 +732,18 @@ class _SupervisorRoundsMixin:
                 next_bridge_session_id=returned_sid or effective_sid,
                 now=ts,
             )
+            active_refresh = sup._store.get_refresh_request(claimed.id)
+            if (
+                active_refresh is not None
+                and active_refresh.phase == "resuming"
+                and (
+                    active_refresh.resume_inbox_id is None
+                    or active_refresh.resume_inbox_id in delivery_inbox_ids
+                )
+            ):
+                sup._store.mark_refresh_resumed(
+                    claimed.id, request_id=active_refresh.request_id, now=ts
+                )
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
             report.dispatched.append(claimed.id)
@@ -828,11 +917,9 @@ class _SupervisorRoundsMixin:
             )
             eff_key = persisted.pending_closeout_delivery_key or closeout_key
             eff_text = persisted.pending_closeout_delivery_prompt or closeout_text
-            effective_sid = self._ensure_live_transport_for_delivery(
-                bridge_session_id, status.state
-            )
-            returned_sid = self._submit_idempotent_prompt(
-                effective_sid,
+            effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                status.state,
                 eff_text,
                 delivery_key=eff_key,
                 caller_id=eff_key,

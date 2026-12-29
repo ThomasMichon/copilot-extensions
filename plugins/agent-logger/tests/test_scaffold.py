@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from platform import system as _platform_system
 
 import pytest
@@ -108,10 +109,10 @@ def test_log_writer_is_a_read_only_renderer() -> None:
         encoding="utf-8"
     )
     backlog_skill = (
-        plugin_root / "skills" / "process-backlog" / "SKILL.md"
+        plugin_root / "runbooks" / "process-backlog" / "RUNBOOK.md"
     ).read_text(encoding="utf-8")
     backlog_manifest = (
-        plugin_root / "skills" / "process-backlog" / "references" / "manifest.json"
+        plugin_root / "runbooks" / "process-backlog" / "references" / "manifest.json"
     ).read_text(encoding="utf-8")
 
     assert "Remain read-only." in agent
@@ -153,8 +154,8 @@ def test_config_user_override(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("level", range(4))
 def test_native_organization_four_tiers_and_source_paths(
-    tmp_path, monkeypatch, level, qualified_owner_reply,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: Any, qualified_owner_reply: Any,
+) -> None:
     from agent_logger import repo_trust
 
     base, knowledge, home, local = (
@@ -197,7 +198,7 @@ def test_native_organization_four_tiers_and_source_paths(
         assert result.configuration_provenance["/log/root"]["source"]["root"] == str(knowledge)
 
 
-def test_native_present_optional_binding_owner_refusal_fails_consumer(tmp_path, monkeypatch):
+def test_native_present_optional_binding_owner_refusal_fails_consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from configuration_layers import ConfigurationError
 
     from agent_logger import configuration_layers
@@ -219,7 +220,7 @@ def test_native_present_optional_binding_owner_refusal_fails_consumer(tmp_path, 
 
 
 @pytest.mark.no_autotrust
-def test_native_standalone_unbound_logger_never_bootstraps_owner(tmp_path, monkeypatch):
+def test_native_standalone_unbound_logger_never_bootstraps_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "base"
     (root / ".git").mkdir(parents=True)
     (root / ".agent-logger.yaml").write_text("log:\n  note_marker: standalone\n", encoding="utf-8")
@@ -240,8 +241,8 @@ def test_native_standalone_unbound_logger_never_bootstraps_owner(tmp_path, monke
 
 
 def test_native_bound_organization_path_escape_is_not_hidden_by_machine_preference(
-    tmp_path, monkeypatch, qualified_owner_reply,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qualified_owner_reply: Any,
+) -> None:
     from agent_logger import repo_trust
 
     base, knowledge, home, local = (
@@ -270,8 +271,8 @@ def test_native_bound_organization_path_escape_is_not_hidden_by_machine_preferen
 
 
 def test_native_bound_knowledge_organization_without_base_file(
-    tmp_path, monkeypatch, qualified_owner_reply,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qualified_owner_reply: Any,
+) -> None:
     from agent_logger import repo_trust
 
     base, knowledge, local = (tmp_path / name for name in ("base", "knowledge", "local"))
@@ -300,8 +301,8 @@ def test_native_bound_knowledge_organization_without_base_file(
 
 @pytest.mark.parametrize("matching_cell", [True, False])
 def test_native_implicit_logger_cell_checked_before_projection(
-    tmp_path, monkeypatch, matching_cell, qualified_owner_reply,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matching_cell: Any, qualified_owner_reply: Any,
+) -> Any:
     from agent_logger import configuration_layers
 
     base = tmp_path / "base"
@@ -312,7 +313,7 @@ def test_native_implicit_logger_cell_checked_before_projection(
     cell = own.parent.parent
     calls = []
 
-    def validate(owner, root, pointer):
+    def validate(owner: Any, root: Any, pointer: Any) -> Any:
         calls.append((owner, root, pointer))
         return {"cellRoot": str(cell), "pluginRoot": str(own)}
 
@@ -336,7 +337,7 @@ def test_native_implicit_logger_cell_checked_before_projection(
 
 
 @pytest.fixture
-def qualified_owner_reply(monkeypatch):
+def qualified_owner_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     """Organization tests supply their qualified owner transport independently."""
     from agent_logger import configuration_layers
 
@@ -349,8 +350,8 @@ def qualified_owner_reply(monkeypatch):
 @pytest.mark.parametrize("peer", ["absent", "old", "refused"])
 @pytest.mark.parametrize("delivered", [False, True])
 def test_native_optional_namespaced_logger_owner_compatibility(
-    tmp_path, monkeypatch, peer, delivered,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer: Any, delivered: Any,
+) -> None:
     from configuration_layers import ConfigurationError
 
     from agent_logger import configuration_layers
@@ -394,7 +395,7 @@ def test_native_optional_namespaced_logger_owner_compatibility(
         assert load_config(home=own, repo_start=base).note_marker == "native"
 
 
-def test_repo_config_overrides_log_layout_only(tmp_path: Path, monkeypatch) -> None:
+def test_repo_config_overrides_log_layout_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
     (home / "config.yaml").write_text(
@@ -441,7 +442,7 @@ def test_repo_config_overrides_log_layout_only(tmp_path: Path, monkeypatch) -> N
 
 
 def test_repo_config_sync_local_path_overrides_machine_local(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """schema v3's one deliberate relaxation: ``sync.local_path`` is honored
     from repo-local config -- the canonical facility-wide sync destination,
@@ -474,7 +475,7 @@ def test_repo_config_sync_local_path_overrides_machine_local(
 
 
 def test_repo_config_sync_local_path_does_not_affect_other_sync_fields(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The relaxation is scoped to exactly one field -- machine identity,
     the active target choice, and everything else stay machine-local."""
@@ -508,7 +509,7 @@ def _foreign_absolute_path() -> str:
 
 
 def test_repo_config_foreign_local_path_tolerated_when_target_is_not_local(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A facility-shared sync.local_path written for the rest of a
     mixed-platform fleet -- "the same absolute value for every machine" --
@@ -538,7 +539,7 @@ def test_repo_config_foreign_local_path_tolerated_when_target_is_not_local(
 
 
 def test_repo_config_foreign_local_path_tolerates_null_local_target_mapping(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A home config's targets.local can be an explicit null mapping (no
     override at all) -- the pre-merge snapshot must handle that the same
@@ -564,7 +565,7 @@ def test_repo_config_foreign_local_path_tolerates_null_local_target_mapping(
 
 
 def test_repo_config_foreign_local_path_restores_machine_local_path(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A foreign repo override must not discard a machine-local
     sync.targets.local.path a Windows host configured for its own non-local
@@ -592,7 +593,7 @@ def test_repo_config_foreign_local_path_restores_machine_local_path(
 
 
 def test_repo_config_foreign_local_path_raises_when_target_is_local(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same foreign-platform value must still raise when this machine's
     own resolved target genuinely is "local" -- the hazard
@@ -679,7 +680,7 @@ def test_repo_config_foreign_local_path_raises_when_target_is_local(
     ],
 )
 def test_repo_config_validation_errors(
-    tmp_path: Path, monkeypatch, body: str, message: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, message: str
 ) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -691,7 +692,7 @@ def test_repo_config_validation_errors(
 
 
 def test_repo_config_forward_compatible_future_schema(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A repo config from a NEWER schema than this build supports is read
     tolerantly: unknown top-level and unknown log fields are ignored (rolling
@@ -719,7 +720,7 @@ def test_repo_config_forward_compatible_future_schema(
 
 
 def test_non_logging_config_ignores_invalid_repo_file(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -736,7 +737,7 @@ def test_non_logging_config_ignores_invalid_repo_file(
 
 
 def test_missing_explicit_repo_config_is_an_error(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     missing = tmp_path / "missing.yaml"
     monkeypatch.setenv("AGENT_LOGGER_REPO_CONFIG", str(missing))
@@ -747,7 +748,7 @@ def test_missing_explicit_repo_config_is_an_error(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_still_requires_trust(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AGENT_LOGGER_REPO_CONFIG names a *file*, not a trust decision -- an
     untrusted (unregistered) checkout must not be able to bypass the gate
@@ -765,7 +766,7 @@ def test_explicit_repo_config_env_still_requires_trust(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_rejects_non_git_directory(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An explicit path with NO git root at all -- e.g. one resolved from an
     agent-worktrees ``reference``-class registration, which is not
@@ -785,7 +786,7 @@ def test_explicit_repo_config_env_rejects_non_git_directory(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_honors_override_for_non_git_directory(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The same non-git directory IS honored once the operator explicitly
     confirms it via AGENT_LOGGER_TRUST_REPO_CONFIG -- the override applies
@@ -802,7 +803,7 @@ def test_explicit_repo_config_env_honors_override_for_non_git_directory(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_rejects_symlinked_ancestor(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AGENT_LOGGER_REPO_CONFIG naming a path under a symlinked ancestor
     directory (e.g. install.sh/install.ps1's config-repo discovery pointing
@@ -842,7 +843,7 @@ def test_explicit_repo_config_env_rejects_symlinked_ancestor(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_rejects_symlinked_non_git_root(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AGENT_LOGGER_REPO_CONFIG naming a file whose containing directory is
     ITSELF reached through a symlink, with no git root found anywhere (the
@@ -870,7 +871,7 @@ def test_explicit_repo_config_env_rejects_symlinked_non_git_root(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_accepts_relative_override_with_dotdot(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A relative AGENT_LOGGER_REPO_CONFIG value containing '..' (e.g.
     ../trusted/.agent-logger.yaml) that resolves to a genuinely trusted,
@@ -900,7 +901,7 @@ def test_explicit_repo_config_env_accepts_relative_override_with_dotdot(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_rejects_symlink_masked_by_dotdot(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """AGENT_LOGGER_REPO_CONFIG naming a path that traverses a symlink and
     then backs out of it via '..' (e.g. .../link/../trusted/.agent-logger.yaml,
@@ -930,7 +931,7 @@ def test_explicit_repo_config_env_rejects_symlink_masked_by_dotdot(
 
 @pytest.mark.no_autotrust
 def test_explicit_repo_config_env_accepts_relative_path(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A RELATIVE AGENT_LOGGER_REPO_CONFIG value must still be honored for a
     genuinely trusted, non-symlinked repo -- has_symlink_ancestor() computes
@@ -966,7 +967,7 @@ def test_explicit_repo_config_env_accepts_relative_path(
 
 
 @pytest.mark.no_autotrust
-def test_repo_config_rejects_symlinked_candidate(tmp_path: Path, monkeypatch) -> None:
+def test_repo_config_rejects_symlinked_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A committed/local symlink standing in for .agent-logger.yaml must be
     rejected outright -- discovery must never follow a link out of the
     checkout to read arbitrary machine-local YAML."""
@@ -998,7 +999,7 @@ def test_repo_config_rejects_symlinked_candidate(tmp_path: Path, monkeypatch) ->
 
 @pytest.mark.no_autotrust
 def test_repo_config_rejects_symlinked_ancestor_directory(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Checking only the leaf file misses a repo committing an INTERMEDIATE
     directory (e.g. .config) as a symlink -- candidate.is_file() would still
@@ -1035,7 +1036,7 @@ def test_repo_config_rejects_symlinked_ancestor_directory(
 
 @pytest.mark.no_autotrust
 def test_repo_config_ignores_registry_entry_with_non_string_default_branch(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A malformed registry entry (default_branch: 123) must not be coerced
     into a plausible-looking branch name via str(...) -- that could
@@ -1071,7 +1072,7 @@ def test_repo_config_ignores_registry_entry_with_non_string_default_branch(
 
 @pytest.mark.no_autotrust
 def test_repo_config_ignored_on_conflicting_registered_default_branches(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A checkout with two local remotes that each match a DIFFERENT
     registered project, with different default branches, has no single
@@ -1128,7 +1129,7 @@ def test_repo_config_ignored_on_conflicting_registered_default_branches(
 
 @pytest.mark.no_autotrust
 def test_repo_config_ignores_global_git_config_remote(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The remote probe must be scoped to the checkout's LOCAL config
     (--local) -- a global/system git config entry matching a registered
@@ -1181,7 +1182,7 @@ def test_repo_config_ignores_global_git_config_remote(
 
 
 def test_config_cli_reports_repository_validation_error(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -1196,7 +1197,7 @@ def test_config_cli_reports_repository_validation_error(
     assert "invalid repository configuration" in capsys.readouterr().err
 
 
-def test_repo_config_can_be_disabled(tmp_path: Path, monkeypatch) -> None:
+def test_repo_config_can_be_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     (repo / ".agent-logger.yaml").write_text(
@@ -1214,7 +1215,7 @@ def test_repo_config_can_be_disabled(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.no_autotrust
 def test_repo_config_honored_when_registered_and_on_default_branch(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The real trust gate: a genuine git checkout whose remote matches a
     registered project, on that project's registered default branch, gets
@@ -1250,7 +1251,7 @@ def test_repo_config_honored_when_registered_and_on_default_branch(
 
 @pytest.mark.no_autotrust
 def test_repo_config_honored_via_agent_home_registry(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Without an explicit AGENT_WORKTREES_REPOS_YAML override, the trust
     gate must still find the registry under $AGENT_HOME -- mirroring
@@ -1288,7 +1289,7 @@ def test_repo_config_honored_via_agent_home_registry(
 
 @pytest.mark.no_autotrust
 def test_repo_config_honored_with_non_origin_remote_name(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A registered checkout using a non-``origin`` local remote name (e.g.
     ``upstream``) must still be trusted -- the gate matches by URL across
@@ -1327,7 +1328,7 @@ def test_repo_config_honored_with_non_origin_remote_name(
 
 @pytest.mark.no_autotrust
 def test_repo_config_ignored_when_repo_not_registered(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A real, matching-remote checkout that simply isn't in the registry
     (or the registry doesn't exist) gets its repo-local config ignored --
@@ -1349,7 +1350,7 @@ def test_repo_config_ignored_when_repo_not_registered(
 
 @pytest.mark.no_autotrust
 def test_repo_config_ignored_when_not_on_default_branch(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A registered repo checked out on a feature/PR branch (not the
     registered default branch) does not get its repo-local config honored --
@@ -1382,7 +1383,7 @@ def test_repo_config_ignored_when_not_on_default_branch(
 
 
 @pytest.mark.no_autotrust
-def test_repo_config_ignored_when_no_git_remote(tmp_path: Path, monkeypatch) -> None:
+def test_repo_config_ignored_when_no_git_remote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A real git checkout with no ``origin`` remote at all (e.g. a bare
     local scratch clone) can never be a registered project, so its
     repo-local config is ignored."""
@@ -1399,7 +1400,7 @@ def test_repo_config_ignored_when_no_git_remote(tmp_path: Path, monkeypatch) -> 
 
 @pytest.mark.no_autotrust
 def test_repo_config_trust_override_env_bypasses_gate(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``AGENT_LOGGER_TRUST_REPO_CONFIG=<path>`` is a machine-local escape
     hatch for an operator who has independently confirmed one specific
@@ -1421,7 +1422,7 @@ def test_repo_config_trust_override_env_bypasses_gate(
 
 @pytest.mark.no_autotrust
 def test_repo_config_trust_override_env_does_not_bypass_other_checkouts(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Trusting one checkout via the override must not trust a DIFFERENT
     unregistered checkout probed in the same process."""
@@ -1487,7 +1488,7 @@ def test_normalize_git_remote_path_case_insensitive_on_github() -> None:
 
 
 def test_organization_cli_reports_manifest_ready_config(
-    tmp_path: Path, monkeypatch, capsys
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
@@ -1514,7 +1515,7 @@ def test_organization_cli_reports_manifest_ready_config(
     assert result["manifest"]["closing_remark"] == "End with a short summary."
 
 
-def test_organization_defaults_to_repo_logs(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_organization_defaults_to_repo_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     monkeypatch.chdir(repo)
@@ -1527,7 +1528,7 @@ def test_organization_defaults_to_repo_logs(tmp_path: Path, monkeypatch, capsys)
     assert result["manifest"]["closing_remark"] is None
 
 
-def test_origin_backfill_corpus_cli(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_origin_backfill_corpus_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """The `origin backfill-corpus` CLI tags a multi-machine corpus (Phase 4)."""
     monkeypatch.setenv("AGENT_LOGGER_HOME", str(tmp_path / "home"))
     corpus = tmp_path / "nas"
@@ -1552,7 +1553,7 @@ def test_origin_backfill_corpus_cli(tmp_path: Path, monkeypatch, capsys) -> None
     assert stamped["machine"] == "book2"
 
 
-def test_prepare_log_reports_repo_organization(tmp_path: Path, monkeypatch, capsys) -> None:
+def test_prepare_log_reports_repo_organization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     (repo / ".agent-logger.yaml").write_text(

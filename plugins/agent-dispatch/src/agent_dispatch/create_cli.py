@@ -865,11 +865,15 @@ def _create_args_parent() -> argparse.ArgumentParser:
     return cp
 
 def register_create_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    from .cli_help_examples import CREATE_HELP_EPILOG
+
     create_parent = _create_args_parent()
     p = sub.add_parser(
         "create",
         parents=[create_parent],
         help="enqueue a task (write a self-contained title + --prompt so a producer sweeping existing tasks can judge duplication)",
+        epilog=CREATE_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.set_defaults(func=_core()._cmd_create)
 

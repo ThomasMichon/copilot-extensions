@@ -762,8 +762,8 @@ def cmd_status_monitor(args: argparse.Namespace) -> int:
             # A completed handler publishes demand before its busy count drops.
             and exit_trace.check("recent-tool-hook", hook_server is None or not hook_server.has_recent_hook_demand())
         )
-
     try:
+        from . import failure_telemetry; failure_telemetry.init_daemon_writer()
         repositories_runtime.start(interval)
         while True:
             complete_publication(

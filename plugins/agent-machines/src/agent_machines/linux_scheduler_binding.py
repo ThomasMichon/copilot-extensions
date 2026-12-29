@@ -150,6 +150,7 @@ class _BindingGuard:
     tasks: Any
     directory: Path
     names: tuple[str, ...]
+    allow_unscoped: bool = False
     pairs: tuple[RebuiltLinuxPair, ...] | None = None
     scope: _SearchScope | None = None
 
@@ -177,7 +178,7 @@ class _BindingGuard:
                         raise retirement.RetirementRefused("rebuild binding requires a complete stored pair")
                     _, _, body = retirement._inspect_linux_definition_proof(
                         self.kind, self.tasks, tier, proof, directory=self.directory,
-                        home=self.home, machine=self.machine,
+                        home=self.home, machine=self.machine, allow_unscoped=self.allow_unscoped,
                     )
                     pairs.append(RebuiltLinuxPair(tier, body, proof))
                 self.pairs = tuple(pairs)

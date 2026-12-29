@@ -88,6 +88,35 @@ test("pending notification cannot resurrect input consumed while the inbox read 
   assert.deepEqual(acks, [[1]]);
 });
 
+for (const newline of ["\n", "\n\n", "\r\n", "\r\n\r\n"]) {
+  test(`legacy ACK requires a leading envelope after ${JSON.stringify(newline)}`, async () => {
+    const message = { id: 1, body: "original" };
+    const inFlight = new InFlightMessages();
+    const acks = [], sends = [];
+    const deps = {
+      inFlight, getJson: async () => ({ messages: [message] }),
+      session: { send: async (options) => { sends.push(options); return "accepted"; } },
+      post: async (_method, _path, body) => { acks.push(body.ids); return true; },
+    };
+    await drainInbox("root", deps);
+    const delivery = buildDeliveredSendOptions({ id: 2, body: renderDeliveredPrompt(message) });
+    const observe = (content, transformedContent) => inFlight.observe({
+      type: "user.message", data: { source: DELIVERY_SOURCE, content, transformedContent },
+    });
+    const runtimePrefix = "<current_datetime>2026-01-02T00:00:00Z</current_datetime>" + newline;
+    observe(delivery.displayPrompt);
+    observe(runtimePrefix + delivery.displayPrompt);
+    observe(delivery.displayPrompt, delivery.prompt);
+    await drainInbox("root", deps);
+    assert.deepEqual(acks, []);
+    assert.equal(sends.length, 1);
+    observe(runtimePrefix + renderDeliveredPrompt(message));
+    await drainInbox("root", deps);
+    assert.deepEqual(acks, [[1]]);
+    assert.equal(sends.length, 1);
+  });
+}
+
 test("successful submission clears only its own notice while a failed send stays pending", async () => {
   const notice = new PendingInputNotice();
   const inFlight = new InFlightMessages();
@@ -107,6 +136,110 @@ test("successful submission clears only its own notice while a failed send stays
   assert.deepEqual(acks, []);
   assert.deepEqual([...inFlight.pending.keys()], [1, 2]);
   assert.equal(inFlight.consumed.size, 0);
+});
+
+test("PendingInputNotice.held clears notice reversibly without confirming or clearing overflow", () => {
+  let now = 0;
+  const notice = new PendingInputNotice({ now: () => now, reminderMs: 100 });
+  const input = { sessionId: "root" }, invocation = { sessionId: "root" };
+  notice.offered("root", [{ id: 1 }]);
+  assert.match(notice.postTool(input, invocation, "root", true).additionalContext, /1 pending/);
+  notice.held("other", 1);
+  assert.deepEqual([...notice.pending], [1]);
+  notice.held("root", 1);
+  assert.equal(notice.pending.size, 0);
+  assert.equal(notice.postTool(input, invocation, "root", true), undefined);
+  // Reversible: once the hold clears, offering the same id can surface again.
+  notice.offered("root", [{ id: 1 }]);
+  assert.match(notice.postTool(input, invocation, "root", true).additionalContext, /1 pending/);
+
+  const bounded = new PendingInputNotice({ limit: 1 });
+  bounded.offered("root", [{ id: 1 }, { id: 2 }]);
+  bounded.held("root", 1);
+  assert.equal(bounded.pending.size, 0);
+  assert.match(bounded.postTool(input, invocation, "root", true).additionalContext, /incomplete/);
+});
+
+test("drainInbox clears pending notice for held exact-session, post-abort snapshot throw, and held interrupt", async () => {
+  const input = { sessionId: "root" }, invocation = { sessionId: "root" };
+
+  // 1. Exact-session mismatch held on initial check.
+  {
+    const notice = new PendingInputNotice();
+    const inFlight = new InFlightMessages();
+    await drainInbox("root", {
+      inFlight,
+      getJson: async () => ({
+        messages: [{ id: 7, body: "hi", exact_session: true, original_session_id: "other" }],
+      }),
+      session: { send: async () => assert.fail("held exact message must not send") },
+      post: async () => true,
+      onPending: (sid, msgs) => notice.offered(sid, msgs),
+      onSubmitted: (sid, id) => notice.confirmed(sid, id),
+      onHeld: (sid, id) => notice.held(sid, id),
+    });
+    assert.equal(notice.pending.size, 0);
+    assert.equal(notice.postTool(input, invocation, "root", true), undefined);
+  }
+
+  // 2. First exact-session snapshot passes, second snapshot before send throws.
+  {
+    const notice = new PendingInputNotice();
+    const inFlight = new InFlightMessages();
+    let snapshots = 0;
+    await drainInbox("root", {
+      inFlight,
+      getJson: async () => ({
+        messages: [
+          { id: 10, body: "first", exact_session: true, original_session_id: "root" },
+          { id: 11, body: "second" },
+        ],
+      }),
+      session: {
+        rpc: { metadata: { snapshot: async () => {
+          snapshots++;
+          if (snapshots === 1) return { sessionId: "root" };
+          throw new Error("snapshot unavailable before send");
+        } } },
+        send: async () => assert.fail("message must not send after second snapshot error"),
+      },
+      post: async () => true,
+      onPending: (sid, msgs) => notice.offered(sid, msgs),
+      onSubmitted: (sid, id) => notice.confirmed(sid, id),
+      onHeld: (sid, id) => notice.held(sid, id),
+    });
+    assert.equal(snapshots, 2);
+    assert.equal(notice.pending.size, 0);
+    assert.equal(notice.postTool(input, invocation, "root", true), undefined);
+  }
+
+  // 3. Interrupt held behind an uncertain earlier send clears interrupt and trailing batch items,
+  // while preserving the earlier uncertain send's pending notice.
+  {
+    const notice = new PendingInputNotice();
+    const inFlight = new InFlightMessages();
+    inFlight.sent({ id: 1, body: "uncertain" });
+    inFlight.uncertain.add(1);
+    notice.offered("root", [{ id: 1 }]);
+    await drainInbox("root", {
+      inFlight,
+      getJson: async () => ({
+        messages: [
+          { id: 2, body: "stop", delivery: "interrupt" },
+          { id: 3, body: "after" },
+        ],
+      }),
+      session: {
+        abort: async () => assert.fail("held interrupt must not abort"),
+        send: async () => assert.fail("held interrupt must not send"),
+      },
+      post: async () => true,
+      onPending: (sid, msgs) => notice.offered(sid, msgs),
+      onSubmitted: (sid, id) => notice.confirmed(sid, id),
+      onHeld: (sid, id) => notice.held(sid, id),
+    });
+    assert.deepEqual([...notice.pending], [1]);
+  }
 });
 
 for (const failure of [false, true]) {
@@ -422,6 +555,22 @@ test("buildDeliveredSendOptions carries source even with minimal message fields"
   assert.equal(options.source, "agent-bridge");
   assert.equal(typeof options.prompt, "string");
   assert.equal(typeof options.displayPrompt, "string");
+});
+
+test("native visible prompt includes attributed peer text without changing the agent envelope", () => {
+  const msg = { id: 20, sender: "peer\nother", reply_to: "route", body: "First\r\nsecond\tline\u001b" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt, "Message from peer (via agent-bridge)\n\nFirst\nsecond\tline");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
+  assert.equal(options.source, DELIVERY_SOURCE);
+});
+
+test("visible peer text has a bounded preview without splitting a surrogate pair", () => {
+  const msg = { id: 21, body: "a".repeat(3999) + "🙂private-tail" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt,
+    "Message from peer (via agent-bridge)\n\n" + "a".repeat(3999) + "\n[Message preview truncated]");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
 });
 
 test("buildDeliveredSendOptions never omits source regardless of message shape", () => {

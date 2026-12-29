@@ -313,12 +313,19 @@ def test_legacy_controller_probe_never_assumes_no_project_controller(
     monkeypatch.chdir(project)
     monkeypatch.setattr(ec, "run_engine_passthrough", lambda *_args, **_kwargs: pytest.fail("unexpected update"))
     _legacy_controller_engine(tmp_path, stdout, stderr=stderr)
-    with pytest.raises(ec.EngineFeatureUnavailable, match="cannot determine.*project update controller"):
+    with pytest.raises(ec.EngineFeatureUnavailable, match="cannot determine.*project update controller") as unavailable:
         project_update_controller.handoff(["--project", "example"])
+    assert "source recovery" in str(unavailable.value)
+    assert (
+        "worktree-manager update --no-project-controller' only on a confirmed standalone host "
+        "without a project update controller"
+    ) in str(unavailable.value)
 
     authority = UpdateAuthority(configured=True, mode="project", project="example")
     with pytest.raises(ValueError, match="selected project update controller is unavailable"):
         project_update_controller.handoff(["--project", "example"], authority=authority)
+    with pytest.raises(ValueError, match="standalone or partial update is disabled by project authority"):
+        project_update_controller.handoff(["--no-project-controller"], authority=authority)
 
 
 def test_legacy_controller_probe_without_a_project_can_fall_back(tmp_path: Path) -> None:

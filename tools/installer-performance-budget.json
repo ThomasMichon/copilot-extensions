@@ -1,0 +1,58 @@
+{
+  "baselines": {
+    "application_resources": {
+      "agent_worktrees": {
+        "bytes": 12607775,
+        "duplicate_py_names": 63,
+        "files": 544,
+        "max_duplicate_copies": 2,
+        "py_files": 408
+      },
+      "worktree_manager": {
+        "bytes": 2816529
+      }
+    },
+    "deadline": {
+      "wheel_deadline_clamps_child_timeout": 1
+    },
+    "plugin_scripts": {
+      "max_plugin_scripts_py_files": 408,
+      "total_scripts_bytes": 27340100,
+      "total_scripts_py_files": 1291,
+      "vendored_installer_engine_copies": 13
+    }
+  },
+  "schema": "copilot-extensions.installer-performance-budget/v1",
+  "targets": {
+    "application_resources": {
+      "bytes": 1500000,
+      "duplicate_py_names": 0,
+      "files": 120,
+      "max_duplicate_copies": 1,
+      "py_files": 80
+    },
+    "deadline": {
+      "wheel_deadline_clamps_child_timeout": 0
+    },
+    "io": {
+      "closed_wheel_freeze_hash_passes": 2,
+      "closed_wheel_include_generated": 0
+    },
+    "plugin_scripts": {
+      "max_plugin_scripts_py_files": 30,
+      "total_scripts_bytes": 2000000,
+      "total_scripts_py_files": 150,
+      "vendored_installer_engine_copies": 1
+    },
+    "preflight": {
+      "no_bytecode_flag_sites": 0,
+      "subprocess_call_sites": 0
+    },
+    "timings_s": {
+      "full_suite_update_total_s": 300,
+      "incremental_update_total_s": 60,
+      "max_log_silence_s": 30,
+      "noop_update_total_s": 15
+    }
+  }
+}

@@ -679,37 +679,9 @@ def _config_path() -> Path | None:
 
 
 def _configuration_report() -> dict[str, Any] | None:
-    """Read canonical identity/binding through the admitted same-cell owner."""
-    from configuration_context import context_from_owner, delivered_context, read_owner_context
-    from configuration_layers import ConfigurationError
+    from .configuration_report import read_configuration_report
 
-    own = _installation_owner()
-    delivered = delivered_context()
-    if delivered is not None:
-        if own is not None and context_from_owner(delivered)["installation_cell"] != str(own["cellRoot"]):
-            raise ConfigurationError("container configuration belongs to another installation cell")
-        if delivered_context(repository_root=fleet_repository.get() or Path.cwd()) is not None:
-            return delivered
-    if own is None:
-        return None
-    peer_root = Path(own["cellRoot"]) / "plugins" / "agent-worktrees"
-    try:
-        peer_root.lstat()
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        raise ConfigurationError("optional Worktrees installation could not be inspected") from error
-    prefix = _peer_launch.launch_prefix(
-        "agent-containers", Path(own["pluginRoot"]),
-        os.environ[_peer_launch.CONTEXT_ENV], "agent-worktrees",
-    )
-    report = read_owner_context(prefix, str(fleet_repository.get() or Path.cwd()))
-    if (
-        report is not None
-        and context_from_owner(report)["installation_cell"] != str(own["cellRoot"])
-    ):
-        raise ConfigurationError("container configuration belongs to another installation cell")
-    return report
+    return read_configuration_report(_installation_owner(), fleet_repository.get() or Path.cwd())
 
 
 def _checkout_paths(data: dict[str, Any], root: Path) -> None:

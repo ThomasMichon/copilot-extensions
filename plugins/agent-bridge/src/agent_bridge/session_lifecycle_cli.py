@@ -156,6 +156,23 @@ def _cmd_resume(args: argparse.Namespace) -> None:
         bridge = bridge_resume_cli.selected(args)
         writer_path = getattr(args, "worktree_writer_file", None)
         recovery_path = getattr(args, "retained_recovery_file", None)
+        req_model = getattr(args, "model", None)
+        req_effort = getattr(args, "effort", None)
+        if (req_model is not None or req_effort is not None) and (
+            worktree_only or bridge or getattr(args, "force", False) or getattr(args, "cli", False)
+            or recovery_path is not None
+        ):
+            raise argparse.ArgumentTypeError(
+                "--model and --effort require exact ACP session resume (incompatible with --worktree-id, --bridge, --force, --cli, and --retained-recovery-file)",
+            )
+        if req_model is not None or req_effort is not None:
+            from .resume_preferences import normalize_preference_value
+
+            try:
+                req_model = normalize_preference_value(req_model, "model")
+                req_effort = normalize_preference_value(req_effort, "effort")
+            except ValueError as error:
+                raise argparse.ArgumentTypeError(str(error)) from error
         if (writer_path is not None or recovery_path is not None) and (
             worktree_only or getattr(args, "force", False) or getattr(args, "cli", False)
             or not getattr(args, "strict", False)
@@ -203,6 +220,8 @@ def _cmd_resume(args: argparse.Namespace) -> None:
         worktree_only=worktree_only,
         worktree_writer=writer,
         retained_recovery=recovery,
+        model=req_model,
+        effort=req_effort,
         reclaim=bool(getattr(args, "force", False)),
         strict=bool(getattr(args, "strict", False)),
         cli=bool(getattr(args, "cli", False)),
@@ -788,6 +807,8 @@ def register_session_lifecycle_commands(sub: argparse._SubParsersAction[argparse
     resume_p.add_argument("--strict", action="store_true", help="Identity-preserving contract: refuse (409) rather than silently start a fresh replacement conversation when the worktree has no existing session or its resume fails")
     resume_p.add_argument("--worktree-writer-file", metavar="PATH", help="Original keyed writer JSON for strict exact-session ACP resume; - reads stdin")
     resume_p.add_argument("--retained-recovery-file", metavar="PATH", help="Once-only retained resume request including its writer; requires --strict; - reads stdin")
+    resume_p.add_argument("--model", dest="model", default=None, metavar="MODEL", help="Explicitly switch this resumed ACP session to MODEL via session/set_config_option (fails closed if unverified)")
+    resume_p.add_argument("--effort", dest="effort", default=None, metavar="EFFORT", help="Explicitly switch this resumed ACP session's reasoning effort (e.g. low|medium|high) via session/set_config_option (fails closed if unverified)")
     resume_p.add_argument("--cli", action="store_true", help="Resume the exact native head in a headed/muxed CLI instead of headless ACP")
     from .bridge_resume_cli import register as register_bridge_resume
     register_bridge_resume(resume_p)

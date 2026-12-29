@@ -175,9 +175,20 @@ async def read_observation(
         if focus is not None and (not isinstance(focus, str) or not focus.strip() or len(focus) > 256):
             raise RemoteBridgeError(400, "invalid_bridge_selector", "invalid exact activity selector")
         options: dict[str, Any] = {"activity_focus": focus} if isinstance(focus, str) else {}
+        include_retained = payload.get("include_retained_managed") is True
         try:
+            client = client_factory()
+            if include_retained:
+                return await asyncio.to_thread(
+                    client._list_bridges,
+                    all_projects=True,
+                    local_only=True,
+                    identity_version=3,
+                    include_retained_managed=True,
+                    **options,
+                )
             return await asyncio.to_thread(
-                client_factory().list_bridges, all_projects=True, local_only=True, **options,
+                client.list_bridges, all_projects=True, local_only=True, **options,
             )
         except BridgeClientError as error:
             raise RemoteBridgeError(
@@ -202,11 +213,14 @@ class ResultTransport(Protocol):
 
 class RemoteObservationMixin:
     async def bridge_inventory(
-        self: ResultTransport, host: str, *, activity_focus: str | None = None,
+        self: ResultTransport, host: str, *, include_retained_managed: bool = False,
+        activity_focus: str | None = None,
     ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
 
-        payload = {"operation": "bridge.inventory"}
+        payload: dict[str, Any] = {"operation": "bridge.inventory"}
+        if include_retained_managed:
+            payload["include_retained_managed"] = True
         if activity_focus is not None:
             payload["activity_focus"] = activity_focus
         response = await self._request(host, payload, timeout=15.0)

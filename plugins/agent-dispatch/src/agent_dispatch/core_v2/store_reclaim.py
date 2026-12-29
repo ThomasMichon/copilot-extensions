@@ -324,6 +324,13 @@ class _StoreReclaimMixin:
                     "WHERE id = ? AND detached_at IS NULL",
                     (ts, reason, expected_attachment_id),
                 )
+                store._conn.execute(
+                    "UPDATE v2_task_refresh_requests SET phase = 'cancelled', "
+                    "hold_detail = ?, sync_claim_owner = NULL, sync_claim_token = NULL, "
+                    "sync_claim_expires_at = NULL, updated_at = ? "
+                    "WHERE task_id = ? AND phase IN ('nudge_pending','nudge_sent','awaiting_park','syncing_worktree','resuming')",
+                    (reason, ts, task_id),
+                )
                 next_failures = (
                     task.failure_count
                     if reason == "resume_max_attempts"
@@ -651,12 +658,16 @@ class _StoreReclaimMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[TaskRecordV2]:
         """List submitted tasks with pending closeout notices whose attachment is already gone."""
         store = cast("TaskStoreV2", self)
         from .store import _TASK_SELECT_COLS
 
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(
+            labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
+        )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
             rows = store._conn.execute(
@@ -694,12 +705,16 @@ class _StoreReclaimMixin:
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
+        allow_owner: str | None = None,
     ) -> list[TaskRecordV2]:
         """List capacity-gated rejected submissions (``started`` with ``parked_at IS NOT NULL``)."""
         store = cast("TaskStoreV2", self)
         from .store import _TASK_SELECT_COLS
 
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(
+            labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
+        )
         with store._lock:
             legacy_res_sql = no_active_legacy_reservation_sql(store._conn, "tasks")
             rows = store._conn.execute(

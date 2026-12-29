@@ -42,6 +42,7 @@ from .dead_letter_recovery import (
     reconcile_superseded_dead_letters,
     run_dead_letter_recovery_pass,
 )
+from .supervisor_refresh import _SupervisorRefreshMixin
 from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_submitted import _SupervisorSubmittedMixin
 from .supervisor_types import (
@@ -63,7 +64,7 @@ _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
 
-class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
+class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _SupervisorRoundsMixin):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
@@ -77,6 +78,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         target: str | None = None,
         machine: str | None = None,
         labels: Sequence[str] | None = None,
+        reject_labels: Sequence[str] | None = None,
         max_concurrent: int = 4,
         lease_seconds: float = 900.0,
         paused: bool | Callable[[], bool] = False,
@@ -103,6 +105,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         max_dead_letter_recoveries: int | None = 5,
         closeout_retry_cooldown_seconds: float | None = 120.0,
         max_closeout_redeliveries: int | None = 5,
+        workspace_key_cleanup_retry_base_seconds: float = 15.0,
+        max_workspace_key_cleanups_per_cycle: int = 2,
+        workspace_key_cleanup_budget_seconds: float = 20.0,
+        monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be >= 1")
@@ -115,6 +121,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._machine = machine
         norm_labels = normalize_labels(labels)
         self._labels: tuple[str, ...] | None = norm_labels or None
+        norm_reject = normalize_labels(reject_labels)
+        self._reject_labels: tuple[str, ...] | None = norm_reject or None
         self._max_concurrent = max_concurrent
         self._lease_seconds = lease_seconds
         self._paused = paused
@@ -147,6 +155,13 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         self._steer_next_retry: dict[str, float] = {}
         self._steer_failures: dict[str, int] = {}
         self._uncertain_cleanup_misses: dict[str, int] = {}
+        self._ws_key_cleanup_retry_base = max(0.0, float(workspace_key_cleanup_retry_base_seconds))
+        self._ws_key_cleanup_max_per_cycle = max(1, int(max_workspace_key_cleanups_per_cycle))
+        self._ws_key_cleanup_budget = max(1.0, float(workspace_key_cleanup_budget_seconds))
+        self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
+        self._ws_key_cleanup_failures: dict[str, int] = {}
+        self._ws_key_cleanup_next_retry: dict[str, float] = {}
+        self._ws_key_cleanup_cursor: str = ""
         self._dead_letter_recovery_cooldown_seconds = (
             float(dead_letter_recovery_cooldown_seconds)
             if dead_letter_recovery_cooldown_seconds is not None
@@ -188,6 +203,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
             target=self._scope_target,
             machine=self._machine,
             labels=self._labels,
+            reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         )
 
     def _release_workspace_scoped(
@@ -204,22 +221,28 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         return bool(fn(worktree_id, task_id=task_id))
 
     def _release_workspace_by_key_scoped(
-        self,
-        dedup_key: str,
-        *,
-        task_id: str,
-        repo: str | None,
+        self, dedup_key: str, *, task_id: str, repo: str | None, timeout_budget_s: float | None = None,
     ) -> bool:
         assert self._workspaces is not None
         fn = self._workspaces.release_workspace_by_dedup_key
-        if "repo" in inspect.signature(fn).parameters:
-            return bool(fn(dedup_key, task_id=task_id, repo=repo))  # type: ignore[call-arg]
-        return bool(fn(dedup_key, task_id=task_id))
+        params = inspect.signature(fn).parameters
+        kw: dict[str, Any] = {"task_id": task_id}
+        if "repo" in params:
+            kw["repo"] = repo
+        if "timeout_budget_s" in params and timeout_budget_s is not None:
+            kw["timeout_budget_s"] = timeout_budget_s
+        return bool(fn(dedup_key, **kw))
 
     def run_cycle(self, *, now: float | None = None) -> CycleReport:
         """Execute one idempotent reconcile + dispatch cycle."""
         ts = time.time() if now is None else float(now)
         report = CycleReport()
+        self._store.record_supervisor_capability(
+            self._supervisor_id,
+            supports_cooperative_refresh=True,
+            lease_horizon=ts + self._lease_seconds,
+            now=ts,
+        )
 
         # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
         self._drain_deferred_cleanups(ts=ts, report=report)
@@ -227,7 +250,12 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
         for att in self._store.list_active_attachments(
-            repo=self._repo, target=self._scope_target, machine=self._machine, labels=self._labels
+            repo=self._repo,
+            target=self._scope_target,
+            machine=self._machine,
+            labels=self._labels,
+            reject_labels=self._reject_labels,
+            allow_owner=self._supervisor_id,
         ):
             task = self._store.get_task(att.task_id)
             if task is None:
@@ -246,6 +274,12 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 continue
 
             if task.status in CONCLUDED_STATUSES:
+                self._store.cancel_refresh_request(
+                    task.id,
+                    reason=f"task_{task.status.value}",
+                    only_if_task_concluded=True,
+                    now=ts,
+                )
                 awaiting_verification = (
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification
                 )
@@ -284,6 +318,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 continue
 
             if task.status is TaskStatusV2.SUSPENDED:
+                if self._reconcile_refresh_suspended(
+                    task, att.id, att.bridge_session_id, att.worktree_id, ts=ts, report=report
+                ):
+                    continue
                 self._reconcile_suspended_attachment(
                     task, att.id, att.bridge_session_id, ts=ts, report=report
                 )
@@ -592,11 +630,9 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     )
                                     eff_key = persisted.pending_delivery_key or steer_key
                                     eff_text = persisted.pending_delivery_prompt or steer_text
-                                    effective_sid = self._ensure_live_transport_for_delivery(
-                                        att.bridge_session_id, bridge_state
-                                    )
-                                    returned_sid = self._submit_idempotent_prompt(
-                                        effective_sid,
+                                    effective_sid, returned_sid = self._deliver_with_receipt_reconciliation(
+                                        att.bridge_session_id,
+                                        bridge_state,
                                         eff_text,
                                         delivery_key=eff_key,
                                         caller_id=eff_key,
@@ -665,6 +701,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     report.errors.append(f"steer:{task.id}:{exc}")
                     elif (
                         self._auto_suspend_on_idle
+                        and not self._store.has_active_refresh(task.id)
                         and status.is_quiescent_for_suspend
                         and (
                             task.round_started_at is None
@@ -678,10 +715,15 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                         self._try_auto_suspend_quiescent(
                             task, att.id, att.bridge_session_id, ts=ts, report=report
                         )
-                    elif not self._auto_suspend_on_idle and status.is_quiescent_for_suspend:
+                    elif (
+                        not self._auto_suspend_on_idle
+                        and not self._store.has_active_refresh(task.id)
+                        and status.is_quiescent_for_suspend
+                    ):
                         self._maybe_nudge_idle_worker(
                             task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
                         )
+                    self._reconcile_refresh_started(task, att.id, ts=ts)
 
         # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
         self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)
@@ -694,6 +736,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 target=self._scope_target,
                 machine=self._machine,
                 labels=self._labels,
+                reject_labels=self._reject_labels,
                 only_v2_managed=self._only_v2_managed,
                 now=ts,
             )
@@ -707,6 +750,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 target=self._scope_target,
                 machine=self._machine,
                 labels=self._labels,
+                reject_labels=self._reject_labels,
+                allow_owner=self._supervisor_id,
                 exclude_attached=True,
                 only_v2_managed=True,
                 now=ts,
@@ -738,6 +783,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
+                    reject_labels=self._reject_labels,
                     lease_seconds=self._lease_seconds,
                     pending_only=True,
                     only_v2_managed=self._only_v2_managed,
@@ -764,6 +810,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     default_target=self._target,
                     machine=self._machine,
                     labels=self._labels,
+                    reject_labels=self._reject_labels,
                     lease_seconds=self._lease_seconds,
                     only_v2_managed=self._only_v2_managed,
                     exclude_pending_cleanups=True,

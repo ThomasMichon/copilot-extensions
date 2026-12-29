@@ -583,14 +583,21 @@ class LocalHostConfig:
         from single_instance_lease import SingleInstance
         from .readiness import PASSIVE_STATUS_NAME
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
+        sock_name = config.repositories.socket_path.name
+        is_reserved_archive = (
+            sock_name == "snapshot-query-recoveries.json"
+            or (sock_name.startswith("snapshot-query-recoveries.") and sock_name.endswith(".json"))
+        )
         if config.repositories.socket_path in {
             config.status_path, store.path, store._lock().path,
             config.root / PASSIVE_STATUS_NAME,
             config.root / "watch-subscriptions.json",
             config.root / "stale-reminders.json",
-            config.root / "snapshot-query-recoveries.json",
             writer.lock_path,
-        }:
+        } or (
+            config.repositories.socket_path.parent == config.root
+            and is_reserved_archive
+        ):
             raise ValueError("local repository socket collides with readiness or storage ownership")
         return config
 

@@ -120,4 +120,6 @@ def _build_env(
                 report = None
         if report is not None:
             env[CONTEXT_ENV] = json.dumps(report, separators=(",", ":"))
+    for key in [k for k in env if k.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")]:
+        env.pop(key, None)
     return env

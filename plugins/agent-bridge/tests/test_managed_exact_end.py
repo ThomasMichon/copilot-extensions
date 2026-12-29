@@ -19,13 +19,14 @@ from fastapi.testclient import TestClient
 
 from agent_bridge import __main__ as cli
 from agent_bridge import managed_exact_end as exact
-from agent_bridge import hosted_transport_prepare
+from agent_bridge import hosted_cleanup_pending, hosted_transport_prepare, local_retirement_evidence
 from agent_bridge.client import BridgeClient, BridgeClientError, BridgeConnectionError
 from agent_bridge.db import Database
 from agent_bridge.events import EventLog
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 from agent_bridge.routes import health as health_routes
-from agent_bridge.session_manager import Session, SessionManager
+from agent_bridge.session_host.host_index import HostIndex, HostRecord
+from agent_bridge.session_manager import RemoteHostRecoveryPendingError, Session, SessionManager
 from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
@@ -132,6 +133,96 @@ def test_exact_end_refuses_unsettled_local_launch_before_quiescing(
     client.shutdown.assert_not_awaited()
     client.cancel_prompt.assert_not_awaited()
     custody.reap.assert_not_awaited()
+
+
+@pytest.mark.parametrize("index_state", ["replacement", "unreadable", "empty"])
+def test_exact_end_checks_guarded_index_before_quiescing(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, index_state: str,
+) -> None:
+    manager, session, client, _ = _make_local_session(tmp_path, tmp_db)
+    root = tmp_path / "hosts"
+    HostIndex.provision_root(root)
+    path = root / "index.json"
+    index = HostIndex(path)
+    manager._host_index = index
+    replacement = HostRecord(session.session_id, 1234, 123, 124, nonce="replacement")
+    index.register(replacement)
+    if index_state == "unreadable":
+        path.write_text("invalid index", encoding="utf-8")
+    elif index_state == "empty":
+        assert index.remove(session.session_id)
+    monkeypatch.setattr(local_retirement_evidence, "_empty_slot_guards", {})
+    local_retirement_evidence.keep_empty_slot_guard(session.session_id)
+    pending = tmp_db.enqueue_prompt(session.session_id, "preserve accepted prompt", time.time())
+    assert pending is not None
+    quiesce = AsyncMock(side_effect=AssertionError("guarded exact end may not quiesce"))
+    if index_state != "empty":
+        monkeypatch.setattr(manager, "_quiesce_session", quiesce)
+
+    with TestClient(_api(manager)) as api:
+        response = api.post(
+            f"/api/v1/sessions/{session.session_id}/end/exact",
+            json={"native_session_id": session.acp_session_id},
+        )
+    if index_state == "empty":
+        assert response.status_code == 200
+        assert local_retirement_evidence.empty_slot_guard(session.session_id) is None
+        assert tmp_db.get_session(session.session_id) is None
+        return
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "native_end_custody_held"
+    quiesce.assert_not_awaited()
+    client.shutdown.assert_not_awaited()
+    assert tmp_db.count_pending_prompts(session.session_id) == 1
+    assert manager._sessions[session.session_id] is session
+    assert local_retirement_evidence.empty_slot_guard(session.session_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_end_checks_restart_durable_receipt_before_empty_index_teardown(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, managed: bool,
+) -> None:
+    from agent_bridge.runtime_custody import RuntimeCustodyError
+
+    manager, session, client, _ = _make_local_session(tmp_path, tmp_db)
+    sid = session.session_id
+    root = tmp_path / "hosts"
+    HostIndex.provision_root(root)
+    manager._host_index = HostIndex(root / "index.json")
+    monkeypatch.setattr(hosted_cleanup_pending, "_directory", lambda: tmp_path / "ledger")
+    monkeypatch.setattr(hosted_transport_prepare, "_UNSETTLED", {})
+    monkeypatch.setattr(local_retirement_evidence, "_empty_slot_guards", {})
+    gone = False
+    monkeypatch.setattr(hosted_cleanup_pending, "exited", lambda *_: gone)
+    monkeypatch.setattr(hosted_cleanup_pending, "group_gone", lambda *_: gone)
+    assert await asyncio.to_thread(
+        hosted_cleanup_pending.record_incomplete_index, sid, "retained-launch",
+        (123, None), (124, None), (123, None),
+    )
+    pending = tmp_db.enqueue_prompt(sid, "preserve accepted prompt", time.time())
+    assert pending is not None
+    assert session.acp_session_id is not None
+
+    async def end() -> None:
+        if managed:
+            assert session.acp_session_id is not None
+            await exact.end_exact(manager, sid, session.acp_session_id, if_idle=False)
+        else:
+            await manager.end_session(sid)
+
+    with pytest.raises(RuntimeCustodyError if managed else RemoteHostRecoveryPendingError):
+        await end()
+    assert manager._sessions[sid] is session
+    assert tmp_db.count_pending_prompts(sid) == 1
+    owner = tmp_db.get_worktree_ownership("wt-example")
+    assert owner is not None and owner["session_id"] == sid
+    client.shutdown.assert_not_awaited()
+
+    gone = True
+    await end()
+    assert tmp_db.get_session(sid) is None
+    assert tmp_db.get_worktree_ownership("wt-example") is None
 
 
 def test_exact_end_releases_assignment_preserves_history_and_unrelated_owners(
@@ -726,13 +817,21 @@ def test_cli_end_bridge_resolves_submits_if_idle_and_refuses_cli_mux(
         monkeypatch.setattr(client, "_request", request)
         monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
 
-        # CLI/mux bridge without managed_session_id refused cleanly.
+        # CLI/mux bridge without managed_session_id and without control/registration refused cleanly.
         with pytest.raises(SystemExit) as refused_cli:
             cli.main(["--json", "--project", "example", "end", "--bridge", "native-cli-only"])
         assert refused_cli.value.code == 1
         err_payload = json.loads(capsys.readouterr().out)
         assert err_payload["reason"] == "bridge_end_unavailable"
         assert err_payload["native_session_id"] == "native-cli-only"
+        assert posts == []
+
+        # Managed bridge refuses --force with exit code 2 and sends no POST.
+        with pytest.raises(SystemExit) as refused_force:
+            cli.main(["--json", "--project", "example", "end", "--bridge", "--force", "native-original"])
+        assert refused_force.value.code == 2
+        force_payload = json.loads(capsys.readouterr().out)
+        assert force_payload["reason"] == "bridge_end_force_unsupported"
         assert posts == []
 
         # Managed bridge with --if-idle succeeds and releases assignment.
@@ -806,7 +905,6 @@ def test_cli_end_bridge_rejects_incompatible_flags_and_preserves_legacy_default(
         ["end", "--all-projects", "s1"],
         ["end", "--machine", "box", "s1"],
         ["end", "--namespace", "worktree", "s1"],
-        ["end", "--bridge", "--force", "s1"],
     ):
         with pytest.raises(SystemExit) as rejected:
             cli.main(bad_argv)

@@ -649,7 +649,9 @@ def test_name_allowlist_order_and_no_independent_runtime_imports() -> None:
 
 
 
-@pytest.mark.parametrize("variant", ["exact", "edited-main", "edited-aux", "foreign-root", "missing-peer"])
+@pytest.mark.parametrize("variant", [
+    "exact", "bom-crlf", "edited-main", "edited-aux", "swapped-command", "foreign-root", "missing-peer",
+])
 def test_exact_historical_global_logger_commands(tmp_path: Path, variant: str) -> None:
     home = tmp_path / "home"
     root = home / ".agent-logger"
@@ -663,11 +665,18 @@ def test_exact_historical_global_logger_commands(tmp_path: Path, variant: str) -
     for name in AUXILIARY:
         contents[name + ".ps1"] = auxiliary.replace("__COMMAND__", name)
     expected = set(contents)
-    if variant == "edited-main":
+    if variant == "bom-crlf":
+        for name in ("agent-logger", *AUXILIARY):
+            key = name + ".ps1"
+            contents[key] = "\ufeff" + contents[key].replace("\n", "\r\n")
+    elif variant == "edited-main":
         contents["agent-logger.ps1"] += "\nWrite-Output 'edited'"
         expected -= {"agent-logger.ps1", "agent-logger.cmd"}
     elif variant == "edited-aux":
         contents["session-sync.ps1"] += "\nWrite-Output 'edited'"
+        expected -= {"session-sync.ps1", "session-sync.cmd"}
+    elif variant == "swapped-command":
+        contents["session-sync.ps1"] = contents["collate-session.ps1"]
         expected -= {"session-sync.ps1", "session-sync.cmd"}
     elif variant == "foreign-root":
         root = home / ".foreign-logger"

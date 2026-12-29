@@ -53,7 +53,14 @@ class LegendScreen(ModalScreen[None]):
         ("UNUSED", "idle -- no commits, no conversation turns"),
         ("ORPHAN", "no merge base found against the default branch"),
         ("HANDOFF", "handed off; no live successor session yet"),
+        ("DEHYDRATED", "checkout files reversibly stored; branch and agency preserved"),
         ("GONE", "worktree directory no longer exists on disk"),
+    ]
+
+    _HYDRATION_MEANINGS = [
+        ("(D)", "checkout dehydrated -- Resume hydrates automatically even in manual mode"),
+        ("(D…)", "dehydration or rehydration interrupted -- run Reconcile hydration"),
+        ("(D!)", "dehydration catalog hold or error -- inspect View details"),
     ]
 
     #: (token pattern, meaning) pairs for the compact marker suffix
@@ -85,7 +92,11 @@ class LegendScreen(ModalScreen[None]):
         t.append("Worktree state\n", style=C_HEADER)
         for label, meaning in self._STATE_MEANINGS:
             color = C_STATE.get(label, "")
-            t.append(f"  {label:<8}", style=color or None)
+            t.append(f"  {label:<11}", style=color or None)
+            t.append(f" {meaning}\n", style=C_DIM)
+        t.append("\nHydration suffixes (after the state label)\n", style=C_HEADER)
+        for token, meaning in self._HYDRATION_MEANINGS:
+            t.append(f"  {token:<11}", style=C_WARN if "!" in token else C_LABEL)
             t.append(f" {meaning}\n", style=C_DIM)
         t.append("\nCompact markers (after the state label)\n", style=C_HEADER)
         for token, meaning in self._MARKER_MEANINGS:

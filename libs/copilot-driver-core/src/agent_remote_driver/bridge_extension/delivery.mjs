@@ -57,6 +57,17 @@ export const PROMPT_REPLY_GUIDANCE = "To reply, use the exact argv[0] from " +
 // docs/delegation-contract.md flags as "experimental until single-stream
 // admission is proven".
 export const DELIVERY_SOURCE = "agent-bridge";
+const DISPLAY_BODY_LIMIT = 4000;
+const DISPLAY_SENDER_LIMIT = 120;
+
+function displayText(value, limit) {
+  const text = String(value ?? "");
+  let preview = text.slice(0, limit);
+  if (text.length > limit && /[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0, -1);
+  return preview.replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B-\x1F\x7F-\x9F\u202A-\u202E\u2066-\u2069]/g, "") +
+    (text.length > limit ? "\n[Message preview truncated]" : "");
+}
 
 export function renderDeliveredPrompt(msg) {
   const kind = msg.kind && msg.kind !== "prompt" ? String(msg.kind) : null;
@@ -78,14 +89,19 @@ export function renderDeliveredPrompt(msg) {
 // delivered message. Centralized so every delivery path (today: the inbox
 // poller) is guaranteed to carry an explicit, non-"user" source.
 export function buildDeliveredSendOptions(msg) {
+  const sender = displayText(msg.sender || "peer", DISPLAY_SENDER_LIMIT)
+    .split("\n", 1)[0].replace(/\t/g, " ").trim() || "peer";
+  const body = displayText(msg.body, DISPLAY_BODY_LIMIT);
   return {
     prompt: renderDeliveredPrompt(msg),
-    displayPrompt: `Message from ${msg.sender || "peer"} (via agent-bridge)`,
+    displayPrompt: `Message from ${sender} (via agent-bridge)${body ? `\n\n${body}` : ""}`,
     source: DELIVERY_SOURCE,
   };
 }
 
-const MSG_ID_ATTR = /<agent-message\b[^>]*\bmsg-id="(\d+)"/;
+const LEGACY_DATETIME_PREFIX = /^<current_datetime>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})<\/current_datetime>(?:\r?\n){1,2}/;
+const LEADING_MESSAGE_HEADER = /^\s*<agent-message(?=\s|>)([^>]*)>/;
+const MESSAGE_ATTR = /(?:^|\s)([\w-]+)="([^"]*)"(?=\s|$)/g;
 
 // The bridge message id a `user.message` event carries, when it is one of our
 // deliveries (the rendered envelope names it), else null.
@@ -93,8 +109,13 @@ export function consumedMessageId(event) {
   if (event?.type !== "user.message" || isSubAgentEvent(event)) return null;
   const data = event.data || {};
   if (data.source !== undefined && data.source !== DELIVERY_SOURCE) return null;
-  const match = MSG_ID_ATTR.exec(String(data.transformedContent ?? data.content ?? ""));
-  return match ? Number(match[1]) : null;
+  const content = data.transformedContent ?? data.content;
+  if (typeof content !== "string") return null;
+  const header = LEADING_MESSAGE_HEADER.exec(content.replace(LEGACY_DATETIME_PREFIX, ""));
+  if (!header) return null;
+  const ids = [...header[1].matchAll(MESSAGE_ATTR)].filter((match) => match[1] === "msg-id");
+  const id = ids.length === 1 && /^\d+$/.test(ids[0][2]) ? Number(ids[0][2]) : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 // Messages handed to session.send() that the CLI has not yet recorded as a
@@ -247,6 +268,12 @@ export class PendingInputNotice {
     if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
   }
 
+  held(sessionId, id) {
+    if (sessionId !== this.sessionId) return;
+    this.pending.delete(id);
+    if (!this.pending.size && !this.incomplete) this.lastNoticeAt = null;
+  }
+
   postTool(input, invocation, sessionId, enabled) {
     if (!enabled || !sessionId || sessionId !== this.sessionId
         || input?.sessionId !== sessionId || invocation?.sessionId !== sessionId
@@ -358,20 +385,34 @@ export function modeApplied(result) {
 // its end. Each event keeps its id, so the bridge drops what it already has.
 export const REPLAY_MAX_EVENTS = 1500;
 export const REPLAY_MAX_BYTES = 8 * 1024 * 1024;
+const SDK_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function representedEvent(event) {
+  const item = { type: event.type, id: event.id ?? null, data: event.data ?? {} };
+  if (event.agentId) item.agentId = event.agentId;
+  const stamp = event.timestamp;
+  const seconds = typeof stamp === "string" && SDK_TIMESTAMP.test(stamp)
+    ? Date.parse(stamp) / 1000 : undefined;
+  if (Number.isFinite(seconds) && seconds > 0) item.timestamp = seconds;
+  return item;
+}
 
 export function transcriptTail(text, types, maxEvents = REPLAY_MAX_EVENTS) {
+  return representedTranscript(text, types, maxEvents).events;
+}
+
+export function representedTranscript(text, types, maxEvents = REPLAY_MAX_EVENTS) {
   const out = [];
+  let complete = true;
   for (const line of String(text || "").split("\n")) {
     if (!line.trim()) continue;
     let ev;
-    try { ev = JSON.parse(line); } catch { continue; } // a torn first or last line
-    if (!ev || typeof ev.type !== "string" || !types.has(ev.type)) continue;
-    const item = { type: ev.type, id: ev.id ?? null, data: ev.data ?? {} };
-    if (ev.agentId) item.agentId = ev.agentId;
-    if (typeof ev.timestamp === "string") item.timestamp = Date.parse(ev.timestamp) / 1000 || undefined;
-    out.push(item);
+    try { ev = JSON.parse(line); } catch { complete = false; continue; }
+    if (!ev || typeof ev.type !== "string") { complete = false; continue; }
+    if (!types.has(ev.type)) continue;
+    out.push(representedEvent(ev));
   }
-  return out.slice(-maxEvents);
+  return { events: out.slice(-maxEvents), complete: complete && out.length <= maxEvents };
 }
 
 // Follow the conversation this extension serves. Its id comes from SESSION_ID
@@ -511,7 +552,7 @@ export async function drainInbox(sid, options) {
 
 async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainTurn,
   pluginReadiness = false, isCurrent = () => true, log = () => {}, onPending = () => {},
-  onSubmitted = () => {} }, consumption) {
+  onSubmitted = () => {}, onHeld = () => {} }, consumption) {
   const base = `/api/v1/live-sessions/${encodeURIComponent(sid)}`;
   const inbox = `${base}/messages?exact_native=true${pluginReadiness ? "&plugin_readiness=true" : ""}`;
   const data = await getJson(inbox);
@@ -521,6 +562,14 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
     && !inFlight.pending.has(msg.id)));
   const delivered = [];
   let interrupted = false;
+  const holdUnattempted = (startIndex) => {
+    for (let j = startIndex; j < messages.length; j++) {
+      const candidate = messages[j];
+      if (candidate && typeof candidate.id === "number" && !inFlight.pending.has(candidate.id)) {
+        onHeld(sid, candidate.id);
+      }
+    }
+  };
   const currentNative = async (msg) => {
     if (!msg.exact_session) return true;
     if (!isCurrent() || msg.original_session_id !== sid
@@ -536,18 +585,25 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
     return true;
   };
   const stillCurrent = (msg) => !msg.exact_session || isCurrent();
-  for (const incoming of messages) {
-    let msg = incoming;
+  for (let index = 0; index < messages.length; index++) {
+    let msg = messages[index];
     if (!msg || typeof msg.id !== "number") continue;
+    const wasPending = inFlight.pending.has(msg.id);
+    let sendAttempted = false;
     try {
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
       if (String(msg.kind || "").startsWith("startup:prompt:")) {
         if (!pluginReadiness || !msg.plugin_readiness) {
           log(`startup message ${msg.id} held: readiness context unavailable`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const observed = await observePluginReadiness(session, msg.plugin_readiness, {
@@ -555,18 +611,24 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
         });
         if (observed.status !== "ready") {
           log(`startup message ${msg.id} held: ${observed.reason}`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         const retained = await getJson(inbox);
-        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) continue;
+        if (!isCurrent() || !retained?.messages?.some((row) => row.id === msg.id)) {
+          if (!wasPending) onHeld(sid, msg.id);
+          continue;
+        }
         const context = await session.rpc.metadata.snapshot();
         if (!isCurrent() || !readinessContextMatches(context, msg.plugin_readiness)) {
           log(`startup message ${msg.id} held: native context changed before delivery`);
+          if (!wasPending) onHeld(sid, msg.id);
           continue;
         }
         msg = { ...msg, kind: "prompt" };
       }
       if (consumption.has(msg.id)) {
+        onSubmitted(sid, msg.id);
         delivered.push(msg.id);
         continue;
       }
@@ -578,6 +640,7 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
       if (msg.delivery === "interrupt") interrupted = true;
       if (abort && inFlight.uncertain.size) {
         log(`interrupt ${msg.id} held: original SDK effects remain uncertain; no abort or replay`);
+        holdUnattempted(index);
         break;
       }
       inFlight.sent(msg);
@@ -600,17 +663,25 @@ async function drainObservedInbox(sid, { getJson, post, session, inFlight, mainT
           inFlight.uncertain.delete(earlier.id);
         }
       }
-      if (!await currentNative(msg) || !stillCurrent(msg)) continue;
+      if (!await currentNative(msg) || !stillCurrent(msg)) {
+        if (!wasPending) onHeld(sid, msg.id);
+        continue;
+      }
       if (!consumption.has(msg.id)) {
+        sendAttempted = true;
         await session.send(deliveryPlan(msg, {
           mainTurnRunning: mainTurn ? mainTurn.running : true,
         }).options);
         inFlight.uncertain.delete(msg.id);
         onSubmitted(sid, msg.id);
+      } else {
+        onSubmitted(sid, msg.id);
       }
       delivered.push(msg.id);
     } catch (e) {
       log(`deliver failed for message ${msg.id}: ${e.message}`);
+      if (!sendAttempted && !wasPending) onHeld(sid, msg.id);
+      holdUnattempted(index + 1);
       break;
     }
   }

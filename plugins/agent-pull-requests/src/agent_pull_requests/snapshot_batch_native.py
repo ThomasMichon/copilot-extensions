@@ -162,6 +162,14 @@ def _decode_detail(
         or any(snapshot is not None for snapshot in result.values())
     ):
         raise ValueError("prefix refusal contradicts a started query")
+    no_query = value["stop_reason"] == "no-query-launched"
+    if no_query and (
+        quota is not None or backoff is not None or "read_deferral" in value
+        or value["query_attempts"] != 1 or value["credential_acquisitions"] not in (0, 1)
+        or value["validated_primary_points"] != 0
+        or any(snapshot is not None for snapshot in result.values())
+    ):
+        raise ValueError("native no-query evidence contradicts the batch result")
     denial = None
     if value["stop_reason"] == "local-admission-deferred" or "read_deferral" in value:
         completed = value["validated_primary_points"]
@@ -177,7 +185,7 @@ def _decode_detail(
         denial = BatchAdmissionDeferred(proof, result, {
             row["pr"] for row in rows if row["reason"] == "local-admission-deferred"
         })
-    resolved = denial is not None or prefix_refused or backoff is not None or (
+    resolved = denial is not None or prefix_refused or no_query or backoff is not None or (
         not value["stop_reason"] and quota is not None
     )
     reason = value["stop_reason"]

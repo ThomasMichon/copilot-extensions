@@ -212,10 +212,10 @@ def test_wheel_and_independent_sdist_deliver_exact_canonical_construction(
     installed_chat.run([
         str(installed_chat.interpreter), "-I", "-B", "-c",
         "import pathlib, sys; from agent_chat_service import catalog, construction; "
-        "engine=construction._engine(); "
-        "helper=sys.modules[engine.CandidatePaths.__module__]; "
-        "assert pathlib.Path(helper.__file__).samefile("
-        "pathlib.Path(catalog.__file__).with_name('installer_engine_short_slot.py')); "
+        "exec(\"with construction._construction(installer=True) as held:\\n"
+        " helper=sys.modules[held.engine.CandidatePaths.__module__]\\n"
+        " assert pathlib.Path(helper.__file__).samefile("
+        "pathlib.Path(catalog.__file__).with_name('installer_engine_short_slot.py'))\"); "
         "actual={path.name for path in pathlib.Path(catalog.__file__).parent.glob('*.py')}; "
         "assert actual==set(catalog.PACKAGE_FILES), "
         "('unexpected',sorted(actual-set(catalog.PACKAGE_FILES)),"

@@ -384,7 +384,7 @@ async def inventory(
     from .inventory_freshness import Snapshot
     from .live_delivery_state import OBSERVATION_TTL
     from .routes import worktrees
-    from .routes.live_sessions import _to_info
+    from .live_registration_info import to_info
     from .registry_inbox_counts import registry_inbox_depths
     from .routes.sessions import _session_info
 
@@ -507,7 +507,7 @@ async def inventory(
         for row in registrations:
             targets.append({
                 "kind": "live", "handle": row["session_id"], "sources": ["extension"],
-                "registration": _to_info(row, depths.get(row["session_id"])).model_dump(mode="json"),
+                "registration": to_info(row, depths.get(row["session_id"])).model_dump(mode="json"),
                 **({"native_process_observed": True} if row["session_id"] in observed_processes else {}),
             })
         sources["extension"] = {"availability": "available"}

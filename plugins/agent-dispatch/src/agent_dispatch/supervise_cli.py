@@ -1,24 +1,4 @@
-"""``supervise`` CLI command family, extracted from ``__main__.py``.
-
-Registration scoping/status-file helpers plus the ``supervise
-register|status|list|remove|serve|daemon-status|override`` subcommands and
-the transitional bare-``supervise`` foreground loop. Split out to keep
-``__main__.py`` under its module-size ceiling (see
-``tools/check-module-size.py``) rather than growing an already very large
-file further -- this is purely a move, no behavior change.
-
-This module still needs a handful of names that genuinely belong to
-``__main__.py`` (``_client``, ``_emit``, ``_scope_repo``, ``_spawn_route``,
-``_parse_label_max_attempts``, ``_REPO_UNRESOLVED``). ``python -m
-agent_dispatch`` (the marketplace launcher) loads ``__main__.py`` as
-``sys.modules["__main__"]``, never as ``sys.modules["agent_dispatch.__main__"]``
--- a naive ``from .__main__ import X`` would therefore import and execute an
-*independent second copy* of that module rather than the one actually
-running, silently diverging any monkeypatched/mutated state (tests patch the
-live module). ``loop_commands._resolve_cli_module()`` already solves exactly
-this for ``loop_commands.py``; reuse it here via the same ``_proxy()``
-pattern instead of duplicating the resolution logic.
-"""
+"""Dispatch supervision CLI and its registrar/runtime status wiring."""
 
 from __future__ import annotations
 
@@ -54,7 +34,7 @@ if TYPE_CHECKING:
 
 
 def _proxy(name: str) -> Callable[..., Any]:
-    """Delegate to ``agent_dispatch.__main__.<name>`` via ``_resolve_cli_module``."""
+    """Use the live CLI module, not a second import of ``agent_dispatch.__main__``."""
 
     def _fn(*args: Any, **kwargs: Any) -> Any:
         return getattr(_resolve_cli_module(required=name), name)(*args, **kwargs)
@@ -412,6 +392,7 @@ def _ensure_supervisor_daemon(
 @daemon_entrypoint("agent-dispatch-supervisor", source=__file__, purpose="production")
 def _cmd_supervise_serve(
     args: argparse.Namespace, *, source_guard: Any = None, source_argv: list[str] | None = None,
+    native_source: tuple[Path, Any, Any] | None = None,
 ) -> int:
     """``supervise serve`` -- run the singleton supervisor daemon (foreground).
 
@@ -425,6 +406,8 @@ def _cmd_supervise_serve(
         return int(entry(args))
     from .supervisor_profile import configure_master_profile, take_master_profile
     profile_binding = take_master_profile(source_argv)
+    if native_source is not None:
+        _, profile_binding, _ = native_source
     readiness_identity = profile_binding.identity if profile_binding else None
     # Never hold the Copilot plugin payload dir as CWD (Windows locks it against
     # `copilot plugin update`); this daemon is lazy-started and inherits the
@@ -481,7 +464,8 @@ def _cmd_supervise_serve(
     _su_enabled, _su_poll, _su_cooldown = _self_update_settings()
 
     with contextlib.ExitStack() as clients:
-        c = None if source_guard is not None else clients.enter_context(_client(args))
+        client_options = {"ensure": False, "allow_ssh_failover": False} if native_source is not None else {}
+        c = None if source_guard is not None else clients.enter_context(_client(args, **client_options))
         daemon = SupervisorDaemon(
             c,
             machine,
@@ -493,7 +477,7 @@ def _cmd_supervise_serve(
             # connection failure -- the coordinator's ephemeral port moves on
             # restart, so a cached one would wedge the daemon (#3825).
             client_factory=lambda: (
-                _client(args, ensure=False) if source_guard is None
+                _client(args, ensure=False) if source_guard is None and native_source is None
                 else _client(args, ensure=False, allow_ssh_failover=False)
             ),
             target_args=tuple(target_cli_args(args)),
@@ -507,7 +491,8 @@ def _cmd_supervise_serve(
             self_update_cooldown=_su_cooldown,
             self_update_argv=source_argv or (list(sys.argv[1:]) if _su_enabled else None),
         )
-        configure_master_profile(daemon, profile_binding)
+        if native_source is None:
+            configure_master_profile(daemon, profile_binding)
         admission = None
         if source_guard is not None:
             from .supervisor_source import configure_admission
@@ -515,6 +500,12 @@ def _cmd_supervise_serve(
             admission = configure_admission(
                 daemon, args, source_guard, clients,
             )
+        publish_native = None
+        if native_source is not None:
+            from .supervisor_native_source import primary_publisher
+
+            native_root, native_binding, native_guard = native_source
+            publish_native = primary_publisher(native_root, native_binding, native_guard, args, daemon, clients)
 
         def _on_cycle_start(cycle_id: int, started_at: float) -> None:
             def publish_start(cycle: int, timestamp: float) -> None:
@@ -538,6 +529,8 @@ def _cmd_supervise_serve(
                     supervisor_lease_scope(machine, env), completed,
                     cycle_id=cycle_id, started_at=started_at,
                 )
+                if publish_native is not None:
+                    publish_native()
 
             daemon.queue_final_runtime_status(summary, publish_completion)
             changed = summary.started or summary.stopped or summary.restarted or summary.revived
@@ -681,11 +674,13 @@ def _cmd_supervise(args: argparse.Namespace) -> int:
     Subcommands manage durable registrations; the bare command runs their lane.
     """
     sub = getattr(args, "supervise_command", None)
+    if sub == "serve":
+        from .supervisor_native_source import serve_entry
+        return serve_entry(args)
     handlers: dict[str, Callable[[argparse.Namespace], Any]] = {
         "register": _cmd_supervise_register, "status": _cmd_supervise_status,
         "list": _cmd_supervise_list, "remove": _cmd_supervise_remove,
-        "serve": _cmd_supervise_serve, "daemon-status": _cmd_supervise_daemon_status,
-        "override": _cmd_supervise_override,
+        "daemon-status": _cmd_supervise_daemon_status, "override": _cmd_supervise_override,
     }
     if handler := handlers.get(str(sub or "")):
         return int(handler(args))
@@ -702,6 +697,7 @@ def _run_supervise(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"agent-dispatch supervise: {exc}", file=sys.stderr)
         return 2
+    from .spawn_factories import make_local_resume
     from .supervisor import (  # type: ignore[attr-defined]
         Supervisor,
         make_embody_spawn,
@@ -962,6 +958,10 @@ def _run_supervise(args: argparse.Namespace) -> int:
                     disposable_cli_labels=disposable_cli_labels,
                     idle_nudge_exempt_labels=idle_nudge_exempt_labels,
                     idle_nudge_interval=getattr(args, "idle_nudge_interval", None),
+                    local_resume_fn=make_local_resume(
+                        model=getattr(args, "model", None),
+                        reasoning_effort=getattr(args, "reasoning_effort", None),
+                    ),
                     wake_filter_fn=wake_filter_fn, capacity_gate=eff_capacity_gate,
                     evaluator=evaluator, redrive_fn=redrive_fn,
                     evaluator_ref=getattr(args, "evaluator_ref", None),

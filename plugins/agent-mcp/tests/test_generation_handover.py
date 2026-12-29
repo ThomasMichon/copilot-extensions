@@ -1,14 +1,14 @@
 """Explicit native process proof; not an installed-consumer or durability claim."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 import contextlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from agent_procutil._daemon_instance_identity import birth_identity, identity_state
@@ -24,6 +24,117 @@ if _spec is None or _spec.loader is None:
     raise RuntimeError("The native generation fixture is unavailable")
 fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fixture)
+
+
+@contextlib.asynccontextmanager
+async def _handover_teardown(
+    clients: list[asyncio.subprocess.Process], handles: list[Path],
+    processes: list[asyncio.subprocess.Process], *, timeout: float = 10,
+) -> AsyncIterator[None]:
+    failures: list[tuple[str, BaseException]] = []
+
+    async def collect(stage: str, operations: Sequence[Awaitable[object]]) -> None:
+        results = await asyncio.gather(
+            *(asyncio.wait_for(operation, timeout) for operation in operations),
+            return_exceptions=True,
+        )
+        failures.extend((stage, result) for result in results if isinstance(result, BaseException))
+
+    async def drain_output(stream: asyncio.StreamReader | None) -> None:
+        if stream is not None:
+            while await stream.read(16_384):
+                pass
+
+    async def reap(process: asyncio.subprocess.Process) -> None:
+        results = await asyncio.gather(
+            drain_output(process.stdout), drain_output(process.stderr), process.wait(),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def shutdown(handle: Path) -> None:
+        with contextlib.suppress(OSError):
+            await fixture.shutdown(handle)
+
+    async def cleanup() -> None:
+        for process in clients:
+            if process.stdin is not None:
+                try:
+                    process.stdin.close()
+                except OSError as error:
+                    failures.append(("client stdin close", error))
+        await collect("client exit", [reap(process) for process in clients])
+        await collect("backend shutdown", [shutdown(handle) for handle in handles])
+        await collect("backend exit", [reap(process) for process in processes if process not in clients])
+
+    try:
+        yield
+    except BaseException as primary:
+        await cleanup()
+        add_note = getattr(primary, "add_note", None)
+        if callable(add_note):
+            for stage, error in failures:
+                add_note(f"Native handover teardown also failed at {stage}: {type(error).__name__}")
+        raise
+    else:
+        await cleanup()
+        if failures:
+            stage, error = failures[0]
+            raise AssertionError(f"Native handover teardown failed at {stage}") from error
+
+
+@pytest.mark.parametrize("primary_failure", [True, False])
+async def test_handover_teardown_drains_pipes_and_preserves_the_first_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, primary_failure: bool,
+) -> None:
+    calls: list[str] = []
+
+    class Actor:
+        stdin = None
+
+        def __init__(self, name: str, *, stalled: bool = False) -> None:
+            self.name = name
+            self.stalled = stalled
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            for pipe in (self.stdout, self.stderr):
+                pipe.feed_data(b"fixture")
+                pipe.feed_eof()
+
+        async def wait(self) -> int:
+            calls.append(self.name)
+            while not self.stdout.at_eof() or not self.stderr.at_eof():
+                await asyncio.sleep(0)
+            if self.stalled:
+                raise TimeoutError
+            return 0
+
+    async def shutdown(handle: Path) -> None:
+        calls.append(handle.name)
+
+    monkeypatch.setattr(fixture, "shutdown", shutdown)
+    client, backend = Actor("client-wait", stalled=True), Actor("backend-wait")
+    original = AssertionError("original conduit assertion")
+    with pytest.raises(AssertionError) as failure:
+        async with _handover_teardown(
+            [cast(asyncio.subprocess.Process, client)], [tmp_path / "backend-shutdown"],
+            [cast(asyncio.subprocess.Process, actor) for actor in (client, backend)], timeout=1,
+        ):
+            if primary_failure:
+                raise original
+    assert calls == ["client-wait", "backend-shutdown", "backend-wait"]
+    assert client.stdout.at_eof() and client.stderr.at_eof()
+    assert backend.stdout.at_eof() and backend.stderr.at_eof()
+    if primary_failure:
+        assert failure.value is original
+        assert getattr(original, "__notes__", []) == [
+            "Native handover teardown also failed at client exit: TimeoutError",
+        ]
+    else:
+        assert "client exit" in str(failure.value)
+        assert isinstance(failure.value.__cause__, TimeoutError)
 
 
 @pytest.fixture
@@ -168,7 +279,7 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                     if row["state"] == "running"
                 }
 
-            try:
+            async with _handover_teardown(clients, handles, processes):
                 old, old_handle, old_pid = await backend("old")
                 old_birth = birth_identity(old_pid)
                 await fixture.check_owner_capabilities(
@@ -309,17 +420,6 @@ async def test_native_slots_reattach_original_conduit_without_reinitializing(
                     assert final["params"]["initialized"] == 1
                     assert process.stdout is not None
                     assert await asyncio.wait_for(process.stdout.read(), 10) == b""
-            finally:
-                for process in clients:
-                    assert process.stdin is not None
-                    process.stdin.close()
-                for process in clients:
-                    await asyncio.wait_for(process.wait(), 10)
-                for handle in handles:
-                    with contextlib.suppress(OSError):
-                        await fixture.shutdown(handle)
-                for process in processes:
-                    await asyncio.wait_for(process.wait(), 10)
         assert cleanup and all(result.status in {"settled", "missing"} for result in cleanup)
         assert identity_state(keeper_pid, keeper_birth) == "dead"
         assert all(identity_state(pid, birth) == "dead" for pid, birth in upstreams)

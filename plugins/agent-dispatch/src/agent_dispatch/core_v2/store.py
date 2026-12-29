@@ -64,6 +64,7 @@ from .store_attachments import _StoreAttachmentsMixin
 from .store_cleanups import _StoreCleanupsMixin
 from .store_lifecycle import _StoreLifecycleMixin
 from .store_reclaim import _StoreReclaimMixin
+from .store_refresh import _StoreRefreshMixin
 from .store_rounds import _StoreRoundsMixin
 
 __all__ = [
@@ -97,17 +98,15 @@ _TASK_SELECT_COLS = (
     "suspend_reason, claimed_at, pending_delivery_key, pending_delivery_prompt, "
     "pending_delivery_inbox_ids, parked_at, recovery_prompt, resume_started_at, "
     "pickup_confirmed_at, target_machine, pending_closeout_delivery_key, "
-    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason"
+    "pending_closeout_delivery_prompt, pending_closeout_delivery_inbox_ids, hold_reason, monitor_kind"
 )
 _UNSET = object()
 
 
 class TaskStoreV2(
-    _StoreReclaimMixin,
-    _StoreRoundsMixin,
-    _StoreLifecycleMixin,
-    _StoreCleanupsMixin,
-    _StoreAttachmentsMixin,
+    _StoreRefreshMixin, _StoreReclaimMixin,
+    _StoreRoundsMixin, _StoreLifecycleMixin,
+    _StoreCleanupsMixin, _StoreAttachmentsMixin,
 ):
     """Thread-safe SQLite store implementing ``agent-dispatch`` core_v2."""
 
@@ -322,6 +321,7 @@ class TaskStoreV2(
                 row["pending_closeout_delivery_inbox_ids"]
             ),
             hold_reason=str(row["hold_reason"]) if row["hold_reason"] is not None else None,
+            monitor_kind=str(row["monitor_kind"]) if row["monitor_kind"] is not None else None,
         )
 
     def _select_task(self, task_id: str) -> TaskRecordV2 | None:
@@ -535,11 +535,11 @@ class TaskStoreV2(
         repo: str | None = None,
         status: TaskStatusV2 | None = None,
         target: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None,
         limit: int = 100,
     ) -> list[TaskRecordV2]:
         status_val = status.value if status is not None else None
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, table_alias="tasks")
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT {_TASK_SELECT_COLS} "  # noqa: S608
@@ -561,7 +561,7 @@ class TaskStoreV2(
         target: str | None = None,
         default_target: str | None = None,
         machine: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None,
         lease_seconds: float = 900.0,
         pending_only: bool = False,
         only_v2_managed: bool = False,
@@ -592,7 +592,7 @@ class TaskStoreV2(
             if exclude_pending_cleanups
             else ""
         )
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=worker, owner_requires_attachment=not pending_only, table_alias="tasks")
         snap_fn = getattr(task_filter, "snapshot", None)
         effective_filter = snap_fn() if callable(snap_fn) else task_filter
         with self._lock:
@@ -684,6 +684,9 @@ class TaskStoreV2(
                     "        SELECT 1 FROM v2_session_cleanups sc "
                     "        WHERE sc.task_id = other.id AND sc.blocks_claim = 1"
                     "      )"
+                    "      OR (other.status IN ('queued','claimed','started','suspended') "
+                    "AND EXISTS (SELECT 1 FROM task_attachments a WHERE a.task_id = other.id AND a.detached_at IS NULL) "
+                    "AND EXISTS (SELECT 1 FROM v2_task_refresh_requests rr WHERE rr.task_id = other.id AND rr.phase IN ('nudge_pending','nudge_sent','awaiting_park','syncing_worktree','resuming')))"
                     f"{or_active_legacy_reservation_sql(self._conn, 'other')}"
                     "    )"
                     ")) "
@@ -885,14 +888,14 @@ class TaskStoreV2(
         repo: str | None = None,
         target: str | None = None,
         machine: str | None = None,
-        labels: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None, reject_labels: Sequence[str] | None = None, allow_owner: str | None = None,
         exclude_attached: bool = False,
         only_v2_managed: bool = False,
         now: float | None = None,
     ) -> list[str]:
         """Return expired ``claimed``/``started`` tasks in scope to ``queued`` atomically."""
         ts = time.time() if now is None else float(now)
-        label_sql, label_params = build_label_filter_sql(labels, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:

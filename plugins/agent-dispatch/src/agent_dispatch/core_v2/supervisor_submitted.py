@@ -22,6 +22,9 @@ from .supervisor_types import (
     park_dedup_key_for,
     session_dedup_key_for,
 )
+from .worktree_adapter import (
+    WorkspaceCreationTerminalError,
+)
 
 if TYPE_CHECKING:
     from .supervisor import SupervisorV2
@@ -210,6 +213,8 @@ class _SupervisorSubmittedMixin:
                 target=sup._scope_target,
                 machine=sup._machine,
                 labels=sup._labels,
+                reject_labels=sup._reject_labels,
+                allow_owner=sup._supervisor_id,
             ),
             key=lambda t: (0 if t.pending_launch_attempted else 1, t.updated_at, t.id),
         )
@@ -322,11 +327,9 @@ class _SupervisorSubmittedMixin:
                     slot_reserved_now = True
                 eff_key = persisted.pending_delivery_key or steer_key
                 eff_text = persisted.pending_delivery_prompt or steer_text
-                effective_sid = sup._ensure_live_transport_for_delivery(
-                    att.bridge_session_id, status.state.lower()
-                )
-                returned_sid = sup._submit_idempotent_prompt(
-                    effective_sid,
+                effective_sid, returned_sid = sup._deliver_with_receipt_reconciliation(
+                    att.bridge_session_id,
+                    status.state.lower(),
                     eff_text,
                     delivery_key=eff_key,
                     caller_id=eff_key,
@@ -451,7 +454,12 @@ class _SupervisorSubmittedMixin:
         """Reconcile unattached obsolete submissions and timed-out/exhausted pending launches."""
         sup = cast("SupervisorV2", self)
         for obs_sub in sup._store.list_unattached_obsolete_submitted(
-            repo=sup._repo, target=sup._scope_target, machine=sup._machine, labels=sup._labels
+            repo=sup._repo,
+            target=sup._scope_target,
+            machine=sup._machine,
+            labels=sup._labels,
+            reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
         ):
             sup._store.reconcile_lost_submitted_closeout(
                 obs_sub.id, supervisor_id=sup._supervisor_id, now=ts
@@ -461,6 +469,8 @@ class _SupervisorSubmittedMixin:
             target=sup._scope_target,
             machine=sup._machine,
             labels=sup._labels,
+            reject_labels=sup._reject_labels,
+            allow_owner=sup._supervisor_id,
             supervisor_id=sup._supervisor_id,
             now=ts,
         ):
@@ -532,11 +542,12 @@ class _SupervisorSubmittedMixin:
         try:
             sup._require_idempotent_delivery_support()
             sup._require_resume_support(status.state)
-            effective_sid = sup._ensure_live_transport_for_delivery(
-                bridge_session_id, status.state.lower()
-            )
-            returned_sid = sup._submit_idempotent_prompt(
-                effective_sid, nudge_text, delivery_key=nudge_key, caller_id=nudge_key
+            effective_sid, returned_sid = sup._deliver_with_receipt_reconciliation(
+                bridge_session_id,
+                status.state.lower(),
+                nudge_text,
+                delivery_key=nudge_key,
+                caller_id=nudge_key,
             )
             next_sid = returned_sid or effective_sid
             if next_sid and next_sid != bridge_session_id:
@@ -622,19 +633,30 @@ class _SupervisorSubmittedMixin:
             and (claimed.failure_count + 1) >= sup._max_attempts
         )
         launched = launch_attempted or bool(claimed.pending_launch_attempted)
-        if (launched and (deadline_reason is not None or exhausted)) or (
-            not launched and exhausted and not isinstance(exc, BridgeAdapterError)
+        workspace_terminal = isinstance(exc, WorkspaceCreationTerminalError) and not launched
+        if (
+            workspace_terminal
+            or (launched and (deadline_reason is not None or exhausted))
+            or (not launched and exhausted and not isinstance(exc, BridgeAdapterError))
         ):
-            ws_key_cleanup = sup._workspaces is not None and (
-                workspace_attempted
-                or bool(claimed.pending_launch_attempted)
-                or dedup_key != session_dedup_key_for(claimed)
+            ws_key_cleanup = (
+                not workspace_terminal
+                and sup._workspaces is not None
+                and (
+                    workspace_attempted
+                    or bool(claimed.pending_launch_attempted)
+                    or dedup_key != session_dedup_key_for(claimed)
+                )
             )
             reclaimed = sup._store.reclaim_timed_out_unattached_launch(
                 claimed.id,
                 supervisor_id=sup._supervisor_id,
                 expected_attempt=claimed.attempt,
-                reason=deadline_reason or "launch_max_attempts",
+                reason=(
+                    "workspace_creation_terminal"
+                    if workspace_terminal
+                    else (deadline_reason or "launch_max_attempts")
+                ),
                 max_attempts=sup._max_attempts,
                 enqueue_session_cleanup=uncertain_remote,
                 enqueue_workspace_key_cleanup=ws_key_cleanup,

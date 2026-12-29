@@ -734,17 +734,11 @@ class CoreV2SessionFacade(
             return self._view_from_record(self._require_record(sid), snapshot=snap)
 
     async def resume_session(
-        self,
-        session_id: str,
-        permission_callback: Any | None = None,
-        *,
-        drain: bool = True,
-        allow_recreate: bool = False,
-        owner_native_resume: bool = False,
-        acquisition_launch: Any | None = None,
-        recovery_operation: Any | None = None,
-        worktree_writer: Any | None = None,
-        **kwargs: Any,
+        self, session_id: str, permission_callback: Any | None = None, *,
+        drain: bool = True, allow_recreate: bool = False, owner_native_resume: bool = False,
+        acquisition_launch: Any | None = None, recovery_operation: Any | None = None,
+        worktree_writer: Any | None = None, model: str | None = None,
+        effort: str | None = None, **kwargs: Any,
     ) -> Any:
         """Resume a stopped or disconnected ``core_v2`` session, or delegate legacy IDs."""
         record = self._resolve_v2_record(session_id)
@@ -755,6 +749,8 @@ class CoreV2SessionFacade(
                 "owner_native_resume": owner_native_resume,
                 "acquisition_launch": acquisition_launch,
                 "recovery_operation": recovery_operation,
+                "model": model,
+                "effort": effort,
                 **kwargs,
             }
             if worktree_writer is not None:
@@ -765,6 +761,8 @@ class CoreV2SessionFacade(
                 **legacy_kwargs,
             )
         sid = record.session_id
+        if model is not None or effort is not None:
+            raise ValueError("Resume preference overrides are not supported for core_v2 sessions")
         if worktree_writer is not None:
             raise ValueError("worktree_writer is not supported for core_v2 resume")
         if self._is_draining():

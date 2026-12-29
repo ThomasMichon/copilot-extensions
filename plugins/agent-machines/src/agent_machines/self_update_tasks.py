@@ -12,12 +12,15 @@ drift reconciliation) never branch on platform themselves.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from sys import modules as _modules
 from typing import Any, Callable
+
+from configuration_context.footprint import application_root
 
 from .linux_scheduler_preflight import read_linux_scheduler_presence
 from .scheduler_retirement import (
@@ -137,6 +140,22 @@ def _task_command_parts(
     if machine:
         parts.extend(["--machine", machine])
     return parts
+
+
+_SAFE_WINDOWS_MACHINE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._:@+-]*$")
+
+
+def is_safe_windows_machine_selector(machine: str | None) -> bool:
+    """Return True when ``machine`` can be passed literally through ``cmd.exe /c``."""
+    return not machine or bool(_SAFE_WINDOWS_MACHINE_RE.fullmatch(machine))
+
+
+def require_safe_windows_machine_selector(machine: str | None) -> None:
+    if not is_safe_windows_machine_selector(machine):
+        raise ValueError(
+            f"machine selector {machine!r} contains characters that cannot be passed "
+            "safely as a literal Windows Scheduled Task cmd.exe argument"
+        )
 
 
 def task_description(tier: str) -> str:
@@ -279,6 +298,7 @@ def register_scheduled_task(
     resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
 ) -> CommandOutcome:
+    require_safe_windows_machine_selector(machine)
     tasks = _modules[__name__]
     snapshot = query_scheduled_task(
         tier, runner=runner, resolve_binary=resolve_binary,
@@ -326,7 +346,7 @@ Enable-ScheduledTask -TaskName {_ps_literal(task_name)} -TaskPath '\\' -ErrorAct
 
 def unregister_scheduled_task(
     tier: str, *, runner: SchedulerRunner, resolve_binary: Callable[[str], str | None],
-    home: Path | None = None, machine: str | None = None,
+    home: Path | None = None, machine: str | None = None, allow_unscoped: bool = False,
 ) -> CommandOutcome:
     tasks = _modules[__name__]
     snapshot = query_scheduled_task(
@@ -334,9 +354,10 @@ def unregister_scheduled_task(
     )
     require_windows_retirement(
         "self", snapshot, tier, home=home, machine=machine, expected_user=snapshot.observed_user,
+        allow_unscoped=allow_unscoped,
     )
     script = windows_retirement_script(
-        "self", tasks, tier, snapshot, home=home, machine=machine,
+        "self", tasks, tier, snapshot, home=home, machine=machine, allow_unscoped=allow_unscoped,
     )
     return _run_powershell(
         script, runner=runner, resolve_binary=resolve_binary, timeout=180, mutation=True,
@@ -415,9 +436,13 @@ def _linux_exec_start(
 
 
 def render_linux_service_unit(
-    tier: str, *, machine: str | None = None, home: Path | None = None
+    tier: str, *, machine: str | None = None, home: Path | None = None, legacy: bool = False,
 ) -> str:
     base = home if home is not None else Path.home()
+    application = None if legacy else application_root("agent-machines", origin=__file__)
+    directory = task_working_directory(home)
+    if application is not None:
+        directory = str(application).replace("%", "%%")
     local_bin = base / ".local" / "bin"
     path_value = f"PATH={local_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     return (
@@ -426,7 +451,7 @@ def render_linux_service_unit(
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"WorkingDirectory={task_working_directory(home)}\n"
+        f"WorkingDirectory={directory}\n"
         # systemd --user's own manager environment carries a minimal PATH
         # (confirmed live: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
         # :/sbin:/bin, no `~/.local/bin`) -- every facility binstub this
@@ -531,10 +556,13 @@ def unregister_systemd_timer(
     resolve_binary: Callable[[str], str | None],
     home: Path | None = None,
     machine: str | None = None,
+    allow_unscoped: bool = False,
 ) -> CommandOutcome:
     from .linux_scheduler_retirement import retire_linux_scheduler
 
-    return retire_linux_scheduler("self", tier, home=home, machine=machine)
+    return retire_linux_scheduler(
+        "self", tier, home=home, machine=machine, allow_unscoped=allow_unscoped,
+    )
 
 
 def _reconcile_linux_timer(
@@ -581,6 +609,7 @@ def _reconcile_linux_timer(
             )
         removed = unregister_systemd_timer(
             tier, runner=runner, resolve_binary=resolve_binary, home=home, machine=machine,
+            allow_unscoped=True,
         )
         changed = bool(getattr(removed, "changed", True))
         if removed.returncode != 0:
@@ -685,6 +714,8 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
     snapshot = None
     changed = False
     try:
+        if desired_present:
+            require_safe_windows_machine_selector(machine)
         snapshot = query_scheduled_task(
             tier, machine=machine, runner=runner, resolve_binary=resolve_binary, home=home,
         )
@@ -796,7 +827,7 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
             )
         require_windows_retirement(
             "self", snapshot, tier, home=home, machine=machine,
-            expected_user=snapshot.observed_user,
+            expected_user=snapshot.observed_user, allow_unscoped=True,
         )
         if not snapshot.present:
             record_task_config(
@@ -812,6 +843,7 @@ def reconcile_scheduled_task(tier: str, *, desired_present: bool, machine: str |
             )
         removed = unregister_scheduled_task(
             tier, runner=runner, resolve_binary=resolve_binary, home=home, machine=machine,
+            allow_unscoped=True,
         )
         changed = (
             removed.returncode == 0

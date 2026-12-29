@@ -40,11 +40,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import contextvars
 import json
 import logging
 import os
 import secrets
 import tempfile
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -176,8 +179,10 @@ def preflight_codename_encryption(
                 "Encrypted PR attribution is required, but this worktree's codename "
                 "provenance is not authorized for publication."
             )
-    key = load_identity_key()
+    key, diagnostic = _resolve_active_identity_key_with_diagnostic()
     if key is None:
+        if diagnostic:
+            return f"Encrypted PR attribution is required: {diagnostic}"
         return (
             "Encrypted PR attribution is required, but no shared identity key is available. "
             "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
@@ -289,6 +294,83 @@ def preflight_push_attribution(
     )
 
 
+_SCOPED_KEY_CACHE: contextvars.ContextVar[list[tuple[tuple[bytes, ...], str | None]] | None] = (
+    contextvars.ContextVar("agent_worktrees_scoped_identity_key_cache", default=None)
+)
+
+
+@contextlib.contextmanager
+def scoped_identity_key_cache() -> Iterator[None]:
+    """Reuse one identity-key lookup across preflight and encryption within one write."""
+    if _SCOPED_KEY_CACHE.get() is not None:
+        yield
+        return
+    token = _SCOPED_KEY_CACHE.set([])
+    try:
+        yield
+    finally:
+        _SCOPED_KEY_CACHE.reset(token)
+
+
+def load_identity_keys_with_diagnostic() -> tuple[tuple[bytes, ...], str | None]:
+    """Load usable owner keys and return ``(keys, sanitized_diagnostic_or_none)``."""
+    slot = _SCOPED_KEY_CACHE.get()
+    if slot is not None and slot:
+        return slot[0]
+
+    from . import identity_github
+    from .identity_vault import load_cached_vault_keys_result
+    from .identity_vault_settings import configured as vault_configured
+
+    result: tuple[tuple[bytes, ...], str | None]
+    explicit = os.environ.get(KEY_ENV_VAR)
+    if not explicit:
+        if identity_github.configured():
+            cached = identity_github.load_cached_github_keyring()
+            if cached is not None:
+                result = (identity_github.ordered_keys(*cached), None)
+            else:
+                result = (
+                    (),
+                    "Configured GitHub identity cache is empty or unreadable. "
+                    "Run `agent-worktrees identity-github refresh` to populate the local cache.",
+                )
+            if slot is not None:
+                slot.append(result)
+            return result
+        if vault_configured():
+            vault_res = load_cached_vault_keys_result()
+            if vault_res.reason is not None:
+                log.warning(
+                    "Encrypted PR attribution omitted: shared vault key unavailable (%s); %s",
+                    vault_res.reason,
+                    vault_res.message or "explicitly populate its protected cache after unlocking.",
+                )
+            result = (vault_res.keys, vault_res.message)
+            if slot is not None:
+                slot.append(result)
+            return result
+    path = identity_key_path()
+    if path is None:
+        result = ((), None)
+    else:
+        try:
+            with path.open("rb") as stream:
+                raw_bytes = stream.read(identity_github.MAX_REMOTE_BYTES + 1)
+            if len(raw_bytes) > identity_github.MAX_REMOTE_BYTES:
+                raise ValueError("oversized key")
+            active_kid, keys = identity_github.parse_keyring_bytes(raw_bytes)
+            result = (identity_github.ordered_keys(active_kid, keys), None)
+        except FileNotFoundError:
+            result = ((), None)
+        except (OSError, ValueError, binascii.Error, UnicodeError):
+            log.warning("Encrypted PR attribution omitted: identity key is unreadable or invalid.")
+            result = ((), "Configured identity key file is unreadable or invalid.")
+    if slot is not None:
+        slot.append(result)
+    return result
+
+
 def load_identity_keys() -> tuple[bytes, ...]:
     """Load all usable shared owner keys (active key first, then prior keys).
 
@@ -296,42 +378,36 @@ def load_identity_keys() -> tuple[bytes, ...]:
     1. Explicit ``AGENT_WORKTREES_IDENTITY_KEY`` file override (raw key or keyring JSON).
     2. Configured private GitHub repo cache (``identity-github.json``); fails closed
        rather than falling back to an unrelated source.
-    3. Configured vault cache (``identity-vault.json`` / ``AGENT_WORKTREES_IDENTITY_VAULT_ARGV``);
-       fails closed rather than falling back to an unrelated source.
+    3. Configured vault cache (``identity-vault.json``); fails closed
+       rather than falling back to an unrelated source.
     4. Legacy OneDrive shared file discovery.
     """
-    from . import identity_github
-    from .identity_vault import legacy_argv_override, load_cached_vault_keys
-    from .identity_vault_settings import configured as vault_configured
+    return load_identity_keys_with_diagnostic()[0]
 
-    explicit = os.environ.get(KEY_ENV_VAR)
-    if not explicit:
-        if identity_github.configured():
-            cached = identity_github.load_cached_github_keyring()
-            return identity_github.ordered_keys(*cached) if cached is not None else ()
-        if legacy_argv_override() is not None or vault_configured():
-            return load_cached_vault_keys()
-    path = identity_key_path()
-    if path is None:
-        return ()
-    try:
-        with path.open("rb") as stream:
-            raw_bytes = stream.read(identity_github.MAX_REMOTE_BYTES + 1)
-        if len(raw_bytes) > identity_github.MAX_REMOTE_BYTES:
-            raise ValueError("oversized key")
-        active_kid, keys = identity_github.parse_keyring_bytes(raw_bytes)
-        return identity_github.ordered_keys(active_kid, keys)
-    except FileNotFoundError:
-        return ()
-    except (OSError, ValueError, binascii.Error, UnicodeError):
-        log.warning("Encrypted PR attribution omitted: identity key is unreadable or invalid.")
-        return ()
+
+def load_identity_key_with_diagnostic() -> tuple[bytes | None, str | None]:
+    """Load the active shared owner key alongside any sanitized failure diagnostic."""
+    keys, diagnostic = load_identity_keys_with_diagnostic()
+    return (keys[0] if keys else None), diagnostic
 
 
 def load_identity_key() -> bytes | None:
     """Load the active shared owner key from the configured carrier or file."""
     keys = load_identity_keys()
     return keys[0] if keys else None
+
+
+_DEFAULT_LOAD_IDENTITY_KEYS = load_identity_keys
+_DEFAULT_LOAD_IDENTITY_KEY = load_identity_key
+
+
+def _resolve_active_identity_key_with_diagnostic() -> tuple[bytes | None, str | None]:
+    if load_identity_key is not _DEFAULT_LOAD_IDENTITY_KEY:
+        return load_identity_key(), None
+    if load_identity_keys is not _DEFAULT_LOAD_IDENTITY_KEYS:
+        keys = load_identity_keys()
+        return (keys[0] if keys else None), None
+    return load_identity_key_with_diagnostic()
 
 
 def generate_identity_key(path: Path | None = None, *, force: bool = False) -> Path:
@@ -345,7 +421,6 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
     under the old key (they would stop decrypting, with no warning).
     """
     from . import identity_github
-    from .identity_vault import legacy_argv_override
     from .identity_vault_settings import configured
 
     if identity_github.configured():
@@ -353,7 +428,7 @@ def generate_identity_key(path: Path | None = None, *, force: bool = False) -> P
             "GitHub-backed identity uses one shared private-repo keyring; "
             "provision it with `agent-worktrees identity-github setup`, not a machine file"
         )
-    if legacy_argv_override() is not None or configured():
+    if configured():
         raise IdentityMarkerError(
             "vault-backed identity uses one shared owner key; provision it in the vault, "
             "not as a new machine file"
@@ -454,9 +529,15 @@ def encrypt_identity_payload(
     raised to fail closed.
     """
     strict = require_key or (key is None and is_encrypted_identity_required())
-    resolved = key if key is not None else load_identity_key()
+    if key is not None:
+        resolved: bytes | None = key
+        diagnostic: str | None = None
+    else:
+        resolved, diagnostic = _resolve_active_identity_key_with_diagnostic()
     if resolved is None:
         if strict:
+            if diagnostic:
+                raise IdentityMarkerError(f"Encrypted PR attribution is required: {diagnostic}")
             raise IdentityMarkerError(
                 "Encrypted PR attribution is required, but no shared identity key is available. "
                 "Run `agent-worktrees identity-github refresh` (or `identity-vault setup`)."
@@ -497,7 +578,6 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
     candidate_keys = (key,) if key is not None else load_identity_keys()
     if not candidate_keys:
         from . import identity_github
-        from .identity_vault import legacy_argv_override
         from .identity_vault_settings import configured
 
         if not os.environ.get(KEY_ENV_VAR) and identity_github.configured():
@@ -505,18 +585,10 @@ def decrypt_identity_payload(token_b64: str, key: bytes | None = None) -> dict[s
                 "configured GitHub identity key unavailable -- run "
                 "`agent-worktrees identity-github refresh` to populate the local cache"
             )
-        override = legacy_argv_override()
-        if not os.environ.get(KEY_ENV_VAR) and (override is not None or configured()):
-            if override is None:
-                raise IdentityMarkerError(
-                    "configured shared vault key unavailable -- run agent-worktrees "
-                    "identity-vault setup to refresh its selected protected cache"
-                )
+        if not os.environ.get(KEY_ENV_VAR) and configured():
             raise IdentityMarkerError(
-                "configured shared vault key unavailable -- explicitly populate or "
-                "refresh its protected cache with agent-vault cache-populate --entry "
-                "<the configured AGENT_WORKTREES_IDENTITY_VAULT_ENTRY, or "
-                "Identity/PR-attribution when unset>"
+                "configured shared vault key unavailable -- run agent-worktrees "
+                "identity-vault setup to refresh its selected protected cache"
             )
         raise IdentityMarkerError(
             "no identity key configured -- set "

@@ -33,6 +33,7 @@ from . import footprint_migration_copy as copying
 from . import footprint_migration_detach as detaching
 from . import footprint_migration_forwarding as forwarding
 from . import footprint_migration_processes as processes
+from . import footprint_migration_preflight as preflight_checks
 from . import footprint_migration_services as services
 from . import footprint_migration_shims as shims
 from . import footprint_migration_state as states
@@ -693,6 +694,8 @@ def _switch_and_verify(
         states.write_journal(home, journal)
         raise RuntimeError(f"copy verification failed: {json.dumps(changed)}")
     incoming = context.direction == FORWARD
+    if not incoming:
+        preflight_checks.require_legacy_dispatch_reader_boundary(home)
     before = states.fingerprint(context.state, new_side=incoming)
     _hold_or_fail(context, journal)
     # Activation, verification and compensation can outlast any fixed window: from

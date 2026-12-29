@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import sys
 from types import MappingProxyType, ModuleType
 from typing import Any, BinaryIO, Mapping, Protocol, TypeVar
@@ -666,3 +667,68 @@ def open_wheel_snapshot(
         snapshot.verify()
         yield snapshot
         snapshot.verify()
+
+
+_FileSig = tuple[int, int, int, int, int, int | None]
+_MUTATED = "Runtime input content changed while freezing inputs"
+_IS_WINDOWS = os.name == "nt"
+
+
+def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
+    p = native(src)
+    st = Path(p).lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Runtime input file is not ordinary: {src}")
+    chg: int | None = None
+    if sys.platform == "win32":
+        import ctypes, msvcrt
+        try:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0))
+        except OSError:
+            fd = -1
+        if fd >= 0:
+            try:
+                f = os.fstat(fd)
+                if not stat.S_ISREG(f.st_mode) or (f.st_size, f.st_mtime_ns, f.st_ino, f.st_dev) != (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev):
+                    raise RuntimeError(_MUTATED)
+                b = ctypes.create_string_buffer(40)
+                if getattr(ctypes, "windll").kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, b, 40):
+                    v = struct.unpack_from("<q", b.raw, 24)[0]
+                    chg = int(v) if v > 0 else None
+            finally:
+                os.close(fd)
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, chg)
+
+
+def snapshot_regular_file_sigs(
+    files: tuple[Path, ...], *, native_path: Callable[[Path], str],
+    check_time: Callable[[], None], on_progress: Callable[[], None] | None = None,
+) -> dict[Path, _FileSig]:
+    out: dict[Path, _FileSig] = {}
+    for s in files:
+        check_time()
+        out[s] = _file_sig(s, native_path)
+        if on_progress:
+            on_progress()
+    return out
+
+
+def verify_closed_sources(
+    files: tuple[Path, ...], before: Mapping[Path, _FileSig], offs: Mapping[Path, tuple[int, int]],
+    *, np: Callable[[Path], str], check_time: Callable[[], None],
+    on_progress: Callable[[], None] | None = None,
+) -> bool:
+    """Return True if all closed-wheel source stat/ChangeTime signatures match; False if Windows ChangeTime is unavailable."""
+    needs_byte_recheck = False
+    for s in files:
+        check_time()
+        bs, af = before[s], _file_sig(s, np)
+        if af != bs or offs[s][1] != af[0]:
+            raise RuntimeError(_MUTATED)
+        if _IS_WINDOWS and None in (bs[5], af[5]):
+            needs_byte_recheck = True
+        if on_progress:
+            on_progress()
+    return not needs_byte_recheck
+
+

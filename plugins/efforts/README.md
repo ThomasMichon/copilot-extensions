@@ -35,8 +35,8 @@ fallback, and cross-platform policy producers:
 | Skill | Role |
 |-------|------|
 | [**planning-efforts**](skills/planning-efforts/SKILL.md) | The workflow: start, plan, resume, and archive efforts. Governs the canonical effort pattern (folder layout, README schema, lifecycle, journal, the participants seam) and optionally binds a managed worktree to its declared active effort slice. Ships the reference guide and the effort README template as skill assets. |
-| [**efforts-setup**](skills/efforts-setup/SKILL.md) | Adoption: how a repo takes on the efforts system — create the `efforts/` tree and write a short repo **addendum** that specializes the bindings. |
-| [**driving-backlog-burndown**](skills/driving-backlog-burndown/SKILL.md) | Execution: charter a scoped backlog recovery, maintain the item/owner ledger, supervise original owners through verified outcomes, and preserve state across native rollover or explicit transfer. Ships charter, dashboard, checkpoint and handoff templates; no scheduler or runtime is started. |
+| [**efforts-setup**](runbooks/efforts-setup/RUNBOOK.md) | Adoption: how a repo takes on the efforts system — create the `efforts/` tree and write a short repo **addendum** that specializes the bindings. |
+| [**driving-backlog-burndown**](runbooks/driving-backlog-burndown/RUNBOOK.md) | Execution: charter a scoped backlog recovery, maintain the item/owner ledger, supervise original owners through verified outcomes, and preserve state across native rollover or explicit transfer. Ships charter, dashboard, checkpoint and handoff templates; no scheduler or runtime is started. |
 | [**driving-effort-agendas**](skills/driving-effort-agendas/SKILL.md) | Opt-in execution aide: accepted tail queues, scoped subqueues, saved continuations and explicit context-qualified source CLI. Retains the transactional store and strict legacy count policy; installed copies must support the selected contract. No hook or service is required. |
 
 The optional agenda helper is invoked directly from the skill's payload path
@@ -221,6 +221,6 @@ config and effort tree/addendum, and to confirm the completion-gate rule loads.
 - `skills/planning-efforts/references/efforts.md` — the full reference guide
 - `skills/planning-efforts/assets/TEMPLATE.md` — the effort README template
 - `skills/planning-efforts/scripts/effort_digest.py` — read-only effort digest for targeted readback (outline, open items, latest journal, `--since` changes)
-- [Backlog burndown](skills/driving-backlog-burndown/SKILL.md) — the charter-driven recovery loop and reusable state/continuity templates
+- [Backlog burndown](runbooks/driving-backlog-burndown/RUNBOOK.md) — the charter-driven recovery loop and reusable state/continuity templates
 - [docs/install-contract.md](../../docs/install-contract.md) — plugin/runtime
   contract (efforts has no runtime; payload-only)

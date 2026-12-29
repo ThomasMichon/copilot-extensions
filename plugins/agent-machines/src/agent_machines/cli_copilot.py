@@ -12,14 +12,16 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
-from plugin_activation import PluginStateError, read_json_object
+from plugin_activation import PluginStateError as PluginStateError, read_json_object
 from plugin_resolve.execution import windows_batch_command
 
 CONTRACT = "agent-machines.copilot-cli.v1"
 OVERRIDES = ("COPILOT_AUTO_UPDATE", "COPILOT_CLI_DIST_DIR")
+_WINDOWS = os.name == "nt"
+_APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
 _VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -61,10 +63,60 @@ def _settings() -> dict[str, Any]:
     return read_json_object(home / "settings.json", jsonc_header=True)[1]
 
 
+def _windows_executable_tag(path: Path) -> int:
+    if TYPE_CHECKING and sys.platform != "win32":
+        raise AssertionError
+    import ctypes
+    from ctypes import wintypes
+
+    class AttributeTag(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+        tag: int
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # OPEN_EXISTING | open the reparse object, with no data access or parent listing.
+    handle = kernel.CreateFileW(str(path.absolute()), 0, 7, None, 3, 0x00200000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError()
+    try:
+        info = AttributeTag()
+        if not kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError()
+        return info.tag
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _executable(selected: str | None) -> str:
     executable = shutil.which(selected or "copilot")
     if executable is None:
         raise CopilotControlError("Copilot is unavailable; install it or pass --copilot PATH.")
+    if _WINDOWS:
+        path = Path(executable)
+        try:
+            tag = _windows_executable_tag(path) if path.suffix.casefold() == ".exe" else 0
+        except OSError as exc:
+            raise CopilotControlError(
+                "Cannot inspect the selected Windows Copilot executable. "
+                f"Pass --copilot PATH to an accessible package executable. No command was started: {exc}"
+            ) from exc
+        if tag == _APP_EXECUTION_ALIAS:
+            raise CopilotControlError(
+                "The selected Copilot command is a Windows App Execution Alias, not a direct "
+                "executable for an owned native launch. Pass --copilot PATH to the installed "
+                "Copilot package executable. No command was started."
+            )
     return executable
 
 
@@ -81,7 +133,7 @@ def _native(
     if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
         command = windows_batch_command(command, environment)
     try:
-        result = run_caller_owned(
+        result: subprocess.CompletedProcess[str] = run_caller_owned(
             command, timeout=timeout, env=environment,
             max_stdout_bytes=512 * 1024, max_stderr_bytes=512 * 1024,
         )
@@ -100,7 +152,7 @@ def _native(
 
 
 def _user_overrides() -> dict[str, str]:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return {}
     import winreg
 
@@ -124,6 +176,8 @@ def _user_overrides() -> dict[str, str]:
 def _clear_user_overrides(expected: dict[str, str]) -> list[str]:
     if not expected:
         return []
+    if TYPE_CHECKING and sys.platform != "win32":
+        raise AssertionError
     import winreg
 
     cleared: list[str] = []
@@ -378,7 +432,7 @@ def _command(args: argparse.Namespace) -> int:
     return 0 if payload["ok"] else 2
 
 
-def register(subparsers: argparse._SubParsersAction) -> None:
+def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     parser = subparsers.add_parser("copilot-cli", help="Inspect or explicitly control native Copilot.")
     parser.add_argument("--copilot", help="select the native Copilot executable")
     commands = parser.add_subparsers(dest="operation", required=True)

@@ -150,7 +150,7 @@ The field tables in this reference cover global/project `config.yaml`,
 canonical in-repo `config.yaml`, legacy `.agent-worktrees/config.yaml` and
 `.agent-worktrees.yaml`, marketplace config overlays, and `config.d` pointers.
 Additional human-authored registries retain their dedicated schemas:
-[`repos.yaml`](../skills/agent-worktrees-repos/SKILL.md),
+[`repos.yaml`](../runbooks/agent-worktrees-repos/RUNBOOK.md),
 [`projects.yaml`](../src/agent_worktrees/projects_registry.py),
 [`related.yaml`](../src/agent_worktrees/related.py),
 [`machines.yaml`](../src/agent_worktrees/machine_identity.py), and
@@ -863,8 +863,10 @@ consume that explicit tool-admission failure even when instruction-copy work is
 deferred; ordinary optional instruction-copy warnings remain fail-open.
 Legacy-local equality cannot override a conflicting higher-precedence native
 selection. Personal exclusion never
-retires an unreceipted or another contributor's choice, even when it matches
-legacy personal values. Existing markerless marketplace compatibility remains.
+retires an unmanaged operator or another contributor's choice; only markerless
+legacy personal entries proven absent by a valid local marketplace catalog
+manifest are retired (entries remain protected whenever the catalog manifest is
+missing or malformed). Existing markerless marketplace compatibility remains.
 An empty compatibility-only guard is not a personal ownership receipt and does
 not disable legacy anchor-to-pair migration. Git family paths retain their exact
 NUL-delimited spelling, including quoted names and native trailing whitespace.

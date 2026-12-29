@@ -141,6 +141,8 @@ def retire_monitor(
         attempt(receipts.wait_idle)
     attempt(resident_push.reset)
     attempt(worktrees_runtime.shutdown)
+    from . import failure_telemetry
+    attempt(failure_telemetry.flush_daemon_writer, retry=False)
     if allocation_linker is not None:
         attempt(allocation_linker.shutdown_and_wait, retry=False)
     # This domain method guarantees settlement before resurfacing its error.

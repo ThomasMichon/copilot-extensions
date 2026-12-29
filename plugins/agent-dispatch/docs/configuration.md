@@ -19,6 +19,24 @@ footprint selector and the root named by the Windows startup registration.
 Use `--url` only for an independently verified, explicitly chosen endpoint.
 Discovery does not change receipts, registrations, or the running coordinator.
 
+When `AGENT_DISPATCH_HOST` is unset, Windows startup and deployment bind to
+loopback for mirrored WSL networking, or the specific WSL adapter address for
+NAT. An explicit host still takes precedence. Source installation can replace
+a coordinator left on loopback by an earlier release if its process and other
+configuration match; it verifies the new coordinator at the resolved address.
+Adapter discovery uses Windows IP Helper, not a PowerShell command. If the
+lookup fails or times out, startup reports that failure rather than selecting
+an unrelated interface.
+Automatic detection verifies that the adapter's interface GUID belongs to
+one of [WSL's default NAT switches](https://github.com/microsoft/WSL/blob/0629695b0169b6148a5c7213688db8305aadbc83/src/windows/common/WslCoreNetworkingSupport.h#L159-L160).
+The check uses the read-only Hyper-V switch and port registry without elevation.
+A matching adapter name and Hyper-V description alone are not sufficient.
+A handoff measures the adapter table's age from the IP Helper read, not from
+the end of switch verification.
+For a custom alias, a non-default WSL NAT switch, or unavailable switch
+metadata, verify the adapter's IPv4 address independently and set
+`AGENT_DISPATCH_HOST` explicitly.
+
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command
 override. Each approved root supplies the shared `.agent-telemetry` declaration.
@@ -26,7 +44,7 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 
 | Variables (`AGENT_DISPATCH_` prefix) | Type / default |
 |---|---|
-| `HOST`, `PORT` | String/integer; `127.0.0.1` / 9847 |
+| `HOST`, `PORT` | String/integer; Windows bind as described above, otherwise `127.0.0.1` / 9847 |
 | `DB` | Path; installation-owned `tasks.db` |
 | `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; never source portable YAML |
 | `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | On-demand credential command; never fetched by unrelated configuration reads. The coordinator never fetches `CONTROL_TOKEN_COMMAND` at startup: it resolves on first use in a background fetch that no request waits on, caches only success, retries failures after a bounded backoff, and answers control requests with a retryable `503` while unavailable |
@@ -267,7 +285,7 @@ and [worker configuration reference](worker-instances.md), not generic coercion.
 | `body.no_pair` | Boolean false; rejected with fleet |
 | `fleet.pool`, `.origin`, `.headless` | String list empty / string-null / boolean false |
 | `fleet.placement_provider` | Mapping `{name, hosts}` / null; `hosts` must be a non-empty, duplicate-free subset of `fleet.pool`; the provider argv and timeout come only from the supervisor host's trusted config (see [placement ordering](spawn-supervisor.md#optional-placement-ordering-fleetplacement_provider)) |
-| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities`. A supervised lane never claims a task carrying a label in `filters.reject.task-type` (passed to `supervise` as `--reject-label`) |
+| `filters.permit`, `.reject` | Dimension→string-list mappings; dimensions `repo`, `machine`, `env`, `role`, `worktree`, `task-type`, `capabilities`. A supervised lane excludes tasks carrying any label in `filters.reject.task-type` (passed to `supervise` as `--reject-label`) from fresh claims, while still recovering, reconciling, resuming retained active attachments, and draining cleanups for work that the same supervisor already owned before a restart added the reject label |
 | `evaluator` | String/null; null; native evaluator reference and kind-owned schema |
 | `runtime_generation`, `transition_group` | String/null; only attributed plugin-companion declarations may set these |
 | `kind`, `spec` | Native kind (`supervised-lane` default) and mapping (empty); kind-specific schema and authority checks |

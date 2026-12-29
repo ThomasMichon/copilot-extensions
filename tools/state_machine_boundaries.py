@@ -35,6 +35,7 @@ DISPATCH_STATUS_OWNERS: frozenset[str] = frozenset({
     "store_rounds.py",
     "store_attachments.py",
     "store_reclaim.py",
+    "store_refresh.py",
     "dead_letter_recovery.py",
     "bridge_sync.py",
 })

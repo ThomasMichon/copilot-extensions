@@ -929,11 +929,72 @@ _ensure_uv_index() {
     if [[ -n "$idx" ]]; then export UV_DEFAULT_INDEX="$idx"; _step "uv index derived from pip config (governed-feed bridge)"; fi
 }
 
-# The adopted-project names from agent-worktrees' adoption registry, one per
-# line (empty when the registry is absent). Used only to give `agent-worktrees
-# get machine` a project so it can resolve the machine registry from any CWD.
+_worktrees_footprint() {
+    local suite="$1" selector="$1/install-footprint" selected
+    [[ ! -L "$suite" && ! -L "$selector" ]] || return 1
+    if [[ -e "$suite" ]]; then
+        [[ -d "$suite" && -x "$suite" ]] || return 1
+    fi
+    if [[ ! -e "$selector" ]]; then
+        selected=legacy
+    else
+        [[ -f "$selector" && -r "$selector" ]] || return 1
+        # EOF, not a NUL delimiter or the ninth byte, ends a valid marker.
+        IFS= LC_ALL=C read -r -d '' -n 9 selected 2>/dev/null < "$selector" && return 1
+    fi
+    case "$selected" in
+        new|$'new\n'|$'new\r\n') printf 'new\n' ;;
+        legacy|$'legacy\n'|$'legacy\r\n') printf 'legacy\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+_selected_worktrees_registry() {
+    local reg home suite root="${INSTALL_DIR:-}"
+    if [[ -n "${AGENT_WORKTREES_PROJECTS_YAML:-}" ]]; then
+        reg="$AGENT_WORKTREES_PROJECTS_YAML"
+    elif [[ -n "${AGENT_WORKTREES_HOME:-}" ]]; then
+        reg="$AGENT_WORKTREES_HOME/projects.yaml"
+    elif [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" || -n "${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]]; then
+        return 1
+    else
+        home="$(_registry_path_key "${AGENT_HOME:-${HOME:-}}")" || return 1
+        [[ "$home" == /* && -d "$home" && -x "$home" ]] || return 1
+        suite="$home/.copilot-extensions"
+        local default_home app_suite
+        default_home="$(_registry_path_key "${HOME:-}")" || return 1
+        if [[ -n "$root" ]]; then
+            root="$(_registry_path_key "$root")" || return 1
+            if [[ "$root" == /*/apps/agent-dispatch ]]; then
+                app_suite="${root%/apps/agent-dispatch}"
+                if [[ "$app_suite" == "$default_home/.copilot-extensions" ]]; then
+                    [[ "$(_worktrees_footprint "$app_suite")" == new ]] || return 1
+                fi
+                if [[ "$home" == "$default_home" ]]; then
+                    suite="$app_suite"
+                    [[ ! -L "$suite" ]] || return 1
+                    reg="$suite/registry/projects.yaml"
+                fi
+            fi
+        fi
+        if [[ -z "${reg:-}" ]]; then
+            case "$(_worktrees_footprint "$suite")" in
+                new) reg="$suite/registry/projects.yaml" ;;
+                legacy) reg="$home/.agent-worktrees/projects.yaml" ;;
+                *) return 1 ;;
+            esac
+        fi
+        [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 1
+    fi
+    printf '%s\n' "$reg"
+}
+
+# Project names are hints for the selected Worktrees receiver.
 _adopted_projects() {
-    local reg="$HOME/.agent-worktrees/projects.yaml"
+    local reg="${1:-}"
+    if [[ -z "$reg" ]]; then
+        reg="$(_selected_worktrees_registry)" || return 0
+    fi
     [[ -f "$reg" ]] || return 0
     awk '
         /^projects:[[:space:]]*$/ { inp = 1; next }
@@ -942,6 +1003,74 @@ _adopted_projects() {
             sub(/:[[:space:]]*$/, "", $1); print $1
         }
     ' "$reg" 2>/dev/null || true
+}
+
+_worktrees_machine() {
+  (
+    local reg selected root resolver peer_home="${AGENT_HOME:-}" p machine python_dir slot app=0 default_home
+    [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}${COPILOT_EXTENSIONS_INSTALL_CONTEXT:-}" ]] || return 1
+    selected="$(_selected_worktrees_registry)" || return 1
+    reg="$(_registry_path_key "$selected")" || return 1
+    default_home="$(_registry_path_key "${HOME:-}")" || return 1
+    [[ ! -L "${reg%/*}" && ! -L "$reg" ]] || return 1
+    case "$reg" in
+        */.agent-worktrees/projects.yaml)
+            root="$default_home/.agent-worktrees" # footprint-path: allow legacy-fallback
+            peer_home="${reg%/.agent-worktrees/projects.yaml}"
+            ;;
+        */registry/projects.yaml)
+            app=1
+            [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
+            root="${reg%/registry/projects.yaml}/apps/agent-worktrees"
+            [[ ! -L "${root%/apps/agent-worktrees}" && ! -L "${root%/agent-worktrees}" ]] || return 1
+            ;;
+        *) return 1 ;; # Worktrees has no receiver for an arbitrary projects file.
+    esac
+    resolver="$root/bin/resolve-runtime.sh"
+    [[ ! -L "$root" && ! -L "$root/bin" && ! -L "$resolver" && -f "$resolver" ]] || return 1
+    export HOME="$default_home" AGENT_RT_ROOT="$root" AGENT_RT_FOLLOW=1
+    export AGENT_RT_RESOLVE_TRACE_MODE=read-only
+    set +u
+    . "$resolver" >/dev/null 2>&1 || return 1 # marketplace-isolation: allow installer-management
+    [[ -z "${AW_FENCED:-}" && "${AW_PY:-}" == "$root"/versions/* ]] || return 1
+    python_dir="$(cd -P -- "${AW_PY%/*}" && pwd -P)" || return 1
+    [[ "$python_dir" == "$(cd -P -- "$root" && pwd -P)"/versions/* ]] || return 1
+    if [[ "$app" == 1 ]]; then
+        slot="${AW_PY%/.venv/*}"
+        [[ "$python_dir" == */.venv/bin && "$slot" != "$AW_PY" &&
+            -f "$slot/application.json" && ! -L "$slot/application.json" ]] || return 1
+    fi
+    machine="$(AGENT_HOME="$peer_home" "$AW_PY" -IB -m agent_worktrees get machine 2>/dev/null)" || machine=''
+    if [[ -z "$machine" ]]; then
+        while IFS= read -r p; do
+            machine="$(AGENT_HOME="$peer_home" "$AW_PY" -IB -m agent_worktrees --project "$p" get machine 2>/dev/null)" || machine=''
+            [[ -z "$machine" ]] || break
+        done < <(_adopted_projects "$reg")
+    fi
+    [[ -n "$machine" ]] || return 1
+    local reread
+    reread="$(_selected_worktrees_registry)" || return 1
+    [[ "$(_registry_path_key "$reread")" == "$reg" ]] || return 1
+    if [[ "$app" == 1 ]]; then
+        [[ "$(_worktrees_footprint "$default_home/.copilot-extensions")" == new ]] || return 1
+    fi
+    printf '%s\n' "${machine%%$'\n'*}"
+  )
+}
+
+_registry_path_key() {
+    local path="$1" part key=""
+    local -a parts
+    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
+    IFS=/ read -r -a parts <<< "$path"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ""|.) ;;
+            ..) return 1 ;; # Do not reinterpret a parent traversal through possible links.
+            *) key="$key/$part" ;;
+        esac
+    done
+    printf '%s' "${key:-/}"
 }
 
 # Deploy the self-provisioning binstub (install-on-first-use). Fast path execs the
@@ -1022,25 +1151,7 @@ deploy_binstub() {
     fi
     mkdir -p "$LOCAL_BIN" "$INSTALL_DIR/bin" || return 1
     local machine="${AGENT_DISPATCH_SUPERVISE_MACHINE:-}"
-    if [[ -z "$machine" ]] && command -v agent-worktrees >/dev/null 2>&1; then # marketplace-isolation: allow installer-management
-        machine="$(agent-worktrees get machine 2>/dev/null | head -n1 || true)"
-        # `get machine` resolves the machine registry THROUGH a project and
-        # discovers context from the CWD, so it yields nothing when the installer
-        # runs outside an adopted repo/worktree -- the common case. Falling
-        # straight through to `hostname` then pins the raw OS name, which on a
-        # host reporting a domain suffix (e.g. mDNS `host.local`) never matches
-        # the registry key (`host`) the Picker substitutes for `{machine}`; the
-        # board then reads this host as a remote peer and tries to SSH to itself.
-        # Every adopted project resolves the same machine identity, so retry with
-        # an explicit --project before giving up on the authority.
-        if [[ -z "$machine" ]]; then
-            local p
-            for p in $(_adopted_projects); do
-                machine="$(agent-worktrees --project "$p" get machine 2>/dev/null | head -n1 || true)" # marketplace-isolation: allow installer-management
-                [[ -n "$machine" ]] && break
-            done
-        fi
-    fi
+    [[ -n "$machine" ]] || machine="$(_worktrees_machine || true)"
     [[ -n "$machine" ]] || machine="$(hostname 2>/dev/null || true)"
     if [[ -n "$machine" ]]; then
         local MACHINE_STAGE

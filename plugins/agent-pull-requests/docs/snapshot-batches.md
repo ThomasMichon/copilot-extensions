@@ -134,6 +134,17 @@ primary points. These are local observations, not raw provider output or
 proof that a query did or did not reach GitHub. Use the existing recovery
 procedure; the diagnostic is never authority to clear a fence.
 
+When the native batch command proves no query in the batch reached HTTP
+transport (for example, pre-send credential acquisition failed before invoking
+`curl`), it reports `stop_reason: "no-query-launched"` with
+`query_attempts == 1`, `credential_acquisitions` in `{0, 1}`,
+`validated_primary_points == 0`, absent `quota`/`backoff`/`read_deferral`, and
+every member `unavailable`. This settles only the current proven-unsent query
+reservation (preserving prior holds and applying normal local read-failure
+backoff) without recording an `outcome-unknown` fence; any contradictory
+evidence or post-launch transport error (`credential-or-transport-unavailable`)
+remains unresolved.
+
 A trusted selected prefix can report `owner-prelaunch-refused` in the same
 version-1 result envelope when its local allowance or admission prevents the
 native query operation from starting. Every member must be unavailable with
@@ -231,8 +242,26 @@ expires_at=...)` with the **original complete selection**. It reads without
 writing, even after another query becomes pending. Reusing an accepted recovery
 identity for another transition refuses rather than replaying mutation.
 
+When the active `recoveries` ledger is full (`MAX_RECOVERIES = 64`), callers may
+pass `archive_full_history=True` to `recover(...)` to archive the full active
+ledger into immutable numbered generation files before recording the new
+`outcome-unknown` receipt:
+- Generation 1 uses `snapshot-query-recoveries.json` (retaining `version == 2`
+  for backward compatibility with legacy single-archive readers).
+- Generations `2..MAX_ARCHIVE_GENERATIONS` (`64`) use
+  `snapshot-query-recoveries.<N>.json`, published atomically without clobbering
+  any prior generation file, and advance `watch-replay.json` to `version == 3`
+  with a replay-committed `archived_generations` SHA-256 manifest so missing or
+  swapped archives fail closed and older v2-only runtimes refuse rather than
+  silently missing archived receipts.
+- Interrupted replacements (archive written before `watch-replay.json` updates)
+  are detected by exact full-ledger equality against the newest generation and
+  reused cleanly on retry, including at `MAX_ARCHIVE_GENERATIONS`; partial
+  overlap, duplicate IDs/fences across generations, missing committed
+  generations, or malformed archive filenames fail closed.
+
 The standalone adapter `agent_pull_requests_service.snapshot_batch_transition`
-exposes `recovery_contract()`, `recover(config, selection,
+exposes `recovery_contract()`, `archive_generations_contract()`, `recover(config, selection,
 owner_checkpoint=..., expires_at=...)` and matching `read_recovery`. It checks
 the executing Core capability, configured GitHub scope and existing owner
 volume, and holds the original service writer lease on its existing inode.

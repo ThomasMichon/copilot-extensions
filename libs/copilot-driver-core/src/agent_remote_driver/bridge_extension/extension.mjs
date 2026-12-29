@@ -26,8 +26,8 @@ import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import {
   InFlightMessages, MainTurn, PendingInputNotice, REPLAY_MAX_BYTES, adoptSessionId, consumedMessageId,
-  drainControls, drainInbox, isSubAgentEvent, serializedRegister,
-  transcriptTail,
+  drainControls, drainInbox, isSubAgentEvent, representedEvent, serializedRegister,
+  representedTranscript,
 } from "./delivery.mjs";
 import { firstLoadThisSession } from "./announce.mjs";
 import { makeBridgeEndpoint, resolveBridgeConfigDir } from "./bridge-endpoint.mjs";
@@ -92,6 +92,9 @@ export async function activateBridgeExtension({
     "session.idle",
     "permission.requested",
     ...QUESTION_TYPES,
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
     "session.compaction_start",
     "session.compaction_complete",
   ]);
@@ -197,11 +200,14 @@ export async function activateBridgeExtension({
   let inboxHealthUntil = 0;
   let legacyControlsActive = false;
   const HEALTH_CACHE_MS = 60_000;
+  const HEALTH_RETRY_MS = 2_000;
   const CONTROLS_BACKSTOP_MS = 30_000;
   let lastControlsPollAt = 0;
   const shutdownController = typeof AbortController === "function" ? new AbortController() : null;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
+  let healthBackoff = null;
+  let eventRegistration = null;
 
   async function getCachedHealth() {
     if (!state.base || !state.token) return null;
@@ -210,15 +216,21 @@ export async function activateBridgeExtension({
     if (healthCache && healthCache.base === base && now - healthCache.fetchedAt < HEALTH_CACHE_MS) {
       return healthCache.data;
     }
+    if (healthBackoff?.base === base && now < healthBackoff.until) return null;
     if (healthInFlight && healthInFlight.base === base) {
       return healthInFlight.promise;
     }
     const promise = (async () => {
       const data = await bridgeGetJson("/health");
-      if (data && state.base === base) {
-        healthCache = { base, fetchedAt: Date.now(), data };
+      if (state.base === base) {
+        if (data) {
+          healthCache = { base, fetchedAt: Date.now(), data };
+          healthBackoff = null;
+        } else {
+          healthBackoff = { base, until: Date.now() + HEALTH_RETRY_MS };
+        }
       }
-      return data;
+      return state.base === base ? data : null;
     })().finally(() => {
       if (healthInFlight?.promise === promise) healthInFlight = null;
     });
@@ -229,6 +241,14 @@ export async function activateBridgeExtension({
   function bridgeGetJsonCachedHealth(path) {
     if (path === "/health") return getCachedHealth();
     return bridgeGetJson(path);
+  }
+
+  async function producerWire() {
+    ensureBridgeEndpoint();
+    const base = state.base;
+    const health = await getCachedHealth();
+    if (!health || state.base !== base || !Number.isSafeInteger(health.protocol_version)) return null;
+    return { fenced: health.capabilities?.live_event_producer === 1, expectedBase: base };
   }
 
   function ensureBridgeEndpoint() {
@@ -248,6 +268,7 @@ export async function activateBridgeExtension({
     state.token = endpoint.ep.token;
     if (prevBase && state.base && state.base !== prevBase) {
       healthCache = null;
+      healthBackoff = null;
       state.questions.lastEmptyPoll = null;
       state.questions.capability = null;
       scheduleQuestionPoll();
@@ -255,10 +276,10 @@ export async function activateBridgeExtension({
     return res;
   }
 
-  async function bridgeFetch(method, path, body) {
+  async function bridgeFetch(method, path, body, options) {
     if (!state.base || !state.token) return false;
     try {
-      const res = await fetchBridge(method, path, body);
+      const res = await fetchBridge(method, path, body, options);
       return res.ok;
     } catch {
       return false; // bridge down/unreachable -> degrade silently
@@ -359,9 +380,14 @@ export async function activateBridgeExtension({
     async (id, metadata) => {
       if (!state.base || !state.token) return false;
       try {
-        const body = { session_id: id, ...processIdentity(), ...metadata };
-        const res = await fetchBridge("POST", "/api/v1/live-sessions", body);
+        const wire = await producerWire();
+        if (!wire) return false;
+        const { fenced, expectedBase } = wire;
+        const body = { session_id: id, ...processIdentity(), ...metadata,
+          ...(fenced ? { qualified_events: true } : {}) };
+        const res = await fetchBridge("POST", "/api/v1/live-sessions", body, { expectedBase });
         if (res.ok) {
+          eventRegistration = { id, ...wire };
           lastRegisterRefusal = null;
           return true;
         }
@@ -422,6 +448,15 @@ export async function activateBridgeExtension({
 
   const inputReceipt = (event) => event?.data?.source === "agent-bridge"
     && consumedMessageId(event) !== null;
+  let toolHistoryGap = false;
+  let gapReported = null;
+
+  function noteDroppedEvent(event) {
+    if ((event.type === "tool.execution_start" || event.type === "tool.execution_complete")
+      && !event.agentId && !event.data?.agentId && !event.data?.parentToolCallId) {
+      toolHistoryGap = true;
+    }
+  }
 
   function enqueueEvents(events) {
     for (const event of events) {
@@ -431,7 +466,8 @@ export async function activateBridgeExtension({
     while (state.pendingEvents.length > MAX_QUEUE) {
       const ordinary = state.pendingEvents.findIndex((event) => !inputReceipt(event));
       if (ordinary === -1) state.receiptOverflow = true;
-      state.pendingEvents.splice(ordinary === -1 ? 0 : ordinary, 1);
+      const [dropped] = state.pendingEvents.splice(ordinary === -1 ? 0 : ordinary, 1);
+      noteDroppedEvent(dropped);
     }
   }
 
@@ -445,25 +481,42 @@ export async function activateBridgeExtension({
   async function flushEvents() {
     if (state.flushing) return;
     if (!state.sessionId || !state.registered) return;
-    if (state.pendingEvents.length === 0) return;
+    const unreportedGap = toolHistoryGap && (
+      gapReported?.base !== state.base || gapReported?.sid !== state.sessionId
+    );
+    if (state.pendingEvents.length === 0 && !unreportedGap) return;
     state.flushing = true;
     try {
+      const wire = await producerWire();
+      if (!wire) return;
+      const { fenced, expectedBase } = wire;
+      const isRegistered = () => eventRegistration?.id === state.sessionId
+        && eventRegistration?.expectedBase === expectedBase && eventRegistration?.fenced === fenced
+        && state.base === expectedBase && state.registered;
+      if (!isRegistered() && (!await register() || !isRegistered())) return;
       if (state.receiptOverflow) {
         extLog("root-input receipt buffer overflow; original delivery receipts may remain unknown");
         state.receiptOverflow = false;
       }
-      const sid = state.eventSessions.get(state.pendingEvents[0]);
+      const sid = state.eventSessions.get(state.pendingEvents[0]) ?? state.sessionId;
       let count = 0;
       while (count < Math.min(state.pendingEvents.length, FLUSH_BATCH)
           && state.eventSessions.get(state.pendingEvents[count]) === sid) count++;
       const batch = state.pendingEvents.splice(0, count);
-      if (batch.length === 0) return;
+      const historyGap = fenced && toolHistoryGap;
+      if (batch.length === 0 && !historyGap) return;
       const ok = await bridgeFetch(
         "POST",
         `/api/v1/live-sessions/${encodeURIComponent(sid)}/events`,
-        { events: batch },
+        { events: batch, ...(fenced ? { producer: processIdentity() } : {}),
+          ...(historyGap ? { history_gap: true } : {}) },
+        { expectedBase },
       );
-      if (!ok) enqueueEvents(batch.filter(inputReceipt));
+      if (ok && historyGap) gapReported = { base: expectedBase, sid };
+      if (!ok) {
+        for (const event of batch) noteDroppedEvent(event);
+        enqueueEvents(batch.filter(inputReceipt));
+      }
     } finally {
       state.flushing = false;
     }
@@ -519,6 +572,7 @@ export async function activateBridgeExtension({
         mainTurn: state.mainTurn, log: extLog,
         onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
         onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
+        onHeld: (sid, id) => state.pendingInput.held(sid, id),
         pluginReadiness: true, isCurrent: () => state.registered && state.sessionId === sid
           && state.nativeSessionId === sid,
       });
@@ -591,28 +645,41 @@ export async function activateBridgeExtension({
   // tail of the session's own transcript (control:replay-history). The bridge
   // lands it before the live events it held meanwhile, and drops duplicates.
   async function replayHistory(sid) {
+    const originalBase = state.base;
+    const producer = processIdentity();
     const override = typeof process.env.COPILOT_HOME === "string" ? process.env.COPILOT_HOME.trim() : "";
     const copilotHome = override && isAbsolute(override) ? override : join(homedir(), ".copilot");
     const path = join(copilotHome, "session-state", sid, "events.jsonl");
-    let text;
+    let text, fullRead;
     const fh = await open(path, "r");
     try {
       const { size } = await fh.stat();
       const start = Math.max(0, size - REPLAY_MAX_BYTES);
       const buf = Buffer.alloc(size - start);
-      await fh.read(buf, 0, buf.length, start);
-      text = buf.toString("utf-8");
+      const { bytesRead } = await fh.read(buf, 0, buf.length, start);
+      text = buf.toString("utf-8", 0, bytesRead);
+      fullRead = start === 0 && bytesRead === buf.length;
     } finally {
       await fh.close();
     }
-    const events = transcriptTail(text, REPRESENT_TYPES);
+    const { events, complete } = representedTranscript(text, REPRESENT_TYPES);
+    let wire = await producerWire();
+    if (!wire && state.base === originalBase && !state.closing) {
+      // No replay was sent: allow a bounded refresh on the original daemon.
+      await new Promise((resolve) => setTimeout(resolve, HEALTH_RETRY_MS));
+      if (state.base === originalBase && !state.closing) wire = await producerWire();
+    }
+    if (!wire || wire.expectedBase !== originalBase || state.closing || state.sessionId !== sid) return false;
+    const { fenced, expectedBase } = wire;
+    const body = { events, ...(fenced ? { producer, replay_complete: fullRead && complete } : {}) };
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
+    const options = { expectedBase, retryOnRefresh: false };
     let ok;
     if (RETAINED_INBOX) {
-      const result = await retainedBridgeRequest("POST", route, { events });
+      const result = await retainedBridgeRequest("POST", route, body, options);
       ok = result?.session_id === sid && result?.replay_accepted === true;
     } else {
-      ok = await bridgeFetch("POST", route, { events });
+      ok = await bridgeFetch("POST", route, body, options);
     }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;
@@ -689,6 +756,7 @@ export async function activateBridgeExtension({
     onPending: (sid, messages) => state.pendingInput.offered(sid, messages),
     onSubmitted: (sid, id) => state.pendingInput.confirmed(sid, id),
     onConsumed: (sid, id) => state.pendingInput.confirmed(sid, id),
+    onHeld: (sid, id) => state.pendingInput.held(sid, id),
     onObservation: observeDelivery,
     onReadinessControlsPending: () => { pollControls().catch(() => {}); },
     longPollSignal: shutdownController?.signal ?? null,
@@ -769,9 +837,7 @@ export async function activateBridgeExtension({
         // The envelope's agentId marks a sub-agent's event (absent for the main
         // agent), so the bridge never mistakes background sub-agent activity
         // for the session's own turn.
-        const forwarded = { type, id: eventId ?? null, data: event.data ?? {} };
-        if (event.agentId) forwarded.agentId = event.agentId;
-        enqueueEvents([forwarded]);
+        enqueueEvents([representedEvent(event)]);
       }
     } catch {
       /* never throw out of an event handler */

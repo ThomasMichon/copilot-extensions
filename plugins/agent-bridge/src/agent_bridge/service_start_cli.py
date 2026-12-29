@@ -494,6 +494,19 @@ def _cmd_status(args: argparse.Namespace) -> None:
             args.session_id, recovery_operation,
         ))
         return
+    receipt_key = getattr(args, "managed_message_receipt", None)
+    if receipt_key is not None:
+        if not getattr(args, "session_id", None) or not getattr(args, "json", False):
+            print("[FAIL] --managed-message-receipt requires an exact session ID and --json", file=sys.stderr)
+            raise SystemExit(2)
+        receipt = core._get_client(ensure=False).get_managed_message_receipt(
+            args.session_id, idempotency_key=receipt_key,
+        )
+        if receipt is None:
+            core._json_out({"found": False, "session_id": args.session_id, "idempotency_key": receipt_key})
+            raise SystemExit(4)
+        core._json_out({"found": True, **receipt})
+        return
     if getattr(args, "worktree_writer", False) and (
         not getattr(args, "session_id", None) or not getattr(args, "full", False)
     ):
@@ -828,6 +841,7 @@ def register_service_start_commands(sub: argparse._SubParsersAction[Any]) -> Non
         help="With an exact session ID and --full, requalify its original keyed-creation writer",
     )
     status_p.add_argument("--recovery-operation", metavar="ID", help="Read one original retained recovery without replay; requires exact session and --json")
+    status_p.add_argument("--managed-message-receipt", metavar="KEY", help="Read an existing durable managed-message receipt without enqueueing; requires exact session and --json")
     status_p.add_argument(
         "--steps",
         type=int,

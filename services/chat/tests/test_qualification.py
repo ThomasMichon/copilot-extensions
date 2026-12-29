@@ -56,7 +56,7 @@ def test_membership_is_exact_and_full_retains_every_parameter(
     assert membership_digest(mapping) != membership_digest(membership(changed))
     assert sum(PARAMETER_COUNTS.values()) == (
         236 + 7 + 18 + 7 + 46 + 3 + 10 + 28 + 6 + 21 + 3 + 1 + 2 + 1 + 8
-        + 10 + 4 + 11 + 10 + 9 + 14 + 2 + 6 + 14 + 2 + 8 + 4 + 8 + 2 + 4 + 1 + 7
+        + 10 + 4 + 11 + 10 + 9 + 14 + 2 + 6 + 14 + 2 + 8 + 4 + 8 + 2 + 4 + 1 + 7 + 2
     )
     for profile in ("acceptance", "full"):
         selected = {
@@ -80,19 +80,25 @@ def test_membership_is_exact_and_full_retains_every_parameter(
         xfail = SimpleNamespace(**vars(reports[0]), wasxfail="synthetic")
         assert execution_summary(mapping, profile, [xfail, *reports[1:]])["status"] == "incomplete"
         assert execution_summary({}, profile, [])["status"] == "incomplete"
-        for family in (
-            "test_client.py::test_posix_uncertain_post_is_private_under_umask_022_without_changing_test_process",
-            "test_local_endpoint.py::test_local_endpoint_real_unix_client_uses_the_published_host",
+        for family, windows_status in (
+            ("test_client.py::test_posix_uncertain_post_is_private_under_umask_022_without_changing_test_process",
+             "complete"),
+            ("test_local_endpoint.py::test_local_endpoint_real_unix_client_uses_the_published_host",
+             "complete"),
+            ("test_setup_distribution.py::test_installed_finite_construction_does_not_retain_fork_callbacks",
+             "incomplete"),
         ):
+            if family not in selected:
+                continue
             platform_reports: list[ExecutionReport] = [
                 SimpleNamespace(nodeid=report.nodeid, when="setup", outcome="skipped")
                 if report.nodeid == "tests/" + family else report
                 for report in reports
             ]
             assert execution_summary(mapping, profile, platform_reports)["status"] == (
-                "complete" if os.name == "nt" else "incomplete"
+                windows_status if os.name == "nt" else "incomplete"
             )
-            for platform, expected_status in (("nt", "complete"), ("posix", "incomplete")):
+            for platform, expected_status in (("nt", windows_status), ("posix", "incomplete")):
                 with monkeypatch.context() as platform_patch:
                     platform_patch.setattr("qualification.os", SimpleNamespace(name=platform))
                     assert execution_summary(mapping, profile, platform_reports)["status"] == expected_status

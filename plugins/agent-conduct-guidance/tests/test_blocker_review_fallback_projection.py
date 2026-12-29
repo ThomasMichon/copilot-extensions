@@ -29,5 +29,5 @@ def test_skill_keeps_hard_stops_and_negative_scope() -> None:
     content = _SKILL.read_text(encoding="utf-8")
     assert content.startswith("---\nname: reviewing-blockers-skeptically\n")
     frontmatter = content.split("---", 2)[1]
-    assert "Not for" in frontmatter
+    assert "never bypass hard safety, policy, or access denials" in frontmatter
     assert "Hard stops end the attempt now" in content

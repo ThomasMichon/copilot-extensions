@@ -417,6 +417,17 @@ and cgroup identity. Valid native-unit metadata with an unreadable or mismatched
 main PID/cgroup defers before mutation instead of selecting detached spawn;
 only a genuinely non-native launch uses the retained spawn path.
 
+A freshly started primary Linux unit running the selected Source application
+can attest its own readiness. It must match the declared primary profile and
+effective launch settings, be systemd's current `MainPID` in that unit's
+cgroup, and complete a reconcile cycle under its existing singleton lease.
+Source startup verifies the live PID and birth, profile, settings, and the
+daemon registry's ownership of the preparation record against the completed
+cycle. A coordinator response or a passive candidate does not prove this
+native owner's readiness. If the native lease still belongs to an older
+generation, Source startup reports that its service owner must perform the
+cutover; it does not restart or replace the owner.
+
 This closes the diagnosability portion of the
 [plugin-services vision](../../../visions/plugin-services/README.md) under the
 [service-lifecycle-supervision pattern](../../../docs/patterns/service-lifecycle-supervision.md).

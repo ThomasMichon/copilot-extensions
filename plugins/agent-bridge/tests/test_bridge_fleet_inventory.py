@@ -14,8 +14,9 @@ from ssh_manager import Envelope, EnvelopeType
 from test_worktree_metadata import metadata_boundary as metadata_boundary
 from test_worktree_native_resume import boundary as boundary
 
-from agent_bridge.bridge_fleet_inventory import fleet_inventory
+from agent_bridge.bridge_fleet_inventory import _observe_hosts, fleet_inventory
 from agent_bridge.remote_errors import RemoteBridgeError
+from agent_bridge.remote_observation import read_observation
 from agent_bridge.remote_operations import CarrierRequestRouter
 
 
@@ -41,6 +42,35 @@ def report(host: str, kind: str = "live") -> dict[str, Any]:
             }
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_focused_fleet_read_preserves_retained_managed_expansion() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def retained_inventory(**options: Any) -> dict[str, Any]:
+        calls.append(options)
+        return {**report("host-a"), "identity_version": 3}
+
+    async def remote(host: str, **options: Any) -> dict[str, Any]:
+        assert host == "host-a"
+        return await read_observation(
+            "bridge.inventory", options,
+            lambda: cast(Any, SimpleNamespace(_list_bridges=retained_inventory)),
+        )
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        resolver=SimpleNamespace(_local_machine=None),
+        remote_operations=SimpleNamespace(bridge_inventory=remote),
+    )))
+    observed = await _observe_hosts(
+        request, ["host-a"], activity_focus="native-host-a", include_retained_managed=True,
+    )
+    assert observed["host-a"]["retained_complete"] is True
+    assert calls == [{
+        "all_projects": True, "local_only": True, "identity_version": 3,
+        "include_retained_managed": True, "activity_focus": "native-host-a",
+    }]
 
 
 @pytest.mark.asyncio

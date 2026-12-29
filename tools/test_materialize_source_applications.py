@@ -415,6 +415,91 @@ def test_opted_in_application_embeds_libraries_without_changing_legacy_source(
     assert _seal(embedding_app) == before
 
 
+@pytest.mark.parametrize("array_form", ["inline", "array-of-tables"])
+def test_explicit_uv_cache_keys_refresh_embedded_code_without_a_version_bump(
+    candidate: Path, embedding_app: Path, tmp_path: Path, array_form: str,
+) -> None:
+    from test_vendored_lib_cache_keys import _AMBIENT, _BACKEND, _write_project
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is required")
+    manifest = embedding_app / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    uv_settings = tomllib.loads(text)["tool"]["uv"]
+    original_keys = [{"file": "pyproject.toml"}, {"file": "src/agent_example/**/*.py"}]
+    if array_form == "inline":
+        text = applications._table(text, "tool.uv", {**uv_settings, "cache-keys": original_keys})
+    else:
+        text = applications._table(text, "tool.uv", uv_settings) + "".join(
+            "\n[[tool.uv.cache-keys]]\nfile = " + json.dumps(key["file"]) + "\n" for key in original_keys
+        )
+    manifest.write_text(
+        text.replace("[tool.uv]\n", "[tool.uv]\nconcurrent-builds = 4 # preserve this setting\n", 1),
+        encoding="utf-8",
+    )
+    lib = embedding_app / "libs/alpha"
+    lib_manifest = lib / "pyproject.toml"
+    lib_manifest.write_text(
+        lib_manifest.read_text(encoding="utf-8") + '\n[tool.setuptools.package-data]\nalpha_lib = ["helper.sh"]\n',
+        encoding="utf-8",
+    )
+    _write(lib, "src/alpha_lib/helper.sh", "echo fixture\n")
+    before = _seal(embedding_app)
+    assert all(line.startswith("OK") for line in applications.materialize(candidate))
+    assert _seal(embedding_app) == before
+
+    emitted = tmp_path / "agent_example"
+    (candidate / "apps/agent-example").rename(emitted)
+    manifest = emitted / "pyproject.toml"
+    text = manifest.read_text(encoding="utf-8")
+    assert "concurrent-builds = 4 # preserve this setting" in text
+    project = tomllib.loads(text)["project"]
+    project["version"] = "0.1.0"
+    project["dependencies"] = []
+    text = applications._table(text, "project", project)
+    manifest.write_text(applications._table(text, "build-system", {
+        "requires": [], "build-backend": "_mini_backend", "backend-path": ["."],
+    }), encoding="utf-8")
+    _write(emitted, "_mini_backend.py", _BACKEND)
+    consumer = tmp_path / "consumer"
+    _write_project(consumer, (
+        '[project]\nname = "consumer"\nversion = "0.1.0"\ndependencies = ["agent-example"]\n'
+        '[tool.uv.sources]\nagent-example = { path = "../agent_example" }\n'
+    ))
+    _write(consumer, "_mini_backend.py", _BACKEND.replace(
+        '["cklib", "plainlib"] if NAME == "ckroot"', '["agent-example"] if NAME == "consumer"',
+    ))
+    environment = {key: value for key, value in os.environ.items() if key not in _AMBIENT}
+    environment.update(UV_CACHE_DIR=str(tmp_path / "uv-cache"), UV_NO_CONFIG="1")
+    python_rel = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+
+    def run(*command: str) -> str:
+        result = processes.run(
+            list(command), cwd=tmp_path, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert isinstance(result.stdout, str)
+        return result.stdout
+
+    def install(name: str) -> str:
+        venv = tmp_path / name
+        python = str(venv / python_rel)
+        run(uv, "venv", "--offline", "--python", sys.executable, str(venv))
+        run(uv, "pip", "install", "--offline", "--python", python, str(consumer))
+        return run(python, "-I", "-c", "import alpha_lib; print(alpha_lib.VALUE)").strip()
+
+    assert install("before") == "alpha"
+    embedded = emitted / "src/alpha_lib/__init__.py"
+    old = embedded.stat()
+    embedded.write_text("VALUE = 'updated'\n", encoding="utf-8")
+    os.utime(embedded, ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
+    assert install("after") == "updated"
+    keys = tomllib.loads(text)["tool"]["uv"]["cache-keys"]
+    assert keys[:2] == original_keys
+    assert {"file": "src/alpha_lib/helper.sh"} in keys
+
+
 @pytest.mark.parametrize(("path", "value", "diagnostic"), [
     ("src/alpha_lib/__init__.py", "VALUE = 'app'\n", "package collides"),
     ("libs/alpha/setup.py", "from setuptools import setup\nsetup(cmdclass={})\n", "unsupported build"),
@@ -529,28 +614,452 @@ def emitted_index(candidate: Path) -> Path:
     return candidate / "apps/agent-index"
 
 
-@pytest.fixture
-def emitted_bridge(candidate: Path) -> Path:
+def _materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
     from materialize_launch_wrapper_assets import materialize_into
     from materialize_main import materialize_uv_editable_ref_into
 
-    source = ROOT / "plugins/agent-bridge"
-    app = candidate / "plugins/agent-bridge"
+    source = ROOT / "plugins" / name
+    app = candidate / "plugins" / name
     shutil.copytree(source, app, ignore=shutil.ignore_patterns("tests", "__pycache__"))
     shutil.copytree(ROOT / "libs/installer-engine", candidate / "libs/installer-engine",
                     dirs_exist_ok=True, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    for materializer in (materialize_uv_editable_ref_into, materialize_into):
-        report = materializer(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
+    report = materialize_uv_editable_ref_into(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    if packaged_assets:
+        report = materialize_into(source_consumer_dir=source, dest_consumer_dir=app, canonical_root=ROOT)
         assert report and all(line.startswith("OK") for line in report), "\n".join(report)
     for entry in (app / "libs").iterdir():
         target = candidate / "libs" / entry.name / "pyproject.toml"
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(entry / "pyproject.toml", target)
+    return app
+
+
+def _emit_materialized_plugin(candidate: Path, name: str, *, packaged_assets: bool = False) -> Path:
+    app = _materialized_plugin(candidate, name, packaged_assets=packaged_assets)
     legacy = _seal(app)
     report = applications.materialize(candidate)
     assert len(report) == 2 and all(line.startswith("OK") for line in report), "\n".join(report)
     assert _seal(app) == legacy
-    return candidate / "apps/agent-bridge"
+    return candidate / "apps" / name
+
+
+@pytest.fixture
+def emitted_bridge(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-bridge", packaged_assets=True)
+
+
+@pytest.fixture
+def emitted_codespaces(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-codespaces")
+
+
+@pytest.fixture
+def emitted_containers(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-containers")
+
+
+@pytest.fixture
+def emitted_machines(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-machines")
+
+
+@pytest.fixture
+def emitted_mcp(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-mcp")
+
+
+def test_mcp_relocation_keeps_headed_driver_separate(
+    candidate: Path, emitted_mcp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-mcp"
+    emitted_mcp.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    manifest = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    project = manifest["project"]
+    assert project["optional-dependencies"]["headed"] == ["agent-copilot-driver-core"]
+    assert "agent-copilot-driver-core" not in project["dependencies"]
+    assert "agent-procutil[retirement-custody]" in project["dependencies"]
+    assert set(manifest["tool"]["uv"]["sources"]) == {
+        "agent-copilot-driver-core", "agent-procutil", "agent-repository-policy",
+        "agent-single-instance-lease", "agent-zdd",
+    }
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_mcp/decorators/harness.js",
+            "agent_mcp/incoming-contract.json",
+            "configuration_layers/__init__.py",
+            "credential_relay/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_remote_driver/", "repository_policy/", "agent_procutil/")) for name in names)
+
+
+@pytest.fixture
+def emitted_vault(candidate: Path) -> Path:
+    fleet = candidate / "fleet-manager/pyproject.toml"
+    shutil.copyfile(ROOT / "fleet-manager/pyproject.toml", fleet)
+    return _emit_materialized_plugin(candidate, "agent-vault")
+
+
+def test_vault_relocation_preserves_process_extra_and_entry_points(
+    candidate: Path, emitted_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-vault"
+    emitted_vault.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    original = tomllib.loads(
+        (ROOT / "plugins/agent-vault/pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
+    assert "agent-procutil[retirement-custody]" in project["dependencies"]
+    for extra in ("cache", "kek", "ssh"):
+        assert project["optional-dependencies"][extra] == original["optional-dependencies"][extra]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "configuration_layers/__init__.py",
+            "credential_relay/__init__.py",
+            "agent_vault/registry_credential.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/", "fleet_manager/")) for name in names)
+        entry_points = next(name for name in names if name.endswith(".dist-info/entry_points.txt"))
+        entries = archive.read(entry_points).decode()
+        assert "docker-credential-agent-vault = agent_vault.registry_credential:main" in entries
+        assert "[agent_vault.extensions]\ncore-delegation = agent_vault.core_ext:register" in entries
+
+
+def test_machines_relocation_retains_flat_context_and_embeds_readiness(
+    candidate: Path, emitted_machines: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-machines"
+    emitted_machines.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "installation-context", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "agent-installation-context" in project["project"]["dependencies"]
+    assert project["tool"]["uv"]["sources"]["agent-installation-context"]["path"] == "libs/installation-context"
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_machines/health-collection-v1.json",
+            "agent_machines/installation-repair-v1.json",
+            "installer_readiness/graph.py",
+            "machine_transport/__init__.py",
+        } <= names
+        assert "installation_context.py" not in names
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
+
+
+def test_machines_rejects_collision_with_retained_flat_module(candidate: Path) -> None:
+    app = _materialized_plugin(candidate, "agent-machines")
+    _write(app, "src/installation_context/__init__.py", "")
+    report = applications.materialize(candidate)
+    assert any(line.startswith("SKIP") and "module collides: installation_context" in line for line in report), report
+    assert not (candidate / "apps/agent-machines/pyproject.toml").exists()
+
+
+@pytest.fixture
+def emitted_remote_driver(candidate: Path) -> Path:
+    return _emit_materialized_plugin(candidate, "agent-remote-driver", packaged_assets=True)
+
+
+def test_remote_driver_relocation_preserves_connector_and_optional_sdk(
+    candidate: Path, emitted_remote_driver: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-driver"
+    emitted_remote_driver.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert "agent-copilot-driver-core[sdk]" not in project["optional-dependencies"]["sdk"]
+    assert any(item.startswith("github-copilot-sdk") for item in project["optional-dependencies"]["sdk"])
+    assert not any(item.startswith("github-copilot-sdk") for item in project["dependencies"])
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_remote_driver_app/_runtime_assets/extensions/agent-remote-driver/native-connector.json",
+            "agent_remote_driver_app/_runtime_assets/extensions/agent-remote-driver/core/native-connector.mjs",
+            "agent_remote_driver/bridge_extension/native-connector.mjs",
+            "agent_remote_driver/headed/acp-adapter.mjs",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+
+
+@pytest.fixture
+def emitted_dispatch(candidate: Path) -> Path:
+    app = _materialized_plugin(candidate, "agent-dispatch", packaged_assets=True)
+    service = candidate / "services/dispatch"
+    shutil.copytree(ROOT / "services/dispatch", service, ignore=shutil.ignore_patterns("tests"))
+    sibling = candidate / "plugins/agent-pull-requests/pyproject.toml"
+    sibling.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "plugins/agent-pull-requests/pyproject.toml", sibling)
+    legacy = _seal(app), _seal(service)
+    report = applications.materialize(candidate)
+    assert len(report) == 3 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(service)) == legacy
+    return candidate / "apps/agent-dispatch"
+
+
+@pytest.fixture
+def emitted_pull_requests(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = _materialized_plugin(candidate, "agent-pull-requests")
+    service = candidate / "services/pr"
+    shutil.copytree(ROOT / "services/pr", service, ignore=shutil.ignore_patterns("tests"))
+    fleet = candidate / "fleet-manager"
+    shutil.copytree(ROOT / "fleet-manager", fleet, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    report = materialize_uv_editable_ref_into(
+        source_consumer_dir=ROOT / "fleet-manager", dest_consumer_dir=fleet, canonical_root=ROOT,
+    )
+    assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for component in ("fleet-manager", "pr-service"):
+        for asset in injected_resources(component, ROOT).values():
+            target = candidate / asset.relative_to(ROOT)
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(asset, target)
+    legacy = _seal(app), _seal(service), _seal(fleet)
+    report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(service), _seal(fleet)) == legacy
+    return candidate / "apps/agent-pull-requests"
+
+
+@pytest.fixture
+def emitted_ssh(candidate: Path) -> Path:
+    from materialize_main import materialize_uv_editable_ref_into
+
+    app = _materialized_plugin(candidate, "agent-ssh")
+    for relative in ("fleet-manager", "services/ssh"):
+        shutil.copytree(ROOT / relative, candidate / relative, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        report = materialize_uv_editable_ref_into(
+            source_consumer_dir=ROOT / relative, dest_consumer_dir=candidate / relative, canonical_root=ROOT,
+        )
+        assert report and all(line.startswith("OK") for line in report), "\n".join(report)
+    for component in ("fleet-manager", "ssh-service"):
+        for asset in injected_resources(component, ROOT).values():
+            target = candidate / asset.relative_to(ROOT)
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(asset, target)
+    legacy = _seal(app), _seal(candidate / "services/ssh")
+    report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert (_seal(app), _seal(candidate / "services/ssh")) == legacy
+    return candidate / "apps/agent-ssh"
+
+
+def test_ssh_client_relocation_preserves_separate_service_source(
+    candidate: Path, emitted_ssh: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-ssh-service"
+    service_tree = _tree(service)
+    assert "libs/fleet-manager/src/fleet_manager/__init__.py" in service_tree
+    baseline = tmp_path / "opted-in"
+    (candidate / "apps").rename(baseline)
+    with monkeypatch.context() as previous:
+        previous.setattr(applications, "_EMBEDDED_SOURCE_APPS", applications._EMBEDDED_SOURCE_APPS - {"agent-ssh"})
+        report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == service_tree
+
+    relocated = tmp_path / "relocated-ssh"
+    (baseline / emitted_ssh.name).rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    manifest = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))
+    assert manifest["project"]["optional-dependencies"]["fleet"] == []
+    assert {"file": "src/ssh_manager/__init__.py"} in manifest["tool"]["uv"]["cache-keys"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_ssh/health-observation-v1.json",
+            "fleet_contracts/__init__.py",
+            "ssh_manager/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/", "fleet_manager/")) for name in names)
+
+
+def test_pull_requests_relocates_without_rewriting_the_service_sibling(
+    candidate: Path, emitted_pull_requests: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-pull-requests-service"
+    carried = service / "libs/agent-pull-requests"
+    assert (service / "libs/fleet-manager/src/fleet_manager/__init__.py").is_file()
+    assert not (carried / "src/pr_filters").exists()
+    opted_in_service = _tree(service)
+    opted_in = tmp_path / "opted-in"
+    (candidate / "apps").rename(opted_in)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(applications, "_EMBEDDED_SOURCE_APPS",
+                          applications._EMBEDDED_SOURCE_APPS - {"agent-pull-requests"})
+        report = applications.materialize(candidate)
+    assert len(report) == 4 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == opted_in_service
+
+    relocated = tmp_path / "relocated-pull-requests"
+    (opted_in / emitted_pull_requests.name).rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "pr-filters", "zdd",
+    ]
+    project = tomllib.loads((relocated / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["optional-dependencies"]["fleet"] == []
+    assert "agent-pr-filters" in project["dependencies"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_pull_requests/metadata/consumer-telemetry-contract.json",
+            "work_coalescing_singleton/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "pr_filters/", "zdd/", "fleet_manager/")) for name in names)
+
+
+def test_dispatch_source_app_relocates_without_rewriting_the_service_sibling(
+    candidate: Path, emitted_dispatch: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = candidate / "apps/agent-dispatch-service"
+    carried = service / "libs/agent-dispatch"
+    source = candidate / "plugins/agent-dispatch"
+    assert (carried / "src/agent_dispatch/client.py").read_bytes() == (
+        source / "src/agent_dispatch/client.py"
+    ).read_bytes()
+    carried_sources = tomllib.loads((carried / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["sources"]
+    assert (carried / carried_sources["agent-configuration-layers"]["path"]
+            / "src/configuration_layers/__init__.py").is_file()
+    assert not (carried / "src/configuration_layers").exists()
+
+    opted_in_service = _tree(service)
+    opted_in = tmp_path / "opted-in"
+    (candidate / "apps").rename(opted_in)
+    with monkeypatch.context() as baseline:
+        baseline.setattr(applications, "_EMBEDDED_SOURCE_APPS",
+                          applications._EMBEDDED_SOURCE_APPS - {"agent-dispatch"})
+        report = applications.materialize(candidate)
+    assert len(report) == 3 and all(line.startswith("OK") for line in report), "\n".join(report)
+    assert _tree(service) == opted_in_service
+
+    relocated = tmp_path / "relocated-dispatch"
+    (opted_in / emitted_dispatch.name).rename(relocated)
+    original = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == ["agent-procutil", "zdd"]
+    optional = tomllib.loads(
+        (relocated / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["optional-dependencies"]
+    assert optional["replay"] == []
+    assert optional["mcp"] == original["optional-dependencies"]["mcp"]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_dispatch/identities/goal-driven.identity.md",
+            "agent_dispatch/service_launchers/bootstrap-capture.exe",
+            "configuration_layers/__init__.py",
+            "repository_policy/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "zdd/")) for name in names)
+
+
+def test_containers_source_app_keeps_provider_role_optional_after_relocation(
+    candidate: Path, emitted_containers: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-containers"
+    emitted_containers.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_containers/metadata/consumer-telemetry-contract.json",
+            "plugin_activation/__init__.py",
+            "ssh_manager/__init__.py",
+            "venue_copilot/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+        assert any(name.endswith("/share/copilot-extensions/agent_containers/readiness-isolation.json")
+                   for name in names)
+        metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = archive.read(metadata).decode().splitlines()
+        assert {
+            "Requires-Dist: agent-repository-policy",
+            "Requires-Dist: agent-procutil",
+            'Requires-Dist: paramiko>=4.0.0; extra == "provider-exec"',
+        } <= set(requirements)
+        assert sum(row.startswith("Requires-Dist: paramiko") for row in requirements) == 1
+
+
+def test_codespaces_source_app_builds_with_venue_code_and_helper_assets(
+    candidate: Path, emitted_codespaces: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    relocated = tmp_path / "relocated-codespaces"
+    emitted_codespaces.rename(relocated)
+    candidate.rename(tmp_path / "concealed")
+    assert sorted(path.name for path in (relocated / "libs").iterdir()) == [
+        "agent-procutil", "repository-policy", "zdd",
+    ]
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    monkeypatch.chdir(relocated)
+    backend = importlib.import_module("setuptools.build_meta")
+    with zipfile.ZipFile(wheels / backend.build_wheel(str(wheels))) as archive:
+        names = set(archive.namelist())
+        assert {
+            "agent_codespaces/codespace_assets/ado-auth-helper-relay",
+            "agent_codespaces/codespace_assets/ado-auth-helper-wrapper",
+            "agent_codespaces/codespace_assets/auth-error-policy.instructions.md",
+            "ssh_manager/__init__.py",
+            "venue_copilot/__init__.py",
+        } <= names
+        assert not any(name.startswith(("agent_procutil/", "repository_policy/", "zdd/")) for name in names)
+        assert any(name.endswith("/share/copilot-extensions/agent_codespaces/readiness-isolation.json")
+                   for name in names)
+        metadata = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        requirements = archive.read(metadata).decode().splitlines()
+        assert {"Requires-Dist: agent-repository-policy", "Requires-Dist: agent-procutil"} <= set(requirements)
+        assert not any(row.startswith("Requires-Dist: agent-venue-copilot") for row in requirements)
 
 
 def test_bridge_source_app_builds_with_transport_and_receiving_assets(
@@ -632,7 +1141,11 @@ def test_logger_builds_with_embedded_libraries_after_relocation(
         }
 
 
-@pytest.mark.parametrize("emitter", ["emitted_logger", "emitted_index", "emitted_bridge"])
+@pytest.mark.parametrize("emitter", [
+    "emitted_logger", "emitted_index", "emitted_bridge", "emitted_codespaces", "emitted_containers",
+    "emitted_dispatch", "emitted_machines", "emitted_pull_requests", "emitted_remote_driver", "emitted_ssh",
+    "emitted_vault", "emitted_mcp",
+])
 @pytest.mark.parametrize("owner_declared", [True, False], ids=["repaired-graph", "previous-graph"])
 def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
     candidate: Path, tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
@@ -642,7 +1155,11 @@ def test_actual_installer_loads_process_ownership_from_frozen_relocated_source(
         import source_application_embedding
 
         monkeypatch.setattr(source_application_embedding, "verify_installer_process_owner", lambda *_args: None)
-        monkeypatch.setattr(source_application_embedding, "_retained_source_closure", lambda *_args: set())
+        retained = source_application_embedding._retained_source_closure
+        # The separately retained Driver also points at procutil in the MCP fixture.
+        omitted = {"agent-procutil", "agent-zdd", "agent-copilot-driver-core"}
+        monkeypatch.setattr(source_application_embedding, "_retained_source_closure",
+                            lambda *args: retained(*args) - omitted)
     emitted: Path = request.getfixturevalue(emitter)
     relocated = tmp_path / emitted.name
     emitted.rename(relocated)
@@ -729,6 +1246,15 @@ def _assert_staged_bridge_bundles(slot: Path, home: Path, environment: dict[str,
     ("agent-logger", "emitted_logger", "QUALIFY_LOGGER_SOURCE_STAGE"),
     ("agent-index", "emitted_index", "QUALIFY_INDEX_SOURCE_STAGE"),
     ("agent-bridge", "emitted_bridge", "QUALIFY_BRIDGE_SOURCE_STAGE"),
+    ("agent-codespaces", "emitted_codespaces", "QUALIFY_CODESPACES_SOURCE_STAGE"),
+    ("agent-containers", "emitted_containers", "QUALIFY_CONTAINERS_SOURCE_STAGE"),
+    ("agent-dispatch", "emitted_dispatch", "QUALIFY_DISPATCH_SOURCE_STAGE"),
+    ("agent-machines", "emitted_machines", "QUALIFY_MACHINES_SOURCE_STAGE"),
+    ("agent-mcp", "emitted_mcp", "QUALIFY_MCP_SOURCE_STAGE"),
+    ("agent-pull-requests", "emitted_pull_requests", "QUALIFY_PULL_REQUESTS_SOURCE_STAGE"),
+    ("agent-remote-driver", "emitted_remote_driver", "QUALIFY_REMOTE_DRIVER_SOURCE_STAGE"),
+    ("agent-ssh", "emitted_ssh", "QUALIFY_SSH_SOURCE_STAGE"),
+    ("agent-vault", "emitted_vault", "QUALIFY_VAULT_SOURCE_STAGE"),
 ])
 def test_emitted_app_stages_and_runs_without_changing_selection(
     candidate: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -762,14 +1288,21 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
         "XDG_CONFIG_HOME": str(home / "config"), "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
         "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never",
     }
+    if name == "agent-vault":
+        environment = {key: value for key, value in environment.items() if not key.startswith("AGENT_VAULT_")}
     staged = _run_entry(
         slot / "bin/setup", "--stage", executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=120,
     )
     assert staged.returncode == 0, staged.stderr
     assert json.loads(staged.stdout)["state"] == "staged"
+    entry_args = ("service", "--support-json") if name == "agent-remote-driver" else (
+        ("version",) if name in {"agent-codespaces", "agent-containers"} else ("--version",)
+    )
+    if name == "agent-vault":
+        entry_args = ("invocation-contract", "--json")
     launched = _run_entry(
-        slot / name, "--version", executable=shell, shell="sh",
+        slot / name, *entry_args, executable=shell, shell="sh",
         cwd=home, environment=environment, timeout=30,
     )
     assert launched.returncode == 0, launched.stderr
@@ -785,11 +1318,157 @@ def test_emitted_app_stages_and_runs_without_changing_selection(
             cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
         )
         assert client_only.returncode == 0, client_only.stderr
+    elif name == "agent-remote-driver":
+        assert json.loads(launched.stdout)["contract"] == "copilot-driver.service.commands"
+    elif name == "agent-vault":
+        assert json.loads(launched.stdout)["schema"] == "agent-vault.invocation"
+        assert not (home / ".agent-vault").exists()
     else:
         assert name in launched.stdout
     if name == "agent-bridge":
         _assert_staged_bridge_bundles(slot, home, environment)
         _assert_staged_bridge_lifecycle(slot, home, environment, tmp_path)
+    if name == "agent-codespaces":
+        help_result = _run_entry(
+            slot / name, "--help", executable=shell, shell="sh",
+            cwd=home, environment=environment, timeout=30,
+        )
+        assert help_result.returncode == 0 and "copilot" in help_result.stdout, help_result.stderr
+        receiving = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from io import BytesIO; from zipfile import ZipFile; "
+                "from agent_codespaces.portable_mux_launch import build_receiving_policy_check; "
+                "from repository_policy.receiving import build_receiving_policy_archive; "
+                "assert callable(build_receiving_policy_check); "
+                "_, payload = build_receiving_policy_archive(); "
+                "with_archive = ZipFile(BytesIO(payload)); "
+                "assert with_archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert with_archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert receiving.returncode == 0, receiving.stderr
+    if name == "agent-containers":
+        _write(home, "fixture-fleet.yaml", "fleets:\n  sample:\n    image: fixture\n")
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; from io import BytesIO; "
+                "from pathlib import Path; from zipfile import ZipFile; "
+                "from agent_containers.plugin_config import load_fragment; "
+                "from agent_containers.hosting_policy import require_portable_hosting; "
+                "from repository_policy.receiving import build_receiving_policy_archive; "
+                "fragment = load_fragment('fixture', Path('fixture-fleet.yaml')); "
+                "assert fragment.fleets == {'sample': {'image': 'fixture'}}; "
+                "assert callable(require_portable_hosting); assert find_spec('paramiko') is None; "
+                "_, payload = build_receiving_policy_archive(); archive = ZipFile(BytesIO(payload)); "
+                "assert archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+    if name == "agent-dispatch":
+        client = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; "
+                "from httpx import MockTransport, Response; "
+                "from agent_dispatch.client import DispatchClient; "
+                "assert find_spec('agent_dispatch_service') is None; "
+                "assert find_spec('mcp') is None\n"
+                "def reply(request):\n"
+                "    assert request.method == 'GET' and request.url.path == '/tasks'\n"
+                "    assert request.url.params['repo'] == 'fixture'\n"
+                "    return Response(200, json=[{'id': 'fixture-task'}])\n"
+                "with DispatchClient('http://127.0.0.1', transport=MockTransport(reply)) as client:\n"
+                "    assert client.list(repo='fixture') == [{'id': 'fixture-task'}]\n"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert client.returncode == 0, client.stderr
+    if name == "agent-pull-requests":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; "
+                "from agent_pull_requests.github_contract import parse_repo_slug; "
+                "from agent_pull_requests.standalone_worktree import canonical_provider_authority; "
+                "assert parse_repo_slug('example/project') == ('example', 'project'); "
+                "assert canonical_provider_authority('github', 'https://api.github.com') == 'https://github.com'; "
+                "assert all(find_spec(p) is None for p in ('agent_pull_requests_service', 'fleet_manager'))"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+    if name == "agent-machines":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.metadata import distribution; from pathlib import Path; "
+                "import installation_context; from installer_readiness import graph; "
+                "owner = distribution('agent-installation-context'); "
+                "expected = owner.locate_file('installation_context.py'); "
+                "assert Path(installation_context.__file__).resolve() == Path(expected).resolve(); "
+                "assert graph.normalize_source is installation_context.normalize_source"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+    if name == "agent-mcp":
+        base = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c",
+             "from importlib.util import find_spec; assert find_spec('agent_remote_driver') is None"],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert base.returncode == 0, base.stderr
+        headed = home / "headed-env"
+        extra_environment = {**environment, "UV_PROJECT_ENVIRONMENT": str(headed)}
+        synced = processes.run(
+            [uv, "sync", "--project", str(slot), "--python", str(slot / ".venv/bin/python"),
+             "--no-dev", "--extra", "headed"],
+            cwd=home, env=extra_environment, text=True, deadline=time.monotonic() + 120,
+        )
+        assert synced.returncode == 0, synced.stderr
+        import_only = processes.run(
+            [str(headed / "bin/python"), "-I", "-c", (
+                "from importlib.metadata import distribution; from pathlib import Path; "
+                "from agent_remote_driver.headed import launcher; "
+                "owner = distribution('agent-copilot-driver-core'); "
+                "assert Path(launcher.__file__).resolve() == "
+                "Path(owner.locate_file('agent_remote_driver/headed/launcher.py')).resolve()"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert import_only.returncode == 0, import_only.stderr
+    if name == "agent-remote-driver":
+        local = processes.run(
+            [str(slot / ".venv/bin/python"), "-I", "-c", (
+                "from importlib.util import find_spec; from pathlib import Path; from zipfile import ZipFile; "
+                "import agent_remote_driver_app as app; "
+                "from agent_remote_driver_app.connector import _assets; "
+                "from agent_remote_driver.session_host.bundle import build_session_host_bundle; "
+                "assert find_spec('copilot') is None; "
+                "assets = _assets(Path(app.__file__).parent / '_runtime_assets'); "
+                "assert assets['extensions/agent-remote-driver/native-connector.json']; "
+                "bundle, _ = build_session_host_bundle(Path('bundles')); archive = ZipFile(bundle); "
+                "assert archive.read('licenses/agent-repository-policy-0.txt'); "
+                "assert archive.read('licenses/PyYAML-0.txt')"
+            )],
+            cwd=home, env=environment, text=True, deadline=time.monotonic() + 30,
+        )
+        assert local.returncode == 0, local.stderr
+        assert not (app_root / "connector-marketplace").exists()
+    if name == "agent-ssh":
+        registry = home / "registry.json"
+        registry.write_text(json.dumps({"transport": "direct", "machines": [
+            {"name": "fixture", "hostname": "fixture.example.invalid", "user": "example"},
+        ]}), encoding="utf-8")
+        recipe = home / "module.yaml"
+        shutil.copyfile(ROOT / "plugins/agent-ssh/contract/examples/direct.module.yaml", recipe)
+        local = _run_entry(
+            slot / name, "emit-profile", str(registry), "--module", str(recipe), "--print",
+            executable=shell, shell="sh", cwd=home, environment=environment, timeout=30,
+        )
+        assert local.returncode == 0, local.stderr
+        assert "Host fixture\n" in local.stdout and "HostName fixture.example.invalid" in local.stdout
+        assert not (home / ".ssh").exists()
     assert selector.read_bytes() == b"0.9\n"
     assert _seal(foreign) == before
 

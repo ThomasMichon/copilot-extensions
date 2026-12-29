@@ -143,7 +143,10 @@ def validate_report(value: Any) -> dict[str, Any]:
 async def _observe_hosts(
     request: Any,
     hosts: list[str],
-    *, deadline: float | None = None, coverage: CoverageRound | None = None,
+    *,
+    deadline: float | None = None,
+    coverage: CoverageRound | None = None,
+    include_retained_managed: bool = False,
     activity_focus: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     from .bridge_declared_fleet import is_local_route
@@ -156,7 +159,9 @@ async def _observe_hosts(
     admissions = _host_admissions(request.app.state)
     use_cooldown = admissions is not None and len(selected) > 1
     limit = asyncio.Semaphore(HOST_CONCURRENCY)
-    focus: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
+    options: dict[str, Any] = {"activity_focus": activity_focus} if activity_focus is not None else {}
+    if include_retained_managed:
+        options["include_retained_managed"] = True
 
     async def read(host: str) -> tuple[str, dict[str, Any]]:
         local_route = is_local_route(resolver, host)
@@ -187,10 +192,17 @@ async def _observe_hosts(
                         coverage.observe_answer(host)
                 if local_route:
                     result = await asyncio.wait_for(
-                        inventory(request, local_only=True, **focus), HOST_TIMEOUT
+                        inventory(request, local_only=True, **options), HOST_TIMEOUT,
                     )
                 else:
-                    result = await asyncio.wait_for(service.bridge_inventory(host, **focus), HOST_TIMEOUT)
+                    if include_retained_managed:
+                        try:
+                            coro = service.bridge_inventory(host, **options)
+                        except TypeError:
+                            coro = service.bridge_inventory(host)
+                    else:
+                        coro = service.bridge_inventory(host, **options)
+                    result = await asyncio.wait_for(coro, HOST_TIMEOUT)
                 validated = validate_report(result)
                 if coverage is not None:
                     coverage.observe_answer(host)
@@ -201,6 +213,12 @@ async def _observe_hosts(
                 return host, {
                     **validated,
                     "availability": "available",
+                    **({"local": True} if local_route else {}),
+                    **(
+                        {"retained_complete": type(result.get("identity_version")) is int and result["identity_version"] >= 3}
+                        if include_retained_managed
+                        else {}
+                    ),
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1

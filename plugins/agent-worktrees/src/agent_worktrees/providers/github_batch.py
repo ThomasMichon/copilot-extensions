@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import math
+import subprocess
 import time
 from typing import Any
 
@@ -44,6 +45,13 @@ def snapshots(
     admission: ObservationAdmissionDeferred | None = None
     stop_reason = ""
     attempts = points = 0
+    launched = False
+
+    def invoke(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal launched
+        launched = True
+        return run_cli(*args, **kwargs)
+
     while active := [member for member in members if not member.reason and not member.complete]:
         if attempts >= max_requests or time.monotonic() >= deadline:
             stop_reason = "operation-budget-exhausted"
@@ -52,7 +60,7 @@ def snapshots(
             attempts += 1
             reply = read_query(
                 repository, tuple(member.request() for member in active),
-                credentials=credentials, deadline=deadline, invoke=run_cli,
+                credentials=credentials, deadline=deadline, invoke=invoke,
             )
             backoff = _backoff(reply)
             if backoff is not None:
@@ -83,7 +91,9 @@ def snapshots(
             stop_reason = "local-admission-deferred"
             break
         except ObservationCredentialError:
-            stop_reason = "credential-or-transport-unavailable"
+            stop_reason = (
+                "credential-or-transport-unavailable" if launched else "no-query-launched"
+            )
             break
         except (ValueError, TypeError, AttributeError, KeyError):
             stop_reason = "invalid-provider-evidence"

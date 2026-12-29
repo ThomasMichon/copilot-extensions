@@ -255,3 +255,45 @@ authorization headers.
   `close`, `abandon`, and `status --resolve-threads`) immediately invalidate
   mutable cached facets at confirmed write boundaries while preserving
   immutable revision-bound artifacts.
+
+## GitHub REST request budgeting and ETag caching
+
+Standalone GitHub REST v3 requests routed through `GitHubProtocolDriver._rest`
+(including `poll_pull_rest` and `standalone_rest_poll_pull`) share a
+process-local, per-credential request budget and bounded LRU conditional ETag
+cache (`github_rest_budget.py`).
+
+- **Identity and endpoint isolation:** buckets and ETag entries are keyed by
+  canonical REST base URL plus a SHA-256 fingerprint of `(auth_kind, account,
+  token)`. Raw tokens and `Authorization` headers are never stored or reported.
+  Active buckets are bounded by `max_identities` (default `64`); once all slots
+  are active, additional identities defer rather than evicting live quota state.
+- **Conditional ETag GETs (`304 Not Modified`):** cached `GET` responses send
+  `If-None-Match` and serve deep-copied cached payloads on `304` without
+  charging the local rolling window. Caller-supplied conditional headers are
+  passed through unchanged without synthesizing `200` and are also excluded from
+  local charging on `304`. Uncacheable `200`s, `401`/`403`/`404`/`410`
+  responses, and `2xx` mutations invalidate affected PR cache entries.
+- **Watch reserve and deferral:** non-watch reads (`lane="read"`) defer with
+  `RestBudgetExceededError` (`reason="watch_reserve_protected"`, HTTP `429`,
+  transient) before consuming the configured watch reserve, preserving remaining
+  capacity for `lane="watch"` polling reads. Independent mutations honor active
+  provider cooldowns while post-commit follow-ups (label attachment after PR
+  creation, branch deletion after merge) preserve the primary write result.
+- **Rate-limit cooldown recovery:** HTTP `429` and rate-limit `403` responses
+  record a monotonic cooldown from `Retry-After` or primary
+  `X-RateLimit-Remaining: 0` + `X-RateLimit-Reset` without evicting valid
+  cached credentials or cached ETags. Plain permission `403` responses are not
+  classified as rate-limit cooldowns.
+- **Environment controls:**
+  - `AGENT_PULL_REQUESTS_GITHUB_REST_BUDGET`: rolling 1-hour local request cap
+    per identity (default `5000`; invalid values fall back to the default).
+  - `AGENT_PULL_REQUESTS_GITHUB_REST_WATCH_RESERVE`: requests reserved for
+    `lane="watch"` reads (default `500`, clamped below both local and observed
+    server limits).
+- **Daemon status reporting:** `WatchDaemon.status()` and `health` include a
+  `github_rest_budget` object (`protocol: "agent-pull-requests.github-rest-budget/v1"`,
+  `scope: "process-local-per-credential-rest"`, `covers: "github_protocol_driver._rest"`).
+  Before any REST call runs, `observed` is `false` and server-header fields
+  (`server_limit`, `server_remaining`, `server_reset_at`) remain `null`.
+

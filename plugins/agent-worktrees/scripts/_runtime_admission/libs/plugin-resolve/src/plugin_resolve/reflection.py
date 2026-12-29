@@ -141,7 +141,7 @@ def subset(
         if path.name.lower() in {"readme.md", "contributing.md", "license"}:
             continue
         if path.name != "plugin.json" and not set(relative.parts).intersection(
-            {"skills", "agents", "instructions", "references", "scripts", "hooks", "extensions"}
+            {"skills", "runbooks", "agents", "instructions", "references", "scripts", "hooks", "extensions"}
         ):
             continue
         if path.stat().st_size > 2_000_000:

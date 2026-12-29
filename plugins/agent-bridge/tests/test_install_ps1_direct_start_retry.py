@@ -20,17 +20,18 @@ from pathlib import Path
 
 import pytest
 
-_INSTALL_PS1 = Path(__file__).resolve().parents[1] / "scripts" / "install.ps1"
+from test_install_ps1_forwarded_route import _extract_function
 
 
-def _invoke_start() -> str:
-    text = _INSTALL_PS1.read_text(encoding="utf-8-sig")
-    start = text.index("function Invoke-Start {")
-    return text[start:text.index("\nfunction ", start + 1)]
+def _start_functions() -> str:
+    return "\n".join(
+        _extract_function(name)
+        for name in ("Test-BridgeTaskDisabled", "Get-BridgeScheduledTask", "Invoke-Start")
+    )
 
 
-def test_direct_start_runs_with_continue_and_restores_the_preference():
-    body = _invoke_start()
+def test_direct_start_runs_with_continue_and_restores_the_preference() -> None:
+    body = _extract_function("Invoke-Start")
     call = body.index("& $LinkPython -m agent_bridge service start --direct")
     relax = body.rindex("$ErrorActionPreference = 'Continue'", 0, call)
     restore = body.index("$ErrorActionPreference = $prevEAP", call)
@@ -39,7 +40,7 @@ def test_direct_start_runs_with_continue_and_restores_the_preference():
 
 
 def _hosts() -> list[str]:
-    hosts = []
+    hosts: list[str] = []
     if sys.platform == "win32":
         hosts += [h for h in (shutil.which("powershell"),) if h]
     return hosts
@@ -47,7 +48,7 @@ def _hosts() -> list[str]:
 
 @pytest.mark.skipif(not _hosts(), reason="Windows PowerShell 5.1 is not available")
 @pytest.mark.parametrize("host", _hosts())
-def test_failed_direct_starts_are_drained_and_retried(tmp_path, host):
+def test_failed_direct_starts_are_drained_and_retried(tmp_path: Path, host: str) -> None:
     fake_python = tmp_path / "python.cmd"
     fake_python.write_text("@echo daemon did not become healthy 1>&2\r\n@exit /b 1\r\n")
     script = tmp_path / "harness.ps1"
@@ -68,7 +69,7 @@ def test_failed_direct_starts_are_drained_and_retried(tmp_path, host):
         "function Write-Fail { param($m) Write-Host \"FAIL $m\" }\n"
         "function Write-Ok { param($m) Write-Host \"OK $m\" }\n"
         "function Write-Skip { param($m) Write-Host \"SKIP $m\" }\n"
-        + _invoke_start()
+        + _start_functions()
         + "\nInvoke-Start\n",
         encoding="utf-8-sig",
     )
@@ -88,7 +89,7 @@ def test_failed_direct_starts_are_drained_and_retried(tmp_path, host):
 
 @pytest.mark.skipif(os.name != "nt", reason="isolated Windows installer startup")
 @pytest.mark.parametrize("task", ["missing", "module-unavailable", "disabled"])
-def test_direct_start_needs_no_task_but_respects_disabled_intent(tmp_path, task):
+def test_direct_start_needs_no_task_but_respects_disabled_intent(tmp_path: Path, task: str) -> None:
     fake_python = tmp_path / "python.cmd"
     fake_python.write_text("@echo START %*\r\n@exit /b 0\r\n")
     script = tmp_path / "start.ps1"
@@ -96,7 +97,7 @@ def test_direct_start_needs_no_task_but_respects_disabled_intent(tmp_path, task)
         "[pscustomobject]@{State='Disabled'}" if task == "disabled" else "$null"
     )
     script.write_text(
-        "$ErrorActionPreference='Stop'\n"
+        "$ErrorActionPreference='Stop'; Set-StrictMode -Version 2.0\n"
         f"$LinkPython='{fake_python}'; $TaskName='fixture-only'\n"
         "function Test-ActiveIsForward { $false }\n"
         "function Get-RunningProcess { $null }\n"
@@ -108,12 +109,13 @@ def test_direct_start_needs_no_task_but_respects_disabled_intent(tmp_path, task)
         + "function Start-ScheduledTask { throw 'scheduler startup forbidden' }\n"
         "function Stop-DaemonProcesses { throw 'daemon stop forbidden' }\n"
         "function Write-Step { param($m) }; function Write-Ok { param($m) }\n"
-        + _invoke_start() + "\nInvoke-Start\n",
+        + _start_functions() + "\nInvoke-Start\n",
         encoding="utf-8-sig",
     )
     result = subprocess.run(
         [_hosts()[0], "-NoProfile", "-NonInteractive", "-File", str(script)],
-        capture_output=True, text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if task == "disabled":
         assert result.returncode != 0

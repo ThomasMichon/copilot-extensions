@@ -3671,11 +3671,17 @@ and product-verified session-stamped lifecycle-gate forms at the default root.
 Source-bearing legacy commands may also match the installed deployment's
 recorded artifact path, rendered through the current trusted writer. That path
 is literal template data, never a source to execute or project-command ownership.
-Logger also admits the complete byte-exact pre-queue global PowerShell writer
-family recorded at `bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2`. These are
-read-only recognition templates, not programs to execute. Default-root and
-paired-CMD checks remain mandatory, edited siblings remain foreign, and this
-does not establish project-command or installation-cell ownership.
+With no candidate commands, the matcher validates the module and root paths
+without reading payload sources. With candidates, missing or malformed trusted
+sources refuse ownership. Fixed-default-root wrappers never belong to a
+custom-root uninstall; writers that support custom roots are rendered against
+the exact selected root. The caller owns ordinary-file and installation custody.
+Logger also recognizes the pre-queue global PowerShell family recorded at
+`bea4d7bb70c2ec727b2f38caeff9ec84eaca26c2` using command-bound SHA-256 digests of
+the complete bodies after the same BOM and CRLF normalization as current
+templates. The full bodies remain in `tools/fixtures/logger-pre-queue`, not in
+every packaged installer. They are never executed. Default-root and paired-CMD
+checks remain mandatory; edited siblings stay foreign.
 
 Native Linux daemon STOP uses the separate co-packaged
 `installer_engine_stop.py`; the finite-removal helper still never stops a
@@ -4645,6 +4651,13 @@ and content hash before mutation, including recovery-stage writes. Reading the
 destination after a producer returns never confers ownership: a peer's new file
 with identical bytes remains foreign.
 
+The receipt header is published with an atomic no-replace rename that preserves
+the staged file's identity and single link. On Linux, the publisher uses libc's
+`renameat2` when available. If libc lacks that symbol, the publisher uses the
+kernel's `renameat2` syscall only for a known architecture and pointer width.
+If neither path can publish the receipt, the publisher fails without replacing
+the target.
+
 Native Python validates opaque producer receipts and performs their recovery;
 shell `stat` output is not interchangeable with native Python file identity.
 Required missing, corrupt or insufficient proof refuses the whole restoration
@@ -4842,6 +4855,13 @@ budget, and cannot turn an already-exited child's success into a timeout.
 Storage failure retains the original direct-presentation path where possible;
 a lost range is reported rather than overtaken by later output.
 Indefinitely blocked or slow parents can still lose optional live presentation.
+For retained Windows installers, console forwarding is best-effort even when
+archival is disabled. A failed relay is detached and reaped, and incomplete
+forwarding adds a fixed warning to the returned stderr. This warning does not
+replace the producer's exit, readiness, or publication receipt.
+The guardian signals captured child activity separately from forwarding, so
+relay loss does not expire the caller's quiet window while the child is still
+producing output. The absolute execution deadline still applies.
 `presentation-loss.json` and
 `COPILOT_EXTENSIONS_DIAGNOSTICS_PRESENTATION_MISSING=1` distinguish that loss
 from capture failure and preserve the primary native result. These records do

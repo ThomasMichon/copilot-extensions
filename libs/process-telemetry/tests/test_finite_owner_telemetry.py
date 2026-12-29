@@ -43,7 +43,12 @@ def _readback(root: Path) -> list[dict[str, Any]]:
 
 
 def test_registry_pairs_each_owner_with_one_schema() -> None:
-    assert SOURCES["agent-bridge"] == ("bridge.lifecycle.v1",)
+    assert SOURCES["agent-bridge"] == ("bridge.lifecycle.v1", "bridge.anomaly.v1")
+    assert SinkSlot().configure_commands(source="agent-bridge").source_schema == "bridge.lifecycle.v1"
+    anomaly_owner = SinkSlot().configure_commands(
+        source="agent-bridge", source_schema="bridge.anomaly.v1",
+    )
+    assert (anomaly_owner.source, anomaly_owner.source_schema) == ("agent-bridge", "bridge.anomaly.v1")
     assert SOURCES["agent-dispatch"] == ("dispatch.lifecycle.v1",)
     owner = SinkSlot().configure_commands(source="agent-worktrees", source_schema="hook.lifecycle.v1")
     assert (owner.source, owner.source_schema) == ("agent-worktrees", "hook.lifecycle.v1")
@@ -144,6 +149,30 @@ def test_pr_activity_projection_has_no_identity_fields() -> None:
         "kind": "pr", "action": "label", "outcome": "success", "reason": "none",
         "label_result": "applied", "duration_ms": 12,
     }
+
+
+def test_worktrees_v2_schema_registered_and_projects_closed_failure_reasons() -> None:
+    assert SOURCES["agent-worktrees"] == (
+        "worktrees.lifecycle.v1",
+        "worktrees.lifecycle.v2",
+        "hook.lifecycle.v1",
+    )
+    owner = SinkSlot().configure_commands(source="agent-worktrees")
+    assert owner.source_schema == "worktrees.lifecycle.v1"
+
+    offered_v2, project_v2 = for_schema("worktrees.lifecycle.v2")
+    event = {
+        "kind": "stage", "stage": "worktree_resume", "outcome": "timeout",
+        "reason": "native_seed_timeout", "duration_ms": 30000, "attempt": 1,
+        "path": "/private/worktree", "error": "sensitive stderr",
+    }
+    assert project_v2(offered_v2(event)) == {
+        "kind": "stage", "stage": "worktree_resume", "outcome": "timeout",
+        "reason": "native_seed_timeout", "duration_ms": 30000, "attempt": 1,
+    }
+    offered_v1, project_v1 = for_schema("worktrees.lifecycle.v1")
+    with pytest.raises(ValueError):
+        project_v1(offered_v1(event))
 
 
 def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:

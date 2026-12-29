@@ -1411,3 +1411,130 @@ def test_snapshot_batch_partial_fallback_failure_advances_cursor_only_past_commi
     # Only PR #1 committed before PR #2 failed, so rotation must advance by 1
     # (pointing directly at PR #2 on the next cycle, not past PRs #2..#4).
     assert owner._repository_cursor == 1
+
+
+def test_no_query_launched_settles_fence_preserves_holds_and_records_local_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    now = 2000.0
+    clock = [now]
+    selected = binding(tmp_path)
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0],
+        repository_cache=True, repository_continuing=True, repository_activity=True,
+        github_snapshot_batches=True, stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+    identity = selected.repository_identity
+    assert identity is not None
+    scope_key = scope(identity)
+
+    # Pre-seed an expired secondary_until hold to verify settlement preserves prior holds.
+    admission = BatchAdmission(store)
+    op = admission.begin(scope_key, expires_at=5000)
+    assert op is not None
+    admission.finish(
+        scope_key, op,
+        {"resource": "shared-secondary", "not_before": now - 5.0, "reason": "provider-throttled"},
+        expires_at=5000,
+    )
+
+    no_query_env: Document = {
+        "schema": "agent-worktrees.pr-snapshot-batch", "version": 1,
+        "provider": "github", "api_base": "https://api.github.com",
+        "endpoint": "https://api.github.com/graphql", "repo": "owner/repository",
+        "results": [
+            {"pr": 1, "outcome": "unavailable", "reason": "no-query-launched", "snapshot": None},
+            {"pr": 2, "outcome": "unavailable", "reason": "no-query-launched", "snapshot": None},
+        ],
+        "quota": None, "backoff": None,
+        "credential_acquisitions": 1, "query_attempts": 1,
+        "validated_primary_points": 0, "stop_reason": "no-query-launched",
+    }
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--contract" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "protocol": "agent-worktrees.pr-inventory/v1", "providers": ["github", "gitea"],
+                "credential": "observe/per-request", "effects": "none",
+                "snapshot_request_budget": 64, "snapshot_capture_bytes": 1_048_584,
+                "snapshot_batch": native[1],
+            }), "")
+        if argv[1:3] == ["pr-watch", "inventory"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "schema": "agent-worktrees.pr-inventory", "version": 1, "provider": "github",
+                "api_base": "https://github.com", "repo": "owner/repository",
+                "outcome": "complete", "numbers": [1, 2], "pages": 1,
+                "error": "", "max_pages": 4, "max_pulls": 200,
+            }), "")
+        assert argv[1:3] == ["pr-watch", "snapshot-batch"]
+        return subprocess.CompletedProcess(argv, 0, json.dumps(no_query_env), "")
+
+    monkeypatch.setattr(repository_native, "run_command", fake_run)
+    recorded_outcomes: list[bool] = []
+    real_record = owner._record_read_outcome
+
+    def spy_record(b: NativeObservationBinding, *, succeeded: bool, pr_keys: Any = ()) -> None:
+        recorded_outcomes.append(succeeded)
+        real_record(b, succeeded=succeeded, pr_keys=pr_keys)
+
+    monkeypatch.setattr(owner, "_record_read_outcome", spy_record)
+
+    result = owner.cycle(expires_at=5000)
+    assert result["observed"] == 0
+    assert BatchAdmission(store).allowed(scope_key, query=True, expires_at=5000)
+    doc = json.loads(store.path.read_text(encoding="utf-8"))
+    state = doc["github_snapshot_batches"]
+    row = next(r for r in state["scopes"] if r["key"] == scope_key)
+    assert row["pending"] is None
+    assert row["secondary_until"] == now - 5.0
+    assert "recoveries" not in state
+    assert recorded_outcomes == [False]
+
+
+@pytest.mark.parametrize("mutation", [
+    {"quota": {"cost": 1, "remaining": 99, "reset_at": "2099-01-01T00:00:00Z"}},
+    {"backoff": {"resource": "shared-secondary", "not_before": 9999999999.0, "reason": "retry-after"}},
+    {"validated_primary_points": 1},
+    {"query_attempts": 0, "credential_acquisitions": 0},
+    {"query_attempts": 2},
+    {"complete_first": True},
+])
+def test_no_query_launched_contradictory_evidence_keeps_pending_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any, mutation: dict[str, Any],
+) -> None:
+    store, owner, _projection, _calls, control = setup(tmp_path, monkeypatch, native)
+    control["numbers"] = [1, 2]
+    mut = dict(mutation)
+    complete_first = mut.pop("complete_first", False)
+    value: Document = {
+        "schema": "agent-worktrees.pr-snapshot-batch", "version": 1,
+        "provider": "github", "api_base": "https://api.github.com",
+        "endpoint": "https://api.github.com/graphql", "repo": "owner/repository",
+        "results": [
+            {
+                "pr": 1,
+                "outcome": "complete" if complete_first else "unavailable",
+                "reason": "" if complete_first else "no-query-launched",
+                "snapshot": native[0](1) if complete_first else None,
+            },
+            {"pr": 2, "outcome": "unavailable", "reason": "no-query-launched", "snapshot": None},
+        ],
+        "quota": None, "backoff": None,
+        "credential_acquisitions": 1, "query_attempts": 1,
+        "validated_primary_points": 0, "stop_reason": "no-query-launched",
+    }
+    value.update(mut)
+
+    def invoke(*_args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        kwargs["on_admitted"]()
+        return subprocess.CompletedProcess([], 0, json.dumps(value), "")
+
+    monkeypatch.setattr(snapshot_batch_native, "_invoke", invoke)
+    assert owner.cycle(expires_at=int(time.time()) + 60)["observed"] == 0
+    identity = binding(tmp_path).repository_identity
+    assert identity is not None
+    assert not BatchAdmission(store).allowed(
+        scope(identity), query=False, expires_at=int(time.time()) + 60,
+    )

@@ -9,10 +9,10 @@ description: >
 
 # Repository harness-design guidance
 
-Read [the canonical skill](../../../plugins/customizing-copilot/skills/building-harnesses/SKILL.md)
+Read [the canonical skill](../../../plugins/customizing-copilot/runbooks/building-harnesses/RUNBOOK.md)
 in full and follow it for the requested task.
 
-The canonical skill base is `plugins/customizing-copilot/skills/building-harnesses/`,
+The canonical skill base is `plugins/customizing-copilot/runbooks/building-harnesses/`,
 relative to the repository root. Resolve its references, scripts, assets,
 `<skill-base>` and `<skill-dir>` from that directory, not this adapter.
 Do not install or activate a plugin merely to use this source.

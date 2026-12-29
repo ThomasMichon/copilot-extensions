@@ -1,6 +1,0 @@
-{
-  "comment": "Route POSIX pre/post tool hook compatibility entries to the selected Worktrees footprint without running the opposite client on missing or invalid evidence.",
-  "changes": [
-    {"plugin": "agent-worktrees", "type": "patch"}
-  ]
-}

@@ -81,23 +81,21 @@ class Matcher:
 
     def __init__(self, home: Path, *, windows: bool | None = None) -> None:
         self.windows = os.name == "nt" if windows is None else windows
-        self.home = str(home) if self.windows else str(home).replace("\\", "/")
+        self.home = str(home)
         apps_root = states.suite_root(home) / "apps"
         self.roots: list[tuple[str, str, str]] = []
         for app in states.APPLICATIONS:
             if app in states.SHARED_ROOTS:
                 continue
             for side, path in ((LEGACY, home / f".{app}"), (NEW, apps_root / app)):
-                raw = str(path) if self.windows else str(path).replace("\\", "/")
-                self.roots.append((self._fold(raw), app, side))
+                self.roots.append((self._fold(str(path)), app, side))
 
     def _fold(self, text: str) -> str:
         return text.replace("/", "\\").casefold() if self.windows else text
 
     def normalize(self, command: str) -> str:
-        home = self.home.replace("\\", "\\\\")
         pattern = _WINDOWS_HOME if self.windows else _POSIX_HOME
-        text = pattern.sub(lambda _found: home.replace("\\\\", "\\"), command)
+        text = pattern.sub(lambda _found: self.home, command)
         text = _TILDE.sub(lambda found: found.group(1) + self.home, text)
         return self._fold(text)
 
@@ -113,10 +111,19 @@ class Matcher:
             start = index + 1
         return False
 
-    def match(self, command: str) -> Match | None:
+    def match(self, command: str, *, systemd: bool = False) -> Match | None:
         """The side and apps ``command`` names; None for none, or an SSH carrier's root."""
         text = self.normalize(command)
-        hits = [(app, side) for root, app, side in self.roots if self._names(text, root)]
+        # Match only the exact escaped working directory of the scoped boot
+        # unit; keep the raw command for ledger identity and restore.
+        directories = {
+            line.removeprefix("WorkingDirectory=")
+            for line in command.splitlines() if line.startswith("WorkingDirectory=")
+        } if systemd and not self.windows else set()
+        hits = [
+            (app, side) for root, app, side in self.roots
+            if self._names(text, root) or ("%" in root and root.replace("%", "%%") + "/." in directories)
+        ]
         if not hits or any(app in states.SSH_CARRIERS for app, _side in hits):
             return None
         sides = {side for _app, side in hits}
@@ -199,7 +206,7 @@ class Registrations:
     def _matched(self) -> list[tuple[Registration, Match]]:
         return [
             (registration, match) for registration in self.backend.scan()
-            if (match := self.matcher.match(registration.command)) is not None
+            if (match := self.matcher.match(registration.command, systemd=registration.kind == SYSTEMD_UNIT)) is not None
         ]
 
     @staticmethod
@@ -324,6 +331,7 @@ class Registrations:
         sides comes back when it is selected again. A failure re-enables what
         this call disabled before raising, so nothing is left half held.
         """
+        self._finalize_named_publications()
         held = read_ledger(self.home)
         done: list[tuple[Registration, dict[str, Any] | None]] = []
         try:
@@ -369,6 +377,7 @@ class Registrations:
         then re-enables the held ones belonging to ``selected``. Returns the result
         and the registrations that could not be re-enabled, which stay held.
         """
+        self._finalize_named_publications()
         held = read_ledger(self.home)
         matched = self._matched()
         result: dict[str, Any] = {"held": [], "enabled": [], "missing": [], "changed": []}
@@ -400,3 +409,11 @@ class Registrations:
                 held.pop(key)
         _write_ledger(self.home, held)
         return result, errors
+
+    def _finalize_named_publications(self) -> None:
+        if isinstance(self.backend, backends.SystemdBackend):
+            from .footprint_named_supervisor_autostart import (
+                finalize_visible_before_registration_handoff,
+            )
+
+            finalize_visible_before_registration_handoff(self.home, self.backend)

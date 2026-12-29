@@ -182,6 +182,9 @@ def _emit_ended_and_drop(
     source: str,
     registered_at: float | None = None,
 ) -> None:
+    from ..live_exact_end_state import clear_live_subagents
+
+    clear_live_subagents(session_id)
     ended_seq: int | None = None
     store = getattr(request.app.state, "live_event_store", None)
     if store is not None:

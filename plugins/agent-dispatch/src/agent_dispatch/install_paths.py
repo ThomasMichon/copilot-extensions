@@ -11,7 +11,10 @@ import re
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .windows_wsl_adapter import WslAdapterPoller
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
@@ -434,6 +437,7 @@ def capture_supervisor_environment(
     base: Mapping[str, str] | None = None,
     service_env: dict[str, str] | None = None,
     coordinator_identity: str | None = None,
+    expand_profile_values: bool = True,
 ) -> dict[str, str]:
     """Build supervisor env from clean base + shared client pins + captured profile values."""
     original = dict(os.environ if base is None else base)
@@ -452,7 +456,10 @@ def capture_supervisor_environment(
     if profile_values is not None:
         for k, value in profile_values.items():
             _record_pre_overlay(pre_overlay, original, k)
-            _set_env_key(effective, k, _expand_service_env_value(value, effective))
+            _set_env_key(
+                effective, k, _expand_service_env_value(value, effective)
+                if expand_profile_values else value,
+            )
         _set_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV, profile_name)
     if pre_overlay:
         _set_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV, json.dumps(pre_overlay, sort_keys=True))
@@ -462,8 +469,13 @@ def capture_supervisor_environment(
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
 
 
-def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
+def coordinator_host_pin(env: Mapping[str, str]) -> str | None:
+    return _get_env_key(env, "AGENT_DISPATCH_HOST")
+
+
+def _config_from_env(env: Mapping[str, str], root: Path, bind_host: str | None) -> Any:
     from .config import Config, DEFAULT_HOST
+    from .netinfo import resolve_coordinator_bind_host
 
     def _truthy(name: str) -> bool:
         return (_get_env_key(env, name) or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -471,7 +483,10 @@ def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
     raw_install = (_get_env_key(env, INSTALL_DIR_ENV) or "").strip()
     install_root = Path(raw_install).expanduser() if raw_install else root
     return Config(
-        host=_get_env_key(env, "AGENT_DISPATCH_HOST") or DEFAULT_HOST,
+        host=(
+            resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(env), env=env, retry=False)
+            if bind_host is None else bind_host
+        ),
         db_path=_get_env_key(env, "AGENT_DISPATCH_DB") or str(install_root / "tasks.db"),
         pool_publication_enabled=_truthy("AGENT_DISPATCH_POOL_PUBLICATION"),
         relationship_admission=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_ADMISSION"),
@@ -485,11 +500,12 @@ def _identity_for_env(
     *,
     load_config_fn: Callable[[], Any],
     config_identity_fn: Callable[..., str],
+    bind_host: str | None,
 ) -> str:
     from . import config as config_mod
 
     if load_config_fn is config_mod.load_config:
-        return str(config_identity_fn(_config_from_env(service_env, root), base_dir=root))
+        return str(config_identity_fn(_config_from_env(service_env, root, bind_host), base_dir=root))
     with temporary_environment(service_env):
         return str(config_identity_fn(load_config_fn(), base_dir=root))
 
@@ -501,11 +517,13 @@ def coordinator_config_identity(
     config_identity_fn: Callable[..., str],
     base: Mapping[str, str] | None = None,
     captured: dict[str, str] | None = None,
+    bind_host: str | None = None,
 ) -> str:
     """Return the pre-profile coordinator config identity without supervisor leakage."""
     if captured is not None:
         return _identity_for_env(
             root, captured, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+            bind_host=bind_host,
         )
     if base is None:
         carried = _get_env_key(os.environ, COORDINATOR_CONFIG_IDENTITY_ENV)
@@ -516,6 +534,7 @@ def coordinator_config_identity(
     service_env = _validate_captured_root_pins(source, service_env, root, source_name="service.env")
     return _identity_for_env(
         root, service_env, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+        bind_host=bind_host,
     )
 
 
@@ -527,6 +546,7 @@ def successor_supervisor_environment(
     profile_values: dict[str, str] | None = None,
     profile_name: str = "supervisor.env",
     base: Mapping[str, str] | None = None,
+    bind_poller: WslAdapterPoller | None = None,
 ) -> dict[str, str]:
     """Refresh coordinator pins, config identity, and profile values for a successor."""
     source_env = os.environ if base is None else base
@@ -539,11 +559,20 @@ def successor_supervisor_environment(
     service_env = _validate_captured_root_pins(
         clean_base, service_env, root, source_name="service.env",
     )
+    bind_host = None
+    if bind_poller is not None:
+        from .config import DEFAULT_HOST
+        from .netinfo import resolve_coordinator_bind_host
+
+        bind_host = resolve_coordinator_bind_host(
+            DEFAULT_HOST, coordinator_host_pin(service_env), env=service_env, retry=False, poller=bind_poller,
+        )
     coord_id = coordinator_config_identity(
         root,
         load_config_fn=load_config_fn,
         config_identity_fn=config_identity_fn,
         captured=service_env,
+        bind_host=bind_host,
     )
     return capture_supervisor_environment(
         root,

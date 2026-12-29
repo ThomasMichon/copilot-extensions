@@ -933,6 +933,7 @@ def _load_config_uncached(
     project: str | None = None,
     _machine_binding: dict[str, str] | None = None,
     strict_inrepo_config: bool = False,
+    project_only: bool = False,
 ) -> Config:
     """Load and parse the layered project config.
 
@@ -979,6 +980,7 @@ def _load_config_uncached(
             setting and never persisted.
         strict_inrepo_config: Refuse malformed or duplicate YAML policy sources for finite
             selected-owner reads; ordinary callers retain fail-soft loading.
+        project_only: Resolve only the selected project's repository configuration.
 
     Returns:
         Parsed Config object.
@@ -1038,7 +1040,7 @@ def _load_config_uncached(
     # Build the set of repos to resolve: those named in the machine-local file,
     # plus the active project (so a convention-adopted repo with no
     # machine-local block still loads, with its anchor from the registry).
-    names = [n for n in machine_repos if isinstance(machine_repos[n], dict)]
+    names = [] if project_only else [n for n in machine_repos if isinstance(machine_repos[n], dict)]
     if repo_name and repo_name not in names:
         names.append(repo_name)
 
@@ -1193,6 +1195,7 @@ def load_config(
     include_knowledge_preferences: bool = True,
     project: str | None = None,
     strict_inrepo_config: bool = False,
+    project_only: bool = False,
 ) -> Config:
     """Load config; memoized inside ``cached_load_config_scope()`` (see
     :mod:`agent_worktrees.config_cache`), else identical to the unwrapped loader."""
@@ -1203,23 +1206,18 @@ def load_config(
             include_knowledge_preferences=include_knowledge_preferences,
             project=project,
             **({"strict_inrepo_config": True} if strict_inrepo_config else {}),
+            **({"project_only": True} if project_only else {}),
         )
 
 
 def load_project_config(
-    name: str, *, include_control_plane_related_pr: bool = True
+    name: str, *, include_control_plane_related_pr: bool = True,
+    strict_inrepo_config: bool = False, project_only: bool = False,
 ) -> Config:
     """Load one project's layered config without inheriting caller identity.
-    Args:
-        name: Project identity to load.
-        include_control_plane_related_pr: Forwarded to :func:`load_config`.
-            Callers resolving the *control-plane project itself* (see
-            ``_control_plane_related_pr_map``) must pass ``False`` here --
-            otherwise, when the control-plane anchor is the same project
-            already being loaded (the common case: a harness resolving
-            itself as its own control plane), this recurses into
-            ``_control_plane_related_pr_map`` -> ``load_project_config`` ->
-            ``load_config`` -> ``_control_plane_related_pr_map`` without end.
+
+    The control-plane reader disables ``include_control_plane_related_pr`` to
+    avoid recursively grafting its own related policies.
     """
     previous = active_project()
     set_active_project(name)
@@ -1228,6 +1226,8 @@ def load_project_config(
             project_dir(name) / "config.yaml",
             project=name,
             include_control_plane_related_pr=include_control_plane_related_pr,
+            **({"strict_inrepo_config": True} if strict_inrepo_config else {}),
+            **({"project_only": True} if project_only else {}),
         )
     finally:
         set_active_project(previous)
@@ -1622,7 +1622,7 @@ def _build_repo_config(
     )
 
 
-def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
+def _control_plane_related_pr_map(*, strict: bool = False) -> dict[str, dict[str, Any]]:
     """Map ``repo-name -> raw pr: block`` from the control plane's related index.
 
     A checked-in control-plane source may drive a FOREIGN repo's PR workflow --
@@ -1648,6 +1648,7 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
         from . import repos
         from . import state_root
 
+        strict_sources: config_acquisition.StrictOptions = {"strict": True} if strict else {}
         cp = related.find_control_plane_anchor()
         anchors: list[str | Path] = list(related.installed_plugin_related_anchors())
         if cp:
@@ -1657,7 +1658,7 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 cp_project = next(
                     (
                         entry.name
-                        for entry in repos.list_repos()
+                        for entry in repos.list_repos(**strict_sources)
                         if entry.local_path()
                         and related._anchor_key(cast(str, entry.local_path())) == cp_key
                     ),
@@ -1666,7 +1667,8 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 cp_sources = (
                     state_root.config_source_anchors(
                         load_project_config(
-                            cp_project, include_control_plane_related_pr=False
+                            cp_project, include_control_plane_related_pr=False,
+                            **({"strict_inrepo_config": True, "project_only": True} if strict else {}),
                         ),
                         base_anchor=cp,
                     )
@@ -1691,7 +1693,7 @@ def _control_plane_related_pr_map() -> dict[str, dict[str, Any]]:
                 )
         if not anchors:
             return {}
-        rc = related.read_related_grafted(anchors)
+        rc = related.read_related_grafted(anchors, **strict_sources)
         return {
             name: entry.pr
             for name, entry in rc.related.items()

@@ -283,3 +283,20 @@ def render_retired_projection_report(
                 print(f"        failed: {msg}")
     if len(items) > 8:
         print(f"      ... and {len(items) - 8} more checkout(s)")
+
+
+def render_ownership_summary(summary: dict[str, Any] | None) -> None:
+    """Render cheap ledger-only ownership counts pointing to ``--stitch-ownership``."""
+    if not isinstance(summary, dict) or not summary:
+        return
+    missing = _as_int(summary.get("bare_missing_owner"))
+    self_ref = _as_int(summary.get("self_referential_controllers"))
+    dup = _as_int(summary.get("duplicate_heads"))
+    if not (missing or self_ref or dup):
+        return
+    print(
+        f"  ! Worktree ownership ledger: {missing} bare worktree(s) missing owner_ref, "
+        f"{self_ref} self-referential controller(s), {dup} duplicate head(s) "
+        "(run `doctor --stitch-ownership` to inspect)"
+    )
+

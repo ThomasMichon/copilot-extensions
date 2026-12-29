@@ -4,6 +4,11 @@
 agent-worktrees <subcommand> [options]
 ```
 
+If stdout fails, the byte count describes output delivery, not the operation's
+outcome. Retry a read-only command in a fresh terminal. For a command that
+may have changed state, inspect or reconcile its original result or receipt
+before retrying, even if no output bytes arrived.
+
 ## Legacy management launchers
 
 Legacy global management launchers select external Python bytecode through the
@@ -628,6 +633,14 @@ base; already-provided base entries are not duplicated, and unmanaged local
 settings are preserved. Exact managed values are recorded in the local file so
 re-pointing can retire stale entries without deleting operator edits.
 
+When a knowledge marketplace points to the harness checkout's GitHub origin,
+composition can use a committed directory marketplace instead of registering
+the remote. The local catalog must be inside the checkout and uniquely match
+the remote marketplace name, using `manifestName` if set. A remote `ref` or
+`sha` prevents substitution. A remote `path` must match the local directory.
+Composition keeps operator settings and tool ownership in effect and only
+enables plugins that the local catalog lists unambiguously.
+
 The command is also the launcher's idempotent safety preflight. A stale,
 missing, unbound, or binding-mismatched **tracked harness pair** retires only
 marker-owned values that are still exact, preserves modified/operator values,
@@ -805,7 +818,7 @@ nor assumes a simultaneous fleet upgrade.
 | `claims retained [--worktree-id ID]` | Bounded read-only known descendant view, including settled child edges across local projects. Without an ID, CWD must already resolve to a tracked record; an untracked linked checkout is not adopted. `--json` returns `agent-worktrees.retained-worktrees` version 1: nodes, edges, explicit unresolved observations and `removal_authorized: false`. Defaults: `--max-depth 8`, `--max-nodes 256`, at most 4096 claims observed. Limits, cycles, unavailable/remote or other-environment records remain incomplete, not evidence of no retained allocations. No remote provider queries, mutations or arbitrary-directory scans. Each owner's normal cleanup must revalidate a separately authorized target. |
 | `claims` | The worktree's **resource-obligation ledger** (accountability for what it allocated; effort `resource-obligation-settlement`). `claims show [--worktree-id ID]` shows the full ledger; `claims owner <kind> <ref> [--json] [--all-states]` searches every registered project on this machine for the worktree(s) holding that outbound claim (held claims only by default); `claims add <kind> <ref> [--owner-ref <m/p/w>]` journals an outbound claim; `claims annotate <ref> --note <text>` attaches/updates a note on an already-existing claim (e.g. one an underlying tool auto-created) without release + re-add; `claims settle <ref> [--released]` marks it at-rest/released; `claims add derived <path> --creator <tool>` creates a derived output directory with a `.derived-claim.json` marker (worktree id + nonce) and opens a `derived` claim on it, refusing any path that already exists without a matching marker; `claims settle <path> --reclaim [--dry-run]` deletes exactly that one derived directory -- only when its marker/nonce match the ledger, it is inside this worktree's checkout, holds no Git-tracked files, contains no symlink/junction/reparse point and no live process uses it -- and then settles the claim (any failed check refuses and leaves the claim open; finalize and `claims sweep` never delete derived directories); `claims release <ref> [--remove]` retires one (for a derived claim the directory is kept); `claims handoff offer ...` offers exact held claims to another worktree, and `claims handoff accept <bundle-id>` atomically transfers them -- same-machine in-process, cross-machine by SSHing to the source machine's own project binstub for the source-side settle while the accepting machine commits the consumer-side ledger locally, fenced by the shared claim-handoff lease; `claims recover-custody <child-ref>` [recovers a retained child](#recover-ownership-of-a-retained-child-checkout) from a finalized parent; `claims sweep [--apply]` runs the never-wedge reclaim (flip a provably-gone+safe `active` claim → `abandoned`; dry-run default); `claims reconcile-at-rest [--worktree-id ID ...] [--apply]` is the dedicated legacy/GC close-out reconciliation command (`worktree-finality-and-obligations` design.md): releases lingering **at-rest-only** claims on existing records that predate/bypassed finalize's own automatic release-under-freeze, never an `active` one; no selector means every tracked record; dry-run by default; `claims orphans` lists the durable orphanage (obligations re-homed by a `finalize --abandon`); `claims cleanup [--worktree-id ID ...] [--claim-ref REF ...] [--apply]` is the acting consumer that reclaims matching orphaned resources (delete the CodeSpace, finalize the cross-repo worktree, release a PR only when its reference matches the configured provider and authority and the live provider confirms it merged) and drops settled entries. No selector means the entire orphanage. Same-machine, best-effort, dry-run by default; `claims transitive [--worktree-id ID]` lists every unsettled obligation anywhere in a worktree's whole subtree (itself + every worktree it created, transitively) -- a diagnostic convenience, never a substitute for the per-hop finalize gate; `claims history <ref>` prints the durable, ordered claim/release/settle/reassigned event history recorded for a claimed resource -- **today `pr`-kind only**, fed from the explicit claim-lifecycle write paths, `worktree run`'s own PR-claim persistence (both its live pending-ref settle site and its tested helper), an explicit claim-handoff bundle accept's transfer, plus a context-handoff cutover's implicit agent-bridge-style session reassignment (not yet an agent-dispatch task redrive -- an empty result is NOT proof nothing happened), locally plus, with `--remote`, merged with any mirrored remote events (`refs/agent-worktrees/claim-history/v1`, same shared store as the lease refs) -- an unreadable remote store warns on stderr rather than silently showing local-only history as complete |
 | `follow-ups` | The worktree's **itemized follow-up ledger** (worktree-finality-and-obligations effort; replaces the boolean-only `follow_up` flag). `follow-ups [id]` lists items + the effective open count; `follow-ups add <summary> [--ref <kind>:<value>]...` journals a new open item (`--ref` is repeatable; kinds: `resource-claim`\|`dispatch-task`\|`issue`\|`pull-request`\|`file`\|`effort`\|`other`) and reopens a `finalized` owner; `follow-ups resolve <id> [--result-ref <ref>]` marks one done; `follow-ups dismiss <id> --reason <text>` marks one explicitly not requiring action. The reserved id `legacy` explicitly settles the old boolean flag: resolve requires `--result-ref`; dismiss requires `--reason`. See [legacy settlement](#legacy-follow-up-settlement) below. An open (or `pending-transfer`) item counts as an open obligation the same way `status --follow-up` did, and blocks `cleanup`/`gc` the same way a held claim does. Transfer (`offer`/`accept`/`decline`) is not yet implemented |
-| `cleanup` | List and remove orphaned or finalized worktrees. Paired checkouts require `--worktree-id <harness-id> --paired`: both finalized members must pass the same lock-held cleanup operation with confirmed execution inactivity; `--force` is refused for this mode. Open/unconfirmed PRs and held outbound obligations block removal and archival, including `--force` and missing checkouts; see [cleanup safety details](../skills/worktree/references/cleanup-details.md). |
+| `cleanup` | List and remove orphaned or finalized worktrees. Paired checkouts require `--worktree-id <harness-id> --paired`: both finalized members must pass the same lock-held cleanup operation with confirmed execution inactivity; `--force` is refused for this mode. Open/unconfirmed PRs and held outbound obligations block removal and archival, including `--force` and missing checkouts; see [cleanup safety details](../skills/worktree/references/cleanup-details.md). Before invoking unpaired, no-ID `cleanup --json`, probe the selected executable with `cleanup --capabilities` (`agent-worktrees.cleanup-preview-capabilities/v1`, `read_only_json_preview: true`); older runtimes reject `--capabilities` at argument parsing without running `git fetch` or writing sidecars (unlike running `cleanup --json` directly on an older runtime). When supported, unpaired no-ID `cleanup --json` emits a strictly read-only preview report (`agent-worktrees.cleanup-preview/v1`, skipping `git fetch`, sidecar persistence, and optional Git index locks) that separates `eligible` preview candidates, `held_or_unknown` reasons, `preserved` non-eligible content, and `disk_space` (refusing `--clean`, `--reconcile-prs`, and `--force`). |
 | `dehydrate` / `rehydrate` / `hydration` | Reversible checkout storage (manual by default; automatic post-exit dehydration is opt-in). `dehydrate <id> [--plan]` removes a clean managed checkout (no `--force`) after writing `<checkout-parent>/.dehydrated/<id>.json`, keeping branch, record and agency; `rehydrate <id>` recreates it from the unchanged branch tip; `hydration --reconcile <id>` / `--recover [--apply]` / `--release-recovery-hold <id>` settle interrupted operations and lost tracking; `hydration --run-pending` runs one bounded opt-in automatic pass. `--json` and `--capabilities` on each. See [checkout dehydration](checkout-hydration.md) |
 | `gc` | Garbage-collect this project's worktrees on this machine: **claim-history mirror sync** (opt-in, `--mirror-claim-history` -- pushes not-yet-mirrored `claim_history` events to the shared store; runs FIRST, before any step below can delete the tracking records a legacy event's eligibility depends on) + tracked reap (cleanup verdict) + **managed system/bridge leak sweep** (`--no-managed` to skip) + orphan-directory sweep + **orphaned launcher-shell reap** (`--no-reap-shells` to skip) + `git worktree prune` + optional **lease-ref squash** (`--lease-gc`). `--dry-run` lists without removing; `--json` reports the managed + orphan + shell + lease + claim-history-mirror sweeps. Also runs automatically on the no-daemon cadence (picker launch + session end) |
 | `reap-sessions` | Reap leaked `wt-<id>` tmux/psmux sessions whose worktree is finalized/gone/untracked **and** idle past the grace window (spares attached/active/busy) |
@@ -1435,6 +1448,7 @@ Repos without `pr.roles` and non-GitHub providers keep their prior behavior.
 | `pr-abandon` | Explicitly abandon a genuinely superseded numbered PR after confirmation, or cancel one qualified unpublished local attempt with `--creation <pr-id> --expected-revision <revision> --reason <reason> --confirm`. Local cancellation is not provider closure or merge; see [eligibility and runtime contract](pr-creation-cancellation.md). |
 | `set-pr` | Record PR metadata (`--url`, `--number`) when the PR was opened out of band by a provider sub-agent |
 | `pr-status` | Show tracked PR metadata + live verdict / conflict / merge state and supported native gate evidence. `--repo <slug> --pr <n> --json` reads an explicit target through the same one-shot observation as `pr-watch snapshot`. Tracked mode prints the effective actor `flow:` and flags pull-forward once merged; `--no-live` stays offline. |
+| `pr-research` | Read-only lookup of a repository's live provider settings (`repos/<owner>/<repo>` + default branch protection) to suggest matching `pr:` policy keys; never writes config. On GitHub, `repos/<owner>/<repo>` retries only classified transient read errors within caller/acquisition deadlines and reports redacted single-line classified errors (`[rate_limit]`, `[server_error]`, `[timeout]`, `[network]`, `[authentication]`, `[forbidden]`, `[not_found]`, `[invalid_request]`). Shared watch/merge callers of `get_repo_policy` remain single-shot. |
 | `pr-nudge` | Ask this repo's bound automated reviewer (`pr.reviewer`, e.g. GitHub Copilot) to (re-)review the active PR. Nothing to nudge (unconfigured/unsupported) is reported, not an error; a successful request is async -- poll `pr-status`/`pr-watch` for a fresh verdict |
 | `pr-author-nudge --repo <target> --number <positive-number> --json` | Explicit target-qualified native reviewer request; optional `reviewer-request` author capability, initially enabled GitHub only. Preserves claimant and target policy; distinct from tracked `pr-nudge`. See [native author operations](../../agent-pull-requests/docs/author-operations.md#reviewer-requests-are-not-verdicts) for no-op, acceptance and unknown-result semantics |
 | `pr-thread-resolve --repo <target> --number <positive-number> --thread <native-id> --expected-candidate <fingerprint> --expected-thread <fingerprint> --operation-id <key> --json` | Optional ADO and GitHub selected discussion closure (positive numeric native thread ID on ADO; opaque GraphQL node ID on GitHub, never a numeric display index). Preserves claimant/target policy and uses the existing consumed-before-write ledger; never calls legacy bulk resolution. See [selected native resolution](../../agent-pull-requests/docs/author-operations.md#selected-native-thread-resolution) for evidence, permission and unknown-outcome semantics |
@@ -1626,7 +1640,12 @@ writing or stamping liveness.
 Reusing a request ID with different filters also refuses.
 It never falls back to caller-side scans or saved rows and cannot be combined
 with `--follow` or `--passive`. `--fresh` alone is still a publication read,
-not this explicit reconciliation.
+not this explicit reconciliation. For a full project-wide publication barrier,
+`list --json --current --refresh` (without `--worktree-id`, `--codename`,
+`--stream`, `--follow`, `--cache-only`, or `--passive`) requires the resident's
+`worktrees-project-refresh-v1` capability, runs a coalesced full project sweep
+with fresh display observations, and returns a `project_refresh`
+`{request_id, generation, revision}` receipt.
 
 An installed tmux binary with no running server is a healthy empty session
 inventory, not a failed probe. Its recognized no-server responses do not block
@@ -2487,7 +2506,13 @@ to the effort after release.
 
 `repos gh <repo> -- <gh arguments...>` runs GitHub CLI with the repository's
 resolved account. Keep using this scoped entry rather than switching to an
-ambient `gh` account when a shell argument fails. For PR/issue creation,
+ambient `gh` account when a shell argument fails. For supported
+repository-scoped `pr`, `issue`, `run`, `release`, `workflow`, and `repo`
+command forms, `repos gh` supplies `-R <owner/repo>` (or positional
+`<owner/repo>` for `repo view`) from the selected repository whenever the
+forwarded command lacks an explicit repository selector; explicit selectors
+(`-R`/`--repo`, URL targets, or positional repository arguments) are preserved,
+and `api` and `auth` receive no repository flags. For PR/issue creation,
 description edits (`pr edit`, `issue edit`, and `api` `PATCH`), and PR/issue
 comments/reviews, `repos gh` automatically stamps source-worktree and
 controlling agent-worktree attribution (`<!-- agent-worktrees:source ... -->`)
@@ -2502,9 +2527,12 @@ the account and publication policy; it does not select the source worktree.
 **Windows PowerShell with a `.ps1` entry:** quote comma-joined values such as
 `--json 'number,title'` and `--label 'bug,triaged'`. PowerShell evaluates an
 unquoted literal `number,title` as an array before the script starts; forwarding
-`@args` cannot recover the lost grouping. This differs from a native `gh.exe`
-invocation and can also break a command that combines `--json` with a correctly
-quoted, spaced `--search` value.
+`@args` cannot recover the lost grouping. When a forwarded command fails with a
+GitHub CLI argument error matching a comma-split `--json` value, `repos gh`
+keeps the original failure output and exit status and prints one diagnostic line
+on stderr suggesting `--json 'field1,field2'`. This differs from a native
+`gh.exe` invocation and can also break a command that combines `--json` with a
+correctly quoted, spaced `--search` value.
 
 ```powershell
 $aw = '<agent-worktrees catalog argv[0]>'
@@ -2519,6 +2547,11 @@ Both a quoted literal and a string variable preserve the comma list through the
 PowerShell script boundary. Quote spaced values normally as well. This guidance
 does not claim that a native Windows shim is installed or repair arguments
 after PowerShell has already split them.
+
+The generated Worktrees PowerShell payload entry forwards object pipelines to
+the selected command as UTF-8 text. A new-footprint slot must advertise
+pipeline forwarding; otherwise piped calls stay on the compatible payload
+dispatcher. Native redirected standard input remains a separate byte stream.
 
 ### Bulk account resolution (`repos account list --json --with-resolutions`)
 

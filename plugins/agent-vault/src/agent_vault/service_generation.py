@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from single_instance_lease import AlreadyRunningError, SingleInstance
 from single_instance_lease.supersession import pid_alive as _pid_exists
 from agent_procutil._daemon_instance_identity import runtime_slot_paths
+from agent_procutil._short_runtime_slot import find_short_runtime_slot
 
 from . import __version__, config, configuration
 from .config import home_dir, installation_id
@@ -98,7 +99,11 @@ def selected_generation() -> str | None:
         return None
     if not re.fullmatch(r"[A-Za-z0-9_+.-]{1,256}", name) or name in {".", ".."}:
         return None
-    return slot_generation(root / "versions" / name)
+    versions = root / "versions"
+    try:
+        return slot_generation(find_short_runtime_slot(versions, name) or versions / name)
+    except (OSError, ValueError):
+        return None
 
 
 def selected() -> bool:

@@ -80,3 +80,7 @@ secret). Maps/lists compose by union (`ensure-present`); scalar singletons are
 `enforce` and are the validator's conflict domain. Current restore applies
 `enforce` and `ensure-present`; `capture` and `prune` are placeholder CLI verbs
 today.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`agent-machines-setup`](../../runbooks/agent-machines-setup/RUNBOOK.md), [`assembling-declarative-fleet`](../../runbooks/assembling-declarative-fleet/RUNBOOK.md), [`controlling-copilot-updates`](../../runbooks/controlling-copilot-updates/RUNBOOK.md), [`performing-machine-maintenance`](../../runbooks/performing-machine-maintenance/RUNBOOK.md).

@@ -49,7 +49,7 @@ import os
 import shutil
 import stat
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dropin_registry import (
@@ -201,6 +201,7 @@ class ProviderRegistryReport:
     manifests: Mapping[str, ProviderManifest]
     findings: tuple[Finding, ...]
     remote_acp: RemoteContributionReport | None = None
+    indeterminate_namespaces: Mapping[str, str] = field(default_factory=dict)
 
 
 def _inactive(
@@ -338,15 +339,48 @@ def _classify_attribution(
     return EntryDecision.active(manifest)
 
 
+def _is_own_standalone_fallback(
+    fallback: ProviderManifest,
+    plugin_manifest: ProviderManifest,
+    registry_root: Path,
+) -> bool:
+    """True when ``fallback`` is the plain standalone drop-in for ``plugin_manifest``."""
+    if (
+        fallback.schema_version != 0
+        or fallback.plugin is not None
+        or plugin_manifest.schema_version != 1
+        or not plugin_manifest.plugin
+        or fallback.namespace != plugin_manifest.namespace
+        or fallback.restricted != plugin_manifest.restricted
+        or len(fallback.command) != 1
+    ):
+        return False
+    plugin_name = plugin_manifest.plugin.split("@", 1)[0].strip()
+    if not plugin_name:
+        return False
+    fallback_path = Path(fallback.source_path)
+    if normalized_path(fallback_path.parent) != normalized_path(registry_root):
+        return False
+    expected_name = f"{plugin_name}.standalone.json"
+    if os.path.normcase(fallback_path.name) != os.path.normcase(expected_name):
+        return False
+    expected_cmd = f"{plugin_name}.cmd" if os.name == "nt" else plugin_name
+    return os.path.normcase(Path(fallback.command[0]).name) == os.path.normcase(expected_cmd)
+
+
 def _classify_manifest(
     path: Path,
     activation_report: Callable[[], ActivationReport],
+    *,
+    parsed_namespaces: dict[str, str] | None = None,
 ) -> EntryDecision[ProviderManifest]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         manifest = parse_manifest(data, source_path=str(path))
     except (json.JSONDecodeError, UnicodeDecodeError, ManifestError) as exc:
         return _inactive(path, "invalid-entry", detail=str(exc))
+    if parsed_namespaces is not None:
+        parsed_namespaces[str(path)] = manifest.namespace
 
     try:
         command = _resolve_command(manifest.command)
@@ -477,9 +511,12 @@ def scan_provider_registry(
             resolved_activation = resolve_selected_active_plugins(resolve_active_plugins)
         return resolved_activation
 
+    parsed_namespaces: dict[str, str] = {}
     snapshot = scan_directory(
         root,
-        lambda path: _classify_manifest(path, current_activation),
+        lambda path: _classify_manifest(
+            path, current_activation, parsed_namespaces=parsed_namespaces,
+        ),
         registry=REGISTRY_NAME,
         suffixes=(".json",),
     )
@@ -588,6 +625,7 @@ def scan_provider_registry(
                     )
 
     manifests: dict[str, ProviderManifest] = {}
+    superseded_standalones: set[str] = set()
     for entry, manifest in sorted(entries.items()):
         prior = manifests.get(manifest.namespace)
         if prior is None:
@@ -602,6 +640,13 @@ def scan_provider_registry(
             if entry in plugin_entry_keys and prior.source_path not in plugin_entry_keys:
                 manifests[manifest.namespace] = manifest
             continue
+        if _is_own_standalone_fallback(prior, manifest, root):
+            manifests[manifest.namespace] = manifest
+            superseded_standalones.add(prior.source_path)
+            continue
+        if _is_own_standalone_fallback(manifest, prior, root):
+            superseded_standalones.add(manifest.source_path)
+            continue
         findings.append(
             Finding(
                 registry=REGISTRY_NAME,
@@ -614,11 +659,31 @@ def scan_provider_registry(
                 detail=f"namespace already claimed by {prior.source_path}",
             )
         )
+    if superseded_standalones:
+        findings = [
+            finding
+            for finding in findings
+            if not (
+                finding.entry in superseded_standalones
+                and finding.reason == "legacy-unattributed"
+            )
+        ]
+    indeterminate_namespaces = {
+        finding.entry: (
+            entries[finding.entry].namespace
+            if finding.entry in entries
+            else parsed_namespaces[finding.entry]
+        )
+        for finding in findings
+        if finding.status == "indeterminate"
+        and (finding.entry in entries or finding.entry in parsed_namespaces)
+    }
     report = ProviderRegistryReport(
         snapshot=snapshot,
         entries=entries,
         manifests=manifests,
         findings=tuple(findings),
+        indeterminate_namespaces=indeterminate_namespaces,
     )
     if use_cache and walk_plugins and previous is None and activation_report is None:
         _DISCOVERY_CACHE.put(

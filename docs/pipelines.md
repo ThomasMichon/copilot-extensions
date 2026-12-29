@@ -427,11 +427,18 @@ cannot hide an unadmitted dependency.
 The existing Windows retention guardian retains its separate runtime-actor
 contract: its exact legacy adapter/resource-call shapes or complete pinned
 retained-source actor are recognized as external runtime loads, never as
-qualified repository helpers. Fingerprints structurally omit only the empty
-definition `type_params` fields absent before Python 3.12 and retain empty-list
-dumping on Python 3.13. Nonempty type parameters and changed source remain
-pinned; string constants and caller ASTs are not rewritten. Release
-implementations cannot invoke that private loader interface.
+qualified repository helpers. The retained Windows presentation extension is
+qualified as a structural delta against the already admitted short-slot actor.
+The loader checks the event, activity observation, settlement and notice
+changes at their required AST sites, then verifies that its projection
+matches the existing historical fingerprint. The candidate itself remains
+bound to its tested Git commit. This path adds no fingerprint for changed source; only bounded literal
+notice text can vary within the extension. The projection never runs or
+modifies the original AST, and unknown changes still fail admission.
+Fingerprints omit empty definition `type_params` fields absent before Python
+3.12 and retain empty-list dumping on Python 3.13. Nonempty type parameters and
+other string constants remain significant. Release implementations cannot
+invoke the private loader interface.
 
 Source PR guards compare helper-required CLI inputs and complete-source
 construction/attestation/publication against both the prepared proposal and
@@ -763,11 +770,14 @@ any other. An application needing no adoption, trimming or embedding keeps its
 project metadata byte-for-byte. The declared set is
 whichever projects carry an `application-source.json`; it is not enumerated
 here.
-The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-index`,
-and `agent-logger`:
+The source emitter also embeds ordinary local libraries for `agent-bridge`, `agent-codespaces`,
+`agent-containers`, `agent-dispatch`, `agent-index`, `agent-logger`, `agent-machines`, `agent-mcp`, `agent-pull-requests`,
+`agent-remote-driver`, `agent-ssh`, and `agent-vault`:
 it puts their packages, typed-package markers, declared data and notices in
 `src/`, and rewrites its emitted requirements so selected library extras and
 platform markers still resolve to the appropriate external dependencies.
+If an app declares explicit uv cache keys, its emitted manifest adds the copied
+library inputs, including non-Python package data, without changing legacy keys.
 It retains `agent-procutil` as a declared, contained source distribution in
 `libs/agent-procutil`, not a duplicate import package under the application's
 `src/`, and retains the owner's own local source closure alongside it. The
@@ -776,8 +786,23 @@ or retained wheel set before it starts owned construction. The emitter
 verifies the final source graph for applications using the frozen-input
 loader, including subsequent opt-ins. Manager retains its dedicated embedded
 composition and installer path.
-Bridge also keeps `agent-repository-policy` as a separate source distribution:
-the receiving policy and Session Host bundles use its installed license metadata.
+Bridge, Codespaces, Containers, and Remote Driver also keep `agent-repository-policy`
+as a separate source distribution: receiving-policy archives and Session Host bundles
+use its installed license metadata. Remote Driver keeps its SDK dependency optional.
+Machines retains its noneditable flat `agent-installation-context` distribution
+instead of copying its top-level modules into the application package layout.
+MCP retains the Driver core and its source closure as separate distributions
+so the `headed` extra does not make Driver imports available to base installs.
+Vault keeps the installer process owner's `retirement-custody` extra and
+its own credential helper and extension entry points.
+Containers keeps its SSH provider implementation's optional `provider-exec` extra separate from the base install.
+Dispatch keeps its `mcp` dependency optional. Its client-only opt-in does not
+change the separate coordinator service's flat carried source.
+The Pull Requests client opt-in likewise leaves the subscription service's
+carried source and fleet role unchanged. `agent-pr-filters` stays a separate
+contained source until it has a project-local license notice for embedding.
+The SSH client opt-in keeps the existing fleet sibling trimming and does not
+change the separate SSH service's emitted source.
 This does not change how the application or its libraries build standalone.
 Index's emitted base keeps the client dependencies; the third-party indexing
 and server requirements remain in their existing optional roles.
@@ -1006,8 +1031,9 @@ publication, incomplete-set and byte-integrity failures fail the promotion job
 before any PR merge is attempted. A retry may fill missing assets but cannot replace
 existing bytes.
 
-Missing assets in the same readiness release share one `gh release upload`
-invocation, without `--clobber`. After complete metadata validation, readiness
+Missing assets in the same readiness release share one `gh release upload` invocation, without `--clobber`. If that command times out, readiness does not upload again. It checks whether GitHub stored the complete set and verifies every byte with the read-only token before it reports success.
+
+After complete metadata validation, readiness
 and final-publication raw readback use at most four concurrent downloads, each
 with the same consumer token and 120-second deadline. Every download must
 finish and pass its exact digest check before a success receipt is emitted;

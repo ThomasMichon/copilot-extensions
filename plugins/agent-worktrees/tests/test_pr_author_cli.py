@@ -1,20 +1,24 @@
 """Actual author command parsing retains claimant and per-action outcomes."""
 import json
+from collections.abc import Iterator
+from io import StringIO
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from agent_worktrees import __main__ as cli
-from agent_worktrees import config as cfg, output, pr_author_cli, pr_cli, pr_config, pr_metadata
+from agent_worktrees import config as cfg, front_door_cli, output, pr_author_cli, pr_cli, pr_config, pr_metadata
 
 
 @pytest.fixture
-def out():
+def out() -> Iterator[StringIO]:
     with output.capture_json_output() as capture:
         yield capture
 
 
 @pytest.fixture
-def author(monkeypatch, tmp_path):
+def author(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> cfg.Config:
     repo = cfg.RepoConfig(
         anchor=str(tmp_path), worktree_root=str(tmp_path / "worktrees"),
         pr=cfg.PRConfig(enabled=True, provider="azure-devops", api_base="https://dev.azure.com/example"),
@@ -24,7 +28,8 @@ def author(monkeypatch, tmp_path):
         repos={"caller": repo},
     )
     monkeypatch.setattr(cfg, "load_config", lambda *args: config)
-    monkeypatch.setattr(cli.front_door_cli, "resolve_invocation_project", lambda *args: True)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", "caller")
+    monkeypatch.setattr(front_door_cli, "resolve_invocation_project", lambda *args: True)
     monkeypatch.setattr(
         pr_config, "resolve_repo_config_for_slug",
         lambda *_: pr_config.ForeignRepoResolution(repo, "project/repo"),
@@ -33,7 +38,7 @@ def author(monkeypatch, tmp_path):
     return config
 
 
-def test_target_capabilities_are_actual_cli_contract(author, out):
+def test_target_capabilities_are_actual_cli_contract(author: cfg.Config, out: StringIO) -> None:
     assert cli.main(["pr-author-capabilities", "--repo", "project/repo", "--json"]) == 0
     result = json.loads(out.getvalue())
     assert result["schema"] == pr_author_cli.SCHEMA
@@ -46,8 +51,9 @@ def test_target_capabilities_are_actual_cli_contract(author, out):
 
 @pytest.mark.parametrize("contents", [None, "{}", "[]"])
 def test_invalid_explicit_author_config_refuses_before_mutation(
-    author, out, monkeypatch, tmp_path, contents,
-):
+    author: cfg.Config, out: StringIO, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    contents: str | None,
+) -> None:
     path = tmp_path / "worker.json"
     if contents is not None:
         path.write_text(contents, "utf-8")
@@ -59,7 +65,9 @@ def test_invalid_explicit_author_config_refuses_before_mutation(
     assert "explicit PR configuration" in json.loads(out.getvalue())["error"]
 
 
-def test_empty_explicit_author_config_is_not_ambient(author, out, monkeypatch):
+def test_empty_explicit_author_config_is_not_ambient(
+    author: cfg.Config, out: StringIO, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(pr_metadata, "update_metadata", lambda *a, **k: pytest.fail("write"))
     assert cli.main([
         "pr-update", "--repo", "project/repo", "--number", "7",
@@ -68,15 +76,17 @@ def test_empty_explicit_author_config_is_not_ambient(author, out, monkeypatch):
     assert "explicit PR configuration file is unavailable" in json.loads(out.getvalue())["error"]
 
 
-def test_metadata_command_keeps_exact_body_and_partial_pr_identity(author, monkeypatch, tmp_path, out):
+def test_metadata_command_keeps_exact_body_and_partial_pr_identity(
+    author: cfg.Config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, out: StringIO,
+) -> None:
     path = tmp_path / "description.md"
     value = '# Heading\r\n\r\n"quoted" \u03bb\r\n'
     path.write_bytes(value.encode("utf-8"))
-    observed = {}
+    observed: dict[str, Any] = {}
     result = {"ok": False, "repo": "project/repo", "number": 7,
               "url": "https://forge.invalid/7", "actions": {"description": {"status": "unknown"}}}
 
-    def update(config, repo, number, **kwargs):
+    def update(config: cfg.Config, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
         observed.update(config=config, repo=repo, number=number, **kwargs)
         return result
 
@@ -90,24 +100,28 @@ def test_metadata_command_keeps_exact_body_and_partial_pr_identity(author, monke
     assert observed["reviewers"] == ("expert",) and observed["work_items"] == ("other/42",)
 
 
-def test_metadata_command_without_claimant_never_resolves_or_writes(author, monkeypatch, out):
+def test_metadata_command_without_claimant_never_resolves_or_writes(
+    author: cfg.Config, monkeypatch: pytest.MonkeyPatch, out: StringIO,
+) -> None:
     monkeypatch.setattr(pr_cli, "require_claimant_worktree", lambda *_: (None, "no claimant"))
     monkeypatch.setattr(pr_metadata, "update_metadata", lambda *a, **k: pytest.fail("unexpected write"))
     assert cli.main(["pr-update", "--repo", "project/repo", "--number", "7", "--title", "new", "--json"])
     assert "no claimant" in json.loads(out.getvalue())["error"]
 
 
-def test_foreign_create_reads_large_body_file_exactly_once_at_owner(author, monkeypatch, tmp_path, out):
+def test_foreign_create_reads_large_body_file_exactly_once_at_owner(
+    author: cfg.Config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, out: StringIO,
+) -> None:
     from agent_worktrees import pr_foreign_create, worktree_identity
 
     path = tmp_path / "long-description.md"
     value = '# Heading\r\n\r\n"quoted" \u03bb\r\n' * 4000
     path.write_bytes(value.encode("utf-8"))
-    observed = {}
+    observed: dict[str, Any] = {}
     monkeypatch.setattr(worktree_identity, "_infer_worktree_id", lambda *args: "claimant")
     monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda *args: "claimant")
 
-    def create(*args, **kwargs):
+    def create(*args: Any, **kwargs: Any) -> dict[str, Any]:
         observed.update(kwargs)
         return {"repo": "project/repo", "number": 7, "url": "https://forge.invalid/7", "pr_opened": True}
 
@@ -121,7 +135,9 @@ def test_foreign_create_reads_large_body_file_exactly_once_at_owner(author, monk
 
 
 @pytest.mark.parametrize("state", ["closed", "merged", ""])
-def test_source_origin_never_labels_a_terminal_or_unknown_pr(author, monkeypatch, tmp_path, out, state):
+def test_source_origin_never_labels_a_terminal_or_unknown_pr(
+    author: cfg.Config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, out: StringIO, state: str,
+) -> None:
     from types import SimpleNamespace
     from agent_worktrees import pr_source_publication, providers
 
@@ -146,7 +162,9 @@ def test_source_origin_never_labels_a_terminal_or_unknown_pr(author, monkeypatch
 
 
 @pytest.mark.parametrize("outcome", ["changed-after-create", "unknown-after-create"])
-def test_human_create_output_warns_about_retained_unqualified_pr(capsys, outcome):
+def test_human_create_output_warns_about_retained_unqualified_pr(
+    capsys: pytest.CaptureFixture[str], outcome: str,
+) -> None:
     from agent_worktrees import finalize_cli
 
     finalize_cli._warn_publication_labels({"publication_checks": {"ok": False, "outcome": outcome}})

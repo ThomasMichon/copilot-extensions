@@ -4164,6 +4164,21 @@ def test_explicit_short_application_stage_keeps_incumbent_and_logical_identity(
     bootstrap = slot / ".runtime-bootstrap"
     python = runtime._slot_python_at(slot)
     assert python is not None
+    with pytest.raises(FileNotFoundError, match="ordinary runtime slot not installed"):
+        runtime.activate(root, version, link_free=True)
+    unpublished_bin = tmp_path / "unpublished-bin"
+    refused = subprocess.run(
+        [str(python), "-I", "-B", str(slot / "install.py"), "--global-bin", str(unpublished_bin)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert refused.returncode != 0, refused.stdout
+    assert "regular install requires an owned version-slot layout" in refused.stderr
+    assert all(path.read_bytes() == b"0.9\n" for path in selectors)
+    assert receipt.read_bytes() == before and not unpublished_bin.exists()
+    assert not any((root / name).exists() for name in ("setup.json", "started.json", ".startup-attempt"))
+    assert not (slot / "install-success.json").exists()
+
     identity = (
         (bootstrap / "runtime-generation").read_text(encoding="ascii").strip()
         + ":" + hashlib.sha256(before).hexdigest()

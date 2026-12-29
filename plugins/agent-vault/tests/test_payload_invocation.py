@@ -689,7 +689,7 @@ def test_out_of_session_boundaries_remain_explicit() -> None:
         "# marketplace-isolation: allow git-credential-management"
     ) in skill
     setup = (
-        PLUGIN / "skills" / "agent-vault-setup" / "SKILL.md"
+        PLUGIN / "runbooks" / "agent-vault-setup" / "RUNBOOK.md"
     ).read_text(encoding="utf-8")
     assert "scripts\\install.ps1 -Action start" in setup
     assert "scripts/install.sh start" in setup

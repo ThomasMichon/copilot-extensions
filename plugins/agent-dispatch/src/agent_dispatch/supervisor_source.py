@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import inspect
-import json
 import hashlib
 import logging
 import os
@@ -19,7 +18,7 @@ from .supervisor_registration import supervisor_lease_scope
 from .supervisor_sources import _wait_step
 from .supervisor_status_io import (
     clear_profiled_withdrawing_phase, queue_profiled_withdrawing_phase,
-    read_status, settle_profiled_withdrawing_phase,
+    publish_prepared_status, read_status, settle_profiled_withdrawing_phase,
     unconfirmed_readiness_detail as unconfirmed_readiness_detail,
 )
 
@@ -174,8 +173,8 @@ class CandidateAdmission:
             t_pub - t0, t_gov - t0, t_decl - t_gov, t_probe - t_decl, t_pub - t_probe,
         )
 
-    def _publish(self, daemon: Any) -> None:
-        from agent_procutil._daemon_instance_identity import birth_identity, path_identity
+    def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native: Mapping[str, str] | None = None) -> None:
+        from agent_procutil._daemon_instance_identity import birth_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
         from .supervise_registration_cli import parse_supervisor_arguments
@@ -189,30 +188,22 @@ class CandidateAdmission:
                 raise RuntimeError("supervisor preparation directory is redirected")
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (receipt.instance_id + ".json")
-        arguments = parse_supervisor_arguments(daemon._self_update_argv)
+        arguments = args if args is not None else parse_supervisor_arguments(daemon._self_update_argv)
         self.record = {
             "runtime_version": self.version, "scope": supervisor_lease_scope(daemon.machine, daemon.env),
             "generation": {"pid": os.getpid(), "start_token": process_start_token(os.getpid())},
             "progress": {"phase": "prepared"}, "cycle_id": 0, "updated_at": time.time(),
             "owner": {"pid": os.getpid(), "authority_target": supervisor_authority_target(arguments)},
             "instance_id": receipt.instance_id, "registry_root": str(receipt.registry_root),
-            "birth": birth_identity(os.getpid()),
-            "settings": effective_settings(arguments),
+            "birth": birth_identity(os.getpid()), "settings": effective_settings(arguments),
+            **(native or {}),
         }
-        binding = getattr(daemon, "_master_profile", None)
+        binding = binding if binding is not None else getattr(daemon, "_master_profile", None)
         if binding is not None:
             self.record["profile_binding"] = binding.preparation()
         if not self.record["generation"]["start_token"] or not self.record["birth"]:
             raise RuntimeError("supervisor preparation native birth is unavailable")
-        pending = path.with_suffix(".pending")
-        with pending.open("x", encoding="utf-8") as stream:
-            json.dump(self.record, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            raise RuntimeError("supervisor preparation already has a publisher")
-        os.rename(pending, path)
-        self.artifact = path, path_identity(path)
+        self.artifact = path, publish_prepared_status(path, self.record)
         self.guard.add_artifact(path)
 
     def check_selection(self) -> None:
@@ -802,6 +793,7 @@ def _retarget_handoff(daemon: Any, state: dict[str, Any]) -> bool:
 
 
 def _pause_handoff(daemon: Any) -> bool:
+    daemon._source_bind_preparation = None
     state = daemon._source_handoff
     if state is not None:
         settled = _settle_handoff_candidate(daemon, state)
@@ -820,6 +812,8 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     from .supervisor_retirement import _owned_pools, _retire_owned_workers, _tracked_work
     from .supervisor_daemon import _SHUTDOWN_GRACE_SECONDS
     from .supervisor_daemon import native_restart_unit
+    from .supervisor_handoff_environment import prepare_handoff_environment
+    from .windows_wsl_adapter import WslAdapterPending
 
     owned_pools = cast(Callable[[Any], set[Any]], _owned_pools)
     retire_workers = cast(Callable[[set[Any], float], bool], _retire_owned_workers)
@@ -828,6 +822,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
         return _pause_handoff(daemon)
     if read_current_version(root) != version or (state is not None and state.get("retargeting")):
+        daemon._source_bind_preparation = None
         if state is not None:
             state["retargeting"] = True
             return _retarget_handoff(daemon, state)
@@ -848,6 +843,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     try:
         expected = _expected_preparation(daemon)
         if not _profile_current(expected["profile_binding"]):
+            daemon._source_bind_preparation = None
             return _retarget_handoff(daemon, state) if state is not None else False
         if (
             state is not None
@@ -877,30 +873,21 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             from agent_procutil import DaemonSpawnError
             from agent_procutil.daemon_instances import cleanup_instance
 
+            try:
+                child_env, binding_env = prepare_handoff_environment(daemon, root, version, target)
+            except WslAdapterPending as error:
+                last_warning = getattr(daemon, "_source_bind_last_warning", None)
+                if last_warning is None or now - last_warning >= 60.0:
+                    daemon._source_bind_last_warning = now
+                    log.warning("source supervisor WSL adapter lookup pending; successor launch deferred: %s", error)
+                return False
+            except (OSError, RuntimeError, ValueError):
+                daemon._source_bind_preparation = None
+                daemon._self_update_last_spawn = daemon.clock()
+                log.warning("source supervisor launch preparation failed; retry deferred to cooldown", exc_info=True)
+                return False
             daemon._self_update_last_spawn = daemon.clock()
             try:
-                from .config import load_config
-                from .install_paths import (
-                    SUPERVISOR_PROFILE_SOURCE_ENV, _get_env_key, successor_supervisor_environment,
-                )
-                from .registrar_discovery import _parse_env_file
-                from .source_start import config_identity
-
-                master_profile = getattr(daemon, "_master_profile", None)
-                binding_env = master_profile.environment() if master_profile is not None else None
-                profile_values = getattr(master_profile, "next_profile_values", None) if master_profile is not None else None
-                profile_name = master_profile.path.name if master_profile is not None else "supervisor.env"
-                if master_profile is None:
-                    source_name = _get_env_key(os.environ, SUPERVISOR_PROFILE_SOURCE_ENV)
-                    if source_name:
-                        profile_name = source_name
-                        profile_path = root / source_name
-                        if profile_path.is_file():
-                            profile_values = dict(_parse_env_file(profile_path, strict=True))
-                child_env = successor_supervisor_environment(
-                    root, load_config_fn=load_config, config_identity_fn=config_identity,
-                    profile_values=profile_values, profile_name=profile_name,
-                )
                 child = spawn_candidate(
                     target, list(daemon._self_update_argv), root=root, version=version,
                     profile_binding=binding_env, env=child_env,

@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+from typing import Any
 
 root = Path(sys.argv[1]).resolve()
 home = root / "home"
@@ -56,8 +57,8 @@ sys.path[:0] = [
 ]
 
 from agent_worktrees import (
-    cleanup_gc_cli, config as cfg, context_cli, handoff_cli, launch_wrapper_assets,
-    list_cli, record_cli, resolve_cli,
+    cleanup_gc_cli, codename_config, config as cfg, context_cli, git_ops, handoff_cli,
+    launch_wrapper_assets, list_cli, record_cli, resolve_cli,
     session_binding_cli, session_tracking_cli, worktree_ops_cli,
 )
 import agent_worktrees.__main__ as main
@@ -114,14 +115,26 @@ if not membership.exists():
         }},
     }) + "\n", encoding="utf-8")
 # A synthetic owner has no resident service. Keep native binding writes real.
-session_binding_cli._status_monitor_enabled = lambda: False
-session_binding_cli._register_manager_owned_monitor_session = lambda *args, **kwargs: True
-session_binding_cli._spawn_status_updater = lambda *args, **kwargs: None
+def _false() -> bool:
+    return False
+
+
+def _true(*_args: Any, **_kwargs: Any) -> bool:
+    return True
+
+
+def _noop_spawn(*_args: Any, **_kwargs: Any) -> None:
+    return None
+
+
+session_binding_cli._status_monitor_enabled = _false
+session_binding_cli._register_manager_owned_monitor_session = _true
+session_binding_cli._spawn_status_updater = _noop_spawn
 
 if os.environ.get("FIXTURE_PAUSE_CREATION") == "1":
-    create = main.git_ops.create_worktree
+    create = git_ops.create_worktree
 
-    def paused_create(*args, **kwargs):
+    def paused_create(*args: Any, **kwargs: Any) -> Any:
         (root / "creating").write_text("pending")
         deadline = time.monotonic() + 15
         while not (root / "release").exists():
@@ -130,22 +143,43 @@ if os.environ.get("FIXTURE_PAUSE_CREATION") == "1":
             time.sleep(0.05)
         return create(*args, **kwargs)
 
-    main.git_ops.create_worktree = paused_create
+    git_ops.create_worktree = paused_create
+
+if os.environ.get("FIXTURE_PAUSE_AFTER_RECORD") == "1":
+    from agent_worktrees import tracking as _fixture_tracking
+
+    _orig_create_record = _fixture_tracking.create_new_record
+
+    def paused_after_record(*args: Any, **kwargs: Any) -> Any:
+        rec = _orig_create_record(*args, **kwargs)
+        (root / "recorded").write_text(json.dumps({
+            "id": rec.worktree_id, "nonce": rec.creation_nonce,
+        }), encoding="utf-8")
+        deadline = time.monotonic() + 20
+        while not (root / "interrupt").exists() and not (root / "release").exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("fixture interrupt/release was not received")
+            time.sleep(0.05)
+        if (root / "interrupt").exists():
+            os._exit(99)
+        return rec
+
+    _fixture_tracking.create_new_record = paused_after_record
 
 if os.environ.get("FIXTURE_REFUSE_PROFILE") == "1":
     from agent_worktrees import resolve_launch_cli
 
-    def refused_profile(_config):
+    def refused_profile(_config: Any) -> None:
         raise RuntimeError("fixture profile refused before effects")
 
-    resolve_launch_cli._validate_profile_assignment_config = refused_profile
+    resolve_launch_cli._validate_profile_assignment_config = refused_profile  # type: ignore[assignment]
 
 if os.environ.get("FIXTURE_REFUSE_CODENAME") == "1":
     config = replace(config, repos={
         "fixture": replace(
             config.default_repo,
             pr=replace(config.default_repo.pr, enabled=True, source_attribution_configured=False),
-            codename=cfg.CodenameConfig(
+            codename=codename_config.CodenameConfig(
                 wordlist_path=str(root / "custom-wordlist.json"), wordlist_path_configured=True,
             ),
         ),

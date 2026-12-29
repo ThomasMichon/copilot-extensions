@@ -449,3 +449,7 @@ tools: { allow: ["vei_*"] }
 `./scripts/init.sh` (Linux/WSL) or `.\scripts\init.ps1` (Windows) -- creates the
 venv at `~/.agent-mcp` and the `agent-mcp` binstub (a single `.cmd` on Windows)
 in `~/.local/bin`.
+
+## Plugin runbooks
+
+On-demand setup, maintenance, recovery, and specialist runbooks in this plugin: [`customizing-bridges`](../../runbooks/customizing-bridges/RUNBOOK.md).

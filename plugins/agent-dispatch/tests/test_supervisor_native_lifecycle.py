@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import runpy
 import shlex
 import shutil
 import subprocess
 import sys
+import time
 import venv
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -26,15 +30,15 @@ _daemon = cast(Callable[..., SupervisorDaemon], _fake_daemon)
 _launcher = cast(Callable[[], FakeLauncher], FakeLauncher)
 
 
-def _native_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+def _native_identity(monkeypatch: pytest.MonkeyPatch, unit: str = UNIT) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT", UNIT)
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SYSTEMD_UNIT", unit)
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_MAIN_PID", str(os.getpid()))
     read_text = Path.read_text
 
     def read(path: Path, *args: Any, **kwargs: Any) -> str:
         if path.as_posix() == "/proc/self/cgroup":
-            return f"0::/user.slice/app.slice/{UNIT}\n"
+            return f"0::/user.slice/app.slice/{unit}\n"
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read)
@@ -210,3 +214,257 @@ def test_stable_supervisor_launcher_resolves_active_slot_instead_of_installer_pi
     assert "Restart=on-failure" in unit_text
     assert "SuccessExitStatus=42" not in unit_text
     assert "ExecStart=$SUPERVISOR_LAUNCHER --systemd-unit $unit" in unit_text
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
+@pytest.mark.parametrize("legacy, trailing_slash", [(False, False), (True, False), (False, True)])
+def test_primary_unit_matches_the_posix_installer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool, trailing_slash: bool,
+) -> None:
+    from agent_dispatch.supervisor_native_source import primary_unit
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / (".agent-dispatch" if legacy else "Test Space/apps/agent-dispatch")
+    spelling = str(root) + ("/" if trailing_slash else "")
+    installer = (PLUGIN / "scripts/install.sh").read_text()
+    start = installer.index('INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-dispatch}"')
+    suffix_script = installer[start:installer.index('VENV_DIR="$INSTALL_DIR/.venv"', start)]
+    unit_start = installer.index('SUPERVISOR_UNIT_BASE="agent-dispatch-supervisor')
+    unit_script = installer[unit_start:installer.index('UNIT_DIR="$HOME', unit_start)]
+    result = subprocess.run(
+        ["/bin/bash"], input=suffix_script + unit_script + 'printf "%s\\n" "$SUPERVISOR_UNIT"',
+        capture_output=True, check=True, text=True, timeout=5,
+        env={**os.environ, "INSTALL_DIR": spelling},
+    )
+    assert primary_unit(spelling) == result.stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
+@pytest.mark.parametrize("observation", [
+    "ready", "main-pid", "foreign-pid", "wrong-owner", "reused-birth", "missing-artifact", "wrong-settings",
+    "wrong-profile", "wrong-cycle", "forward", "detached-coordinator", "foreign-unit-receipt",
+    "trailing-slash", "trailing-slash-forward", "mismatched-unit-spelling", "registration-retry",
+    "registration-payload-change", "launcher-path", "staging-retry",
+])
+def test_source_start_requires_the_native_primarys_own_completed_cycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observation: str,
+) -> None:
+    import agent_dispatch
+    from agent_dispatch import (
+        pool_source_snapshot, remote_dispatch, source_start, supervise_cli,
+        supervisor_daemon, supervisor_native_source, supervisor_source, supervisor_status_io,
+    )
+    from agent_dispatch.config import run_dir
+    from agent_dispatch.single_instance import SingleInstance, lock_path_for
+    from agent_dispatch.supervise_registration_cli import build_profile_parser
+    from agent_dispatch.supervisor_registration import ReconcileSummary, supervisor_lease_scope
+    from agent_procutil.daemon_instances import DaemonInstanceGuard
+
+    root = tmp_path / "Test Space" / "apps" / "agent-dispatch"
+    root.mkdir(parents=True)
+    spelling = str(root) + ("/" if observation.startswith("trailing-slash") else "")
+    suffix = hashlib.sha256(os.fsencode(spelling).lower()).hexdigest()[:12]
+    unit = f"agent-dispatch-supervisor-{suffix}.service"
+    profile = root / "supervisor.env"
+    profile_text = "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_MACHINE=fixture\n"
+    if observation == "launcher-path":
+        profile_path = "/opt/tools:/usr/bin:/bin"
+        profile_text += f"PATH={profile_path}\n"
+        home = os.environ["HOME"]
+        monkeypatch.setenv("PATH", f"{home}/.local/bin:{home}/.bun/bin:{profile_path}")
+    profile.write_text(profile_text, encoding="utf-8")
+    version = f"1.2.3+source.{'a' * 40}.{'b' * 16}.profile.{'c' * 16}"
+    (root / "current-version").write_text(version, encoding="utf-8")
+    for module in (agent_dispatch, source_start, supervise_cli, supervisor_native_source, supervisor_source):
+        monkeypatch.setattr(module, "__version__", version)
+    _native_identity(monkeypatch, unit)
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_ENV_FILE", f"{spelling}/supervisor.env")
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MODE", "serve")
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MACHINE", "fixture")
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SELF_UPDATE", "0")
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: root)
+    monkeypatch.setattr(source_start, "_SUPERVISOR_READINESS_TIMEOUT_S", 0)
+    monkeypatch.setattr(remote_dispatch, "is_peer_machine", lambda _: False)
+    monkeypatch.setattr(
+        pool_source_snapshot, "read_supervisor_declarations",
+        lambda *_args, **_kwargs: pool_source_snapshot.DeclarationRead((), True),
+    )
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_args, **_kwargs: pytest.fail("native owner must not acquire a detached candidate"),
+    )
+    pid = os.getpid()
+    authoritative_pid = pid
+    adds: list[Path] = []
+    staged: list[Path] = []
+    clock = [time.monotonic()]
+    retry = observation in {"registration-retry", "registration-payload-change"}
+    staging_retry = observation == "staging-retry"
+    if staging_retry:
+        original_rename = os.rename
+
+        def fail_then_rename(source: Path, target: Path) -> None:
+            if target.parent.name == "supervisor-candidates":
+                staged.append(source)
+                if len(staged) == 1:
+                    raise OSError("test transient rename refusal")
+            original_rename(source, target)
+
+        monkeypatch.setattr(os, "rename", fail_then_rename)
+    if retry:
+        original_add = DaemonInstanceGuard.add_artifact
+
+        def fail_then_register(guard: DaemonInstanceGuard, path: Path | str) -> None:
+            adds.append(Path(path))
+            if len(adds) == 1:
+                raise OSError("test registry temporarily unavailable")
+            original_add(guard, path)
+
+        monkeypatch.setattr(DaemonInstanceGuard, "add_artifact", fail_then_register)
+    if retry or staging_retry:
+        monkeypatch.setattr(supervisor_native_source, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], sleep=time.sleep,
+        ))
+    original_read = Path.read_text
+
+    def read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == Path(f"/proc/{pid}/cgroup"):
+            return f"0::/user.slice/app.slice/{unit}\n"
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+
+    def systemctl(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert command == ["systemctl", "--user", "show", "--property=MainPID", "--value", unit]
+        return subprocess.CompletedProcess(command, 0, stdout=f"{authoritative_pid}\n", stderr="")
+
+    monkeypatch.setattr(supervisor_native_source, "subprocess", SimpleNamespace(
+        run=systemctl, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    cli_arguments = ["supervise", "serve", "--legacy-env", "--interval", "30", "--machine", "fixture"]
+    monkeypatch.setattr(sys, "argv", ["agent-dispatch", *cli_arguments])
+    args = build_profile_parser().parse_args(cli_arguments)
+    plan = source_start.supervisor_plan(root)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
+    scope = supervisor_lease_scope(plan.machine, plan.env)
+    clients: list[dict[str, bool]] = []
+
+    @contextmanager
+    def client(_args: Any, **options: bool) -> Iterator[object]:
+        clients.append(options)
+        yield object()
+
+    monkeypatch.setattr(supervise_cli, "_client", client)
+    monkeypatch.setattr(supervise_cli, "configure_file_logging", lambda _: None)
+    monkeypatch.setattr("agent_dispatch.procutil.relocate_off_payload", lambda: None)
+
+    def verify() -> None:
+        nonlocal authoritative_pid
+        candidate_directory = root / "run" / "supervisor-candidates"
+        status_path = supervisor_status_io.runtime_status_path(scope)
+        if observation == "detached-coordinator":
+            assert not candidate_directory.exists() and not status_path.exists()
+        else:
+            path, = candidate_directory.glob("*.json")
+            record = json.loads(path.read_text())
+            status = json.loads(status_path.read_text())
+            if observation == "main-pid":
+                authoritative_pid += 1
+            elif observation == "foreign-pid":
+                record["generation"]["pid"] += 1
+            elif observation == "wrong-owner":
+                record["owner"]["pid"] += 1
+            elif observation == "reused-birth":
+                record["birth"] = "linux:wrong-birth"
+            elif observation == "missing-artifact":
+                from agent_procutil import daemon_instances
+
+                inspect = daemon_instances.inspect_instance
+
+                def without_owned_artifact(*args: Any, **kwargs: Any) -> dict[str, str] | None:
+                    row = inspect(*args, **kwargs)
+                    return {**row, "artifact_count": "0"} if row is not None else None
+
+                monkeypatch.setattr(daemon_instances, "inspect_instance", without_owned_artifact)
+            elif observation == "wrong-settings":
+                record["settings"]["interval"] = 5
+            elif observation == "foreign-unit-receipt":
+                record["native_unit"] = UNIT
+            elif observation == "mismatched-unit-spelling":
+                record["native_profile_spelling"] = str(profile.parent) + "//supervisor.env"
+            elif observation == "wrong-profile":
+                status["profile_binding"]["generation"] = "wrong-profile"
+            elif observation == "wrong-cycle":
+                status["completed_cycle"]["generation"]["start_token"] = "previous-process"
+            elif observation in {"forward", "trailing-slash-forward"}:
+                status["runtime_version"] = "older-generation"
+            if observation in {
+                "foreign-pid", "wrong-owner", "reused-birth", "wrong-settings",
+                "foreign-unit-receipt", "mismatched-unit-spelling",
+            }:
+                path.write_text(json.dumps(record))
+            if observation in {"wrong-profile", "wrong-cycle", "forward", "trailing-slash-forward"}:
+                status_path.write_text(json.dumps(status))
+        if observation in {"ready", "trailing-slash", "registration-retry", "launcher-path", "staging-retry"}:
+            assert source_start.ensure_supervisor(root, plan=plan) == {"status": "ready", "pid": pid}
+        else:
+            message = {
+                "main-pid": "MainPID does not match",
+                "forward": "requires cutover by its native unit owner",
+                "trailing-slash-forward": "requires cutover by its native unit owner",
+            }.get(observation, "prepared owner and completed cycle remain unconfirmed")
+            with pytest.raises(RuntimeError, match=message):
+                source_start.ensure_supervisor(root, plan=plan)
+
+    publications: list[Callable[[], None]] = []
+
+    def serve(daemon: SupervisorDaemon, **callbacks: Any) -> int:
+        assert "source_admission" not in callbacks
+        with SingleInstance(lock_path_for(run_dir(), scope)) as acquired:
+            assert acquired
+            if observation != "detached-coordinator":
+                callbacks["on_cycle_start"](1, time.time() - 1)
+                callbacks["on_cycle"](ReconcileSummary())
+                assert not (root / "run" / "supervisor-candidates").exists()
+                publications.pop()()
+                if staging_retry:
+                    assert len(staged) == 1 and not staged[0].exists()
+                    clock[0] += 2
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    assert len(staged) == 2 and staged[0] != staged[1] and not staged[1].exists()
+                if retry:
+                    assert len(adds) == 1
+                    with pytest.raises(RuntimeError, match="prepared owner and completed cycle remain unconfirmed"):
+                        source_start.ensure_supervisor(root, plan=plan)
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    assert len(adds) == 1
+                    if observation == "registration-payload-change":
+                        path = adds[0]
+                        inode = path.stat().st_ino
+                        changed = json.loads(path.read_text())
+                        changed["settings"]["interval"] = 5
+                        path.write_text(json.dumps(changed))
+                        assert path.stat().st_ino == inode
+                    clock[0] += 2
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    if observation == "registration-payload-change":
+                        assert len(adds) == 1
+                    else:
+                        assert len(adds) == 2 and adds[0] == adds[1]
+            verify()
+        return 0
+
+    def publish_start(_daemon: Any, cycle: int, started: float, publish: Any) -> None:
+        publish(cycle, started)
+
+    def publish_completion(_daemon: Any, summary: Any, publish: Any) -> None:
+        publications.append(lambda: publish(summary, 1, time.time() - 1))
+
+    monkeypatch.setattr(supervisor_daemon.SupervisorDaemon, "serve", serve)
+    monkeypatch.setattr(supervisor_daemon.SupervisorDaemon, "queue_cycle_start", publish_start)
+    monkeypatch.setattr(supervisor_daemon.SupervisorDaemon, "queue_final_runtime_status", publish_completion)
+    assert supervise_cli._cmd_supervise(args) == 0
+    assert clients == [{"ensure": False, "allow_ssh_failover": False}]

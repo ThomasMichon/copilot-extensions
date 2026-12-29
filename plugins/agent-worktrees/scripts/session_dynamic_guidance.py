@@ -33,7 +33,8 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -506,6 +507,20 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _retain_writer_until_exit(proc: subprocess.Popen[bytes]) -> None:
+    # A timeout/failure from the first wait did not transfer custody. Keep the
+    # original Popen owner alive until native exit is known.
+    while True:
+        try:
+            if proc.poll() is not None:
+                return
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            pass
+        except (OSError, subprocess.SubprocessError):
+            time.sleep(0.25)
+
+
 def _run_dynamic_writer(
     spec: DynamicPluginSpec,
     plugin_dir: Path,
@@ -516,6 +531,7 @@ def _run_dynamic_writer(
     home_dir: Path,
     mono_deadline: float,
     wall_deadline: float,
+    retain_unconfirmed_exit: bool = False,
 ) -> str | None:
     """Execute a sibling writer into launch-private staging under an absolute deadline.
 
@@ -575,6 +591,9 @@ def _run_dynamic_writer(
         if proc is not None:
             _terminate_process_tree(proc)
         return None
+    finally:
+        if proc is not None and retain_unconfirmed_exit:
+            _retain_writer_until_exit(proc)
 
     if proc.returncode != 0:
         return None
@@ -711,6 +730,26 @@ def materialize_dynamic_session_guidance(
             pool = ThreadPoolExecutor(max_workers=workers)
             futures: dict[Future[str | None], tuple[DynamicPluginSpec, Path | None]] = {}
             settled: set[str] = set()
+            handler = signal.getsignal(signal.SIGTERM)
+            register = getattr(handler, "register_writer_settlement", None)
+            submit_guard = getattr(handler, "standalone_writer_guard", nullcontext)
+
+            def settle_writers() -> None:
+                # Wait only for our child owners. An interpreter join would
+                # also wait for unrelated threads, even after all writers exit.
+                while active := [future for future in futures if not future.done()]:
+                    wait(active, timeout=0.25)
+                clean_stage()
+
+            def clean_stage() -> None:
+                try:
+                    if not _is_link_or_reparse(stage_session_dir):
+                        shutil.rmtree(stage_session_dir, ignore_errors=True)
+                except OSError:
+                    pass
+
+            if register is not None:
+                register(settle_writers)
             try:
                 for spec, plugin_dir, writer_script, cache_file in to_execute:
                     if not owner_ok() or time.monotonic() >= mono_deadline:
@@ -718,18 +757,20 @@ def materialize_dynamic_session_guidance(
                     staged_output = (
                         stage_instructions / spec.name / "session-guidance.instructions.md"
                     )
-                    fut = pool.submit(
-                        _run_dynamic_writer,
-                        spec,
-                        plugin_dir,
-                        writer_script,
-                        encoded_stage,
-                        staged_output,
-                        home_dir=home_dir,
-                        mono_deadline=mono_deadline,
-                        wall_deadline=wall_deadline,
-                    )
-                    futures[fut] = (spec, cache_file)
+                    with submit_guard():
+                        fut = pool.submit(
+                            _run_dynamic_writer,
+                            spec,
+                            plugin_dir,
+                            writer_script,
+                            encoded_stage,
+                            staged_output,
+                            home_dir=home_dir,
+                            mono_deadline=mono_deadline,
+                            wall_deadline=wall_deadline,
+                            retain_unconfirmed_exit=register is not None,
+                        )
+                        futures[fut] = (spec, cache_file)
 
                 try:
                     wait_budget = max(0.1, mono_deadline - time.monotonic())
@@ -789,11 +830,8 @@ def materialize_dynamic_session_guidance(
                                             pass
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
-                try:
-                    if not _is_link_or_reparse(stage_session_dir):
-                        shutil.rmtree(stage_session_dir, ignore_errors=True)
-                except OSError:
-                    pass
+                if register is None:
+                    clean_stage()
 
     return DynamicGuidanceResult(
         session_id=session_id,

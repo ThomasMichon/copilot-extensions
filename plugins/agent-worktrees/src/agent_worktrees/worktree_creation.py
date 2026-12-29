@@ -33,28 +33,17 @@ from lazy_cli_dispatch import self_override as _self_override
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import (
-    activity, application_admission, job_orchestration_cli,
-    codename_tracking,
-    creation_diagnostics,
-    git_ops,
-    local_cache_refresh,
-    permissions,
-    profile_assignment,
-    promoted_footprint_overlay,
-    session_id_allocation,
-    session_model_state,
-    state_root as state_root_mod,
-    tracking,
+    activity, application_admission, codename_tracking, config as cfg, creation_diagnostics,
+    git_ops, job_orchestration_cli, local_cache_refresh, paired_knowledge_publication,
+    paired_retained_checkout, permissions, profile_assignment, promoted_footprint_overlay,
+    session_id_allocation, session_model_state, state_root as state_root_mod, tracking,
     tracking_write,
 )
-from . import config as cfg
 from .launch_progress import step
 from .worktree_naming import pair_stub
 from .creation_allocation import AdmittedAllocation, creation_parameters
 from .creation_failures import LaunchSeedStagingFailure as LaunchSeedStagingFailure
 from .creation_identity import IdentityMode, new_machine_identity, require_same_machine_identity, validate_mode
-from . import paired_retained_checkout
-from . import paired_knowledge_publication
 
 _stamp_and_compose_paired_knowledge = paired_knowledge_publication.stamp_and_compose
 from .worktree_machine_identity import WorktreeMachineIdentity
@@ -481,6 +470,7 @@ def _create_worktree_core(
     allocation: tuple[str, str] | None = None,
     admitted_allocation: AdmittedAllocation | None = None,
     creation_key: str | None = None,
+    reconcile_pending: bool = False,
     creation_intent: CreationIntent | None = None,
     identity_mode: IdentityMode = "legacy",
     build_launch_plan: bool = True,
@@ -513,6 +503,9 @@ def _create_worktree_core(
 
     Raises ``RuntimeError`` on failure.
     """
+    if reconcile_pending and (not isinstance(creation_key, str) or not creation_key.strip()):
+        from .creation_requests import CreationRequestFailure
+        raise CreationRequestFailure("invalid", "--reconcile-pending requires a non-empty --creation-key")
     core = _core()
     from .execution_spaces import require_current_execution_space, require_record_mutation
     from .dispatch_cohort import DispatchCohort
@@ -579,6 +572,14 @@ def _create_worktree_core(
             facts = {**facts, "model_selection": seed_facts}
         options["sparse_paths"] = None
         options["sparse_mode"] = None
+        if reconcile_pending:
+            return creation_requests.reconcile_pending(
+                config, creation_key, facts,
+                validate_record=lambda record: require_record_mutation(record, config),
+                validate_replay=lambda record, receipt: creation_replay.require_completed_record(
+                    record, config, receipt,
+                ),
+            )
         return creation_requests.create(
             config, creation_key, facts,
             lambda reserve: _create_worktree_core(

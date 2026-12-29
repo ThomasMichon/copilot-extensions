@@ -195,6 +195,7 @@ from .task_lifecycle_cli import (  # noqa: F401 -- re-exported for existing call
     _cmd_pause,
     _cmd_progress,
     _cmd_reattach,
+    _cmd_refresh,
     _cmd_release,
     _cmd_reopen,
     _cmd_resume,
@@ -658,9 +659,8 @@ def _enrich(result: Any, *, resolve_repo_names: bool = True) -> Any:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _DashDashParser(
-        prog="agent-dispatch", description="Agent task queue + coordinator", allow_abbrev=False,
-    )
+    from .cli_help_examples import SHOW_HELP_EPILOG, TOP_LEVEL_HELP_DESCRIPTION
+    parser = _DashDashParser(prog="agent-dispatch", description=TOP_LEVEL_HELP_DESCRIPTION, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     from .task_worker_cli import register_task_worker_flags
 
     register_task_worker_flags(parser)
@@ -799,7 +799,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_format_flag(p)
     p.set_defaults(func=_cmd_sweep)
 
-    p = sub.add_parser("show", help="show one task")
+    p = sub.add_parser("show", help="show one task", epilog=SHOW_HELP_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("task_id")
     p.add_argument(
         "--history",
@@ -961,6 +961,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+    from .early_cli import dispatch
+
+    tokens = sys.argv[1:] if argv is None else argv
+    if tokens[:1] == ["__source-systemd-supervisor"] and (result := dispatch(tokens)) is not None:
+        return result
 
     argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)

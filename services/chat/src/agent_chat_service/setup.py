@@ -5,25 +5,26 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import hashlib
-import importlib
+from functools import wraps
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
 import uuid
-from typing import Any, NoReturn, TYPE_CHECKING, cast
+from typing import Any, Callable, Concatenate, NoReturn, ParamSpec, TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from versioned_runtime_publication import PhysicalState
 
 from .client import ClientError, emit
-from .construction import _engine, client_candidate
+from .construction import _Construction, _construction, client_candidate
 from .store import ChatError, json_bytes, strict_json
 
 _TARGETS = ("current-version", "last-known-good", "selected.json")
 _JOURNAL = "installation.json"
 _MAX_BYTES = 1024 * 1024
+_P = ParamSpec("_P")
 
 
 def _refuse(message: str) -> NoReturn:
@@ -38,9 +39,16 @@ def _slot_name(value: str) -> str:
     return value
 
 
-def _publication() -> object:
-    _engine()
-    return importlib.import_module("agent_chat_service.versioned_runtime_publication")
+def _verified_operation(*, installer: bool = False) -> Callable[
+    [Callable[Concatenate[_Construction, _P], dict[str, Any]]], Callable[_P, dict[str, Any]],
+]:
+    def decorate(operation: Callable[Concatenate[_Construction, _P], dict[str, Any]]) -> Callable[_P, dict[str, Any]]:
+        @wraps(operation)
+        def run(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, Any]:
+            with _construction(installer=installer) as held:
+                return operation(held, *args, **kwargs)
+        return run
+    return decorate
 
 
 def _absolute(value: Path) -> Path:
@@ -278,11 +286,11 @@ def _config(path: Path, root: Path, publication: object) -> str:
     return before.digest
 
 
-def _argv(root: Path, selected: dict[str, Any]) -> list[str]:
+def _argv(root: Path, selected: dict[str, Any], held: _Construction) -> list[str]:
     if TYPE_CHECKING:
         import versioned_runtime as runtime
     else:
-        runtime = _engine().runtime
+        runtime = held.runtime
     version = selected["slot"]
     slot = root / "versions" / version
     if not runtime.is_complete(root, version, expect_hash=selected["payload_hash"]):
@@ -296,9 +304,10 @@ def _argv(root: Path, selected: dict[str, Any]) -> list[str]:
     ]
 
 
-def status(root: Path, installation_id: str) -> dict[str, Any]:
+@_verified_operation()
+def status(held: _Construction, root: Path, installation_id: str) -> dict[str, Any]:
     """Read local ownership only; no locks, construction, subprocess or repair."""
-    publication = _publication()
+    publication = held.publication
     if TYPE_CHECKING:
         import versioned_runtime_publication as checked
     else:
@@ -321,16 +330,17 @@ def status(root: Path, installation_id: str) -> dict[str, Any]:
         result["state"] = "unselected"
         return result
     selected = _owned(root, data, publication)
-    _argv(root, selected)
+    _argv(root, selected, held)
     if _config(Path(selected["config"]), root, publication) != selected["config_sha256"]:
         _refuse("Selected client configuration drifted; no implicit adoption.")
     result.update(state="selected", selection=selected)
     return result
 
 
-def catalog(root: Path, installation_id: str) -> dict[str, Any]:
+@_verified_operation()
+def catalog(held: _Construction, root: Path, installation_id: str) -> dict[str, Any]:
     """Derive invocation from the selected slot's independently verified catalog."""
-    publication = _publication()
+    publication = held.publication
     data = _identity(root, installation_id, publication)
     if data is None:
         _refuse("No installation is selected.")
@@ -341,7 +351,7 @@ def catalog(root: Path, installation_id: str) -> dict[str, Any]:
     if _config(Path(selected["config"]), root, publication) != selected["config_sha256"]:
         _refuse("Selected client configuration drifted.")
     from .transport import run_command
-    argv = _argv(root, selected)
+    argv = _argv(root, selected, held)
     installed = strict_json(
         run_command([*argv, "catalog"], timeout=30, max_capture=_MAX_BYTES),
         max_bytes=_MAX_BYTES,
@@ -363,10 +373,11 @@ def catalog(root: Path, installation_id: str) -> dict[str, Any]:
     }
 
 
-def install(root: Path, installation_id: str, *, config: Path, version: str,
+@_verified_operation(installer=True)
+def install(held: _Construction, root: Path, installation_id: str, *, config: Path, version: str,
             project: Path, uv: Path, python: Path) -> dict[str, Any]:
     version = _slot_name(version)
-    publication = _publication()
+    publication = held.publication
     if TYPE_CHECKING:
         import versioned_runtime_publication as checked
     else:
@@ -386,7 +397,7 @@ def install(root: Path, installation_id: str, *, config: Path, version: str,
         elif any(checked.state_path(root / name) is not None for name in _TARGETS):
             _refuse("Unattributable selectors exist; preserving them.")
         with client_candidate(
-            root, version, project=project, uv=uv, python=python,
+            root, version, project=project, uv=uv, python=python, held=held,
         ) as candidate:
             selection = {
                 "schema": "agent-chat.selection", "version": 1,
@@ -495,8 +506,9 @@ def _recover(root: Path, data: dict[str, Any], publication: object) -> None:
     _write(root / _JOURNAL, data, publication)
 
 
-def recover(root: Path, installation_id: str) -> dict[str, Any]:
-    publication = _publication()
+@_verified_operation()
+def recover(held: _Construction, root: Path, installation_id: str) -> dict[str, Any]:
+    publication = held.publication
     if TYPE_CHECKING:
         import versioned_runtime_publication as checked
     else:
@@ -511,9 +523,10 @@ def recover(root: Path, installation_id: str) -> dict[str, Any]:
     return {"state": "recovered", "selection": data["selected"]}
 
 
-def uninstall(root: Path, installation_id: str) -> dict[str, Any]:
+@_verified_operation()
+def uninstall(held: _Construction, root: Path, installation_id: str) -> dict[str, Any]:
     """Withdraw only attributable selectors; preserve slots, proofs, config and data."""
-    publication = _publication()
+    publication = held.publication
     if TYPE_CHECKING:
         import versioned_runtime_publication as checked
     else:

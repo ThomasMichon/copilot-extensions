@@ -256,20 +256,28 @@ def test_post_fallback_retries_failure_swallowed_by_tracking_resolver(
     post_client: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     root, _record = _post_record(tmp_path, "worktree-a")
+    status = post_client._load_sibling("nudge_status.py")
+    lookup = status._find_tracking_yaml
     resolve = Path.resolve
-    attempts = []
+    outcomes: list[object] = []
 
     def transient(path: Path, *args: Any, **kwargs: Any) -> Path:
         if path == root:
-            attempts.append(path)
-            if len(attempts) == 1:
-                raise OSError("transient cwd resolution failure")
+            raise OSError("transient cwd resolution failure")
         return resolve(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "resolve", transient)
+    def find(cwd: str, home: Path) -> Any:
+        with monkeypatch.context() as patch:
+            if not outcomes:
+                patch.setattr(Path, "resolve", transient)
+            outcome = lookup(cwd, home)
+        outcomes.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(status, "_find_tracking_yaml", find)
     text = post_client._fallback_post({"cwd": str(root)}, tmp_path)["additionalContext"]
     assert f"bind-session --worktree-dir={root}" in text
-    assert len(attempts) == 2
+    assert len(outcomes) == 2 and outcomes[0] is None and outcomes[1] is not None
     assert not (tmp_path / ".agent-worktrees" / "nudge-state" / "worktree-a.json").exists()
 
 
