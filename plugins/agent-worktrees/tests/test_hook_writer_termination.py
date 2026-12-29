@@ -13,6 +13,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 PROGRAM = """
 import signal
 import atexit
+import os
+import runpy
 import sys
 from pathlib import Path
 
@@ -24,7 +26,6 @@ def existing(signum, frame):
     print("existing handler", flush=True)
 
 signal.signal(signal.SIGTERM, existing if mode == "custom" else signal.SIG_DFL)
-_writer_identity().install_linux_writer_shutdown()
 if mode == "fallback-registration":
     from nudge_status import _hook_runtime
     fallback = _hook_runtime()
@@ -36,32 +37,99 @@ def confirm_lease():
     assert len(leases) == 1 and leases[0].is_file()
     print("lease held", flush=True)
 
-if mode in {"during-registration", "fallback-registration"}:
-    register = atexit.register
-    def interrupt(callback):
-        confirm_lease()
-        signal.raise_signal(signal.SIGTERM)
-        return register(callback)
-    atexit.register = interrupt
-
-assert _follow_lease(Path(suite)) is True
-assert not mode.endswith("registration"), "pending termination should run after lease acquisition"
-confirm_lease()
-if mode == "during-cleanup":
-    unlink = Path.unlink
-    def interrupt_unlink(path, *args, **kwargs):
-        if path.parent.name == "footprint-writers":
+def acquire():
+    if mode in {"during-registration", "fallback-registration"}:
+        register = atexit.register
+        def interrupt(callback):
+            confirm_lease()
             signal.raise_signal(signal.SIGTERM)
-        return unlink(path, *args, **kwargs)
-    Path.unlink = interrupt_unlink
+            return register(callback)
+        atexit.register = interrupt
+    assert _follow_lease(Path(suite)) is True
+    assert not mode.endswith("registration"), "pending termination should run after acquisition"
+    confirm_lease()
+
+def existing_fixture():
+    acquire()
+    if mode == "during-cleanup":
+        unlink = Path.unlink
+        def interrupt_unlink(path, *args, **kwargs):
+            if path.parent.name == "footprint-writers":
+                signal.raise_signal(signal.SIGTERM)
+            return unlink(path, *args, **kwargs)
+        Path.unlink = interrupt_unlink
+    else:
+        signal.raise_signal(signal.SIGTERM)
+    return 0
+
+if mode in {"callback-entry", "normal-return"}:
+    script = Path(scripts) / "hook_client.py"
+    unrelated = Path(suite) / "footprint-writers" / "unrelated"
+    register = atexit.register
+    lease_code = None
+    lease_inode = None
+    lease_path = None
+    closed = False
+    returned = False
+    raise_signal = signal.raise_signal
+    close = os.close
+
+    def observe_register(callback):
+        global lease_code
+        if callback.__name__ == "settle" and callback.__module__ == "_aw_writer_identity":
+            lease_code = callback.__code__
+        return register(callback)
+
+    def observe_close(fd):
+        global closed
+        info = os.fstat(fd)
+        owned = (info.st_dev, info.st_ino) == lease_inode
+        close(fd)
+        if owned:
+            closed = True
+
+    def observe_signal(signum):
+        if signal.getsignal(signum) is signal.SIG_DFL:
+            assert returned and closed and not lease_path.exists()
+            assert unrelated.read_bytes() == b"unrelated"
+            print("released before signal exit", flush=True)
+        return raise_signal(signum)
+
+    def trace(frame, event, result):
+        global lease_inode, lease_path, returned
+        if frame.f_code.co_filename == str(script) and frame.f_code.co_name == "main":
+            if event == "call":
+                assert frame.f_globals["_RUNTIME"]._follow_lease(Path(suite)) is True
+                confirm_lease()
+                lease_path, = unrelated.parent.iterdir()
+                info = lease_path.stat()
+                lease_inode = (info.st_dev, info.st_ino)
+                unrelated.write_bytes(b"unrelated")
+            elif event == "return":
+                assert result == 0
+                returned = True
+            return trace
+        if event == "call" and frame.f_code is lease_code and mode == "callback-entry":
+            assert returned and lease_path.is_file()
+            sys.settrace(None)
+            signal.raise_signal(signal.SIGTERM)
+        return None
+
+    atexit.register = observe_register
+    signal.raise_signal = observe_signal
+    os.close = observe_close
+    sys.argv = [str(script)]
+    sys.settrace(trace)
+    runpy.run_path(str(script), run_name="__main__")
 else:
-    signal.raise_signal(signal.SIGTERM)
+    raise SystemExit(_writer_identity().run_with_linux_writer_shutdown(existing_fixture))
 """
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SIGTERM and owner-only writer lease")
 @pytest.mark.parametrize("mode", [
     "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
+    "callback-entry", "normal-return",
 ])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
@@ -69,6 +137,19 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
         [sys.executable, "-I", "-S", "-B", "-c", PROGRAM, str(SCRIPTS), str(suite), mode],
         capture_output=True, text=True, timeout=15, check=False,
     )
+    if mode in {"callback-entry", "normal-return"}:
+        assert result.returncode == (-signal.SIGTERM if mode == "callback-entry" else 0), (
+            result.stdout + result.stderr
+        )
+        assert result.stdout.splitlines() == (
+            ["lease held", "released before signal exit"] if mode == "callback-entry"
+            else ["lease held"]
+        )
+        remaining = list((suite / "footprint-writers").iterdir())
+        assert [path.name for path in remaining] == ["unrelated"]
+        assert remaining[0].read_bytes() == b"unrelated"
+        assert not result.stderr
+        return
     if mode != "custom":
         assert result.returncode == -signal.SIGTERM, result.stdout + result.stderr
         assert result.stdout.splitlines() == ["lease held"]

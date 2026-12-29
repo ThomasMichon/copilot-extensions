@@ -118,14 +118,18 @@ class _HookTermination:
             self.deliver()
 
 
-def install_linux_writer_shutdown() -> None:
-    """Unwind the standalone CLI on SIGTERM, without changing its native exit."""
+def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
+    """Keep signal deferral in force before interpreter shutdown can invoke releases."""
     if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
-        return
+        return main()
     termination = _HookTermination()
-    # The CLI registers this before it takes leases, so their atexit handlers run first.
+    # Register first: owned releases registered by main run before native termination.
     atexit.register(termination.restore_native_exit)
     signal.signal(signal.SIGTERM, termination)
+    try:
+        return main()
+    finally:
+        termination.exiting = True
 
 
 @contextmanager

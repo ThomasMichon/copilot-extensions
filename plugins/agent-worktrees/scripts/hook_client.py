@@ -993,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     if sys.platform == "linux":
         identity = getattr(_RUNTIME, "_writer_identity", lambda: None)()
-        shutdown = getattr(identity, "install_linux_writer_shutdown", None)
+        shutdown = getattr(identity, "run_with_linux_writer_shutdown", None)
         if callable(shutdown):
-            shutdown()
+            raise SystemExit(shutdown(main))
     raise SystemExit(main())
