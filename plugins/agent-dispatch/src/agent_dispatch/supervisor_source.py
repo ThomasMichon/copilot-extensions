@@ -884,7 +884,11 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
 
             try:
                 child_env, binding_env = prepare_handoff_environment(daemon, root, version, target)
-            except WslAdapterPending:
+            except WslAdapterPending as error:
+                last_warning = getattr(daemon, "_source_bind_last_warning", None)
+                if last_warning is None or now - last_warning >= 60.0:
+                    daemon._source_bind_last_warning = now
+                    log.warning("source supervisor WSL adapter lookup pending; successor launch deferred: %s", error)
                 return False
             except (OSError, RuntimeError, ValueError):
                 daemon._source_bind_preparation = None

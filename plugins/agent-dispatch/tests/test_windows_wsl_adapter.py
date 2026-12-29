@@ -168,6 +168,51 @@ def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pyte
     assert len(attempts) == 2
 
 
+def test_standalone_probe_waits_for_handoff_without_reusing_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native, "_pending", None)
+    release = threading.Event()
+    waiting = threading.Event()
+    calls: list[str] = []
+
+    def observe() -> tuple[bool, str]:
+        if not calls:
+            calls.append("192.0.2.17")
+            release.wait(5)
+        else:
+            calls.append("192.0.2.18")
+        return True, calls[-1]
+
+    monkeypatch.setattr(native, "_read_adapters", observe)
+    poller = native.WslAdapterPoller(max_age=5)
+    try:
+        with pytest.raises(native.WslAdapterPending):
+            native.query_wsl_adapter(0.02, poller=poller)
+        with pytest.raises(native.WslAdapterError, match="timed out waiting for another observation"):
+            native.query_wsl_adapter(0.02)
+        pending = native._pending
+        assert pending is not None
+        wait = pending.done.wait
+
+        def wait_for_handoff(timeout: float | None = None) -> bool:
+            assert timeout is not None and 0 < timeout <= 2.0
+            waiting.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(pending.done, "wait", wait_for_handoff)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            retry = pool.submit(native.query_wsl_adapter, 2.0)
+            assert waiting.wait(1)
+            release.set()
+            assert retry.result(timeout=2) == (True, "192.0.2.18")
+        monkeypatch.setattr(pending.done, "wait", wait)
+        assert native.query_wsl_adapter(2.0, poller=poller) == (True, "192.0.2.17")
+        assert calls == ["192.0.2.17", "192.0.2.18"]
+    finally:
+        release.set()
+
+
 @pytest.mark.parametrize("retarget", [False, True])
 def test_late_observation_is_used_only_by_its_original_selection(
     monkeypatch: pytest.MonkeyPatch, retarget: bool,
@@ -223,8 +268,9 @@ def test_handoff_environment_reuses_a_late_observation_only_for_its_target(
             attempts.append("192.0.2.18")
         return True, attempts[-1]
 
-    def fast_wait(_timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
-        return native.query_wsl_adapter(0.02, poller=poller)
+    def fast_wait(timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
+        budget = 0.02 if not release.is_set() else timeout
+        return native.query_wsl_adapter(budget, poller=poller)
 
     monkeypatch.setattr(native, "_read_adapters", observe)
     monkeypatch.setattr(netinfo, "query_wsl_adapter", fast_wait)

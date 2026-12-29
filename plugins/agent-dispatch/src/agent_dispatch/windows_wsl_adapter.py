@@ -198,24 +198,32 @@ def query_wsl_adapter(timeout: float, *, poller: WslAdapterPoller | None = None)
     global _pending
     deadline = time.monotonic() + timeout
     pending: _Observation | None
-    with _lock:
-        owner = poller._owner if poller is not None else None
-        retained = poller._pending if poller is not None else None
-        if poller is not None and retained is not None and retained.done.is_set() and time.monotonic() - retained.completed_at > poller.max_age:
-            retained = None
-        if retained is not None:
-            pending = retained
-        else:
-            pending = _pending
-            if pending is None or pending.done.is_set():
-                pending = _Observation(owner)
-                # IP Helper is synchronous; share any stalled observation instead of spawning more.
-                threading.Thread(target=_observe, args=(pending,), daemon=True, name="dispatch-wsl-adapter").start()
-                _pending = pending
-            elif pending.owner is not owner:
+    while True:
+        with _lock:
+            owner = poller._owner if poller is not None else None
+            retained = poller._pending if poller is not None else None
+            if poller is not None and retained is not None and retained.done.is_set() and time.monotonic() - retained.completed_at > poller.max_age:
+                retained = None
+            if retained is not None:
+                pending = retained
+            else:
+                pending = _pending
+                if pending is None or pending.done.is_set():
+                    if time.monotonic() >= deadline:
+                        raise WslAdapterError(f"GetAdaptersAddresses timed out after {timeout:g}s")
+                    pending = _Observation(owner)
+                    # IP Helper is synchronous; share any stalled observation instead of spawning more.
+                    threading.Thread(target=_observe, args=(pending,), daemon=True, name="dispatch-wsl-adapter").start()
+                    _pending = pending
+            if pending.owner is owner:
+                if poller is not None:
+                    poller._pending = pending
+                break
+            if poller is not None:
                 raise WslAdapterPending("another Windows WSL adapter observation is still running")
-        if poller is not None:
-            poller._pending = pending
+        # A caller without a handoff may wait for a foreign worker, but not consume its result.
+        if not pending.done.wait(max(0.0, deadline - time.monotonic())):
+            raise WslAdapterError(f"GetAdaptersAddresses timed out waiting for another observation after {timeout:g}s")
     wait = 0.0 if retained is not None else max(0.0, deadline - time.monotonic())
     if not pending.done.wait(wait):
         if poller is not None:

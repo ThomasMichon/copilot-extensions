@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -332,6 +333,66 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
     assert attempt_times == [0.0, 10.0]
     assert spawn_times == [10.0]
     assert daemon._source_handoff["phase"] == "preparing"
+
+
+def test_stalled_handoff_warns_without_arming_cooldown_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_dispatch import install_paths, netinfo, self_update, supervisor_daemon, supervisor_source
+    from agent_dispatch import windows_wsl_adapter as native
+
+    version = "fixture"
+    monkeypatch.setattr(self_update, "read_current_version", lambda _root: version)
+    monkeypatch.setattr(supervisor_daemon, "native_restart_unit", lambda: None)
+    monkeypatch.setattr(supervisor_source, "_expected_preparation", lambda _daemon: {"profile_binding": None})
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_kw: None)
+    monkeypatch.setattr(supervisor_source, "_authority", lambda _daemon: "fixture")
+    monkeypatch.delenv(install_paths.SUPERVISOR_PROFILE_SOURCE_ENV, raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(native, "_pending", None)
+    release = threading.Event()
+    probes: list[str] = []
+    spawns: list[float] = []
+    now = [0.0]
+    daemon = SimpleNamespace(
+        _source_handoff=None, _self_update_argv=[], machine=None, env=None,
+        _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=900,
+    )
+
+    def blocked() -> tuple[bool, str]:
+        probes.append("native")
+        release.wait(5)
+        return True, "192.0.2.17"
+
+    def query(timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
+        return native.query_wsl_adapter(timeout if release.is_set() else 0.02, poller=poller)
+
+    def spawn(*_a: object, **_kw: object) -> SimpleNamespace:
+        spawns.append(now[0])
+        return SimpleNamespace(instance_receipt=object())
+
+    monkeypatch.setattr(native, "_read_adapters", blocked)
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", query)
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", spawn)
+    try:
+        for tick in (0.0, 5.0, 61.0):
+            now[0] = tick
+            assert not supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "py")
+            assert getattr(daemon, "_self_update_last_spawn", None) is None
+        assert caplog.text.count("WSL adapter lookup pending; successor launch deferred") == 2
+        assert spawns == []
+    finally:
+        release.set()
+        pending = native._pending
+        assert pending is not None and pending.done.wait(1)
+    now[0] = 62.0
+    assert not supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "py")
+    assert spawns == [62.0]
+    assert probes == ["native"]
+    assert daemon._self_update_last_spawn == 62.0
 
 
 @pytest.mark.parametrize(("state", "listener", "bind", "receipt_at", "accepted"), [
