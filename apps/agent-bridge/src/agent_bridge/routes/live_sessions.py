@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from ..live_event_models import QualifiedLiveSessionRegistration
 from ..live_registration_info import (
     live_liveness,
     parse_progress as _parse_progress,
@@ -41,7 +42,6 @@ from ..models import (
     LiveProgressRequest,
     LiveSessionInfo,
     LiveSessionListResponse,
-    RegisterLiveSessionRequest,
     SendMessageRequest,
     SendMessageResult,
 )
@@ -162,23 +162,36 @@ def _require_finite_start(started: float | None) -> None:
 
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
-    body: RegisterLiveSessionRequest, request: Request
+    body: QualifiedLiveSessionRegistration, request: Request
 ) -> LiveSessionInfo:
-    """Register (or heartbeat-refresh) a live interactive CLI session.
+    """Register or refresh the lease for a live interactive CLI session."""
+    return await asyncio.shield(_register_and_rebind(body, request))
 
-    Idempotent: a re-POST for the same ``session_id`` upserts the row and
-    refreshes ``updated_at``, which is how the extension heartbeats liveness.
-    """
+
+async def _register_and_rebind(body: QualifiedLiveSessionRegistration, request: Request) -> LiveSessionInfo:
+    bf = _backfill.backfill(request.app.state)
+    async with bf.registration(body.session_id, body.worktree_id):
+        ready = asyncio.Event()
+        try:
+            return await _register_with_fold_receipt(body, request, bf, ready)
+        finally:
+            bf.finish_folds(ready)
+
+
+async def _register_with_fold_receipt(
+    body: QualifiedLiveSessionRegistration, request: Request, bf: _backfill.HistoryBackfill, ready: asyncio.Event,
+) -> LiveSessionInfo:
     from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
+    from ..live_producer_events import ProducerFold
 
     _require_finite_start(body.process_started_at)
     raise_if_live_end_fenced(session_id=body.session_id, worktree_id=body.worktree_id)
     db = _db(request)
     now = time.time()
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
-    # Whether another process may take this id over is decided inside the
-    # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
+    producer_folds: list[ProducerFold] = []
+    store = getattr(request.app.state, "live_event_store", None)
     try:
         status = await asyncio.to_thread(
             register_live_session_fenced, db, body.session_id,
@@ -189,6 +202,8 @@ async def register_live_session(
             process_started_at=body.process_started_at,
             clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
             head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
+            producer_folds=producer_folds,
+            preparing_fold=(lambda fold: bf.preparing_fold(fold, ready)) if store is not None else None,
         )
     except sqlite3.IntegrityError as exc:
         if "acquisition launch fence held" not in str(exc):
@@ -210,15 +225,18 @@ async def register_live_session(
                 "worktree_id": body.worktree_id,
             },
         )
-    row = db.get_live_session(body.session_id)
+    row = db.get_live_session(body.session_id) if producer_folds else await bf.registration_row(db, body.session_id)
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
-    store = getattr(request.app.state, "live_event_store", None)
     if store is not None:
+        for fold in producer_folds:
+            if fold.destination.matches(row):
+                bf.complete_fold(db, store, fold, ready)
+                row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
-    _backfill.on_registration(request, row)  # a session that lost its history in a restart replays it
-    return _to_info(row)
+    bf.finish_folds(ready)
+    return _to_info(_backfill.on_registration(request, row, body) or row)
 
 
 # -- CLI-mode Session Host reservations (agent-bridge-cli-mode-sessions) -----
@@ -497,50 +515,101 @@ async def deregister_live_session(
 async def ingest_live_events(
     session_id: str, body: IngestLiveEventsRequest, request: Request, replay: bool = False
 ) -> IngestLiveEventsResult:
-    """Ingest a batch of raw SDK events from a represented session's extension.
-
-    The bridge translates each SDK event into its existing event vocabulary
-    (see ``live_representation.translate_sdk_event``) and appends the result to
-    the session's in-memory represented event log, which the SSE read endpoint
-    below streams to viewers (e.g. Neuron Forge). 404 if ``session_id`` is not a
-    registered live session -- representation follows registration.
-    """
+    """Translate and retain SDK events from a registered session's extension."""
     db = _db(request)
-    ingress_session_id = session_id
-    registration = db.get_live_session(session_id)
+    bf = _backfill.backfill(request.app.state)
+    registration = await bf.registration_row(db, session_id)
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
-    # A retired id forwards here: ingest, derive and report under the current id,
-    # while receipt consumption preserves the ingress id for retained custody rows.
+    ingress_session_id = session_id
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
+    from ..live_producer_events import ProducerPin
     from ..live_turn_state import (
         apply_live_turn_state,
         apply_replayed_turn_state,
+        is_subagent_event,
         snapshot_seen_ids,
     )
+    pin = None
+    if body.producer is not None:
+        pin = ProducerPin.from_registration(registration)
+        if pin is None or (pin.pid, pin.process_started_at) != (
+            body.producer.pid, body.producer.process_started_at,
+        ):
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        if replay and ingress_session_id != session_id:
+            return IngestLiveEventsResult(
+                session_id=session_id, ingested=0,
+                last_id=_backfill.latest_id(store, session_id), replay_accepted=False,
+            )
 
     already_seen = (
         snapshot_seen_ids(store, session_id)
-        | _backfill.backfill(request.app.state).held_event_ids(session_id)
+        | bf.held_event_ids(session_id)
         if not replay
         else frozenset()
     )
-    ingested, accepted = _backfill.ingest(request, registration, raw, replay=replay)
-    record_consumption(db, ingress_session_id, raw)
 
-    if replay:  # an older history, replayed: never overwrites live state or latest_progress
-        apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
+    def current(original: ProducerPin, release_id: str) -> bool:
+        selected = original.renamed(db, release_id)
+        return selected is not None and selected.matches(db.get_live_session_exact(release_id))
+
+    admission = _backfill.IngestAdmission(ingress_session_id != session_id, body.history_gap and not replay)
+    if pin is not None and admission.history_gap:
+        store.producer_turn_evidence.apply(db, pin, [], replay=False, folding=bf.folding, lost_history=True)
+    def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
+                held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
+        if admission.capturing and original == pin and release_id == session_id:
+            admission.accepted = accepted_events
+        selected = original.renamed(db, release_id)
+        if selected is not None:
+            store.producer_turn_evidence.apply(
+                db, selected, accepted_events, replay=replay, folding=bf.folding, held_live=held_live,
+                alias_only=admission.alias_only, lost_history=(
+                    history_missing or (replay and body.replay_complete is not True)),
+            )
+
+    ingested, accepted = _backfill.ingest(
+        request, registration, raw, replay=replay, pin=pin, current=current, observed=observe, admission=admission,
+        deferred=(lambda: pin.defer_activity(db, raw, already_seen))
+        if pin is not None and ingress_session_id == session_id else None,
+    )
+    admission.capturing = False
+    if pin is not None and not current(pin, session_id):
+        destination = await bf.finish_ingest(db, pin, admission, raw, already_seen) if not replay else None
+        if destination is None:
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        record_consumption(db, ingress_session_id, raw)
+        return IngestLiveEventsResult(session_id=destination.session_id, ingested=ingested,
+                                      last_id=_backfill.latest_id(store, destination.session_id))
+    if pin is not None and not replay and raw and ingress_session_id == session_id:
+        pin.renew_lease(db, time.time())
+    record_consumption(db, ingress_session_id, raw)
+    if replay:
+        if pin is None:
+            apply_replayed_turn_state(db, store, session_id, registration, raw, accepted=accepted)
         return IngestLiveEventsResult(session_id=session_id, ingested=ingested,
                                       last_id=_backfill.latest_id(store, session_id), replay_accepted=accepted)
-    from ..status_producers import represented
     record_live_subagent_events(session_id, raw, already_seen=already_seen)
+    if pin is not None and ingress_session_id != session_id:
+        return IngestLiveEventsResult(
+            session_id=session_id, ingested=ingested, last_id=_backfill.latest_id(store, session_id),
+        )
+    from ..status_producers import represented
     represented(db, session_id, raw)
-    apply_live_turn_state(
-        db, store, session_id, raw, now=time.time(), already_seen=already_seen
-    )
+    if pin is None:
+        apply_live_turn_state(
+            db, store, session_id, raw, now=time.time(), already_seen=already_seen
+        )
     log = store.get(session_id)
+    if pin is None and log is not None and any(
+        ev["type"] == "tool.execution_start" and not is_subagent_event(ev) for ev in raw
+    ) and log.active_tool_call(include_nested=False) is not None:
+        legacy_pin = ProducerPin.from_registration(registration)
+        if legacy_pin is not None and ingress_session_id == session_id:
+            store.producer_turn_evidence.note_legacy_open_tool(db, legacy_pin, folding=bf.folding)
     beat = progress_from_events(
         raw, _parse_progress(registration.get("latest_progress")), ts=time.time(),
     )

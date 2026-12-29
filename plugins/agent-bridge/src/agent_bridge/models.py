@@ -19,6 +19,11 @@ from .cli_mode_models import (  # noqa: F401 -- re-exported public models
     RegisterLiveSessionRequest as RegisterLiveSessionRequest,
 )
 from .install_paths import effective_config_dir
+from .live_event_models import (
+    IngestLiveEventsRequest as IngestLiveEventsRequest,
+    IngestLiveEventsResult as IngestLiveEventsResult,
+    SdkEventIn as SdkEventIn,
+)
 from .live_message_models import (  # noqa: F401 -- re-exported public models
     AckMessagesRequest as AckMessagesRequest,
     AckMessagesResult as AckMessagesResult,
@@ -529,35 +534,6 @@ class LiveSessionInfo(BaseModel):
 
 class LiveSessionListResponse(BaseModel):
     live_sessions: list[LiveSessionInfo]
-
-
-class SdkEventIn(BaseModel):
-    """One raw Copilot extension SDK event, as forwarded by the extension: ``data``
-    passes verbatim to the bridge-side translator; ``timestamp``/``id`` are
-    forward-compat (the bridge assigns its own monotonic event ids); ``agentId``
-    is the event envelope's sub-agent instance id, None for the main agent."""
-
-    type: str
-    data: dict[str, Any] = Field(default_factory=dict)
-    timestamp: float | None = None
-    id: str | None = None
-    agentId: str | None = None
-
-
-class IngestLiveEventsRequest(BaseModel):
-    """A batch of SDK events pushed by a represented live session's extension."""
-
-    events: list[SdkEventIn] = Field(default_factory=list)
-
-
-class IngestLiveEventsResult(BaseModel):
-    """Result of an ingest batch: how many bridge events it produced."""
-
-    ok: bool = True
-    session_id: str
-    ingested: int
-    last_id: int
-    replay_accepted: bool | None = None
 
 
 class LiveProgressRequest(BaseModel):

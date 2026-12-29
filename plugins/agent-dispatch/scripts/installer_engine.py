@@ -45,7 +45,8 @@ from installer_wheel_inputs import _check_deadline, _ordinary
 from installer_provider_roots import check_construction
 from installer_wheel_snapshot import (
     WheelInstallInputs, WheelReuseInputs as WheelReuseInputs, _digest as _snapshot_digest,
-    _open as _snapshot_open, _unchanged as _snapshot_unchanged, retained_procutil)
+    _open as _snapshot_open, _unchanged as _snapshot_unchanged, retained_procutil,
+    snapshot_regular_file_sigs as _sig_c, verify_closed_sources as _ver_c)
 
 _open, _unchanged, _digest = _snapshot_open, _snapshot_unchanged, _snapshot_digest
 from installer_source_build import (
@@ -158,15 +159,14 @@ def _source_files(
                 mode = Path(_native_retained_path(path)).lstat().st_mode
                 if not stat.S_ISDIR(mode):
                     raise ValueError(f"Runtime input directory is not ordinary: {path}")
-                if not include_generated and (
-                    name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info"))
-                ):
-                    children.remove(name)
+                if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
+                    if not include_generated or name not in {"build", "dist", "node_modules"}:
+                        children.remove(name)
             for name in names:
                 path = parent / name
                 if not stat.S_ISREG(Path(_native_retained_path(path)).lstat().st_mode):
                     raise ValueError(f"Runtime input file is not ordinary: {path}")
-                if include_generated or not name.endswith((".pyc", ".pyo")):
+                if not name.endswith((".pyc", ".pyo")):
                     files.add(path)
             if on_progress is not None:
                 on_progress()
@@ -224,12 +224,12 @@ def freeze_inputs(
             raise ValueError(f"Frozen input destination is inside runtime source: {destination}")
     progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
     files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
+    before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress) if closed_wheel_source else {}
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
         buffer_limit = 32 * 1024 * 1024
-        with tempfile.SpooledTemporaryFile(
-            max_size=buffer_limit, dir=_native_retained_path(destination),
-        ) as buffer:
+        spool_dir = _native_retained_path(destination.parent)
+        with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
 
             def retain_source(source: Path, data: bytes) -> None:
@@ -285,18 +285,18 @@ def freeze_inputs(
             changed = sorted(set(after_files).symmetric_difference(files))
             detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
             raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
-        after = runtime.fingerprint_source(files, **progress)
         native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
-        frozen_hash = runtime.fingerprint_source(_source_input_files(
-            native_roots, closed_wheel_source=closed_wheel_source, **progress,
-        ), **progress)
+        frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
+        source_verified = (
+            _ver_c(files, before_stats, offsets, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
+            if closed_wheel_source else False
+        )
+        after = before if source_verified else runtime.fingerprint_source(files, **progress)
+        frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
         if before != after or before != frozen_hash:
             raise RuntimeError("Runtime input content changed while freezing inputs")
         check_time()
-        return FrozenInputs(
-            frozen_plugin, frozen_roots, frozen_hash,
-            closed_wheel_source=closed_wheel_source,
-        )
+        return FrozenInputs(frozen_plugin, frozen_roots, frozen_hash, closed_wheel_source=closed_wheel_source)
     except BaseException:
         shutil.rmtree(_native_retained_path(destination))
         raise
@@ -327,7 +327,7 @@ def _child(
     environment: dict[str, str] | None = None, cwd: Path | None = None,
     candidate: Path | None = None,
     on_progress: Callable[[], None] | None = None,
-    allow_breakaway: bool = False,
+    allow_breakaway: bool = False, isolate_wheel_deadline: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ if environment is None else environment)
     if environment is None:
@@ -359,10 +359,14 @@ def _child(
                 if on_progress is not None:
                     on_progress()
 
-            remaining = timeout
+            remaining, child_deadline = timeout, None
             if inputs.wheel_inputs is not None:
-                _check_deadline(inputs.wheel_inputs.deadline)
-                remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
+                if isolate_wheel_deadline:
+                    child_deadline = max(inputs.wheel_inputs.deadline, time.monotonic() + timeout)
+                else:
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                    child_deadline = inputs.wheel_inputs.deadline
+                    remaining = min(timeout, child_deadline - time.monotonic())
             try:
                 result = run_owned(
                     native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
@@ -374,9 +378,9 @@ def _child(
                         "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
                     } if getattr(inputs, "diagnostics", False) else {}),
                     **guardian_identity(runtime, candidate),
-                    **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
+                    **cast(dict[str, Any], {"deadline": child_deadline} if child_deadline is not None else {}),
                 )
-                if inputs.wheel_inputs is not None:
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline:
                     _check_deadline(inputs.wheel_inputs.deadline)
                 return result
             except subprocess.CalledProcessError as error:
@@ -391,7 +395,7 @@ def _child(
                     f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
                     f"{diagnostic}", file=sys.stderr, flush=True,
                 )
-                if inputs.wheel_inputs is not None and (
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline and (
                     inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
                 ):
                     _check_deadline(inputs.wheel_inputs.deadline)

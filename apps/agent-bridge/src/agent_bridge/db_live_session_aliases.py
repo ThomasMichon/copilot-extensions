@@ -23,9 +23,10 @@ MESSAGE_TARGET_SQL = (
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from .db_core import LIVE_SESSION_STALE_SECONDS, local_pid_alive
+from .live_producer_events import ProducerFold, ProducerPin
 from .ordinary_resume_gates import (
     clear_orphaned_ordinary_resume_gate,
     release_satisfied_ordinary_resume_gate,
@@ -72,6 +73,13 @@ def _newer_progress(predecessor: Any, successor: Any) -> Any:
         return pred
     return succ
 
+
+_INCARNATION_CHANGED = (
+    "((excluded.pid IS NOT NULL AND live_sessions.pid IS NOT NULL "
+    "AND excluded.pid != live_sessions.pid) OR (excluded.process_started_at IS NOT NULL "
+    "AND live_sessions.process_started_at IS NOT NULL AND ABS(excluded.process_started_at "
+    f"- live_sessions.process_started_at) >= {PROCESS_START_TOLERANCE_SECONDS}))"
+)
 
 _REGISTER_SQL = (
     "INSERT INTO live_sessions (session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, "
@@ -146,11 +154,9 @@ _REGISTER_SQL = (
     # now, so a throwaway session the same launch registered moments earlier (a
     # resume first starts a provisional session) can't outrank it. The same
     # process heartbeating keeps its original time.
-    "registered_at=CASE WHEN (excluded.pid IS NOT NULL AND live_sessions.pid IS NOT NULL "
-    "AND excluded.pid != live_sessions.pid) OR (excluded.process_started_at IS NOT NULL "
-    "AND live_sessions.process_started_at IS NOT NULL AND ABS(excluded.process_started_at "
-    f"- live_sessions.process_started_at) >= {PROCESS_START_TOLERANCE_SECONDS}) "
-    "THEN excluded.registered_at ELSE live_sessions.registered_at END, "
+    f"registered_at=CASE WHEN {_INCARNATION_CHANGED} THEN excluded.registered_at ELSE live_sessions.registered_at END, "
+    f"turn_state=CASE WHEN {_INCARNATION_CHANGED} THEN NULL ELSE live_sessions.turn_state END, "
+    f"last_activity_at=CASE WHEN {_INCARNATION_CHANGED} THEN NULL ELSE live_sessions.last_activity_at END, "
     "status='live', updated_at=excluded.updated_at "
     "WHERE live_sessions.status != 'taken-over' "
     # An id-only heartbeat skips the insert guard above but keeps the row's
@@ -252,6 +258,8 @@ def register_live_session_atomic(
     local_machine: str | None = None,
     expected_head_session_id: str | None = None,
     head_lookup: Callable[[str], str | None] | None = None,
+    producer_folds: list[ProducerFold] | None = None,
+    preparing_fold: Callable[[ProducerFold], None] | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -539,7 +547,7 @@ def register_live_session_atomic(
                             "UPDATE live_sessions SET machine=NULL, worktree_id=NULL, repo=NULL "
                             "WHERE session_id=?", (cur_sid,),
                         )
-                    predecessor: str | None = None
+                    folded: _FoldedPredecessor | None = None
                     claim_wt = eff_wt if not clear_targeting_metadata else None
                     if claim_wt is not None:
                         # Bookkeeping, never an admission gate: claim a pending CLI-mode
@@ -559,14 +567,22 @@ def register_live_session_atomic(
                                 (claim_wt, cur_sid, cur_sid),
                             )
                     if worktree_id is not None:
-                        predecessor = _fold_in_predecessor(
+                        folded = _fold_in_predecessor(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
+                            withhold_idle=preparing_fold is not None,
                         )
-                        membership_changed = membership_changed or predecessor is not None
+                        membership_changed = membership_changed or folded is not None
                     if claim_wt is not None:
                         release_satisfied_ordinary_resume_gate(conn, claim_wt, cur_sid, now)
-                    sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
+                    sync_cli_placement_assignment_in_tx(
+                        conn, cur_sid, retired_session_id=folded.session_id if folded else None,
+                    )
+                    proof = folded.producer if folded else None
+                    if proof is not None and preparing_fold is not None:
+                        preparing_fold(proof)
                     commit(conn, membership=membership_changed)
+                    if proof is not None and producer_folds is not None:
+                        producer_folds.append(proof)
                     return "live"
             except Exception:
                 conn.rollback()
@@ -598,10 +614,15 @@ def _report_unprovable_legacy_predecessor(conn: Any, worktree_id: str, session_i
             session_id, legacy["session_id"], successor["pid"], successor["machine"])
 
 
+class _FoldedPredecessor(NamedTuple):
+    session_id: str
+    producer: ProducerFold | None
+
+
 def _fold_in_predecessor(
     conn: Any, worktree_id: str, session_id: str, *, now: float,
-    existing_conversation: bool = False,
-) -> str | None:
+    existing_conversation: bool = False, withhold_idle: bool = False,
+) -> _FoldedPredecessor | None:
     """Move a CLI-mode session's handle and claim to ``session_id`` when the
     same process re-registers under a new conversation id (a resume). Runs
     inside the caller's write transaction.
@@ -673,6 +694,14 @@ def _fold_in_predecessor(
     # Same process, so it keeps its place in the worktree's registration
     # order: a newer process that superseded it stays current.
     turn_state, last_activity_at = _newer_turn(predecessor, successor)
+    before = ProducerPin.from_registration(dict(successor))
+    prior = ProducerPin.from_registration(dict(predecessor), require_live=False)
+    proof = ProducerFold(prior, before, withheld_idle=withhold_idle and turn_state == "idle") if (
+        prior is not None and before is not None
+        and prior.pid == before.pid and prior.process_started_at == before.process_started_at
+    ) else None
+    if proof is not None and proof.withheld_idle:
+        turn_state = None
     pred_completed = predecessor["last_turn_completed_at"] if "last_turn_completed_at" in predecessor.keys() else None
     succ_completed = successor["last_turn_completed_at"] if "last_turn_completed_at" in successor.keys() else None
     completed_vals = [v for v in (pred_completed, succ_completed) if isinstance(v, (int, float))]
@@ -713,7 +742,7 @@ def _fold_in_predecessor(
         "DELETE FROM live_sessions WHERE session_id=?",
         (predecessor_id,),
     )
-    return cast(str, predecessor_id)
+    return _FoldedPredecessor(cast(str, predecessor_id), proof)
 
 
 _CLI_ASSIGNMENTS_DDL = (

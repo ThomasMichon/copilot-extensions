@@ -128,6 +128,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "potential_targets": 1,
             "bridge_inventory": 3,
             "bridge_activity": 1,
+            "live_event_producer": 1,
             "bridge_archive": 1,
             "bridge_fleet": 1,
             "bridge_uuid_resolution": 1,

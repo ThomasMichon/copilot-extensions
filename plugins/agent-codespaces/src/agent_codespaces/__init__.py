@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 # Fallback only for running from a source tree with no installed distribution.
-_FALLBACK_VERSION = "0.8.100-dev2"
+_FALLBACK_VERSION = "0.8.101-dev1"
 
 
 def __getattr__(name: str) -> str:
