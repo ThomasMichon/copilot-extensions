@@ -948,7 +948,7 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
 @pytest.mark.parametrize(
     ("ingress", "kind"),
     [(ingress, kind) for ingress in ("predecessor", "successor")
-     for kind in ("tool", "subagent", "held-subagent", "before-admission")]
+     for kind in ("tool", "message", "subagent", "held-subagent", "before-admission")]
     + [("alias", "held-subagent")],
 )
 def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
@@ -1012,8 +1012,10 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
             source = target if ingress == "successor" else ROOT
             event = (
                 _event("subagent.completed", f"{child}-stop", 180, agentId=child)
-                if kind in {"subagent", "held-subagent"} else
-                _event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})
+                if kind in {"subagent", "held-subagent"}
+                else _event("assistant.message", "racing-message", 300, data={"content": "working"})
+                if kind == "message"
+                else _event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})
             )
             landed = await api.post(f"{source}/events", json={
                 "producer": producer, "events": [event],
@@ -1035,7 +1037,10 @@ def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
             idle = await api.post(f"{target}/events", json={
                 "producer": producer, "events": [_event("assistant.idle", "canonical-idle", 250)],
             })
-            assert idle.is_success and (await api.get(target)).json()["turn_state"] == "running"
+            row = (await api.get(target)).json()
+            assert idle.is_success and (row["turn_state"], row["last_activity_at"]) == (
+                "running", 300 if kind == "message" else 250,
+            )
 
     asyncio.run(race())
 
@@ -1192,6 +1197,30 @@ def test_expired_history_does_not_follow_a_reused_registration_id(tmp_db: Databa
     replacement = _Producer(pid=original["pid"] + 1, process_started_at=original["process_started_at"] + 1)
     assert client.post("/api/v1/live-sessions", json={"session_id": SID, **replacement}).is_success
     _send(client, SID, replacement, _event("assistant.idle", "replacement-idle", 200))
+    assert client.get(ROOT).json()["turn_state"] == "idle"
+
+
+@pytest.mark.parametrize("replayed_start", [True, False])
+def test_a_reconstructed_open_tool_invalidates_unanchored_retained_idle(
+    tmp_db: Database, replayed_start: bool,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=True)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    tool = {"toolCallId": "old-tool"}
+    start = _event("tool.execution_start", "tool-start", 150, data=tool)
+    histories = [start] if replayed_start else []
+    histories.append(_event("assistant.turn_end", "turn-end", 200))
+    response = client.post(f"{ROOT}/events?replay=true", json={
+        "producer": producer, "replay_complete": True, "events": histories,
+    })
+    assert response.is_success and response.json()["replay_accepted"] is True
+    if not replayed_start:
+        assert client.get(ROOT).json()["turn_state"] == "idle"
+        _send(client, SID, producer, start)
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"], row["last_turn_completed_at"]) == (None, 100, 200)
+    _send(client, SID, producer, _event("tool.execution_complete", "tool-stop", 210, data=tool))
+    _send(client, SID, producer, _event("assistant.idle", "confirmed-idle", 220))
     assert client.get(ROOT).json()["turn_state"] == "idle"
 
 

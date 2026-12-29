@@ -78,6 +78,7 @@ class _Batch:
 
 @dataclass
 class IngestAdmission:
+    alias_only: bool
     accepted: list[dict[str, Any]] | None = None
     held: bool = False
     capturing: bool = True
@@ -85,7 +86,7 @@ class IngestAdmission:
 
 @dataclass
 class _FoldIngress:
-    accepted: list[dict[str, Any]] = field(default_factory=list)
+    batches: list[tuple[list[dict[str, Any]], bool]] = field(default_factory=list)
     lifecycle: list[dict[str, Any]] = field(default_factory=list)
     lost_activity: bool = False
 
@@ -132,13 +133,14 @@ class HistoryBackfill:
 
     def _stage_ingest(
         self, original: ProducerPin, destination: ProducerPin, events: list[dict[str, Any]],
-        *, lifecycle: list[dict[str, Any]], lost_activity: bool,
+        *, alias_only: bool, lifecycle: list[dict[str, Any]], lost_activity: bool,
     ) -> bool:
         with self._lock:
             for ready in self._folds.get(original.session_id, ()):
                 for fold, accumulated in self._fold_events[ready].items():
                     if original in (fold.predecessor, fold.successor) and destination == fold.destination:
-                        accumulated.accepted.extend(events)
+                        if derive_turn_state(events)[0] is not None:
+                            accumulated.batches.append((events, alias_only))
                         accumulated.lifecycle.extend(lifecycle)
                         accumulated.lost_activity |= lost_activity
                         return True
@@ -156,6 +158,7 @@ class HistoryBackfill:
         lifecycle = [ev for ev in raw if ev.get("id") not in already_seen] if admission.held else accepted
         if destination is None or not self._stage_ingest(
             original, destination, accepted, lifecycle=lifecycle,
+            alias_only=admission.alias_only,
             lost_activity=not admitted and derive_turn_state(raw)[1],
         ):
             return None
@@ -172,8 +175,14 @@ class HistoryBackfill:
         held, missing = self.rebind_alias(fold, settled=partial(evidence.settle_held, db, pin))
         if pin.matches(db.get_live_session_exact(pin.session_id)):
             record_live_subagent_events(pin.session_id, staged.lifecycle)
-        evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing or staged.lost_activity,
-                              folding=self.folding, in_flight=staged.accepted)
+        evidence.rebind_alias(
+            db, fold, held_activity=held or bool(staged.batches), history_missing=missing or staged.lost_activity,
+            folding=self.folding, staged_activity=bool(staged.batches),
+        )
+        for batch, alias_only in staged.batches:
+            evidence.apply(db, pin, batch, replay=False, folding=self.folding, alias_only=alias_only)
+        if staged.batches and not held:
+            evidence.settle_held(db, pin)
 
     def finish_folds(self, ready: asyncio.Event) -> None:
         if ready.is_set():

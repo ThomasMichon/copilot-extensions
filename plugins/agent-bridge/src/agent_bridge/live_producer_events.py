@@ -178,14 +178,13 @@ class ProducerTurnEvidence:
 
     def rebind_alias(
         self, db: Database, fold: ProducerFold, *, held_activity: bool, history_missing: bool,
-        folding: Callable[[str], bool], in_flight: list[dict[str, Any]],
+        folding: Callable[[str], bool], staged_activity: bool,
     ) -> None:
         pin = fold.destination
         with self._lock:
             row = db.get_live_session_exact(pin.session_id)
             if row is None or not pin.matches(row):
                 return
-            in_flight = [event for event in in_flight if derive_turn_state([event])[0] is not None]
             histories = []
             incomplete = history_missing
             for prior in (fold.successor, fold.predecessor):
@@ -195,7 +194,7 @@ class ProducerTurnEvidence:
                     del self._watermarks[prior.session_id]
                 elif self._might_have_skipped(prior):
                     incomplete = True
-            if not histories and in_flight:
+            if not histories and staged_activity:
                 if not self._reserve_room(db, folding):
                     self._record_skip(pin)
                     self._clear_idle(db, pin, row)
@@ -221,8 +220,6 @@ class ProducerTurnEvidence:
                 evidence.watermark = max((stamp for stamp in stamps if stamp is not None), default=None)
                 evidence.tools = evidence.tools.merge(other.tools, cap=_MAX_OPEN_TOOLS)
             evidence.tools.incomplete |= incomplete
-            for event in in_flight:
-                _track_tool(evidence.tools, event, _sdk_stamp(event))
             persisted = row["turn_state"]
             withheld = fold.withheld_idle and persisted is None
             selected = next(
@@ -232,8 +229,6 @@ class ProducerTurnEvidence:
             )
             if selected is not None and selected.signal == "idle" and (
                 any(history.projection is not None and history.projection.signal is None for history in histories)
-                or any(event["type"] != "tool.execution_start"
-                       and derive_turn_state([event])[1] for event in in_flight)
             ):
                 selected = None
             evidence.projection = (
@@ -386,7 +381,9 @@ class ProducerTurnEvidence:
                     return
                 row = db.get_live_session_exact(pin.session_id)
                 if row is not None and pin.matches(row):
-                    if alias_only and (evidence.tools.open or evidence.tools.incomplete):
+                    if (alias_only or evidence.projection is None) and (
+                        evidence.tools.open or evidence.tools.incomplete
+                    ):
                         self._clear_idle(db, pin, row)
                         if evidence.projection is not None and evidence.projection.state == "idle":
                             evidence.projection = replace(evidence.projection, state=None)
@@ -406,6 +403,10 @@ class ProducerTurnEvidence:
                 projection = replace(projection, state=None)
             # Only the winning replay signal can borrow authority from an exact held live copy.
             if self._persist(db, pin, evidence, projection, completed, replay=replay and not live_confirmed):
+                if evidence.projection is None and (evidence.tools.open or evidence.tools.incomplete):
+                    row = db.get_live_session_exact(pin.session_id)
+                    if row is not None and pin.matches(row):
+                        self._clear_idle(db, pin, row)
                 self._remember(pin, evidence)
 
     @staticmethod
