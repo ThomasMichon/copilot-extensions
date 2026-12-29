@@ -226,7 +226,7 @@ def test_projectless_capabilities_refuse_lost_active_contribution(
     assert result["policy_evidence"] == "incomplete" and not any(result["operations"].values())
 
 
-@pytest.mark.parametrize("policy", ["enabled: 'false'", "provider: invalid"])
+@pytest.mark.parametrize("policy", ["enabled: 'false'", "provider: invalid", "repository: invalid-slug"])
 def test_projectless_capabilities_refuse_malformed_policy_hidden_by_a_later_graft(
     layered_policy: tuple[Path, Path], active_contribution: Path,
     capfd: pytest.CaptureFixture[str], policy: str,
@@ -371,3 +371,26 @@ def test_explicit_unavailable_project_cannot_borrow_a_legacy_other_repository(
     assert cli.main(["--project", "unavailable", *args]) != 0
     output = capfd.readouterr()
     assert "Explicit project is unavailable" in output.out + output.err
+
+
+def test_explicit_project_config_can_supply_its_own_checkout_free_binding(
+    layered_policy: tuple[Path, Path], tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "_resolve_active_project", invocation_project._resolve_active_project)
+    policy = tmp_path / "policy.yaml"
+    binding: dict[str, dict[str, object]] = {
+        "standalone": {"pr": {"enabled": True, "provider": "github", "repository": _TARGET}},
+    }
+    policy.write_text(json.dumps({"repos": binding}), "utf-8")
+
+    args = ["--project", "standalone", *_ARGS, "--config", str(policy)]
+    assert cli.main(args) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["provider"] == "github" and result["operations"]["qualified-create"] is True
+
+    binding["standalone"]["anchor"] = str(tmp_path / "missing-checkout")
+    policy.write_text(json.dumps({"repos": binding}), "utf-8")
+    assert cli.main(args) == 1
+    result = json.loads(capfd.readouterr().out)
+    assert "Explicit project is unavailable" in result["error"] and "operations" not in result

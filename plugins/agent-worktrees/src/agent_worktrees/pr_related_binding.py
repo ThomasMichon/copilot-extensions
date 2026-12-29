@@ -16,6 +16,8 @@ def validated_pr_block(layer: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("PR enablement flags must be boolean")
     if "provider" in policy and policy["provider"] not in ("azure-devops", "github", "gitea"):
         raise ValueError("Unsupported PR policy provider")
+    if "repository" in policy:
+        parse_repository(policy["repository"])
     return policy
 
 

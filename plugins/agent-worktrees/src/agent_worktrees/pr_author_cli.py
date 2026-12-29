@@ -184,12 +184,10 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         project = take_unanchored_author_project()
         if args.config is None and (project is not None or not cfg.active_project()):
             result = _projectless_capabilities(args.repo, explicit_project=project)
+        elif project is not None:
+            result = _unanchored_config_capabilities(Path(args.config), project, args.repo)
         else:
-            config = load_author_config(args.config, args.repo)
-            result = (
-                _unanchored_config_capabilities(config, project, args.repo) if project is not None
-                else capabilities(config, args.repo)
-            )
+            result = capabilities(load_author_config(args.config, args.repo), args.repo)
         output._json_output(result) if args.json else print(result)
         return 0
     except (ValueError, OSError, ProviderError) as exc:
@@ -200,18 +198,33 @@ def cmd_capabilities(args: argparse.Namespace) -> int:
         return 1
 
 
-def _unanchored_config_capabilities(config: cfg.Config, project: str, repository: str) -> dict[str, Any]:
-    repo = config.repos.get(project)
-    if (repo is not None and repo.anchor and Path(repo.anchor).is_dir()) or (
-        project == "pr-worker" and config.explicit_pr_target is not None
-    ):
+def _unanchored_config_capabilities(path: Path, project: str, repository: str) -> dict[str, Any]:
+    from .pr_related_binding import validated_pr_block
+    from .repos_configuration_sources import parse_mapping
+
+    raw = parse_mapping(path.read_text(encoding="utf-8"))
+    records = raw.get("repos")
+    binding = records.get(project) if isinstance(records, dict) else None
+    unavailable = "Explicit project is unavailable for author capability discovery"
+    if not isinstance(binding, dict) or (raw.get("repo_name") == "pr-worker") != (project == "pr-worker"):
+        raise ValueError(unavailable)
+    selected = validated_pr_block(binding)
+    platform = raw.get("platform") or cfg.detect_platform()
+    anchor = binding.get("anchor")
+    if platform not in ("windows", "wsl", "linux") or (anchor is not None and not isinstance(anchor, str)):
+        raise ValueError(unavailable)
+    anchor = anchor or cfg._resolve_anchor_from_registry(project, platform, strict=True)
+    if anchor and not Path(anchor).is_dir():
+        raise ValueError(unavailable)
+    if anchor and project != "pr-worker":
+        config = cfg.load_config(path, project=project, project_only=True, strict_inrepo_config=True)
         return capabilities(config, repository)
-    policy = config.checkout_free_pr.get(project)
-    if policy is not None and policy.repository == repository and (
-        policy.provider == "github" or (policy.provider in ("azure-devops", "gitea") and policy.api_base)
+    policy = cfg._parse_pr(selected)
+    if "provider" not in selected or policy.repository != repository or (
+        policy.provider != "github" and not policy.api_base
     ):
-        return _advertisement(policy, repository)
-    raise ValueError("Explicit project is unavailable for author capability discovery")
+        raise ValueError(unavailable)
+    return _advertisement(policy, repository)
 
 
 def cmd_ready(args: argparse.Namespace) -> int:
