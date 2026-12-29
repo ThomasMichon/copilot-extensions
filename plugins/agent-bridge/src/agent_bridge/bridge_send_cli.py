@@ -55,10 +55,112 @@ def _refuse(args: argparse.Namespace, reason: str, error: str) -> NoReturn:
     )
 
 
+def _refuse_selection_error(args: argparse.Namespace, exc: Exception) -> NoReturn:
+    from .client import BridgeClientError
+    from .send_outcome import SendRefused
+
+    if isinstance(exc, BridgeClientError) and isinstance(exc.detail, dict):
+        reason = exc.detail.get("reason")
+        if reason == "bridge_not_found":
+            raise SendRefused(
+                "refused_unavailable",
+                reason="bridge_not_found",
+                error=f"No bridge conversation matched {args.target!r}",
+                retryable=False,
+                target=args.target,
+            ) from exc
+        if reason == "ambiguous_bridge_selector":
+            raise SendRefused(
+                "refused_conflict",
+                reason="ambiguous_bridge_selector",
+                error=(
+                    f"Target {args.target!r} matched multiple bridge conversations; "
+                    "specify --host, --project, or --machine to disambiguate"
+                ),
+                retryable=False,
+                target=args.target,
+            ) from exc
+        if reason == "bridge_inventory_incomplete":
+            raise SendRefused(
+                "refused_unavailable",
+                reason="bridge_inventory_incomplete",
+                error=(
+                    f"Target {args.target!r} could not be resolved because "
+                    "bridge inventory is incomplete"
+                ),
+                retryable=True,
+                target=args.target,
+            ) from exc
+    _refuse(args, "bridge_selection_unavailable", str(exc))
+
+
+def resolve_send_target(
+    client: Any,
+    args: argparse.Namespace,
+    *,
+    core: Any,
+) -> tuple[dict[str, Any], str | None]:
+    """Resolve the exact bridge row and effective remote host (None for local)."""
+    from .bridge_listing_cli import _scope
+    from .bridge_uuid_resolution import is_bare_uuid
+    from .client import BridgeClientError, BridgeConnectionError
+
+    host = getattr(args, "host", None)
+    if is_bare_uuid(args.target):
+        verify_custody = getattr(core, "_verify_caller_custody", None)
+        if callable(verify_custody):
+            verify_custody()
+        explicit_project = (
+            getattr(core, "_PROJECT_OVERRIDE", None)
+            or getattr(args, "project", None)
+        )
+        resolver = getattr(client, "resolve_uuid_bridge", None)
+        try:
+            if callable(resolver):
+                result = resolver(
+                    args.target,
+                    project=explicit_project,
+                    machine=getattr(args, "machine", None),
+                    namespace=getattr(args, "namespace", None),
+                    host=host,
+                )
+            else:
+                location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
+                result = client.resolve_bridge(
+                    args.target,
+                    **location,
+                    project=explicit_project,
+                    machine=getattr(args, "machine", None),
+                    namespace=getattr(args, "namespace", None),
+                    all_projects=explicit_project is None,
+                )
+        except (BridgeClientError, BridgeConnectionError) as exc:
+            _refuse_selection_error(args, exc)
+        row = result["bridge"]
+        if host:
+            effective_host: str | None = host
+        elif result.get("local") is False:
+            resolved_host = result.get("resolved_host") or (row.get("route") or {}).get("host")
+            effective_host = resolved_host if isinstance(resolved_host, str) and resolved_host else None
+        else:
+            effective_host = None
+        return row, effective_host
+
+    location = {"hosts": [host]} if host else {"local_only": True}
+    try:
+        row = client.resolve_bridge(
+            args.target,
+            **location,
+            **_scope(args),
+        )["bridge"]
+    except (BridgeClientError, BridgeConnectionError) as exc:
+        _refuse_selection_error(args, exc)
+    return row, host
+
+
 def send(args: argparse.Namespace) -> None:
     """Submit one ordinary prompt without legacy resolution, resume or creation."""
     from . import __main__ as core
-    from .bridge_listing_cli import _scope
     from .client import BridgeClientError, BridgeConnectionError
     from .client_protocol_floor import hold_protocol_floor
     from .hosting_admission_cli import configure_client
@@ -85,35 +187,46 @@ def send(args: argparse.Namespace) -> None:
     prompt = _resolve_prompt(args, required=True)
     if prompt is None or not prompt.strip():
         _refuse(args, "bridge_send_options", "--bridge requires a nonempty prompt")
+    host = getattr(args, "host", None)
+    pinned_row = getattr(args, "_pinned_bridge_row", None)
     try:
         client = core._get_client(propagate_errors=True)
         configure_client(client, args)
         if floor := getattr(args, "min_daemon_protocol", None):
             hold_protocol_floor(client, floor)
-        host = getattr(args, "host", None)
-        pinned_row = getattr(args, "_pinned_bridge_row", None)
-        if isinstance(pinned_row, dict):
-            row: dict[str, Any] = dict(pinned_row)
-        else:
-            location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
-            row = client.resolve_bridge(
-                args.target,
-                **location,
-                **_scope(args),
-            )["bridge"]
     except (BridgeClientError, BridgeConnectionError) as exc:
         _refuse(args, "bridge_selection_unavailable", str(exc))
+    if isinstance(pinned_row, dict):
+        row: dict[str, Any] = dict(pinned_row)
+        effective_host: str | None = host or getattr(args, "_pinned_resolved_host", None)
+    else:
+        row, effective_host = resolve_send_target(client, args, core=core)
     native = row.get("session_id")
     if not isinstance(native, str) or not native:
         _refuse(args, "bridge_send_unavailable", "selected bridge has no existing conversation")
-    if host:
+    if effective_host:
         from .bridge_remote_send_cli import send as send_remote
 
+        if getattr(args, "expand", None) or getattr(args, "require_agent_hosting", False):
+            _refuse(
+                args,
+                "bridge_send_options",
+                "remote host sends support neither an expandable event feed nor end-to-end "
+                "--require-agent-hosting enforcement",
+            )
         if row.get("status") != "running":
             _refuse(args, "bridge_send_unavailable", "selected bridge has no running conversation")
-        if (row.get("route") or {}).get("host") != host:
+        if (row.get("route") or {}).get("host") != effective_host:
             _refuse(args, "bridge_selection_unavailable", "selected Bridge host changed")
-        send_remote(client, args, row, prompt)
+        remote_args = argparse.Namespace(**vars(args))
+        remote_args.host = effective_host
+        try:
+            send_remote(client, remote_args, row, prompt)
+        finally:
+            if hasattr(remote_args, "_bridge_send_identity"):
+                args._bridge_send_identity = remote_args._bridge_send_identity
+            if getattr(remote_args, "idempotency_key", None) is not None:
+                args.idempotency_key = remote_args.idempotency_key
         return
     managed = row.get("managed_session_id")
     registered = row.get("registered_session_id")

@@ -5,6 +5,7 @@ import json
 
 import argparse
 import os
+import re
 import shutil as shutil
 import socket
 import subprocess as subprocess
@@ -242,8 +243,23 @@ def _send(args: argparse.Namespace) -> None:
         core._submit_and_stream(client, args, target, prompt, caller_id=core._caller_id_for(args))
         return
 
+    from .bridge_uuid_resolution import is_bare_uuid
     from .client import BridgeClientError
     from .live_peer_address import peer_target_after_lookup
+
+    bare_uuid = is_bare_uuid(target)
+    if bare_uuid:
+        if getattr(args, "force", False) or getattr(args, "queue", False):
+            raise SendRefused(
+                "refused_invalid",
+                reason="bridge_send_options",
+                retryable=False,
+                target=target,
+                error="bare session UUID targets do not support --force replacement or --queue fallback",
+            )
+        verify_custody = getattr(core, "_verify_caller_custody", None)
+        if callable(verify_custody):
+            verify_custody()
 
     try:
         live = client.resolve_live_session(target)
@@ -255,6 +271,10 @@ def _send(args: argparse.Namespace) -> None:
             raise
         # This read is local. The qualified address names the admission owner.
         live = None
+    if bare_uuid and live:
+        live_sid = live.get("session_id")
+        if not isinstance(live_sid, str) or live_sid.lower() != target.lower():
+            live = None
     address = peer_target_after_lookup(target, prompt, live=bool(live))
     from .startup_observation import refuse_live_target
     refuse_live_target(live, address, target)
@@ -311,6 +331,87 @@ def _send(args: argparse.Namespace) -> None:
     if getattr(args, "plugin_context_stdin", False):
         raise SendRefused("refused_unavailable", reason="startup_target", retryable=False,
                           target=target, error="prepared startup cannot fall back to ACP or create a session")
+    if bare_uuid:
+        from .bridge_send_cli import resolve_send_target
+
+        row, effective_host = resolve_send_target(client, args, core=core)
+        native = row.get("session_id")
+        if not isinstance(native, str) or not native:
+            raise SendRefused(
+                "refused_unavailable",
+                reason="bridge_send_unavailable",
+                retryable=False,
+                target=target,
+                error="selected bridge has no existing conversation",
+            )
+        if effective_host:
+            if any(
+                getattr(args, name, None)
+                for name in ("wait_reply", "wait_delivery", "notify", "status_check", "interrupt")
+            ) or getattr(args, "kind", None) not in (None, "prompt") or getattr(args, "delivery", None) not in (None, "steer"):
+                raise SendRefused(
+                    "refused_invalid",
+                    reason="bridge_send_options",
+                    retryable=False,
+                    target=target,
+                    error="remote bare-UUID sends support ordinary prompts only; omit specialized live-delivery flags",
+                )
+            from .bridge_remote_send_cli import send as send_remote
+
+            if row.get("status") != "running":
+                raise SendRefused(
+                    "refused_unavailable",
+                    reason="bridge_send_unavailable",
+                    retryable=False,
+                    target=target,
+                    error="selected bridge has no running conversation",
+                )
+            if (row.get("route") or {}).get("host") != effective_host:
+                raise SendRefused(
+                    "refused_unavailable",
+                    reason="bridge_selection_unavailable",
+                    retryable=False,
+                    target=target,
+                    error="selected Bridge host changed",
+                )
+            remote_args = argparse.Namespace(**vars(args))
+            remote_args.host = effective_host
+            try:
+                send_remote(client, remote_args, row, prompt)
+            finally:
+                if hasattr(remote_args, "_bridge_send_identity"):
+                    args._bridge_send_identity = remote_args._bridge_send_identity
+                if getattr(remote_args, "idempotency_key", None) is not None:
+                    args.idempotency_key = remote_args.idempotency_key
+            return
+        registered = row.get("registered_session_id")
+        if isinstance(registered, str) and registered == native:
+            _deliver_to_live_session(client, args, registered, prompt)
+            return
+        managed = row.get("managed_session_id")
+        if isinstance(managed, str) and managed:
+            if any(
+                getattr(args, name, None)
+                for name in ("wait_reply", "wait_delivery", "notify", "status_check", "interrupt")
+            ) or getattr(args, "kind", None) not in (None, "prompt") or getattr(args, "delivery", None) not in (None, "steer"):
+                raise SendRefused(
+                    "refused_invalid",
+                    reason="bridge_send_options",
+                    retryable=False,
+                    target=target,
+                    error="managed bare-UUID targets do not support live-inbox delivery flags",
+                )
+            core._submit_and_stream(
+                client, args, managed, prompt, caller_id=core._caller_id_for(args),
+            )
+            return
+        raise SendRefused(
+            "refused_unavailable",
+            reason="bridge_send_unavailable",
+            retryable=False,
+            target=target,
+            error="selected bridge has no running admission owner; bare UUID resolution does not launch or resume sessions",
+        )
     caller_id = core._caller_id_for(args)
     session_id = core._resolve_target(
         client, target, force=getattr(args, "force", False), caller_id=caller_id,
@@ -320,22 +421,83 @@ def _send(args: argparse.Namespace) -> None:
     core._submit_and_stream(client, args, session_id, prompt, caller_id=caller_id)
 
 
+_SAFE_SENDER_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")
+_DISALLOWED_SENDER_CHARS = re.compile(r"[^A-Za-z0-9._:@-]+")
+_MAX_SENDER_LABEL_LENGTH = 128
+_FALLBACK_SENDER_LABEL = "unknown-sender"
+_UNSET = object()
+
+
+def _sanitize_sender_label(value: object) -> str | None:
+    """Return a deterministic valid ASCII display label, or None if unusable."""
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if (
+        len(candidate) <= _MAX_SENDER_LABEL_LENGTH
+        and candidate != "__default__"
+        and _SAFE_SENDER_ID.fullmatch(candidate) is not None
+    ):
+        return candidate
+    sanitized = _DISALLOWED_SENDER_CHARS.sub("-", candidate)
+    sanitized = sanitized.lstrip("._:@-").rstrip("-")
+    if len(sanitized) > _MAX_SENDER_LABEL_LENGTH:
+        sanitized = sanitized[:_MAX_SENDER_LABEL_LENGTH].rstrip("-")
+    if (
+        not sanitized
+        or sanitized == "__default__"
+        or _SAFE_SENDER_ID.fullmatch(sanitized) is None
+    ):
+        return None
+    return sanitized
+
+
 def _caller_worktree_handle() -> str | None:
     wt_dir = _core()._worktrees_get("worktree-dir")
     if not wt_dir:
         return None
-    return os.path.basename(wt_dir.rstrip("/")) or None
+    cleaned = wt_dir.strip().rstrip("/\\")
+    if not cleaned or (len(cleaned) == 2 and cleaned[1] == ":"):
+        return None
+    return re.split(r"[/\\]", cleaned)[-1] or None
+
+
+def _cached_caller_worktree_handle(args: argparse.Namespace) -> str | None:
+    cached = getattr(args, "_cached_caller_worktree_handle", _UNSET)
+    if cached is not _UNSET:
+        return cast(str | None, cached)
+    try:
+        handle = _caller_worktree_handle()
+    except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError, RuntimeError):
+        handle = None
+    try:
+        args._cached_caller_worktree_handle = handle
+    except (AttributeError, TypeError):
+        pass
+    return handle
 
 
 def _live_reply_to(args: argparse.Namespace) -> str | None:
+    pinned = getattr(args, "_pinned_reply_to", _UNSET)
+    if pinned is not _UNSET:
+        return cast(str | None, pinned)
     from .live_peer_address import caller_reply_address
-    return caller_reply_address(args, lambda: _core()._get_client(), _caller_worktree_handle)
+    return caller_reply_address(
+        args,
+        lambda: _core()._get_client(),
+        lambda: _cached_caller_worktree_handle(args),
+    )
 
 
 def _live_sender_label(args: argparse.Namespace) -> str:
     explicit = getattr(args, "sender", None)
     if explicit:
         return cast(str, explicit)
+    pinned = getattr(args, "_pinned_sender", None)
+    if isinstance(pinned, str) and pinned:
+        return pinned
     # Reuse the SAME worktree-handle resolution as _live_reply_to(), not
     # _get_caller_id() (which returns the raw `agent-worktrees get
     # worktree-dir` path). A mismatch here is exactly the bug this guards
@@ -344,10 +506,20 @@ def _live_sender_label(args: argparse.Namespace) -> str:
     # `send <from> ...` first. A raw directory path is never a valid send
     # target (the bridge resolves handles against the short worktree_id,
     # i.e. the basename) -- so sender and reply-to must agree.
-    handle = _caller_worktree_handle()
-    if handle:
-        return handle
-    return os.environ.get("USER") or socket.gethostname()
+    # Automatic lookup failures or unsupported characters fall back to a
+    # deterministic valid ASCII display label (legibility only; never replaces
+    # sender authentication or worktree custody checks).
+    candidates: list[object] = [_cached_caller_worktree_handle(args), os.environ.get("USER")]
+    try:
+        candidates.append(socket.gethostname())
+    except OSError:
+        pass
+    candidates.append(os.environ.get("USERNAME"))
+    for raw in candidates:
+        label = _sanitize_sender_label(raw)
+        if label is not None:
+            return label
+    return _FALLBACK_SENDER_LABEL
 
 
 def _live_message_kind(args: argparse.Namespace) -> str:

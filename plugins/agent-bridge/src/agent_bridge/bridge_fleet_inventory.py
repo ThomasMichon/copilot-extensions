@@ -199,6 +199,7 @@ async def _observe_hosts(
                 return host, {
                     **validated,
                     "availability": "available",
+                    **({"local": True} if local_route else {}),
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1

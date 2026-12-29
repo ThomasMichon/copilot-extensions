@@ -82,6 +82,164 @@ class InventoryClientMixin:
             selected = result
         raise AssertionError("exact Bridge resolution has no remaining projection")
 
+    def resolve_uuid_bridge(
+        self: InventoryClient,
+        session_uuid: str,
+        *,
+        project: str | None = None,
+        machine: str | None = None,
+        namespace: str | None = None,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a bare session UUID across configured local and federated inventory."""
+        from urllib.parse import quote
+        from .bridge_inventory import BridgeSelectionError
+        from .bridge_uuid_resolution import (
+            CAPABILITY as UUID_CAPABILITY,
+            is_bare_uuid,
+            resolve_uuid_observations,
+        )
+        from .client import BridgeClientError, BridgeConnectionError
+        from .client_protocol_floor import protocol_floored_request
+        from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
+
+        if not is_bare_uuid(session_uuid):
+            raise BridgeClientError(
+                400, {"reason": "invalid_bridge_selector", "selector": session_uuid},
+            )
+        params = {
+            key: value
+            for key, value in {
+                "project": project,
+                "machine": machine,
+                "namespace": namespace,
+                "host": host,
+            }.items()
+            if value is not None
+        }
+        send = protocol_floored_request(
+            self,
+            PLUGIN_READINESS_PROTOCOL_VERSION,
+            capabilities={UUID_CAPABILITY: 1},
+        )
+        attempted = False
+
+        def mark_attempt() -> None:
+            nonlocal attempted
+            attempted = True
+
+        try:
+            result = send(
+                "GET",
+                f"/api/v1/bridges/resolve-uuid/{quote(session_uuid, safe='')}",
+                params=params or None,
+                request_timeout=70.0 if host is None else 25.0,
+                _on_request=mark_attempt,
+            )
+            if not (
+                isinstance(result, dict)
+                and type(result.get("version")) is int
+                and result["version"] == 1
+                and isinstance(result.get("bridge"), dict)
+                and type(result.get("local")) is bool
+                and (
+                    result.get("resolved_host") is None
+                    or isinstance(result.get("resolved_host"), str)
+                )
+            ):
+                raise BridgeClientError(
+                    503,
+                    {"reason": "bridge_inventory_incomplete", "selector": session_uuid},
+                )
+            return result
+        except BridgeClientError as error:
+            if not (error.status == 426 and not attempted):
+                raise
+
+        # Older daemon predating bridge_uuid_resolution: fall back to strict
+        # Option-B resolution over local and fleet /api/v1/bridges reads.
+        scope: dict[str, Any] = {
+            "project": project,
+            "machine": machine,
+            "namespace": namespace,
+            "all_projects": project is None,
+        }
+        observations: list[tuple[str | None, bool, dict[str, Any]]] = []
+        complete_strict = True
+        sources: dict[str, Any] = {}
+        if host is not None:
+            try:
+                host_report = InventoryClientMixin._list_bridges(
+                    self, hosts=[host], coverage=True, identity_version=2, **scope,
+                )
+            except (BridgeClientError, BridgeConnectionError) as exc:
+                raise BridgeClientError(
+                    503,
+                    {"reason": "bridge_inventory_incomplete", "selector": session_uuid},
+                ) from exc
+            host_evidence = (host_report.get("sources") or {}).get("hosts", {}).get(host, {})
+            is_local = host_evidence.get("local") is True
+            observations.append((host, is_local, host_report))
+            complete_strict = bool(host_report.get("complete_strict", host_report.get("complete")))
+            sources = host_report.get("sources", {})
+        else:
+            local_report = InventoryClientMixin._list_bridges(
+                self, local_only=True, identity_version=2, **scope,
+            )
+            local_strict = bool(local_report.get("complete_strict", local_report.get("complete")))
+            observations.append((local_report.get("host"), True, local_report))
+            sources["local"] = local_report.get("sources", {})
+            fleet_strict = False
+            try:
+                fleet_report = InventoryClientMixin._list_bridges(
+                    self, fleet=True, coverage=True, identity_version=2, **scope,
+                )
+            except (BridgeClientError, BridgeConnectionError):
+                fleet_report = None
+            if fleet_report is not None:
+                fleet_hosts = (fleet_report.get("sources") or {}).get("hosts", {})
+                sources["fleet"] = fleet_report.get("sources", {})
+                local_host = local_report.get("host")
+                remote_rows = []
+                for row in fleet_report.get("bridges", []):
+                    route_host = (row.get("route") or {}).get("host")
+                    if not isinstance(route_host, str) or not route_host:
+                        remote_rows.append(row)
+                        continue
+                    host_meta = fleet_hosts.get(route_host, {})
+                    if host_meta.get("local") is True or (
+                        isinstance(local_host, str)
+                        and local_host
+                        and route_host.casefold() == local_host.casefold()
+                    ):
+                        continue
+                    remote_rows.append(row)
+                if remote_rows:
+                    observations.append((None, False, {"bridges": remote_rows}))
+                fleet_strict = bool(
+                    fleet_report.get("complete_strict", fleet_report.get("complete"))
+                )
+            complete_strict = local_strict and fleet_strict
+        try:
+            resolved = resolve_uuid_observations(
+                session_uuid,
+                observations,
+                complete_strict=complete_strict,
+                project=project,
+                machine=machine,
+                namespace=namespace,
+                sources=sources,
+            )
+        except BridgeSelectionError as error:
+            raise BridgeClientError(
+                error.status, {"reason": error.reason, "selector": session_uuid},
+            ) from error
+        if not resolved["local"] and resolved["resolved_host"] is None:
+            route_host = (resolved["bridge"].get("route") or {}).get("host")
+            if isinstance(route_host, str) and route_host:
+                resolved["resolved_host"] = route_host
+        return resolved
+
     def list_bridges(
         self: InventoryClient, *, project: str | None = None, machine: str | None = None,
         namespace: str | None = None, status: str | None = None, live: bool = False,

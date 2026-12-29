@@ -1,0 +1,756 @@
+"""Bare-UUID send resolution, sender-label fallback, and custody preservation (#17698)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import socket
+import subprocess
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from agent_bridge import __main__ as cli
+from agent_bridge import caller_project as caller_context
+from agent_bridge import session_targeting_cli
+from agent_bridge.bridge_inventory import BridgeSelectionError
+from agent_bridge.bridge_uuid_resolution import (
+    is_bare_uuid,
+    resolve_uuid_inventory,
+    resolve_uuid_observations,
+    row_matches_uuid,
+)
+from agent_bridge.client import BridgeClient, BridgeClientError
+from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
+from agent_bridge.remote_live_prompt import ExactLivePromptBody
+from agent_bridge.remote_operations import validate_caller_id
+from agent_bridge.worktree_head import HeadInfo
+from agent_bridge.worktree_native_resume import router as resume_router
+
+api = importlib.import_module("tests.test_live_message_receipts").api
+
+UUID_A = "00000000-0000-4000-8000-000000000001"
+UUID_B = "00000000-0000-4000-8000-000000000002"
+
+
+def _row(
+    session_id: str,
+    *,
+    host: str | None = None,
+    machine: str = "host-a",
+    project: str = "proj-a",
+    worktree_id: str = "wt-1",
+    directory: str = "/work/wt-1",
+    status: str = "running",
+    registered: bool = True,
+    managed_id: str | None = None,
+    control_reason: str | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "handle": worktree_id,
+        "worktree_id": worktree_id,
+        "session_id": session_id,
+        "managed_session_id": managed_id,
+        "registered_session_id": session_id if registered and not managed_id else None,
+        "retained_managed_session_id": None,
+        "observed_session_ids": [session_id],
+        "identity_aliases": [managed_id] if managed_id else [],
+        "project": project,
+        "machine": machine,
+        "namespace": "local",
+        "directory": directory,
+        "status": status,
+        "live": status == "running",
+        "control": "registered" if (registered or managed_id) else "unavailable",
+        "control_reason": control_reason,
+    }
+    if host:
+        row["route"] = {"host": host, "handle": session_id}
+    return row
+
+
+def _isolate_unmanaged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_OWNER_REF", raising=False)
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_worktrees_get", lambda _key: None)
+
+
+def test_bare_uuid_detection_and_workspace_exclusion() -> None:
+    assert is_bare_uuid(UUID_A) is True
+    assert is_bare_uuid(UUID_A.upper()) is True
+    assert is_bare_uuid("wt-1234") is False
+    assert is_bare_uuid(f"live:host-a:proj:{UUID_A}") is False
+    assert is_bare_uuid(UUID_A.replace("-", "")) is False
+
+    # A worktree whose handle/worktree_id happens to be a UUID must not match
+    # bare-UUID session resolution.
+    workspace_only = {
+        "handle": UUID_A,
+        "worktree_id": UUID_A,
+        "session_id": UUID_B,
+        "managed_session_id": None,
+        "registered_session_id": UUID_B,
+        "retained_managed_session_id": None,
+        "observed_session_ids": [UUID_B],
+        "identity_aliases": [],
+    }
+    assert row_matches_uuid(workspace_only, UUID_A) is False
+    assert row_matches_uuid(workspace_only, UUID_B) is True
+    assert row_matches_uuid(workspace_only, UUID_B.upper()) is True
+
+
+def test_pre_merge_uuid_observations_distinguish_match_ambiguity_and_incomplete() -> None:
+    local_report = {"bridges": [_row(UUID_A, machine="host-a", worktree_id="wt-a")]}
+    remote_report = {"bridges": [_row(UUID_A, host="host-b", machine="host-b", worktree_id="wt-b")]}
+    empty_report: dict[str, Any] = {"bridges": []}
+
+    # Unique local match with complete inventory.
+    resolved = resolve_uuid_observations(
+        UUID_A,
+        [("host-a", True, local_report), ("host-b", False, empty_report)],
+        complete_strict=True,
+    )
+    assert resolved["local"] is True
+    assert resolved["resolved_host"] is None
+    assert resolved["bridge"]["session_id"] == UUID_A
+
+    # Unique remote match with complete inventory.
+    resolved_remote = resolve_uuid_observations(
+        UUID_A,
+        [("host-a", True, empty_report), ("host-b", False, remote_report)],
+        complete_strict=True,
+    )
+    assert resolved_remote["local"] is False
+    assert resolved_remote["resolved_host"] == "host-b"
+    assert resolved_remote["bridge"]["route"]["host"] == "host-b"
+
+    # Distinct local + remote owners -> 409 ambiguity, even when inventory is incomplete.
+    with pytest.raises(BridgeSelectionError) as ambig:
+        resolve_uuid_observations(
+            UUID_A,
+            [("host-a", True, local_report), ("host-b", False, remote_report)],
+            complete_strict=False,
+        )
+    assert (ambig.value.status, ambig.value.reason) == (409, "ambiguous_bridge_selector")
+
+    # Pre-merge distinct admission owners for the same workspace -> 409 ambiguity.
+    managed_obs = _row(
+        UUID_A, host="host-a", machine="host-b", worktree_id="wt-b",
+        directory="/work/wt-b", registered=False, managed_id="managed-owner",
+    )
+    live_obs = _row(
+        UUID_A, host="host-b", machine="host-b", worktree_id="wt-b",
+        directory="/work/wt-b", registered=True,
+    )
+    with pytest.raises(BridgeSelectionError) as dual_owner:
+        resolve_uuid_observations(
+            UUID_A,
+            [("host-a", True, {"bridges": [managed_obs]}), ("host-b", False, {"bridges": [live_obs]})],
+            complete_strict=True,
+        )
+    assert (dual_owner.value.status, dual_owner.value.reason) == (409, "ambiguous_bridge_selector")
+
+    # Passive non-owner cache row + single authoritative owner resolves cleanly.
+    passive_obs = _row(
+        UUID_A, host="host-a", machine="host-b", worktree_id="wt-b",
+        directory="/work/wt-b", registered=False, managed_id=None,
+    )
+    collapsed = resolve_uuid_observations(
+        UUID_A,
+        [("host-a", True, {"bridges": [passive_obs]}), ("host-b", False, {"bridges": [live_obs]})],
+        complete_strict=True,
+    )
+    assert collapsed["local"] is False
+    assert collapsed["resolved_host"] == "host-b"
+
+    # Option B fail-closed: 1 reachable match + incomplete inventory -> 503 incomplete.
+    with pytest.raises(BridgeSelectionError) as partial_hit:
+        resolve_uuid_observations(
+            UUID_A,
+            [("host-a", True, local_report)],
+            complete_strict=False,
+        )
+    assert (partial_hit.value.status, partial_hit.value.reason) == (503, "bridge_inventory_incomplete")
+
+    # 0 matches + incomplete inventory -> 503 incomplete.
+    with pytest.raises(BridgeSelectionError) as partial_miss:
+        resolve_uuid_observations(
+            UUID_A,
+            [("host-a", True, empty_report)],
+            complete_strict=False,
+        )
+    assert (partial_miss.value.status, partial_miss.value.reason) == (503, "bridge_inventory_incomplete")
+
+    # 0 matches + complete inventory -> 404 not found.
+    with pytest.raises(BridgeSelectionError) as absent:
+        resolve_uuid_observations(
+            UUID_A,
+            [("host-a", True, empty_report)],
+            complete_strict=True,
+        )
+    assert (absent.value.status, absent.value.reason) == (404, "bridge_not_found")
+
+
+@pytest.mark.asyncio
+async def test_resolve_uuid_inventory_standalone_local_and_federated_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_declared_fleet, bridge_fleet_inventory, bridge_inventory
+
+    async def fake_local(_request: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "host": "local-box",
+            "complete": True,
+            "complete_strict": True,
+            "sources": {"live": {"availability": "available"}},
+            "bridges": [_row(UUID_A, machine="local-box")],
+        }
+
+    monkeypatch.setattr(bridge_inventory, "inventory", fake_local)
+
+    # Topology-free standalone daemon resolves local UUID with complete_strict=True.
+    standalone_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resolver=None)))
+    result = await resolve_uuid_inventory(standalone_req, UUID_A)
+    assert result["local"] is True
+    assert result["resolved_host"] is None
+    assert result["bridge"]["session_id"] == UUID_A
+
+    # Standalone daemon returns 404 for absent UUID.
+    with pytest.raises(BridgeSelectionError) as not_found:
+        await resolve_uuid_inventory(standalone_req, UUID_B)
+    assert (not_found.value.status, not_found.value.reason) == (404, "bridge_not_found")
+
+    # Federated topology: remote host unreachable causes 503 even when local matched.
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="local-box", ssh_environments=()),
+        _local_platform="linux",
+        machines={"local-box": SimpleNamespace(), "host-b": SimpleNamespace()},
+        topology_errors=(),
+        namespace_resolvers={},
+    )
+    monkeypatch.setattr(
+        bridge_declared_fleet,
+        "declared_sources",
+        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+    )
+
+    async def fake_observe(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        assert hosts == ["host-b"]
+        return {
+            "host-b": {
+                "availability": "unavailable",
+                "reason": "carrier_unavailable",
+                "complete": False,
+            }
+        }
+
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", fake_observe)
+    fed_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resolver=resolver)))
+    with pytest.raises(BridgeSelectionError) as incomplete:
+        await resolve_uuid_inventory(fed_req, UUID_A)
+    assert (incomplete.value.status, incomplete.value.reason) == (503, "bridge_inventory_incomplete")
+
+    # Explicit --host local-box succeeds even while host-b is unreachable.
+    pinned_local = await resolve_uuid_inventory(fed_req, UUID_A, host="local-box")
+    assert pinned_local["local"] is True
+    assert pinned_local["bridge"]["session_id"] == UUID_A
+
+
+def test_send_bare_uuid_local_and_federated_and_typed_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    # Register a live session with UUID_A in the real test API DB.
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "other-proj"},
+    )
+
+    client = BridgeClient("http://fixture", token="fixture")
+    remote_submissions: list[tuple[str, dict[str, Any]]] = []
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {
+                    "bridge_uuid_resolution": 1,
+                    "live_exact_send": 1,
+                    "remote_exact_live_prompt": 1,
+                },
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+    monkeypatch.setattr(
+        cli,
+        "_resolve_target",
+        lambda *_a, **_kw: pytest.fail("bare UUID send must never launch or resume"),
+    )
+
+    # 1. Local bare UUID delivery (uppercase input matches lowercase UUID cleanly).
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="other-proj"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    cli.main(["--json", "send", UUID_A.upper(), "hello local", "--idempotency-key", "k-local"])
+    local_out = json.loads(capsys.readouterr().out)
+    assert local_out["accepted"] is True
+    assert local_out["session_id"] == UUID_A
+    rows = tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))
+    assert len(rows) == 1 and rows[0]["body"] == "hello local"
+
+    # 2. Federated bare UUID delivery routes to remote host without --host flag.
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_B, host="host-b", machine="host-b", project="remote-proj"),
+            "resolved_host": "host-b",
+            "local": False,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+
+    def submit_remote_live(host: str, **kwargs: Any) -> dict[str, Any]:
+        remote_submissions.append((host, kwargs))
+        return {
+            "version": 1,
+            "host": host,
+            "session_id": kwargs["session_id"],
+            "invocation_key": kwargs["invocation_key"],
+            "sender": kwargs["sender"],
+            "admission": "accepted",
+            "message_id": 77,
+        }
+
+    monkeypatch.setattr(client, "submit_remote_exact_live_prompt", submit_remote_live)
+    cli.main(["--json", "send", UUID_B, "hello remote", "--idempotency-key", "k-remote"])
+    remote_out = json.loads(capsys.readouterr().out)
+    assert remote_out["accepted"] is True
+    assert remote_out["bridge"]["host"] == "host-b"
+    assert remote_out["bridge"]["registered_session_id"] == UUID_B
+    assert len(remote_submissions) == 1 and remote_submissions[0][0] == "host-b"
+
+    # 3. Distinct typed refusals for no match (404/69), ambiguity (409/65), incomplete (503/69).
+    for status, reason, expected_exit, expected_outcome, expected_retryable in [
+        (404, "bridge_not_found", 69, "refused_unavailable", False),
+        (409, "ambiguous_bridge_selector", 65, "refused_conflict", False),
+        (503, "bridge_inventory_incomplete", 69, "refused_unavailable", True),
+    ]:
+        monkeypatch.setattr(
+            client,
+            "resolve_uuid_bridge",
+            lambda _sid, s=status, r=reason, **_kw: (_ for _ in ()).throw(
+                BridgeClientError(s, {"reason": r, "selector": UUID_B})
+            ),
+        )
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["--json", "send", UUID_B, "hello"])
+        assert exc.value.code == expected_exit
+        err = json.loads(capsys.readouterr().out)
+        assert err["outcome"] == expected_outcome
+        assert err["reason"] == reason
+        assert err["retryable"] is expected_retryable
+
+    # 4. Dormant bare UUID match refuses without launching or resuming.
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(
+                UUID_B, host="host-b", machine="host-b", status="dormant", registered=False,
+            ),
+            "resolved_host": "host-b",
+            "local": False,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    with pytest.raises(SystemExit) as dormant_exc:
+        cli.main(["--json", "send", UUID_B, "wake?"])
+    assert dormant_exc.value.code == 69
+    assert json.loads(capsys.readouterr().out)["reason"] == "bridge_send_unavailable"
+
+    # 5. Bare UUID with --force refuses early without entering replacement logic.
+    with pytest.raises(SystemExit) as force_exc:
+        cli.main(["--json", "send", UUID_B, "replace?", "--force"])
+    assert force_exc.value.code == 2
+    assert json.loads(capsys.readouterr().out)["reason"] == "bridge_send_options"
+
+
+def test_sender_label_timeout_and_sanitization_and_real_inbox_send(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+
+    # 1. Timeout on worktree lookup + unsupported hostname chars -> deterministic valid ASCII.
+    def timeout_worktree(_key: str) -> str | None:
+        raise subprocess.TimeoutExpired(cmd=["agent-worktrees", "get", "worktree-dir"], timeout=8)
+
+    monkeypatch.setattr(cli, "_worktrees_get", timeout_worktree)
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: "Jane's Laptop™ (1)")
+    label = session_targeting_cli._live_sender_label(argparse.Namespace())
+    assert label == "Jane-s-Laptop-1"
+    assert validate_caller_id(label, field="sender") == label
+    ExactLivePromptBody(invocation_key="k1", sender=label, prompt="hi")
+
+    # 2. All sources fail or contain only unsupported characters -> deterministic fallback.
+    monkeypatch.setenv("USER", "日本語 🚀")
+    monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
+    fallback = session_targeting_cli._live_sender_label(argparse.Namespace())
+    assert fallback == "unknown-sender"
+    assert validate_caller_id(fallback, field="sender") == fallback
+    ExactLivePromptBody(invocation_key="k2", sender=fallback, prompt="hi")
+
+    # 3. Windows trailing backslash and drive root handling.
+    monkeypatch.setattr(cli, "_worktrees_get", lambda _k: r"C:\work\proj.worktrees\wt-win-1\\")
+    assert session_targeting_cli._caller_worktree_handle() == "wt-win-1"
+    monkeypatch.setattr(cli, "_worktrees_get", lambda _k: "C:\\")
+    assert session_targeting_cli._caller_worktree_handle() is None
+
+    # 4. Explicit --sender is preserved unchanged (not silently mutated).
+    assert session_targeting_cli._live_sender_label(argparse.Namespace(sender="bad sender!")) == "bad sender!"
+
+    # 5. Actual local inbox send succeeds after worktree lookup timeout at the real
+    #    subprocess boundary, calling _caller_worktree_handle only once during delivery
+    #    and omitting reply_to rather than using the fallback display label as a route.
+    from agent_bridge import provider_process
+
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    monkeypatch.undo()
+    _isolate_unmanaged(monkeypatch)
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "demo"},
+    )
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(cli.shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(
+        provider_process,
+        "run_captured",
+        lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=argv, timeout=8)),
+    )
+    handle_calls = 0
+    orig_handle = session_targeting_cli._caller_worktree_handle
+
+    def counting_handle() -> str | None:
+        nonlocal handle_calls
+        handle_calls += 1
+        return orig_handle()
+
+    monkeypatch.setattr(session_targeting_cli, "_caller_worktree_handle", counting_handle)
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+    cli.main(["--json", "send", UUID_A, "after timeout", "--idempotency-key", "k-timeout"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] is True
+    assert handle_calls == 1
+    (msg,) = tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))
+    assert msg["sender"] == "unknown-sender"
+    assert msg["reply_to"] is None
+
+
+@pytest.mark.parametrize("pre_args,post_args", [
+    ([], []),
+    (["--project", "demo"], []),
+    ([], ["--all-projects"]),
+    ([], ["--key", "custody-k1"]),
+    (["--project", "demo"], ["--key", "custody-k2"]),
+    ([], ["--all-projects", "--key", "custody-k3"]),
+])
+def test_custody_refusal_preserved_across_all_scopes_and_fallback_sender(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pre_args: list[str],
+    post_args: list[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "stale-child")
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_worktrees_get", lambda key: "host/harness/wt-1#stale-child" if key == "owner-ref" else None)
+    monkeypatch.setattr(
+        caller_context,
+        "_caller_head",
+        lambda _wid, **_kw: HeadInfo(tracked=True, active=True, head_session="current-head"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kw: SimpleNamespace(
+            resolve_uuid_bridge=lambda *_a, **_k: pytest.fail("custody refusal must block resolution"),
+            send_live_message=lambda *_a, **_k: pytest.fail("custody refusal must block admission"),
+            submit_remote_exact_live_prompt=lambda *_a, **_k: pytest.fail("custody refusal must block admission"),
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", *pre_args, "send", UUID_A, "blocked", *post_args])
+    assert exc.value.code == 2
+    assert "rebind the worktree" in capsys.readouterr().err
+
+
+def test_managed_caller_probe_timeout_refuses_custody_without_admission(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "active-child")
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(
+        cli,
+        "_worktrees_get_probe",
+        lambda _key: ("error", "TimeoutExpired"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kw: SimpleNamespace(
+            resolve_uuid_bridge=lambda *_a, **_k: pytest.fail("probe timeout must block managed caller"),
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "blocked on probe timeout", "--all-projects"])
+    assert exc.value.code == 2
+    assert "custody lookup failed" in capsys.readouterr().err
+
+
+def test_fallback_sender_never_bypasses_server_auth_or_inbox_custody_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
+
+    client = BridgeClient("http://fixture", token="fixture")
+    seen_senders: list[str] = []
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        if method == "POST" and path.endswith("/messages"):
+            seen_senders.append(body["sender"])
+            raise BridgeClientError(
+                409,
+                {"code": "retained_inbox_refused", "message": "custody refused"},
+            )
+        raise AssertionError(f"unexpected request {method} {path}")
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "attempt"])
+    assert exc.value.code == 69
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome"] == "refused_unavailable"
+    assert payload["reason"] == "retained_inbox_refused"
+    assert seen_senders == ["unknown-sender"]
+
+
+def test_keyed_retry_pins_sender_and_host_and_surfaces_typed_uuid_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "demo"},
+    )
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
+
+    client = BridgeClient("http://fixture", token="fixture")
+    attempt = 0
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        nonlocal attempt
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        result = response.json()
+        if method == "POST":
+            attempt += 1
+            if attempt == 1:
+                raise BridgeClientError(500, "lost response after commit")
+        return result
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    # Attempt 1: worktree lookup times out at subprocess boundary -> pins fallback
+    # sender "unknown-sender", commits to inbox, loses response (exit 70 unknown).
+    from agent_bridge import provider_process
+
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(cli.shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(
+        provider_process,
+        "run_captured",
+        lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=argv, timeout=8)),
+    )
+    with pytest.raises(SystemExit) as first_exc:
+        cli.main(["--json", "send", UUID_A, "idempotent", "--key", "uuid-retry-1"])
+    assert first_exc.value.code == 70
+    capsys.readouterr()
+
+    # Attempt 2: worktree lookup now recovers ("wt-recovered"), yet the pinned
+    # sender ("unknown-sender") is reused so duplicate detection succeeds cleanly!
+    monkeypatch.setattr(
+        cli,
+        "_worktrees_get",
+        lambda k: "/work/wt-recovered" if k == "worktree-dir" else (
+            "host/demo/wt-recovered" if k == "owner-ref" else None
+        ),
+    )
+    cli.main(["--json", "send", UUID_A, "idempotent", "--key", "uuid-retry-1"])
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["outcome"] == "duplicate"
+    assert len(tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))) == 1
+
+    # Keyed send with incomplete inventory surfaces typed 503 refusal (not generic).
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: (_ for _ in ()).throw(
+            BridgeClientError(503, {"reason": "bridge_inventory_incomplete", "selector": UUID_B})
+        ),
+    )
+    with pytest.raises(SystemExit) as inc_exc:
+        cli.main(["--json", "send", UUID_B, "hi", "--key", "uuid-inc-1"])
+    assert inc_exc.value.code == 69
+    inc_out = json.loads(capsys.readouterr().out)
+    assert inc_out["reason"] == "bridge_inventory_incomplete"
+    assert inc_out["retryable"] is True
+
+
+def test_http_route_resolve_uuid_returns_typed_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge import bridge_uuid_resolution
+
+    app = FastAPI()
+    app.include_router(resume_router)
+    http = TestClient(app)
+
+    async def fake_resolve(_req: Any, sid: str, **_kw: Any) -> dict[str, Any]:
+        if sid == UUID_A:
+            return {
+                "version": 1,
+                "bridge": _row(UUID_A, host="host-b", machine="host-b"),
+                "resolved_host": "host-b",
+                "local": False,
+                "complete": True,
+                "complete_strict": True,
+                "sources": {},
+            }
+        raise BridgeSelectionError(409, "ambiguous_bridge_selector")
+
+    monkeypatch.setattr(bridge_uuid_resolution, "resolve_uuid_inventory", fake_resolve)
+    ok = http.get(f"/api/v1/bridges/resolve-uuid/{UUID_A}")
+    assert ok.status_code == 200
+    assert ok.json()["resolved_host"] == "host-b"
+
+    conflict = http.get(f"/api/v1/bridges/resolve-uuid/{UUID_B}")
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["reason"] == "ambiguous_bridge_selector"

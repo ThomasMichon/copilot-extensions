@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve bare session UUIDs across configured local and federated inventory and use deterministic ASCII fallback for failed automatic sender-label lookups",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

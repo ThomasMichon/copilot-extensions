@@ -272,16 +272,19 @@ def effective_send_key(args: argparse.Namespace) -> str | None:
 
 def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, object]:
     from .bridge_send_cli import selected as bridge_selected
+    from .bridge_uuid_resolution import is_bare_uuid
     from .install_paths import effective_config_dir, normalized_path
 
     bridge_enabled = bridge_selected(args)
+    target_str = str(getattr(args, "target", "") or "")
+    explicit_proj = getattr(args, "project", None) or getattr(core, "_PROJECT_OVERRIDE", None)
     all_projects = bool(
         getattr(args, "all_projects", False)
-        or (getattr(args, "fleet", False) and not getattr(args, "project", None))
+        or (getattr(args, "fleet", False) and not explicit_proj)
+        or (is_bare_uuid(target_str) and not explicit_proj)
     )
     inferred_project: str | None = None
     if not all_projects:
-        explicit_proj = getattr(args, "project", None)
         if explicit_proj:
             inferred_project = str(explicit_proj)
         else:
@@ -331,10 +334,15 @@ def _normalized_send_request(
     routing: Mapping[str, object],
     prompt: str,
 ) -> dict[str, object]:
+    from .bridge_uuid_resolution import is_bare_uuid
     from .session_targeting_cli import _live_message_delivery, _live_message_kind
 
-    caller_fn = getattr(core, "_caller_id_for", None)
-    effective_caller = caller_fn(args) if callable(caller_fn) else getattr(args, "caller", None)
+    target_str = str(getattr(args, "target", "") or "")
+    if is_bare_uuid(target_str):
+        effective_caller = getattr(args, "caller", None)
+    else:
+        caller_fn = getattr(core, "_caller_id_for", None)
+        effective_caller = caller_fn(args) if callable(caller_fn) else getattr(args, "caller", None)
     effective_kind = _live_message_kind(args)
     effective_delivery = (
         "queue"
@@ -366,6 +374,10 @@ def _select_send_admission_identity(
     core: Any,
     routing: Mapping[str, object],
 ) -> dict[str, Any] | None:
+    from .bridge_send_cli import resolve_send_target
+    from .bridge_uuid_resolution import is_bare_uuid
+    from .send_outcome import SendRefused
+
     expected_native = getattr(args, "expected_native_session_id", None)
     target_str = str(getattr(args, "target", "") or "")
     if expected_native is not None:
@@ -382,6 +394,48 @@ def _select_send_admission_identity(
         }
     get_client = getattr(core, "_get_client", None)
     if callable(get_client):
+        if bool(routing.get("bridge_enabled")) and is_bare_uuid(target_str):
+            try:
+                client = get_client(ensure=False)
+                bridge_info, resolved_host = resolve_send_target(client, args, core=core)
+            except SendRefused:
+                raise
+            except Exception:
+                return None
+            if (
+                isinstance(bridge_info, Mapping)
+                and isinstance(bridge_info.get("session_id"), str)
+                and bridge_info["session_id"]
+                and any(
+                    bridge_info.get(field)
+                    for field in (
+                        "registered_session_id",
+                        "managed_session_id",
+                        "retained_managed_session_id",
+                    )
+                )
+            ):
+                identity: dict[str, Any] = {
+                    "kind": "bridge",
+                    "bridge_row": dict(bridge_info),
+                    "resolved_host": resolved_host,
+                }
+                if (
+                    not bridge_info.get("managed_session_id")
+                    and bridge_info.get("registered_session_id") == bridge_info["session_id"]
+                ):
+                    sender_fn = getattr(core, "_live_sender_label", None)
+                    if callable(sender_fn):
+                        identity["effective_sender"] = sender_fn(args)
+                    if not resolved_host:
+                        from .live_peer_address import caller_reply_address
+                        from .session_targeting_cli import _cached_caller_worktree_handle
+
+                        identity["effective_reply_to"] = caller_reply_address(
+                            args, lambda: client, lambda: _cached_caller_worktree_handle(args),
+                        )
+                return identity
+            return None
         with contextlib.suppress(Exception):
             client = get_client(ensure=False)
             if bool(routing.get("bridge_enabled")):
@@ -442,6 +496,12 @@ def _bind_args_to_admission_identity(
     kind = identity.get("kind")
     if kind == "bridge" and isinstance(identity.get("bridge_row"), Mapping):
         bound._pinned_bridge_row = dict(identity["bridge_row"])
+        if "resolved_host" in identity:
+            bound._pinned_resolved_host = identity.get("resolved_host")
+        if isinstance(identity.get("effective_sender"), str) and identity["effective_sender"]:
+            bound._pinned_sender = identity["effective_sender"]
+        if "effective_reply_to" in identity:
+            bound._pinned_reply_to = identity.get("effective_reply_to")
     elif kind == "live_session" and isinstance(identity.get("session_id"), str):
         sid = identity["session_id"]
         caller_exp = identity.get("expected_session_id")
@@ -553,7 +613,14 @@ def run_converged_send(
         legacy_send(args)
         return
     from . import __main__ as core
+    from .bridge_uuid_resolution import is_bare_uuid
+    from .send_outcome import SendRefused
     from .session_targeting_cli import _resolve_prompt
+
+    if is_bare_uuid(str(getattr(args, "target", "") or "")):
+        verify_custody = getattr(core, "_verify_caller_custody", None)
+        if callable(verify_custody):
+            verify_custody()
 
     routing = _effective_send_routing(args, core)
     prompt = _resolve_prompt(args, required=True)
@@ -581,11 +648,22 @@ def run_converged_send(
 
     persisted_identity = ledger.get_admission_identity(scope, clean_key)
     had_persisted = persisted_identity is not None
-    active_identity = (
-        persisted_identity
-        if had_persisted
-        else _select_send_admission_identity(args, core, routing)
-    )
+    try:
+        active_identity = (
+            persisted_identity
+            if had_persisted
+            else _select_send_admission_identity(args, core, routing)
+        )
+    except SendRefused as refused:
+        ledger.release_uncommitted(scope, clean_key, token)
+        refused.target = refused.target or str(getattr(args, "target", "") or "")
+        print(f"[FAIL] {refused.error}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps(refused.payload()))
+        sys.exit(refused.exit_code)
+    except SystemExit:
+        ledger.release_uncommitted(scope, clean_key, token)
+        raise
     if active_identity is None:
         ledger.release_uncommitted(scope, clean_key, token)
         if bool(routing.get("bridge_enabled")):
