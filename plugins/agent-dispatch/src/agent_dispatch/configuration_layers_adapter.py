@@ -7,7 +7,12 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from configuration_context import context_from_owner, delivered_context, read_owner_context
+from configuration_context import (
+    context_from_owner,
+    context_matches_repository,
+    delivered_context,
+    read_owner_context,
+)
 from configuration_layers import ConfigurationError, compose
 
 from . import repo_config
@@ -15,9 +20,9 @@ from .install_paths import install_dir
 
 
 def configuration_report(root: Path) -> dict[str, Any] | None:
-    from .procutil import agent_worktrees_environment, agent_worktrees_launch_prefix
-
     import os
+
+    from .procutil import agent_worktrees_environment, agent_worktrees_launch_prefix
 
     raw_context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "")
     own = None
@@ -29,11 +34,12 @@ def configuration_report(root: Path) -> dict[str, Any] | None:
         from .peer_launch import validate_owner
 
         own = validate_owner("agent-dispatch", install_dir(), raw_context)
-    delivered = delivered_context()
+    delivered = delivered_context(repository_root=root if own is None else None)
     if delivered is not None:
-        if own is not None and context_from_owner(delivered)["installation_cell"] != str(own["cellRoot"]):
+        context = context_from_owner(delivered)
+        if own is not None and context["installation_cell"] != str(own["cellRoot"]):
             raise ConfigurationError("dispatch configuration belongs to another installation cell")
-        if delivered_context(repository_root=root) is not None:
+        if context_matches_repository(context, root):
             return delivered
     if own is not None:
         peer_root = Path(own["cellRoot"]) / "plugins" / "agent-worktrees"
