@@ -79,11 +79,17 @@ def run_cancellable_subprocess(
         )
     if cancel_event.is_set():
         raise _ParallelUpdateCancelled("parallel runtime update cancelled")
-    from agent_procutil import spawn_sync_in_kill_on_close_job
+    import signal
+    from agent_procutil import contained_test_mode, spawn_sync_in_kill_on_close_job
+    from .installer_run import InstallerCleanupError
 
+    posix_session = os.name != "nt" and not contained_test_mode()
+    spawn_kwargs: dict[str, Any] = dict(kwargs)
+    if posix_session:
+        spawn_kwargs.setdefault("start_new_session", True)
     proc, job = spawn_sync_in_kill_on_close_job(
         list(argv),
-        require_job=False,
+        require_job=os.name == "nt",
         allow_breakaway=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -92,22 +98,48 @@ def run_cancellable_subprocess(
         encoding="utf-8",
         errors="replace",
         env=dict(env),
-        **kwargs,
+        **spawn_kwargs,
     )
     deadline = time.monotonic() + timeout
+    retain_job_for_error = False
+    tree_settled = False
 
     def _terminate_tree() -> None:
+        nonlocal retain_job_for_error, tree_settled
+        if tree_settled:
+            return
         if job is not None:
             try:
                 job.terminate_and_wait(5.0)
-            except Exception:
-                pass
+            except BaseException as cleanup_exc:
+                retain_job_for_error = True
+                raise InstallerCleanupError(
+                    f"validator process-tree cleanup unconfirmed: {cleanup_exc}",
+                    process=proc,
+                    job=job,
+                ) from cleanup_exc
+        elif posix_session:
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if callable(killpg) and sigkill is not None:
+                try:
+                    killpg(proc.pid, sigkill)
+                except ProcessLookupError:
+                    pass
         if proc.poll() is None:
             proc.kill()
         try:
             proc.communicate(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
+        except subprocess.TimeoutExpired as wait_exc:
+            if job is not None:
+                retain_job_for_error = True
+                raise InstallerCleanupError(
+                    f"validator process-tree cleanup unconfirmed: {wait_exc}",
+                    process=proc,
+                    job=job,
+                ) from wait_exc
+            raise
+        tree_settled = True
 
     try:
         while True:
@@ -120,15 +152,19 @@ def run_cancellable_subprocess(
                 raise subprocess.TimeoutExpired(list(argv), timeout)
             try:
                 out, err = proc.communicate(timeout=min(0.1, remaining))
+                if job is not None:
+                    _terminate_tree()
                 return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
             except subprocess.TimeoutExpired:
                 continue
+    except InstallerCleanupError:
+        raise
     except BaseException:
-        if proc.poll() is None:
+        if not tree_settled and (proc.poll() is None or job is not None):
             _terminate_tree()
         raise
     finally:
-        if job is not None:
+        if job is not None and not retain_job_for_error:
             try:
                 job.close()
             except Exception:

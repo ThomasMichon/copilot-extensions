@@ -475,6 +475,112 @@ def test_prepared_runtime_source_validate_cancels_promptly_through_runtime_step(
     assert outcomes == {}
 
 
+def test_cancellable_subprocess_terminates_descendant_tree_on_cancel(
+    tmp_path: Path,
+) -> None:
+    import sys
+    import time
+    import psutil
+    from agent_worktrees import _update_parallel
+
+    pid_file = tmp_path / "descendant.pid"
+    launcher = tmp_path / "spawn_descendant.py"
+    launcher.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    ev = threading.Event()
+    tok = _update_parallel._CANCEL_EVENT.set(ev)
+
+    def _cancel_once_descendant_live() -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.05)
+        ev.set()
+
+    canceller = threading.Thread(target=_cancel_once_descendant_live, daemon=True)
+    canceller.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(_update_parallel._ParallelUpdateCancelled):
+            _update_parallel.run_cancellable_subprocess(
+                [sys.executable, "-I", str(launcher), str(pid_file)],
+                timeout=30.0,
+                env={},
+            )
+    finally:
+        canceller.join(timeout=5.0)
+        _update_parallel._CANCEL_EVENT.reset(tok)
+
+    assert time.monotonic() - started < 10.0
+    descendant_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Allow brief OS process-table settlement after tree kill.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and psutil.pid_exists(descendant_pid):
+        time.sleep(0.05)
+    assert not psutil.pid_exists(descendant_pid)
+
+
+def test_cancellable_subprocess_preserves_cleanup_error_and_live_job_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import agent_procutil
+    from agent_worktrees import _update_parallel
+    from agent_worktrees.installer_run import InstallerCleanupError
+
+    class _FakeProc:
+        pid = 999999
+        returncode = None
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            raise subprocess.TimeoutExpired(["fake"], timeout or 0.1)
+
+    class _FailingJob:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def terminate_and_wait(self, _timeout: float) -> None:
+            raise OSError("simulated Job termination failure")
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_proc = _FakeProc()
+    fake_job = _FailingJob()
+    monkeypatch.setattr(
+        agent_procutil,
+        "spawn_sync_in_kill_on_close_job",
+        lambda *_a, **_kw: (fake_proc, fake_job),
+    )
+
+    ev = threading.Event()
+    timer = threading.Timer(0.05, ev.set)
+    tok = _update_parallel._CANCEL_EVENT.set(ev)
+    timer.start()
+    try:
+        with pytest.raises(InstallerCleanupError) as caught:
+            _update_parallel.run_cancellable_subprocess(["fake"], timeout=30.0, env={})
+    finally:
+        timer.cancel()
+        _update_parallel._CANCEL_EVENT.reset(tok)
+
+    assert caught.value.job is fake_job
+    assert caught.value.process is fake_proc
+    assert fake_job.closed is False
+
+
 def test_update_events_record_and_diagnostics_are_thread_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
