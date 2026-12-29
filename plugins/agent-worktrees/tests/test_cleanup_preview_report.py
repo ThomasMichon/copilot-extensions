@@ -827,3 +827,57 @@ def test_review_round3_quoted_filename_valueless_promisor_and_selected_env(
         "worktree/wt-sub", "main", anchor=str(sub_anchor),
     )
     assert st_sub == "unmerged"
+
+    # 8. Clean/process checkout filter (e.g. Git LFS) must never be invoked during preview.
+    import sys
+
+    flt_anchor = tmp_path / "filter-anchor"
+    _init_git_repo(flt_anchor)
+    flt_root = tmp_path / "filter-worktrees"
+    flt_root.mkdir()
+    flt_wt = flt_root / "wt-flt"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "worktree/wt-flt", str(flt_wt), "main"],
+        cwd=flt_anchor, check=True, capture_output=True,
+    )
+    marker = tmp_path / "filter-ran.marker"
+    helper = tmp_path / "clean_filter.py"
+    helper.write_text(
+        f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\n"
+        "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+        encoding="utf-8",
+    )
+    (flt_wt / ".gitattributes").write_text("*.dat filter=marker\n", encoding="utf-8")
+    (flt_wt / "blob.dat").write_text("payload\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", ".gitattributes", "blob.dat"], cwd=flt_wt, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "commit", "-m", "track dat"], cwd=flt_wt, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "filter.marker.clean", f'"{sys.executable}" "{helper}"'],
+        cwd=flt_wt, check=True, capture_output=True,
+    )
+    (flt_wt / "blob.dat").write_text("modified-payload\n", encoding="utf-8")
+    flt_tracking = tmp_path / "filter-tracking"
+    _save_rec(
+        flt_tracking, worktree_id="wt-flt", branch="worktree/wt-flt",
+        worktree_path=str(flt_wt), status="finalized",
+    )
+    flt_cfg = cfg.Config(
+        srcroot=str(tmp_path), machine="test-box", platform="linux", repo_name="demo",
+        repos={"demo": cfg.RepoConfig(
+            anchor=str(flt_anchor), worktree_root=str(flt_root),
+            default_branch="main", remote="origin",
+        )},
+    )
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
+    flt_rep = cleanup_preview_report.build_cleanup_preview_report(
+        flt_cfg, tracking_path=flt_tracking,
+    )
+    assert not marker.exists()
+    assert flt_rep["summary"]["eligible_count"] == 0
+    assert flt_rep["held_or_unknown"][0]["disposition"] == "unknown"
+    assert flt_rep["held_or_unknown"][0]["bucket"] == "read-only-git-unsupported"
