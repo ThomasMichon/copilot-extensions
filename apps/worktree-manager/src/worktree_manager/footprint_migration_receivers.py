@@ -25,6 +25,7 @@ from . import footprint_migration_registration_backends as registration_backends
 from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
+from . import footprint_named_supervisor_autostart as named_supervisor
 from . import windows_logon_startup
 from .footprint_migration_footprints import (
     SERVICE_TIMEOUT_S as SERVICE_TIMEOUT_S,
@@ -118,6 +119,27 @@ class ReceiverSteps:
             vault_options=self.service_options.get("agent-vault", ()),
         )
 
+    def _reconcile_named_supervisors(
+        self, context: Context, incoming: str, result: dict[str, Any],
+    ) -> list[str]:
+        if incoming != registrations_mod.NEW:
+            return []
+        backend = self._registrations(context.home).backend
+        if not isinstance(backend, registration_backends.SystemdBackend):
+            return []
+        try:
+            report = named_supervisor.reconcile(
+                context.home, backend=backend, migration_id=context.migration_id,
+            )
+        except OwnedCleanupError as error:
+            self._lifecycle_cleanup = error
+            context.uncertain = "lifecycle-cleanup-unconfirmed"
+            setattr(error, "partial", result)
+            raise
+        if any(report.values()):
+            result["namedSupervisorAutostart"] = report
+        return report["errors"]
+
     @staticmethod
     def _sides(context: Context) -> tuple[str, str]:
         if context.direction == FORWARD:
@@ -198,6 +220,11 @@ class ReceiverSteps:
                     ),
                 )
         else:
+            try:
+                preflight_mod.require_legacy_dispatch_reader_boundary(home)
+            except (OSError, RuntimeError) as error:
+                refusals.append({"step": "switch", "reason": "dispatch-script-scope-reader",
+                                 "detail": str(error)})
             applied = states.latest_applied(home)
             if applied is not None:
                 folder = self._snapshot_dir(home, str(applied["migrationId"]))
@@ -632,6 +659,7 @@ class ReceiverSteps:
         if logon_report is not None:
             result["windowsLogonStartup"] = logon_report
             reg_errors = [*reg_errors, *(logon_report.get("errors") or ())]
+        reg_errors += self._reconcile_named_supervisors(context, incoming, result)
         result["started"], failures, advice = self._attempt_start(
             context, starting, side=self._side(context, outgoing=False),
             enclosing=result, earlier_failures=reg_errors,
@@ -703,6 +731,8 @@ class ReceiverSteps:
             result["waitingFor"] = [services.classify(process, home=home, migrated_roots=(*context.state.legacy_roots(), *context.state.new_roots(), context.suite), cache=context.hosted_cache) for process in found.holders]
             pids = ", ".join(str(process.pid) for process in found.holders)
             raise StepFailed([f"incoming writers still running after their stop: {pids}"], result)
+        if outgoing == registrations_mod.LEGACY:
+            preflight_mod.require_legacy_dispatch_reader_boundary(home)
         folder = self._snapshot_dir(home, context.migration_id)
         record = services.read_snapshot(folder)
         if record is None:
@@ -811,6 +841,9 @@ class ReceiverSteps:
             if logon_report is not None:
                 result["windowsLogonStartup"] = logon_report
                 failures += list(logon_report.get("errors") or ())
+            failures += self._reconcile_named_supervisors(context, incoming, result)
+        except OwnedCleanupError:
+            raise
         except Exception as error:  # noqa: BLE001 - the services still start on the kept side
             failures.append(f"registration alignment failed: {_failure(error)}")
         result["started"], started_failures, advice = self._attempt_start(

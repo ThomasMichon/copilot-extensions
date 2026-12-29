@@ -961,6 +961,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     from .cli_convergence import maybe_handle_dry_run, rewrite_legacy_argv
+    from .early_cli import dispatch
+
+    tokens = sys.argv[1:] if argv is None else argv
+    if tokens[:1] == ["__source-systemd-supervisor"] and (result := dispatch(tokens)) is not None:
+        return result
 
     argv = rewrite_legacy_argv(argv)
     args = build_parser().parse_args(argv)
