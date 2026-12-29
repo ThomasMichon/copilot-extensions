@@ -313,7 +313,9 @@ def _verify_checkout_git_family(
     if not raw_anchor:
         return
     anchor_path = Path(raw_anchor)
-    if not (anchor_path / ".git").exists():
+    has_dot_git = (anchor_path / ".git").exists()
+    is_bare_anchor = not has_dot_git and (anchor_path / "HEAD").is_file() and (anchor_path / "objects").is_dir()
+    if not has_dot_git and not is_bare_anchor:
         return
     checkout_path = Path(record.worktree_path)
     if not (checkout_path / ".git").exists():
@@ -323,17 +325,29 @@ def _verify_checkout_git_family(
             worktree,
         )
     try:
+        anchor_prefix = ("--git-dir", str(anchor_path)) if is_bare_anchor else ()
         anchor_res = git_ops.git(
-            "rev-parse", "--path-format=absolute", "--git-common-dir",
+            *anchor_prefix, "rev-parse", "--path-format=absolute", "--git-common-dir",
             cwd=anchor_path, isolated_repository=True, input_data=b"", timeout=10.0, kill_tree=True,
         )
         checkout_res = git_ops.git(
             "rev-parse", "--path-format=absolute", "--git-common-dir",
             cwd=checkout_path, isolated_repository=True, input_data=b"", timeout=10.0, kill_tree=True,
         )
-        registered = git_ops.list_worktree_paths(
-            cwd=anchor_path, fail_on_error=True, isolated_repository=True,
-        )
+        if is_bare_anchor:
+            wt_res = git_ops.git(
+                "--git-dir", str(anchor_path), "worktree", "list", "--porcelain", "-z",
+                cwd=anchor_path, isolated_repository=True, input_data=b"", timeout=10.0, kill_tree=True,
+            )
+            registered = [
+                Path(line[len("worktree "):])
+                for line in os.fsdecode(wt_res.stdout or b"").split("\0")
+                if line.startswith("worktree ")
+            ]
+        else:
+            registered = git_ops.list_worktree_paths(
+                cwd=anchor_path, fail_on_error=True, isolated_repository=True,
+            )
     except (git_ops.GitError, TimeoutError, OSError, RuntimeError) as exc:
         raise cr.CreationRequestFailure(
             "pending",

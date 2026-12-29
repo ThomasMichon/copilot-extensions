@@ -1639,6 +1639,58 @@ def test_reconcile_completed_identity_first_inverse_drift_machine_projection_and
         requests.reconcile_pending(git_cfg, "logical:git-family", git_facts)
     assert comp_foreign_exc.value.status == "conflict"
 
+    # 10. Direct bare anchor layout (HEAD + objects at root, no .git child) ALSO verifies checkout family!
+    bare_anchor = tmp_path / "bare-anchor.git"
+    subprocess.run(
+        ["git", "clone", "--bare", "-q", str(real_anchor), str(bare_anchor)],
+        check=True, capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+    )
+    assert not (bare_anchor / ".git").exists() and (bare_anchor / "HEAD").is_file()
+    bare_cfg = replace(
+        config,
+        repos={
+            config.repo_name: cfg.RepoConfig(
+                anchor=str(bare_anchor),
+                worktree_root=str(tmp_path / "bare-worktrees"),
+            )
+        },
+    )
+    bare_facts = {**no_pair_facts, "anchor": str(bare_anchor)}
+    bare_wt_dir = tmp_path / "bare-worktrees" / "bare-wt-1"
+    bare_wt_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "--git-dir", str(bare_anchor), "worktree", "add", "-q", "-b", "worktree/bare-wt-1", str(bare_wt_dir), "main"],
+        check=True, capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+    )
+
+    def _alloc_bare_git(reserve: Reserve) -> NoReturn:
+        wt = {
+            "id": "bare-wt-1", "repo": "worker",
+            "path": str(bare_wt_dir), "branch": "worktree/bare-wt-1",
+        }
+        reserve({**wt, "creation_nonce": "nonce-bare-wt-1"})
+        (records / "bare-wt-1.yaml").write_text(json.dumps({
+            "worktree_id": "bare-wt-1", "repo": "worker",
+            "worktree_path": str(bare_wt_dir), "branch": "worktree/bare-wt-1",
+            "status": "active", "creation_nonce": "nonce-bare-wt-1",
+        }))
+        raise OSError("interrupted after bare git worktree add")
+
+    with pytest.raises(OSError):
+        requests.create(bare_cfg, "logical:bare-git-family", bare_facts, _alloc_bare_git)
+
+    bare_backup = tmp_path / "bare-wt-1-backup"
+    bare_wt_dir.rename(bare_backup)
+    bare_wt_dir.mkdir()
+    with pytest.raises(requests.CreationRequestFailure) as bare_empty_exc:
+        requests.reconcile_pending(bare_cfg, "logical:bare-git-family", bare_facts)
+    assert bare_empty_exc.value.status == "conflict"
+
+    shutil.rmtree(bare_wt_dir)
+    bare_backup.rename(bare_wt_dir)
+    rec_bare = requests.reconcile_pending(bare_cfg, "logical:bare-git-family", bare_facts)
+    assert rec_bare["creation"]["reconciled"] is True
+
 
 @pytest.mark.skipif(
     os.environ.get("AGENT_WORKTREES_CREATION_NATIVE") != "1",
