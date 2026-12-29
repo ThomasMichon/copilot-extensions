@@ -34,6 +34,10 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .tracking import WorktreeRecord
 
 import yaml
 
@@ -72,7 +76,7 @@ class StateRoot:
     error: str | None = None
     """Human-readable reason resolution failed (``None`` on success)."""
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "state_root": self.path,
             "source": self.source,
@@ -115,7 +119,7 @@ class CoordinationReadiness:
         if not self.ready and not self.error:
             raise ValueError("unready coordination readiness requires an error")
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
             "ready": self.ready,
@@ -148,7 +152,7 @@ class ConfigRoot:
     error: str | None = None
     """Actionable validation error, or ``None`` on success."""
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "config_root": self.path,
             "source": self.source,
@@ -396,7 +400,7 @@ class PairCheckout:
     kind: str = "worktree"
     status: str | None = None
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "worktree_id": self.worktree_id,
             "role": self.role,
@@ -418,9 +422,9 @@ class StatePair:
     sibling: PairCheckout | None = None
     error: str | None = None
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         if not self.paired:
-            result: dict = {"paired": False}
+            result: dict[str, Any] = {"paired": False}
             if self.current:
                 result["worktree_id"] = self.current.worktree_id
             if self.error:
@@ -448,7 +452,10 @@ def _git_toplevel(cwd: str | None) -> str | None:
     return _git_toplevel_value(cwd)
 
 
-def _git_toplevel_value(cwd, observations=None):
+def _git_toplevel_value(
+    cwd: str | None,
+    observations: list[SourceObservation] | None = None,
+) -> str | None:
     try:
         checkout = cwd or os.getcwd()
         proc = subprocess.run(
@@ -629,7 +636,12 @@ def coordination_readiness(
     )
 
 
-def resolve_pair(config: cfg.Config | None, *, cwd: str | None = None) -> StatePair:
+def resolve_pair(
+    config: cfg.Config | None,
+    *,
+    cwd: str | None = None,
+    record: WorktreeRecord | None = None,
+) -> StatePair:
     """Resolve both roles of the tracked pair containing ``cwd``.
 
     This is the typed ownership seam shared by ``state-root --pair`` and
@@ -638,9 +650,10 @@ def resolve_pair(config: cfg.Config | None, *, cwd: str | None = None) -> StateP
     """
     from . import tracking
 
-    current_dir = cwd or os.getcwd()
-    worktree_id = tracking.find_worktree_id_by_cwd(current_dir)
-    record = tracking.load_record_by_id(worktree_id) if worktree_id else None
+    if record is None:
+        current_dir = cwd or os.getcwd()
+        worktree_id = tracking.find_worktree_id_by_cwd(current_dir)
+        record = tracking.load_record_by_id(worktree_id) if worktree_id else None
     if record is None:
         return StatePair(
             paired=False, error="current directory is not a tracked worktree"

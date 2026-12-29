@@ -2,6 +2,8 @@
 """Live modal picker screens extracted from ``engine.py``."""
 from __future__ import annotations
 
+from typing import Any
+
 from rich.panel import Panel
 from rich.text import Text
 from textual.app import ComposeResult
@@ -51,7 +53,7 @@ class ProgressScreen(ModalScreen[None]):
     ProgressScreen > #progress { width: auto; height: auto; max-height: 90%; }
     """
 
-    def __init__(self, eng) -> None:
+    def __init__(self, eng: Any) -> None:
         super().__init__()
         self._eng = eng
         self._run = eng.progress
@@ -114,7 +116,8 @@ class ProgressScreen(ModalScreen[None]):
             substyle = C_HEADER
         body.append(sub + "\n\n", style=substyle)
         # Item rows, windowed around the running item when the list is long.
-        sync_details = p.get("op") in ("sync", "finalize") and any(it.get("result") for it in items)
+        from .hydration_controls import HYDRATION_OPS
+        sync_details = p.get("op") in ({"sync", "finalize"} | HYDRATION_OPS) and any(it.get("result") for it in items)
         maxr = 3 if sync_details else 12
         focus_state = "failed" if p["done"] and failed else "running"
         run = next((j for j, it in enumerate(items)
@@ -148,10 +151,16 @@ class ProgressScreen(ModalScreen[None]):
                 if update.get("communication_lost"):
                     body.append("    Progress silent; Sync outcome unknown. Still observing.\n", style=C_WARN)
             if sync_details:
+                from .hydration_display import hydration_diagnostics
                 from .maintenance import finalize_diagnostics, sync_diagnostics
 
                 result = it.get("result")
-                diagnostics = finalize_diagnostics if p.get("op") == "finalize" else sync_diagnostics
+                op_name = p.get("op")
+                diagnostics = (
+                    finalize_diagnostics if op_name == "finalize"
+                    else hydration_diagnostics if op_name in HYDRATION_OPS
+                    else sync_diagnostics
+                )
                 for diagnostic in diagnostics(result):
                     body.append(f"    {diagnostic}\n", style=C_WARN if st == "failed" else C_META)
         if len(items) > maxr:
@@ -189,7 +198,7 @@ class ProgressScreen(ModalScreen[None]):
         return Panel(body, title=f"{verb} · {p['scope']}",
                      border_style=C_BAND, width=68)
 
-    def _action_stream_panel(self, p) -> Panel:
+    def _action_stream_panel(self, p: Any) -> Panel:
         """Render a D4 progress-reporting action's live state: verb, latest
         message, an optional pct bar, and a Working…/Close button."""
         self._consume_action_progress()
@@ -240,7 +249,7 @@ class ProgressScreen(ModalScreen[None]):
         if self.is_mounted and self._run is not None and self._eng.progress is self._run:
             self.query_one("#progress", Static).update(self._panel())
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: Any) -> None:
         event.stop()
         eng = self._eng
         if eng.progress is None or eng.progress is not self._run:
@@ -259,7 +268,8 @@ class ProgressScreen(ModalScreen[None]):
                     *(f"{key}: {value}" for key, value in result.items()),
                 ]))
             details.append("Ask: help clean up worktree <id> (claims/obligations). No force cleanup.")
-            screen = CommandResultScreen(
+            make_result_screen: Any = CommandResultScreen
+            screen = make_result_screen(
                 "Finalize", context="Worktrees", return_label="Return to Finalize",
             )
             self.app.push_screen(screen)
@@ -302,7 +312,7 @@ class MsgViewScreen(ModalScreen[None]):
     MsgViewScreen > #msgview { width: auto; height: auto; max-height: 90%; }
     """
 
-    def __init__(self, eng) -> None:
+    def __init__(self, eng: Any) -> None:
         super().__init__()
         self._eng = eng
         self._loading_last = True
@@ -419,7 +429,7 @@ class MsgViewScreen(ModalScreen[None]):
         out.append(foot, style=C_FAINT)
         return Panel(out, title="Recent messages", border_style=C_BAND, width=92)
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: Any) -> None:
         event.stop()
         eng = self._eng
         # Delegate the scroll/close transition to the engine's tested core, then
@@ -447,7 +457,7 @@ class SessionsViewScreen(ModalScreen[None]):
     SessionsViewScreen > #sessionsview { width: auto; height: auto; max-height: 90%; }
     """
 
-    def __init__(self, eng) -> None:
+    def __init__(self, eng: Any) -> None:
         super().__init__()
         self._eng = eng
         self._loading_last = True
@@ -547,7 +557,7 @@ class SessionsViewScreen(ModalScreen[None]):
         out.append(" Esc close \u00b7 \u2191/\u2193 scroll", style=C_FAINT)
         return Panel(out, title="Sessions", border_style=C_BAND, width=92)
 
-    def on_key(self, event) -> None:
+    def on_key(self, event: Any) -> None:
         event.stop()
         eng = self._eng
         eng._key_sessionsview(canonical_key(event.key))

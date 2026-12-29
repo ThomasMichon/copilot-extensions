@@ -241,4 +241,31 @@ def finish(
             "binstubs", "promoted-overlays", f"failed: {error}",
             started=overlay_started, required=False,
         )
+    knowledge_overlay_started = time.monotonic()
+    try:
+        from . import knowledge_overlay_refresh
+
+        with _selected_payload(payload, environment):
+            knowledge_report = knowledge_overlay_refresh.refresh_paired_overlays()
+        if knowledge_report["errors"]:
+            detail = "; ".join(
+                f"{item['checkout']}: {item['error']}" for item in knowledge_report["errors"][:3]
+            )
+            output.warn(f"Knowledge plugin overlay refresh had errors: {detail}")
+            update_events.record(
+                "binstubs", "knowledge-overlays", f"partial: {detail}",
+                started=knowledge_overlay_started, required=False,
+            )
+        elif knowledge_report["processed"] or knowledge_report["changed"]:
+            update_events.record(
+                "binstubs", "knowledge-overlays",
+                f"OK ({knowledge_report['processed']} checked, {knowledge_report['changed']} updated)",
+                started=knowledge_overlay_started, required=False,
+            )
+    except Exception as error:
+        output.warn(f"Knowledge plugin overlay refresh skipped: {error}")
+        update_events.record(
+            "binstubs", "knowledge-overlays", f"failed: {error}",
+            started=knowledge_overlay_started, required=False,
+        )
     return current
