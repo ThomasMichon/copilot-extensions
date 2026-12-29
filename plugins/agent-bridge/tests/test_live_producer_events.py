@@ -1317,6 +1317,36 @@ def test_expiry_does_not_reschedule_a_batch_without_exact_fold_custody(
     assert store.get(SID) is None
 
 
+def test_a_revived_producer_does_not_keep_idle_after_interrupted_replay(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    heartbeat = {"session_id": SID, **producer, "qualified_events": True}
+    assert client.post("/api/v1/live-sessions", json=heartbeat).is_success
+    original = tmp_db.get_live_session_exact(SID)
+    assert original is not None
+    translate = store.ingest
+
+    def wedge_after_translation(*args: Any, **kwargs: Any) -> int:
+        count = translate(*args, **kwargs)
+        tmp_db.execute_write("UPDATE live_sessions SET status='wedged' WHERE session_id=?", (SID,))
+        return count
+
+    monkeypatch.setattr(store, "ingest", wedge_after_translation)
+    replay = client.post(f"{ROOT}/events?replay=true", json={
+        "producer": producer, "replay_complete": True,
+        "events": [_event("assistant.idle", "interrupted-idle", 200)],
+    })
+    assert replay.status_code == 409
+    revived = client.post("/api/v1/live-sessions", json=heartbeat)
+    assert revived.is_success
+    row = revived.json()
+    assert (row["turn_state"], row["last_activity_at"], row["registered_at"]) == (
+        None, 100, original["registered_at"],
+    )
+
+
 @pytest.mark.parametrize("qualified", [True, False])
 def test_expiry_with_no_held_events_withholds_only_qualified_idle(
     tmp_db: Database, qualified: bool,

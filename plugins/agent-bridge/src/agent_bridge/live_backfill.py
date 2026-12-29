@@ -425,7 +425,7 @@ class HistoryBackfill:
             pending = self._pending.pop(session_id, None)
             if pending is None:
                 return 0, False
-            self._done[session_id] = None
+            self._done[session_id] = pending["registration"]
             self._bump(session_id)
         held_live: dict[str, dict[str, Any]] = {}
         for batch in pending["held"]:
@@ -441,6 +441,8 @@ class HistoryBackfill:
         if remaining or (pin is not None and current is not None and not current(pin, session_id)):
             self._restore_interrupted(session_id, pending, remaining, current)
             return count + drained, False
+        with self._lock:
+            self._done[session_id] = None
         return count + drained, True
 
     def snapshot_prune_candidates(self) -> dict[str, int]:
