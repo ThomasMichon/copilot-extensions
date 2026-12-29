@@ -8,9 +8,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 from unittest.mock import Mock
 
 import pytest
+from agent_procutil.owned_process import OwnedCleanupError
 
 import ssh_manager
 import ssh_manager.config_sources as config_sources
@@ -77,6 +79,27 @@ class TestSSHConfig:
         )
 
 
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX supervisor locale")
+@pytest.mark.parametrize("environment", [{}, {"LC_CTYPE": "C"}])
+def test_configuration_helper_receives_the_requested_locale(
+    tmp_path: Path, environment: dict[str, str],
+) -> None:
+    executable = tmp_path / "fixture-ssh"
+    executable.write_text(
+        '#!/bin/sh\n'
+        'test "$1" = -G && test "$2" = fixture || exit 3\n'
+        'printf "user %s\\n" "${LC_CTYPE-unset}"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    source = SSHProfileSource(
+        "fixture", ssh_executable=str(executable), resolve_cwd=str(tmp_path),
+        process_env=environment, resolve_timeout=5,
+    )
+    expected = environment.get("LC_CTYPE", "unset")
+    assert source.get_ssh_config().effective_config == (("user", expected),)
+
+
 def test_configuration_timeout_retires_the_local_helper(tmp_path: Path) -> None:
     if sys.platform == "win32":
         pytest.skip("POSIX Match exec descendant")
@@ -124,6 +147,29 @@ def test_local_profile_without_a_deadline_uses_the_selected_file(tmp_path: Path)
 
 class TestSSHProfileSource:
     """SSHProfileSource tests."""
+
+    def test_unconfirmed_cleanup_cannot_publish_or_retry_a_profile(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        source = SSHProfileSource("fixture", ssh_executable="fixture-ssh", resolve_timeout=5)
+        run = _probe(monkeypatch)
+        settle = Mock()
+        failure = OwnedCleanupError(None, phase="job-retire", cleanup_retry=settle)
+        run.side_effect = failure
+        with pytest.raises(OwnedCleanupError) as caught:
+            source.get_ssh_config()
+        assert caught.value is failure
+        run.assert_called_once()
+        settle.assert_not_called()
+
+        # Cleanup remains with the caller. After settlement a new lookup must
+        # resolve anew rather than reuse a fallback.
+        caught.value.retry_cleanup(deadline=time.monotonic() + 5)
+        settle.assert_called_once()
+        run.side_effect = None
+        config = source.refresh()
+        assert config.effective_config == (("hostname", "target.example"),)
+        assert run.call_count == 2
 
     def test_cli_snapshot_uses_complete_original_native_arguments(
         self, monkeypatch: pytest.MonkeyPatch,
