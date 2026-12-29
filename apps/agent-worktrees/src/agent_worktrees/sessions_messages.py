@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from typing import Any
 
 from . import jsonl_cache
+
+_NO_PERSIST_SIDECAR: ContextVar[bool] = ContextVar("sessions_no_persist_sidecar", default=False)
+
+
+@contextmanager
+def no_persist_sidecar() -> Iterator[None]:
+    """Keep session message scans strictly read-only without writing ``.aw-turns.json``."""
+    token = _NO_PERSIST_SIDECAR.set(True)
+    try:
+        yield
+    finally:
+        _NO_PERSIST_SIDECAR.reset(token)
 
 
 def timestamp(value: object) -> datetime | None:
@@ -103,7 +118,7 @@ def read_checked(entry: Path) -> tuple[int, str | None, bool]:
                 "size": offset, "turns": turns, "message_activity_version": 1,
                 "last_message_at": last, "identity": identity, "mtime_ns": modified,
             }
-        if value != previous:
+        if value != previous and not _NO_PERSIST_SIDECAR.get():
             try:
                 sidecar.write_text(json.dumps(value), encoding="utf-8")
             except OSError:
