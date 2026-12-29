@@ -99,17 +99,27 @@ def test_failed_reservation_cannot_start_query_and_capacity_never_evicts(
     current.provision()
     admission = BatchAdmission(current)
     monkeypatch.setattr(state, "MAX_SCOPES", 1)
-    assert admission.begin("a" * 64, expires_at=2000)
+    key = "a" * 64
+    operation = admission.begin(key, expires_at=2000)
+    assert operation
     before = current.path.read_bytes()
     with pytest.raises(ValueError, match="capacity"):
         admission.begin("b" * 64, expires_at=2000)
     assert current.path.read_bytes() == before
     def fail(*_args: Any) -> None:
         raise OSError("synthetic commit failure")
+    with monkeypatch.context() as pending_write:
+        pending_write.setattr(storage, "_atomic_write_json", fail)
+        assert admission.begin(key, expires_at=2000) is None
+    assert current.path.read_bytes() == before
+
+    admission.finish(key, operation, None, expires_at=2000)
+    before = current.path.read_bytes()
     monkeypatch.setattr(storage, "_atomic_write_json", fail)
     with pytest.raises(OSError):
-        admission.begin("a" * 64, expires_at=2000)
+        admission.begin(key, expires_at=2000)
     assert current.path.read_bytes() == before
+    assert admission.allowed(key, query=True, expires_at=2000)
 
 
 def test_native_cutoff_crossed_by_commit_clears_only_the_proven_prelaunch_marker(
