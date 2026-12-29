@@ -118,16 +118,78 @@ def test_planned_reconcile_serializes_duplicate_targets_retirements_and_clamps_p
         update_runtime_plan.RuntimeUpdateStep("agent-y", "runtime_reconcile", tmp_path / "y", runtime_root=shared_root),
         update_runtime_plan.RuntimeUpdateStep("agent-retire", "runtime_retirement", tmp_path / "r", runtime_root=tmp_path / "rt-r"),
     )
-    outcomes = update_runtime._execute_planned_steps(plan)
-    assert [status for status, _elapsed in outcomes] == ["OK", "OK", "OK"]
+    outcomes, error = update_runtime._execute_planned_steps(plan)
+    assert error is None
+    assert [outcomes[i][0] for i in range(len(plan))] == ["OK", "OK", "OK"]
     assert tids == [caller_tid, caller_tid, caller_tid]
 
 
-def test_planned_reconcile_drains_siblings_before_propagating_worker_exception(
+def test_prepared_source_without_application_stays_serial_outside_worker_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    caller_tid = threading.get_ident()
+    tids: dict[str, int] = {}
+
+    def _fake_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        tids[step.name] = threading.get_ident()
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", _fake_step)
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+
+    non_app_source = cast(Any, SimpleNamespace(application=None))
+    app_source = cast(Any, SimpleNamespace(application=object()))
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep(
+            "agent-probe-a", "runtime_reconcile", tmp_path / "a",
+            runtime_root=tmp_path / "rt-a", source=non_app_source,
+        ),
+        update_runtime_plan.RuntimeUpdateStep(
+            "agent-probe-b", "runtime_reconcile", tmp_path / "b",
+            runtime_root=tmp_path / "rt-b", source=non_app_source,
+        ),
+        update_runtime_plan.RuntimeUpdateStep(
+            "agent-app-c", "runtime_reconcile", tmp_path / "c",
+            runtime_root=tmp_path / "rt-c", source=app_source,
+        ),
+    )
+    outcomes, error = update_runtime._execute_planned_steps(plan)
+    assert error is None
+    assert [outcomes[i][0] for i in range(len(plan))] == ["OK", "OK", "OK"]
+    assert tids["agent-probe-a"] == caller_tid
+    assert tids["agent-probe-b"] == caller_tid
+
+
+def test_no_plan_module_update_stays_serial_for_multiple_modules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    caller_tid = threading.get_ident()
+    tids: list[int] = []
+    fake_plan = (
+        update_runtime_plan.RuntimeUpdateStep("mod-a", "module_update", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("mod-b", "module_update", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+    )
+    def _record_tid(_step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        tids.append(threading.get_ident())
+        return "OK"
+
+    monkeypatch.setattr(update_runtime_plan, "plan_modules", lambda *_a, **_kw: fake_plan)
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", _record_tid)
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+
+    assert update_runtime._update_modules(tmp_path, "linux", None, targets={}) is True
+    assert tids == [caller_tid, caller_tid]
+
+
+def test_planned_reconcile_and_module_update_record_completed_siblings_before_reraising(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     started = threading.Event()
     sibling_finished = threading.Event()
+    recorded: list[tuple[str, str, str]] = []
 
     def _fake_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
         if step.name == "agent-boom":
@@ -139,14 +201,92 @@ def test_planned_reconcile_drains_siblings_before_propagating_worker_exception(
         return "OK"
 
     monkeypatch.setattr(update_runtime, "_execute_runtime_step", _fake_step)
+    monkeypatch.setattr(
+        update_events,
+        "record",
+        lambda phase, component, status, **_kw: recorded.append((phase, component, status)),
+    )
     monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
-    plan = (
+
+    reconcile_plan = (
         update_runtime_plan.RuntimeUpdateStep("agent-boom", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
         update_runtime_plan.RuntimeUpdateStep("agent-sibling", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
     )
     with pytest.raises(RuntimeError, match="boom"):
-        update_runtime._execute_planned_steps(plan)
+        update_runtime._reconcile_registered_runtimes(tmp_path, "linux", plan=reconcile_plan)
     assert sibling_finished.is_set()
+    assert ("runtime_reconcile", "agent-sibling@copilot-extensions", "OK") in recorded
+
+    started.clear()
+    sibling_finished.clear()
+    recorded.clear()
+    module_plan = (
+        update_runtime_plan.RuntimeUpdateStep("agent-boom", "module_update", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("agent-sibling", "module_update", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        update_runtime._update_modules(tmp_path, "linux", None, plan=module_plan)
+    assert sibling_finished.is_set()
+    assert ("module_update", "agent-sibling@copilot-extensions", "OK") in recorded
+
+
+def test_parallel_interruption_cancels_queued_steps_and_signals_active_workers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees import _update_parallel, installer_run
+
+    worker_started = threading.Event()
+    worker_cancelled = threading.Event()
+    queued_ran: list[str] = []
+
+    def _fake_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        if step.name == "agent-queued":
+            queued_ran.append(step.name)
+            return "OK"
+        cancel = _update_parallel.current_cancel_event()
+        assert cancel is not None
+        worker_started.set()
+        # Simulate installer_run polling cancel_event via on_wait until interrupted.
+        assert cancel.wait(timeout=5.0), "cancel event was not signalled on interruption"
+        worker_cancelled.set()
+        raise KeyboardInterrupt("cancelled")
+
+    # Interrupt the caller while waiting on as_completed() with max_workers=1-style
+    # saturation (2 workers for 3 steps -> 1 step stays queued in the pool).
+    real_as_completed = _update_parallel.as_completed
+
+    def _interrupting_as_completed(fs: Any) -> Any:
+        assert worker_started.wait(timeout=5.0)
+        raise KeyboardInterrupt("Ctrl-C")
+        yield from real_as_completed(fs)  # pragma: no cover
+
+    monkeypatch.setattr(_update_parallel, "as_completed", _interrupting_as_completed)
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "2")
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep("agent-run-1", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("agent-run-2", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+        update_runtime_plan.RuntimeUpdateStep("agent-queued", "runtime_reconcile", tmp_path / "c", runtime_root=tmp_path / "rt-c"),
+    )
+    outcomes, error = _update_parallel.execute_planned_steps(plan, _fake_step, parallel=True)
+    assert isinstance(error, KeyboardInterrupt)
+    assert worker_cancelled.is_set()
+    assert queued_ran == []
+    assert outcomes == {}
+
+    # Also verify installer_run._run_installer honours an already-set cancel event
+    # before spawning any child process.
+    ev = threading.Event()
+    ev.set()
+    tok = _update_parallel._CANCEL_EVENT.set(ev)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="parallel runtime update cancelled"):
+            installer_run._run_installer(
+                ["echo", "never-runs"], cwd=tmp_path, env={}, deadline_s=5.0,
+                target_version=None, receipt=None, log=None, output_fd=None,
+                require_tree_exit=False, output_spools=None,
+            )
+    finally:
+        _update_parallel._CANCEL_EVENT.reset(tok)
 
 
 def test_update_events_record_and_diagnostics_are_thread_safe(

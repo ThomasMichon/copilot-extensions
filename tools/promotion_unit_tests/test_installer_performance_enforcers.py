@@ -1365,3 +1365,18 @@ def test_enforcer4_interleaved_parallel_reconcile_attributes_diagnostics_per_app
     assert ledger_missing["failed_apps"] == ["agent-bridge", "agent-dispatch"]
     assert ledger_missing["missing_diagnostics"] is True
 
+    # Interleaved raw (unprefixed) diagnostics emitted while both A and B are active
+    # are ambiguous and must NOT satisfy B's diagnostics completeness when B times out.
+    ambiguous_raw = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 9.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch failed timed out [duration 11.8s]",
+    ])
+    ledger_ambiguous = timings.parse_log_text(ambiguous_raw)
+    assert ledger_ambiguous["changed_apps"] == ["agent-bridge"]
+    assert ledger_ambiguous["failed_apps"] == ["agent-dispatch"]
+    assert ledger_ambiguous["missing_diagnostics"] is True
+

@@ -171,7 +171,14 @@ def parse_log_text(
         line = raw_line.rstrip("\r\n")
         parsed = _parse_timestamp_seconds(line, prev_ts, day_offset)
         body_for_diag = line
-        line_attempt = current_attempt or "__global__"
+        if len(active_app_attempts) == 1:
+            line_attempt = next(iter(active_app_attempts.values()))
+        elif len(active_app_attempts) > 1:
+            # Multiple concurrent apps are running; unprefixed lines are ambiguous
+            # and must never satisfy another app's diagnostics completeness check.
+            line_attempt = "__ambiguous__"
+        else:
+            line_attempt = current_attempt or "__global__"
         if parsed is not None:
             ts_sec, day_offset, raw_ts, body = parsed
             body_for_diag = body

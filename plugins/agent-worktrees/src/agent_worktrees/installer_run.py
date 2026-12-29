@@ -115,8 +115,11 @@ def _spawn(
             {"allow_breakaway": False, **no_window_kwargs()}
             if require_tree_exit else {}
         )
-        return spawn_sync_in_kill_on_close_job(
-            list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio)
+        return cast(
+            "tuple[subprocess.Popen[Any], Any | None]",
+            spawn_sync_in_kill_on_close_job(
+                list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio),
+        )
     # Contained test mode keeps the child in the harness's own group.
     session: dict[str, Any] = {} if contained_test_mode() else {"start_new_session": True}
     return subprocess.Popen(list(argv), cwd=cwd, env=dict(env), **session, **stdio), None
@@ -556,6 +559,15 @@ def _run_installer(
             launch.observed_native_exit = native_exit
         return InstallerRelayError(error, native_exit)
 
+    cancel_event = None
+    try:
+        from ._update_parallel import current_cancel_event
+
+        cancel_event = current_cancel_event()
+    except ImportError:
+        cancel_event = None
+    if cancel_event is not None and cancel_event.is_set():
+        raise KeyboardInterrupt("parallel runtime update cancelled")
     if native_write_deadline is not None and time.monotonic() >= native_write_deadline:
         raise InstallerLaunchError("payload absolute budget expired before launch")
     try:
@@ -589,6 +601,14 @@ def _run_installer(
                 "activity_observer": JobWriteActivity(cast(JobHandle, job)),
                 "deadline": native_write_deadline,
             }
+        if cancel_event is not None:
+            active_cancel = cancel_event
+
+            def _check_cancelled() -> None:
+                if active_cancel.is_set():
+                    raise KeyboardInterrupt("parallel runtime update cancelled")
+
+            activity["on_wait"] = _check_cancelled
         try:
             capture.wait(deadline_s, wait_for_eof=False, **activity)
             rc: int | None = proc.returncode
