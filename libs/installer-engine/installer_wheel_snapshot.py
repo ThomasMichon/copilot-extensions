@@ -306,10 +306,13 @@ class WheelSnapshot:
         )
 
     def extend_retention(self, deadline: float) -> float:
-        self.verify()
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
             raise WheelError("wheel snapshot retention deadline must be finite")
-        if deadline > self._deadline: object.__setattr__(self, "_deadline", float(deadline))
+        _check_deadline(self._deadline)
+        if deadline <= self._deadline:
+            return self._deadline
+        self.verify()
+        object.__setattr__(self, "_deadline", float(deadline))
         return self._deadline
 
     def verify(self) -> None:
@@ -481,7 +484,6 @@ class WheelInstallInputs:
             raise WheelError("wheel acquisition facts differ from retained construction inputs") from None
 
     def extend_retention(self, deadline: float) -> float:
-        self.verify()
         return self.snapshot.extend_retention(deadline)
 
     def verify(self) -> None:

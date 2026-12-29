@@ -1083,6 +1083,51 @@ def test_enforcer5_install_application_isolates_callback_deadline_and_forwards_d
     with pytest.raises(wheel_inputs_mod.WheelDeadlineError):
         held_snapshot[0].extend_retention(clock[0] + 600.0)
 
+    # Work-count regression: no-op extend_retention skips wheel re-hashing (0 digests)
+    # while an actual extension verifies custody exactly once (1 digest, not 2).
+    digest_calls = 0
+    real_digest = snapshot_mod._digest
+
+    def _counting_digest(*args: Any, **kwargs: Any) -> Any:
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_digest(*args, **kwargs)
+
+    clock[0] = 500.0
+    retained_dir2 = tmp_path / "retained-wheels-work-count"
+    retained_dir2.mkdir()
+    with snapshot_mod.open_wheel_snapshot(
+        retained_dir2,
+        {wheel_file.name: wheel_file},
+        {wheel_file.name: wheel_digest},
+        max_wheels=8,
+        max_archive_bytes=1 << 20,
+        max_total_bytes=1 << 20,
+        max_snapshot_bytes=1 << 20,
+        deadline=1100.0,
+        retention_deadline=2000.0,
+    ) as snap2:
+        inputs2 = snapshot_mod.WheelInstallInputs(
+            snap2,
+            binding_json,
+            (("demo-app", "1.0.0", wheel_file.name, wheel_digest),),
+        )
+        monkeypatch.setattr(snapshot_mod, "_digest", _counting_digest)
+        # No-op extension (requested <= current 2000.0): 0 wheel digests.
+        assert inputs2.extend_retention(1800.0) == 2000.0
+        assert digest_calls == 0
+        # Non-finite deadline still rejected even if no-op.
+        with pytest.raises(wheel_inputs_mod.WheelError):
+            inputs2.extend_retention(float("nan"))
+        # Real extension (requested > current 2000.0): exactly 1 custody digest, not 2.
+        assert inputs2.extend_retention(2500.0) == 2500.0
+        assert digest_calls == 1
+        # Expired snapshot still fails closed even on a no-op deadline <= current.
+        clock[0] = 2501.0
+        with pytest.raises(wheel_inputs_mod.WheelDeadlineError):
+            inputs2.extend_retention(2000.0)
+        clock[0] = 2400.0  # allow context exit verify() to pass cleanly
+
 
 def test_enforcer5_progress_heartbeats_keep_log_silence_within_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
