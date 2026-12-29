@@ -44,6 +44,8 @@ def snapshot(known: Any) -> dict[str, Any]:
         elif (
             getattr(known.session, "status", None) not in {SessionStatus.RUNNING, SessionStatus.IDLE}
             or getattr(known.session, "_stop_requested", False)
+            or getattr(known.session, "stopping", False)
+            or getattr(known.session, "reattach_pending", False)
         ):
             reason = "session-unavailable"
         elif known.source["durable_session_id"] != client.acp_session_id:

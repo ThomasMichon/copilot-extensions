@@ -314,6 +314,46 @@ def test_an_unanswered_permission_outlives_later_events(tmp_path: Path) -> None:
     assert (p["state"], p["pending_permissions"]) == ("awaiting_input", 1)
 
 
+@pytest.mark.parametrize("boundary", ["assistant.idle", "session.idle", "session.reset"])
+def test_only_an_explicit_root_boundary_clears_unanswered_permission(
+    tmp_path: Path, boundary: str,
+) -> None:
+    request = _ev("permission.requested", 3, requestId="r1")
+    nested = {**_ev(boundary, 5), "agentId": "nested"}
+    cleared = _ev(boundary, 6)
+    pending = _presence(tmp_path / "pending", [*_TURN, request, _ev("assistant.turn_end", 4), nested])
+    assert (pending["state"], pending["pending_permissions"]) == ("awaiting_input", 1)
+    observed = _presence(tmp_path / "settled", [*_TURN, request, cleared])
+    assert (observed["state"], observed["pending_permissions"]) == (
+        "unknown" if boundary == "session.reset" else "idle", 0,
+    )
+    nested_work = {**_ev("tool.execution_start", 7), "agentId": "nested"}
+    assert _presence(tmp_path / "late-nested", [*_TURN, request, cleared, nested_work]) == observed
+
+
+def test_nested_and_unmatched_permission_events_do_not_settle_root_requests(tmp_path: Path) -> None:
+    root = _ev("permission.requested", 3, requestId="root")
+    nested = {**_ev("permission.requested", 4, requestId="nested"), "agentId": "child"}
+    misleading = _ev("permission.completed", 5, requestId="root", parentToolCallId="nested-call")
+    unmatched = _ev("permission.completed", 6, requestId="another")
+    cases = [*_TURN, root, nested, misleading, unmatched, _ev("assistant.turn_end", 7)]
+    pending = _presence(tmp_path / "pending", cases)
+    assert (pending["state"], pending["pending_permissions"]) == ("awaiting_input", 1)
+    done = _presence(tmp_path / "done", [*cases, _ev("permission.completed", 8, requestId="root")])
+    assert (done["state"], done["pending_permissions"], done["last_event"]) == (
+        "awaiting_input", 0, "assistant.turn_end",
+    )
+
+
+def test_live_activity_comparison_uses_instants_and_does_not_promote_bad_clocks() -> None:
+    earlier = "2026-01-01T00:00:00Z"
+    later = "2025-12-31T19:00:00.500000-05:00"
+    assert ps._pick_newer_iso(earlier, later) == later
+    assert ps._pick_newer_iso(later, earlier) == later
+    assert ps._pick_newer_iso(later, "unknown") == later
+    assert ps._pick_newer_iso(None, "unknown") is None
+
+
 @pytest.mark.parametrize("event, key", [("user_input", "requestId"), ("elicitation", "toolCallId")])
 def test_root_input_notifications_stay_pending_until_matched(
     tmp_path: Path, event: str, key: str,

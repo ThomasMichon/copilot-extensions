@@ -20,17 +20,17 @@ mirroring how ``ai_plugin_staging`` ships a stdlib driver and reads a marker lin
 Files range ~66 KB–2.2 MB, so the driver reads only the **tail**.
 
 **Presence** (``snapshot["presence"]``): what the session is doing now, read from
-the transcript since its last ``session.start``/``session.resume`` -- never from
+the transcript since its last root start, resume, or reset -- never from
 self-reported activity. ``busy`` when the last presence-bearing event is
 ``user.message``, ``assistant.turn_start``, ``tool.execution_start``/``complete``
 or ``permission.completed`` (or is a sub-agent's ``assistant.turn_end``, carrying
 ``agentId`` on the event (or legacy ``data.agentId`` / ``data.parentToolCallId``):
-the parent turn is still taking in its result); ``awaiting_input`` while a permission
+the parent turn is still taking in its result); ``awaiting_input`` while a root permission
 request or a root ``ask_user`` call, ``user_input.requested``, or
 ``elicitation.requested`` is unanswered (cleared by completion or root ``abort`` /
 ``session.idle`` / ``assistant.idle``), or when a turn ended
-(``assistant.turn_end``) in an interactive session; ``idle`` when a turn ended in
-an autopilot (or headless) session -- the mode is the latest of
+(``assistant.turn_end``) in an interactive session; ``idle`` after explicit
+root idle or when a turn ended in an autopilot (or headless) session -- the mode is the latest of
 ``session.mode_changed``, and ``agentMode`` on ``user.message`` /
 ``permission.requested``, defaulting to interactive; ``absent`` after
 ``session.shutdown``; ``unknown`` when no such event follows the boundary, when
@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import shlex
 from typing import Any
 
@@ -203,10 +204,11 @@ def main():
 BUSY = ("user.message", "assistant.turn_start", "tool.execution_start",
         "tool.execution_complete", "permission.completed")
 SETTLED = ("assistant.turn_end",)
-BOUNDARY = ("session.start", "session.resume")
+BOUNDARY = ("session.start", "session.resume", "session.reset")
 INPUT_REQUESTED = ("user_input.requested", "elicitation.requested")
 INPUT_COMPLETED = ("user_input.completed", "elicitation.completed")
-INPUT_CLEARED = ("abort", "session.idle", "assistant.idle")
+IDLE = ("session.idle", "assistant.idle")
+INPUT_CLEARED = ("abort",) + IDLE
 
 RELEVANT = (BUSY + SETTLED + BOUNDARY + INPUT_REQUESTED + INPUT_COMPLETED + INPUT_CLEARED
             + ("session.shutdown", "permission.requested", "session.mode_changed"))
@@ -245,6 +247,13 @@ def _events_back(ef, size, types, cap=None):
         if isinstance(e, dict) and e.get("type") in types:
             yield e
 
+def _nested(event, data):
+    return bool(event.get("agentId") or data.get("agentId") or data.get("parentToolCallId"))
+
+def _root_boundary(event):
+    data = event.get("data")
+    return event.get("type") in BOUNDARY and not _nested(event, data if isinstance(data, dict) else {})
+
 def scan_back(ef, size):
     """Presence-relevant events from the end of the transcript back to its latest
     session boundary (newest last), read backward in blocks so a long session's
@@ -257,7 +266,7 @@ def scan_back(ef, size):
     out = []
     for e in _events_back(ef, size, RELEVANT):
         out.append(e)
-        if e.get("type") in BOUNDARY:
+        if _root_boundary(e):
             out.reverse()
             return out, True
     out.reverse()
@@ -367,11 +376,11 @@ def presence(evs, last_line_bad, complete=True):
     if last_line_bad:
         return out("unknown", "the transcript's last line is partial or malformed")
     if not complete:  # an older input request or mode signal may be unread
-        return out("unknown", "no session start or resume found in the transcript (read back up "
+        return out("unknown", "no session start or resume/reset found in the transcript (read back up "
                    "to %%d bytes)" %% SCAN_CAP)
     start = 0
     for i, e in enumerate(evs):
-        if e.get("type") in BOUNDARY:
+        if _root_boundary(e):
             start = i
     mode = None
     pending = {}
@@ -383,7 +392,11 @@ def presence(evs, last_line_bad, complete=True):
     for e in evs[start:]:
         t = e.get("type")
         d = e.get("data") if isinstance(e.get("data"), dict) else {}
-        subagent = bool(e.get("agentId") or d.get("agentId") or d.get("parentToolCallId"))
+        subagent = _nested(e, d)
+        if subagent and t in ("permission.requested", "permission.completed"):
+            continue
+        if subagent and not busy:
+            continue
         if t == "session.mode_changed" and d.get("newMode"):
             mode = d.get("newMode")
         elif t in ("user.message", "permission.requested") + INPUT_REQUESTED and d.get("agentMode"):
@@ -391,7 +404,11 @@ def presence(evs, last_line_bad, complete=True):
         if t == "permission.requested":
             pending[d.get("requestId") or e.get("id")] = e
         elif t == "permission.completed":
-            pending.pop(d.get("requestId"), None)
+            request = d.get("requestId")
+            if not isinstance(request, str) or pending.pop(request, None) is None:
+                continue
+            if not busy and last is not None and last.get("type") in SETTLED + IDLE + ("session.shutdown",):
+                continue
         if not subagent:
             call_id = d.get("toolCallId")
             request_id = d.get("requestId")
@@ -413,8 +430,11 @@ def presence(evs, last_line_bad, complete=True):
                     busy = True
                 last = e
             elif t in INPUT_CLEARED:
+                pending.clear()
                 pending_asks.clear()
                 pending_inputs.clear()
+                if t in IDLE:
+                    last, busy = e, False
             elif t in INPUT_COMPLETED:
                 if request_id:
                     pending_inputs.discard(request_id)
@@ -437,6 +457,8 @@ def presence(evs, last_line_bad, complete=True):
         return out("awaiting_input", "a permission request is unanswered", last, mode, len(pending))
     if pending_asks or pending_inputs:
         return out("awaiting_input", "an ask_user request is unanswered", last, mode)
+    if kind in IDLE:
+        return out("idle", "the root session explicitly reported idle", last, mode)
     if busy:
         return out("busy", "mid-turn", last, mode)
     if mode in ("autopilot", "headless"):
@@ -566,21 +588,22 @@ def snapshot_local(
 
 
 def _parse_ts(value: Any) -> float | None:
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        try:
+            return float(value) if math.isfinite(value) else None
+        except OverflowError:
+            return None
     if isinstance(value, str) and value.strip():
         raw = value.strip()
         if raw.endswith("Z"):
             raw = raw[:-1] + "+00:00"
         try:
             dt = datetime.fromisoformat(raw)
-        except ValueError:
+            return dt.timestamp() if dt.utcoffset() is not None else None
+        except (ValueError, OverflowError, OSError):
             return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
     return None
 
 
@@ -604,14 +627,10 @@ def _norm_msg(text: str) -> str:
 
 
 def _pick_newer_iso(current: str | None, candidate: str | None) -> str | None:
-    if not candidate:
-        return current
-    if not current:
-        return candidate
     cur_ts, cand_ts = _parse_ts(current), _parse_ts(candidate)
-    if cur_ts is not None and cand_ts is not None:
-        return candidate if cand_ts > cur_ts else current
-    return candidate if candidate > current else current
+    if cand_ts is not None and (cur_ts is None or cand_ts > cur_ts):
+        return candidate
+    return current if cur_ts is not None else None
 
 
 def _merge_messages_chronologically(
