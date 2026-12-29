@@ -1,6 +1,7 @@
 """Installed construction controls, not selected-installation or service readiness."""
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -156,32 +157,42 @@ print(json.dumps({"guardian":"verified"}))
     )) == {"guardian": "verified"}
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fork callbacks")
 def test_installed_finite_construction_does_not_retain_fork_callbacks(
     tmp_path: Path, installed_chat: SimpleNamespace,
 ) -> None:
     probe = """
-import gc,json,os,weakref
+import gc,json,os,sys,weakref
+from contextlib import nullcontext
 from unittest.mock import patch
 from agent_chat_service.construction import _construction
 
+if sys.argv[1] == "absent" and hasattr(os, "register_at_fork"):
+    del os.register_at_fork
 references=[]
-with patch.object(os,"register_at_fork",wraps=os.register_at_fork) as register:
+observer = (
+    patch.object(os, "register_at_fork", wraps=os.register_at_fork)
+    if hasattr(os, "register_at_fork") else nullcontext()
+)
+with observer as register:
     for installer in (False, True, False, True):
         with _construction(installer=installer) as held:
             references.extend(weakref.ref(item) for item in (held.runtime,held.publication,held.launcher))
         del held
-    assert not any(
+    assert register is None or not any(
         (getattr(callback,"__module__",None) or "").startswith("agent_chat_service.")
         for call in register.call_args_list for callback in call.kwargs.values()
     )
 gc.collect()
 assert all(reference() is None for reference in references)
-print(json.dumps({"construction":"collected"}))
+print(json.dumps({"construction":"collected","observed_fork_api":register is not None}))
 """
-    assert json.loads(installed_chat.run(
-        [str(installed_chat.core_python), "-I", "-B", "-c", probe], cwd=tmp_path,
-    )) == {"construction": "collected"}
+    for mode in ("native", "absent"):
+        assert json.loads(installed_chat.run(
+            [str(installed_chat.core_python), "-I", "-B", "-c", probe, mode], cwd=tmp_path,
+        )) == {
+            "construction": "collected",
+            "observed_fork_api": mode == "native" and hasattr(os, "register_at_fork"),
+        }
 
 
 def test_installed_construction_refuses_foreign_imports_without_mutation(
