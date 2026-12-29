@@ -16,6 +16,7 @@ from agent_procutil import linux_daemon_scope
 
 from agent_dispatch import (
     install_paths,
+    script_scope_runner,
     script_scope_worker,
     spawn_script_body,
     supervisor_lane_status,
@@ -46,13 +47,11 @@ def test_lane_runner_requalifies_after_environment_and_executable_change(
         return 254 if runner.read_text(encoding="ascii") == "first" else 253
 
     monkeypatch.setattr(linux_daemon_scope, "runner_version", version)
-    qualification = linux_daemon_scope.RunnerQualification()
+    qualification = script_scope_runner.RunnerQualification()
     env = {"PATH": str(tmp_path)}
 
     def argv(instance: str) -> list[str]:
-        return linux_daemon_scope.scope_command(
-            ["fixture-worker"], instance, env, cwd=str(tmp_path), qualification=qualification,
-        )
+        return qualification.command(["fixture-worker"], instance, env, cwd=str(tmp_path))
 
     assert "--unit=agent-daemon-first.scope" in argv("first")
     assert "--unit=agent-daemon-second.scope" in argv("second")
@@ -94,8 +93,8 @@ def test_native_script_scope_is_reserved_before_launch_and_not_replayed(
         lambda pid, witness: "matching" if pid == os.getpid() and witness == birth else "reused",
     )
     monkeypatch.setattr(
-        linux_daemon_scope, "scope_command",
-        lambda command, instance, *_args, **_kw: [
+        script_scope_runner.RunnerQualification, "command",
+        lambda _self, command, instance, *_args, **_kw: [
             "fixture-systemd-run", f"--unit=agent-daemon-{instance}.scope", "--", *command,
         ],
     )

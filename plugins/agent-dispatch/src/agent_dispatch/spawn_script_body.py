@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from agent_procutil.linux_daemon_scope import RunnerQualification
+from .script_scope_runner import RunnerQualification
 
 SpawnFn = Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]]
 ScriptBodyVerdictFn = Callable[[int, "str | None"], str]
@@ -289,8 +289,6 @@ def _start_scoped_script(
     task: dict[str, Any], startup: dict[str, Any], worker_id: str, task_file: Path,
     argv: list[str], cwd: str | None, env: dict[str, str], qualification: RunnerQualification,
 ) -> tuple[bool, dict[str, Any]]:
-    from agent_procutil.linux_daemon_scope import scope_command
-
     from .client import DispatchError
     from .procutil import _process_tree_kwargs
     from .script_scope_worker import _receipt, prepare_worker
@@ -304,11 +302,7 @@ def _start_scoped_script(
         "reservation": startup["key"], "revision": startup["revision"],
     }
     prep = prepare_worker(task_file, scope, argv, env)
-    command = scope_command(
-        prep, instance, os.environ, cwd=os.getcwd(), qualification=qualification,
-    )
-    if command == prep:
-        raise ValueError("script worker has no independent systemd scope")
+    command = qualification.command(prep, instance, os.environ, cwd=os.getcwd())
     handle = _encode_script_body_handle(worker_id, 0, None, task_file=str(task_file), scope=scope)
     try:
         startup["client"].record_spawn(
