@@ -15,6 +15,7 @@ Keys:
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from rich.text import Text
 from .styles import (
@@ -127,7 +128,8 @@ def _register_shift_enter_key() -> None:
 
         # Value shape matches the map's tuple entries: objects exposing ``.value``
         # (the parser yields ``events.Key(key.value, ...)`` for tuple matches).
-        _seqmod.ANSI_SEQUENCES_KEYS.setdefault(
+        keys_map: Any = _seqmod.ANSI_SEQUENCES_KEYS
+        keys_map.setdefault(
             "\x1b\r", (SimpleNamespace(value="shift+enter"),)
         )
     except Exception:
@@ -139,7 +141,7 @@ def _register_shift_enter_key() -> None:
 _register_shift_enter_key()
 
 
-def start_loader(loader, *, focus_keys):
+def start_loader(loader: Any, *, focus_keys: Any) -> None:
     """Start ``loader``, passing ``focus_keys`` only if its ``start()``
     actually accepts one.
 
@@ -251,7 +253,7 @@ _TASK_PHASE_PALETTE = {
 _PALETTES = {"state": _STATE_PALETTE, "task_phase": _TASK_PHASE_PALETTE}
 
 
-def _palette_style(name, value):
+def _palette_style(name: Any, value: Any) -> str:
     """The per-value style for palette ``name`` and cell ``value`` (upper-cased
     lookup), or ``""`` when the palette or value is unknown."""
     pal = _PALETTES.get(name or "")
@@ -266,7 +268,7 @@ def _palette_style(name, value):
 
 # ---- column fitter ----------------------------------------------------------
 
-def fit(specs, avail, flex_key, flex_min):
+def fit(specs: Any, avail: int, flex_key: Any, flex_min: int) -> list[list[Any]]:
     """specs: (key, header, width, align, prio). Drop highest-prio-number cols
     until flex col can hold flex_min, then flex absorbs slack. Returns ordered
     (key, header, width, align)."""
@@ -274,8 +276,8 @@ def fit(specs, avail, flex_key, flex_min):
     keep = sorted(specs, key=lambda c: c[4])
     gap = len(PAD)
 
-    def used(cols):
-        return sum(c[2] for c in cols) + gap * max(0, len(cols) - 1)
+    def used(cols: Any) -> int:
+        return sum(int(c[2]) for c in cols) + gap * max(0, len(cols) - 1)
 
     while True:
         cols = sorted(keep, key=lambda c: order[c[0]])
@@ -297,14 +299,14 @@ def fit(specs, avail, flex_key, flex_min):
     return out
 
 
-def _clip(s, w, align):
-    s = str(s)
-    if len(s) > w:
-        s = s[: max(0, w - 1)] + "…" if w > 1 else s[:w]
-    return s.rjust(w) if align == "r" else s.ljust(w)
+def _clip(s: Any, w: int, align: str) -> str:
+    text = str(s)
+    if len(text) > w:
+        text = text[: max(0, w - 1)] + "…" if w > 1 else text[:w]
+    return text.rjust(w) if align == "r" else text.ljust(w)
 
 
-def _claims_cell(rec, w):
+def _claims_cell(rec: Any, w: int) -> Text:
     """The CLAIMS column cell (#3307 worktrees-pivot-ux-overhaul follow-up):
     never mid-value ellipsis-truncated here -- unlike every other column,
     the whole ROW is truncated (once, at the very end) only if it doesn't
@@ -354,7 +356,9 @@ def row_sess_pulses(sess_val: str) -> bool:
     )
 
 
-def row_text(rec, cols, width, selected, indent=1, pulse=0, mark=None):
+def row_text(
+    rec: Any, cols: Any, width: int, selected: bool, indent: int = 1, pulse: int = 0, mark: Any = None,
+) -> Text:
     if mark is not None:
         # A left-side selection gutter (#2228): a checkbox glyph + one margin
         # space, so multi-select reads as an always-visible affordance. The
@@ -391,10 +395,12 @@ def row_text(rec, cols, width, selected, indent=1, pulse=0, mark=None):
                 seg.stylize(C_PR_MERGED)
             t.append_text(seg)
             continue
+        if k == "state":
+            val = str(rec.get("state_display") or val)
         cell = _clip(val, w, a)
         style = ""
         if k == "state":
-            style = C_STATE.get(rec.get("state", ""), "")
+            style = C_WARN if rec.get("hydration_needs_attention") else C_STATE.get(rec.get("state", ""), "")
         elif k == "env":
             style = C_ENV.get(rec.get("env", ""), "")
         elif k == "dispo":
@@ -420,7 +426,7 @@ def row_text(rec, cols, width, selected, indent=1, pulse=0, mark=None):
     return t
 
 
-def header_text(cols, width, label_style=C_HEADER, indent=1):
+def header_text(cols: Any, width: int, label_style: str = C_HEADER, indent: int = 1) -> Text:
     t = Text(" " * indent)
     for i, (_k, h, w, _a) in enumerate(cols):
         if i:
@@ -433,9 +439,8 @@ def header_text(cols, width, label_style=C_HEADER, indent=1):
 
 ACTIVE_SPECS = [
     ("id4", "id", 4, "l", 2),
-    # #3307 Phase 5: widened 6 -> 8 to fit "HANDOFF" (folded in from the
-    # retired "R"/relation column) without truncation.
-    ("state", "state", 8, "l", 4),
+    # Widened to 12 cells to fit qualified hydration suffixes such as "MERGED* (D!)" and "MERGED* (D…)".
+    ("state", "state", 12, "l", 4),
     ("machine_env", "source", 19, "l", 5),
     ("age", "age", 4, "l", 7),
     # #3307 follow-up: recency of last real interaction (resume/activity),
@@ -456,7 +461,7 @@ ACTIVE_SPECS = [
     ("claims_summary", "claims", 12, "l", 3),
 ]
 LIST_SPECS = [
-    ("id4", "id", 4, "l", 2), ("state", "state", 8, "l", 4),
+    ("id4", "id", 4, "l", 2), ("state", "state", 12, "l", 4),
     ("age", "age", 4, "l", 6),
     ("used", "used", 4, "l", 7),
     ("sess", "live", 8, "l", 8),
@@ -569,7 +574,7 @@ _DEFAULT_HOST_COLS: list[tuple[str, str, str]] = []
 _DEFAULT_TARGET_ENVS: list[tuple[str, str]] = []
 
 
-def target_rows(target_envs):
+def target_rows(target_envs: Any) -> list[dict[str, Any]]:
     rows = []
     for m, e in target_envs:
         for agent in (True, False):
@@ -593,6 +598,18 @@ ACTION_DESC = {
     "Cleanup": "Remove this worktree (safe once merged/idle).",
     "Finalize": "Wrap up this conversation-only / unused worktree: verify "
                 "nothing is unpushed (there is nothing) and remove it.",
+    "Dehydrate": "Reversibly remove this clean, stopped checkout's working files "
+                 "to reclaim disk space while keeping its branch, sessions, and "
+                 "tracking record. Refuses if dirty, active, or held.",
+    "Rehydrate": "Recreate this dehydrated checkout at its original path on its "
+                 "retained branch.",
+    "Reconcile hydration": "Settle an interrupted dehydration or rehydration "
+                           "transition from fresh Git and catalog evidence.",
+    "Hold dehydration": "Set a persisted per-worktree dehydration hold with a "
+                        "visible reason; blocks both manual and automatic dehydration.",
+    "Clear dehydration hold": "Remove this worktree's persisted dehydration hold.",
+    "Dehydration policy…": "Inspect or change this machine's automatic/manual "
+                           "checkout dehydration mode (Resume always hydrates).",
     "Dispose hosted session": "Explicitly dispose this worktree's AHP-hosted "
                               "Copilot session and mark its execution leg "
                               "terminal so the worktree can be finalized.",
@@ -639,17 +656,17 @@ MAINT_ACTION_DESC = {
 class VRow:
     __slots__ = ("alt", "data", "kind", "pin_band", "pin_section", "stop", "text")
 
-    def __init__(self, text, stop=None, kind=None, data=None):
+    def __init__(self, text: Any, stop: Any = None, kind: Any = None, data: Any = None) -> None:
         self.text = text
         self.stop = stop          # selectable stop id or None
         self.kind = kind          # 'band' | 'section' | 'colhdr' | None
-        self.pin_band = None
-        self.pin_section = None
+        self.pin_band: Any = None
+        self.pin_section: Any = None
         self.data = data
         self.alt = False
 
 
-def _resolve_mock_mode(explicit=None):
+def _resolve_mock_mode(explicit: Any = None) -> bool:
     """Whether the picker runs in explicit **mock mode** (a safe dev sandbox).
 
     Mock mode is the ONLY thing that enables the picker's simulated behaviors:
@@ -674,7 +691,7 @@ def _resolve_mock_mode(explicit=None):
         return True
     return False
 
-def _size_mb(w):
+def _size_mb(w: Any) -> int:
     # deterministic pseudo-size from id for the cleanup demo. id4 is normally a
     # 4-hex-char worktree-id suffix; fall back to a char-sum for any non-hex id
     # (e.g. test fixtures) so this pseudo-size never raises -- the compose/NF

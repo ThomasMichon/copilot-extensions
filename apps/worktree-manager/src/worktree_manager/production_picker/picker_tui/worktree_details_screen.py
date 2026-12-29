@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Static
 
-from . import derive
-from .engine_helpers import C_DIM, C_WARN
+from . import derive, hydration_display
+from .engine_helpers import C_CAUTION, C_DIM, C_WARN
 from .worktree_assets import claim_coverage, needs_descendant_details
 
 
@@ -28,23 +28,23 @@ class WtDetailsScreen(ModalScreen[None]):
     WtDetailsScreen #details-body { height: auto; max-height: 100%; }
     WtDetailsScreen #details-foot { color: grey; height: 1; padding: 1 0 0 0; }
     """
-    BINDINGS: ClassVar[list[Binding]] = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", show=False),
         Binding("q", "close", show=False),
         Binding("enter", "close", show=False),
     ]
 
-    def __init__(self, rec, *, engine=None, doctor=False) -> None:
+    def __init__(self, rec: dict[str, Any], *, engine: Any = None, doctor: bool = False) -> None:
         super().__init__()
         self._rec = rec
         self._engine = engine
         self._doctor = doctor
         assets = rec.get("asset_hints") or {}
-        self._details = list(assets.get("details") or [])
+        self._details: list[dict[str, Any]] = list(assets.get("details") or [])
         self._loading = bool(assets.get("details_available")) or needs_descendant_details(
             rec.get("raw") or rec,
         )
-        self._error = None
+        self._error: str | None = None
 
     def on_mount(self) -> None:
         if not self._loading:
@@ -55,7 +55,7 @@ class WtDetailsScreen(ModalScreen[None]):
             self.query_one("#details-content", Static).update(self._body())
             return
 
-        def done(result):
+        def done(result: list[dict[str, Any]] | None) -> None:
             if not self.is_mounted:
                 return
             self._loading = False
@@ -77,7 +77,7 @@ class WtDetailsScreen(ModalScreen[None]):
             yield Static(" Esc/Enter: close", id="details-foot")
 
     @staticmethod
-    def _asset_label(claim) -> str:
+    def _asset_label(claim: dict[str, Any]) -> str:
         ref, note = (claim.get("ref") or "").strip(), (claim.get("note") or "").strip()
         return f"{ref} \u2014 {note}" if ref and note else ref or note or "(unlabeled)"
 
@@ -93,9 +93,14 @@ class WtDetailsScreen(ModalScreen[None]):
             text.append(f"path    {path}\n", style=C_DIM)
         text.append(f"id      {raw.get('id') or rec.get('id4') or ''}\n", style=C_DIM)
         text.append(
-            f"status  {rec.get('state')} \u00b7 {rec.get('machine')} \u00b7 "
+            f"status  {rec.get('state_display') or rec.get('state')} \u00b7 {rec.get('machine')} \u00b7 "
             f"{rec.get('env')}\n", style=C_DIM,
         )
+        for line, is_warn in hydration_display.hydration_summary_lines(rec):
+            text.append(
+                f"{line}\n",
+                style=C_WARN if is_warn else C_CAUTION if line.startswith("hold") else C_DIM,
+            )
         text.append(
             f"age {rec.get('age')} \u00b7 sess {rec.get('sess')} \u00b7 "
             f"turns {rec.get('turns')} \u00b7 PR {rec.get('pr')}\n", style=C_DIM,

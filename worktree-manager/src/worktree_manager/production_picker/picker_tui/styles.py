@@ -70,6 +70,7 @@ C_STATE = {
     "CONVO": "#00afaf",    # teal (colour037) -- UNUSED + conversation
     "ORPHAN": "#af00ff",   # magenta (colour129)
     "ACTIVE": "#00afff",   # blue (colour039)
+    "DEHYDRATED": "grey58",  # grey (colour244) -- dehydrated without base state
     "GONE": "grey35",      # dark grey (colour238)
     # #3307 Phase 5: folded in from the retired "R" column's HANDOFF glyph --
     # a worktree whose reciprocal_relation reports "handed-off" and has no
