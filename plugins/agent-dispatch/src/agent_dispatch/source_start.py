@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
 import inspect
@@ -200,6 +200,7 @@ def run_coordinator(
     start_if_missing: bool = True,
     confirm_inactive: Callable[[dict[str, Any]], bool] | None = None,
     expected_table: dict[str, Any] | None = None,
+    allow_legacy_loopback_incumbent: bool = False,
 ) -> dict[str, Any]:
     from types import SimpleNamespace
     from zdd import breadcrumb, routing
@@ -340,11 +341,18 @@ def run_coordinator(
         )
         if old.version is None:
             raise RuntimeError("incumbent coordinator version is unconfirmed")
+        incumbent_identity = identity
+        if start_if_missing and allow_legacy_loopback_incumbent:
+            from .config import DEFAULT_HOST
+
+            # Older Windows source installs used loopback instead of automatic WSL binding.
+            if old.bind == DEFAULT_HOST and cfg.host != DEFAULT_HOST:
+                incumbent_identity = config_identity(replace(cfg, host=DEFAULT_HOST), base_dir=install_dir())
         if not accept_readiness(
-            payload, handle=handle, version=old.version, config_identity=identity, active=True,
+            payload, handle=handle, version=old.version, config_identity=incumbent_identity, active=True,
         ):
             raise RuntimeError("incumbent effective configuration or native ownership is unconfirmed")
-        if old.version == __version__ and (
+        if incumbent_identity == identity and old.version == __version__ and (
             start_if_missing or (
                 payload.get("runtime_behavior_identity_v1") == behavior
                 and data_auth_matches(payload, token is not None)
@@ -894,12 +902,15 @@ def ensure_supervisor(
 
 
 def command(args: argparse.Namespace) -> int:
-    from .config import load_config, routing_dir
+    from .config import DEFAULT_HOST, load_config, routing_dir
+    from .coordinator_cli import _cmd_cutover
     from .install_paths import (
         capture_service_environment, capture_supervisor_environment,
-        coordinator_config_identity, resolve_plan_supervisor_environment, temporary_environment,
+        coordinator_config_identity, coordinator_host_pin, resolve_plan_supervisor_environment,
+        temporary_environment,
     )
     from .installation_policy import windows_policy
+    from .netinfo import resolve_coordinator_bind_host
     from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
 
     # A footprint switch defers supervisors until it commits: they start autonomous
@@ -922,8 +933,13 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
+    if not policy["start_coordinator"] and not supervise:
+        return 0
+    with temporary_environment(captured):
+        bind_host = resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(captured), env=captured)
     coord_id = coordinator_config_identity(
         root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
+        bind_host=bind_host,
     )
     base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
     plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
@@ -943,11 +959,10 @@ def command(args: argparse.Namespace) -> int:
             )
     result = 0
     if policy["start_coordinator"]:
-        from .coordinator_cli import _cmd_cutover
         with temporary_environment(captured):
             result = _cmd_cutover(
                 argparse.Namespace(json=True, health_timeout=60.0, drain_timeout=60.0, force=False, recover=False),
-                source_replacement=True, source_environment=captured,
+                source_replacement=True, source_environment=captured, source_bind_host=bind_host,
             )
     if result != 0:
         return result

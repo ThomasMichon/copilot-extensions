@@ -3,13 +3,147 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from agent_dispatch import config as dispatch_config, source_start
 from agent_dispatch.coordinator_cli import _cmd_cutover
+
+
+@pytest.mark.parametrize(("incumbent_host", "pin", "mismatch", "accepted"), [
+    ("192.0.2.17", None, None, True),
+    ("127.0.0.1", None, None, True),
+    ("192.0.2.17", "192.0.2.17", None, True),
+    ("127.0.0.1", "192.0.2.17", None, False),
+    ("127.0.0.1", None, "database", False),
+    ("192.0.2.17", None, "birth", False),
+])
+def test_windows_source_replacement_preserves_effective_bind_and_incumbent_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incumbent_host: str, pin: str | None,
+    mismatch: str | None, accepted: bool,
+) -> None:
+    from agent_dispatch import client, coordinator_cli, install_paths, netinfo, source_coordinator_options
+    from zdd import cutover, diagnostics, routing
+
+    automatic_host = "192.0.2.17"
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    if pin is None:
+        monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: automatic_host)
+    else:
+        monkeypatch.setenv("AGENT_DISPATCH_HOST", pin)
+        monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: pytest.fail("explicit host ignored"))
+    env = install_paths.capture_service_environment(tmp_path)
+    daemon_host = coordinator_cli._resolve_serve_host(
+        argparse.Namespace(host=None), dispatch_config.load_config(),
+    )
+    expected_host = pin or automatic_host
+    assert daemon_host == expected_host
+
+    active = routing.Endpoint(incumbent_host, 9847, 42, "fixture", 7, "100")
+    table = {"active": active.to_dict()}
+    monkeypatch.setattr(routing, "read_table", lambda *_args, **_kwargs: table)
+    monkeypatch.setattr(source_coordinator_options, "admit_cutover_route", lambda *_a, **_kw: table)
+    monkeypatch.setattr(source_coordinator_options, "acquire_cutover_lock", lambda *_a, **_kw: (
+        SimpleNamespace(release=lambda: None)
+    ))
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(source_start, "_route_owner_state", lambda _endpoint: "matching")
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "100")
+    incumbent = dispatch_config.Config(
+        host=incumbent_host,
+        db_path=str(tmp_path / ("wrong.db" if mismatch == "database" else "tasks.db")),
+    )
+
+    class Health:
+        def __init__(self, url: str, **_kwargs: Any) -> None:
+            assert url == f"http://{incumbent_host}:9847"
+
+        def __enter__(self) -> Health:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def health(self) -> dict[str, Any]:
+            return {
+                "status": "ok",
+                "version": "fixture",
+                "runtime_config_identity": source_start.config_identity(incumbent),
+                "slot": {
+                    "role": "active", "pid": 42,
+                    "process_start_time": "101" if mismatch == "birth" else "100",
+                },
+            }
+
+    calls: list[str] = []
+
+    def orchestrator(_root: Path, *, bind: str, expected_old: routing.Endpoint, **_kwargs: Any) -> Any:
+        assert expected_old == active
+        calls.append(bind)
+        return SimpleNamespace(run=lambda **_kw: SimpleNamespace(to_dict=lambda: {"ok": True}))
+
+    monkeypatch.setattr(client, "DispatchClient", Health)
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", orchestrator)
+    args = argparse.Namespace(json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0)
+    if accepted:
+        assert _cmd_cutover(args, source_replacement=True, source_environment=env) == 0
+        assert calls == [expected_host]
+    else:
+        with pytest.raises(RuntimeError, match="incumbent effective configuration or native ownership"):
+            _cmd_cutover(args, source_replacement=True, source_environment=env)
+        assert calls == []
+
+
+def test_source_start_shares_one_resolved_bind_with_supervisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import coordinator_cli, install_paths, installation_policy, netinfo, windows_coordinator_owner
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.delenv(source_start.DEFER_SUPERVISOR_ENV, raising=False)
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    hosts = iter(["192.0.2.17"])
+    monkeypatch.setattr(netinfo, "resolve_bind_host", lambda: next(hosts))
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(windows_coordinator_owner, "require_routed_owner", lambda _root: None)
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda _root, **_kw: {
+        "windows_scheduled_task": "preserve", "start_coordinator": True,
+        "start_supervisor": True, "primary_start_supervisor": True,
+    })
+    monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_kw: None)
+    monkeypatch.setattr(source_start, "supervisor_plan", lambda _root, **_kw: None)
+    expected = source_start.config_identity(dispatch_config.Config(
+        host="192.0.2.17", db_path=str(tmp_path / "tasks.db"),
+    ))
+    calls: list[str] = []
+
+    def cutover(
+        _args: argparse.Namespace, *, source_bind_host: str, source_environment: dict[str, str], **_kw: object,
+    ) -> int:
+        assert source_bind_host == "192.0.2.17"
+        assert "AGENT_DISPATCH_HOST" not in source_environment
+        calls.append("coordinator")
+        return 0
+
+    def ensure(_root: Path, **_kw: object) -> None:
+        assert install_paths.coordinator_config_identity(
+            tmp_path, load_config_fn=dispatch_config.load_config, config_identity_fn=source_start.config_identity,
+        ) == expected
+        calls.append("supervisor")
+
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+    monkeypatch.setattr(source_start, "ensure_supervisor", ensure)
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+    assert calls == ["coordinator", "supervisor"]
 
 
 @pytest.mark.parametrize(("state", "listener", "bind", "receipt_at", "accepted"), [
@@ -32,6 +166,7 @@ def test_source_replacement_only_admits_an_occupied_stale_route(
     table = {"active": active.to_dict()}
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_HOST", bind)
     monkeypatch.setattr(dispatch_config, "load_config", dispatch_config.Config)
     monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: True)
     monkeypatch.setattr(discovery, "_listener_pid", lambda *_args: listener)
@@ -65,7 +200,9 @@ def test_source_replacement_only_admits_an_occupied_stale_route(
     monkeypatch.setattr(source_start, "run_coordinator", run_selected)
     args = argparse.Namespace(json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0)
     result = _cmd_cutover(
-        args, source_replacement=True, source_environment={"AGENT_DISPATCH_INSTALL_DIR": str(tmp_path)},
+        args, source_replacement=True, source_environment={
+            "AGENT_DISPATCH_INSTALL_DIR": str(tmp_path), "AGENT_DISPATCH_HOST": bind,
+        },
     )
     assert (result == 0) is accepted
     assert entered == ([table] if accepted else [])
@@ -90,6 +227,7 @@ def test_source_replacement_cutover_maps_confirmed_rollback_to_exit_78(
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(root))
     monkeypatch.setenv("AGENT_DISPATCH_HOME", str(root))
     monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(root))
+    monkeypatch.setenv("AGENT_DISPATCH_HOST", "127.0.0.1")
     monkeypatch.setattr(source_start, "require_selected_source", lambda: root)
     monkeypatch.setattr(source_start, "run_coordinator", lambda *_a, **_kw: dict(source_result))
     monkeypatch.setattr(dispatch_config, "load_config", lambda: dispatch_config.Config())
@@ -98,7 +236,7 @@ def test_source_replacement_cutover_maps_confirmed_rollback_to_exit_78(
     )
     assert _cmd_cutover(
         args, source_replacement=True,
-        source_environment={"AGENT_DISPATCH_INSTALL_DIR": str(root)},
+        source_environment={"AGENT_DISPATCH_INSTALL_DIR": str(root), "AGENT_DISPATCH_HOST": "127.0.0.1"},
     ) == expected_rc
 
 
@@ -107,7 +245,6 @@ def test_run_coordinator_confirms_successor_exit_without_incumbent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     poll_result: int | None, expected_confirmed: bool,
 ) -> None:
-    from types import SimpleNamespace
     import zdd.cutover as zdd_cutover
 
     root = tmp_path / "dispatch"

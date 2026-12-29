@@ -32,6 +32,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .install_paths import install_dir
@@ -262,6 +264,55 @@ def resolve_bind_host(wslconfig_path: str | os.PathLike[str] | None = None) -> s
         "0.0.0.0/LAN. Retry once WSL networking is up "
         f"(vEthernet query status: {status})."
     )
+
+
+def resolve_coordinator_bind_host(
+    default_host: str, pinned_host: str | None, *, env: Mapping[str, str] | None = None,
+) -> str:
+    if pinned_host is not None:
+        return pinned_host
+    if sys.platform == "win32":
+        return _resolve_bind_host_resilient(resolve_bind_host, env=env)
+    return default_host
+
+
+def _resolve_bind_host_resilient(
+    resolver: Callable[[], str],
+    *,
+    retries: int | None = None,
+    delay: float | None = None,
+    sleep: Callable[[float], None] | None = None,
+    log: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Windows bind host, tolerating a logon-before-WSL race (#2889)."""
+    env = os.environ if env is None else env
+    if retries is None:
+        retries = int(env.get("AGENT_DISPATCH_BIND_RETRIES", "20"))
+    if delay is None:
+        delay = float(env.get("AGENT_DISPATCH_BIND_RETRY_DELAY", "3"))
+    if sleep is None:
+        sleep = time.sleep
+    if log is None:
+
+        def log(msg: str) -> None:
+            print(msg, file=sys.stderr, flush=True)
+
+    retries = max(1, retries)
+    last_err: RuntimeError | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return resolver()
+        except RuntimeError as exc:
+            last_err = exc
+            log(
+                "agent-dispatch: bind host not resolvable yet "
+                f"(attempt {attempt}/{retries}): {exc}"
+            )
+            if attempt < retries:
+                sleep(delay)
+    assert last_err is not None
+    raise last_err
 
 
 # -- WSL client URL resolution ----------------------------------------------

@@ -1,0 +1,9 @@
+{
+  "comment": "Use the same effective Windows coordinator bind for automatic startup and source cutover.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

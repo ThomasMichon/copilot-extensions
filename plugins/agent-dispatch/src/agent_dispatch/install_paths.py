@@ -462,8 +462,13 @@ def capture_supervisor_environment(
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
 
 
-def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
+def coordinator_host_pin(env: Mapping[str, str]) -> str | None:
+    return _get_env_key(env, "AGENT_DISPATCH_HOST")
+
+
+def _config_from_env(env: Mapping[str, str], root: Path, bind_host: str | None) -> Any:
     from .config import Config, DEFAULT_HOST
+    from .netinfo import resolve_coordinator_bind_host
 
     def _truthy(name: str) -> bool:
         return (_get_env_key(env, name) or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -471,7 +476,10 @@ def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
     raw_install = (_get_env_key(env, INSTALL_DIR_ENV) or "").strip()
     install_root = Path(raw_install).expanduser() if raw_install else root
     return Config(
-        host=_get_env_key(env, "AGENT_DISPATCH_HOST") or DEFAULT_HOST,
+        host=(
+            resolve_coordinator_bind_host(DEFAULT_HOST, coordinator_host_pin(env), env=env)
+            if bind_host is None else bind_host
+        ),
         db_path=_get_env_key(env, "AGENT_DISPATCH_DB") or str(install_root / "tasks.db"),
         pool_publication_enabled=_truthy("AGENT_DISPATCH_POOL_PUBLICATION"),
         relationship_admission=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_ADMISSION"),
@@ -485,11 +493,12 @@ def _identity_for_env(
     *,
     load_config_fn: Callable[[], Any],
     config_identity_fn: Callable[..., str],
+    bind_host: str | None,
 ) -> str:
     from . import config as config_mod
 
     if load_config_fn is config_mod.load_config:
-        return str(config_identity_fn(_config_from_env(service_env, root), base_dir=root))
+        return str(config_identity_fn(_config_from_env(service_env, root, bind_host), base_dir=root))
     with temporary_environment(service_env):
         return str(config_identity_fn(load_config_fn(), base_dir=root))
 
@@ -501,11 +510,13 @@ def coordinator_config_identity(
     config_identity_fn: Callable[..., str],
     base: Mapping[str, str] | None = None,
     captured: dict[str, str] | None = None,
+    bind_host: str | None = None,
 ) -> str:
     """Return the pre-profile coordinator config identity without supervisor leakage."""
     if captured is not None:
         return _identity_for_env(
             root, captured, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+            bind_host=bind_host,
         )
     if base is None:
         carried = _get_env_key(os.environ, COORDINATOR_CONFIG_IDENTITY_ENV)
@@ -516,6 +527,7 @@ def coordinator_config_identity(
     service_env = _validate_captured_root_pins(source, service_env, root, source_name="service.env")
     return _identity_for_env(
         root, service_env, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+        bind_host=bind_host,
     )
 
 
