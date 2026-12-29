@@ -289,6 +289,37 @@ def test_a_metadata_fold_releases_exact_held_batches_from_both_ids(tmp_db: Datab
     assert (row["turn_state"], row["last_activity_at"]) == ("idle", 160)
 
 
+@pytest.mark.parametrize("open_tool", [True, False])
+def test_fold_does_not_publish_idle_before_exact_reconciliation(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, open_tool: bool,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    if open_tool:
+        _send(client, SID, producer, _event(
+            "tool.execution_start", "pending", 100, data={"toolCallId": "root"},
+        ))
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    committed_states: list[str | None] = []
+
+    def capture_commit(*args: Any, **kwargs: Any) -> str:
+        status = register_live_session_fenced(*args, **kwargs)
+        row = tmp_db.get_live_session_exact(successor)
+        assert row is not None
+        committed_states.append(row["turn_state"])
+        return status
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", capture_commit)
+    assert _rename(client, tmp_db, producer) == successor
+    assert committed_states == [None]
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (
+        "running" if open_tool else "idle", 200,
+    )
+
+
 def test_a_metadata_fold_does_not_adopt_replaced_successor_evidence(tmp_db: Database) -> None:
     client, _store, producer = _setup(tmp_db, cli=True)
     successor = "renamed-producer"
@@ -772,6 +803,26 @@ def test_a_held_overlap_does_not_reopen_a_turn_ended_by_replay(tmp_db: Database)
     assert replay.json()["replay_accepted"] is True
     row = client.get(ROOT).json()
     assert (row["turn_state"], row["last_turn_completed_at"]) == ("idle", 200)
+
+
+def test_held_live_activity_invalidates_old_idle_and_survives_exact_replay_overlap(
+    tmp_db: Database,
+) -> None:
+    client, store, producer = _setup(tmp_db, backfill=True)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    start = _event("assistant.message", "live-start", 200, data={"content": "exact-live-overlap"})
+    held = client.post(f"{ROOT}/events", json={"producer": producer, "events": [start]})
+    assert held.is_success and held.json()["ingested"] == 0 and store.get(SID) is None
+    assert client.get(ROOT).json()["turn_state"] != "idle"
+    replay = client.post(
+        f"{ROOT}/events?replay=true", json={"producer": producer, "events": [start]},
+    )
+    assert replay.is_success and replay.json()["replay_accepted"] is True
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
+    log = store.get(SID)
+    assert log is not None
+    assert [e.data["text"] for e in log.snapshot_history()[1] if "text" in e.data] == ["exact-live-overlap"]
 
 
 @pytest.mark.parametrize(

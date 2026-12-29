@@ -39,7 +39,9 @@ REPLAY_WAIT_SECONDS = 60.0
 GENERATION_STARTED_AT = time.time()
 
 _CurrentBatch = Callable[["ProducerPin", str], bool]
-_ObserveBatch = Callable[["ProducerPin", str, list[dict[str, Any]]], None]
+_ObserveBatch = Callable[
+    ["ProducerPin", str, list[dict[str, Any]], "dict[str, dict[str, Any]] | None"], None
+]
 
 
 @dataclass
@@ -49,8 +51,12 @@ class _Batch:
     current: _CurrentBatch | None = None
     observed: _ObserveBatch | None = None
     held_order: int = 0
+    canonical_live: bool = False
 
-    def land(self, store: Any, sid: str, worktree_id: str | None) -> int:
+    def land(
+        self, store: Any, sid: str, worktree_id: str | None,
+        held_live: dict[str, dict[str, Any]] | None = None,
+    ) -> int:
         if self.pin is not None and self.current is not None and not self.current(self.pin, sid):
             return 0
         if self.pin is None or self.observed is None:
@@ -59,7 +65,7 @@ class _Batch:
         count = cast(int, store.ingest(
             sid, self.raw, worktree_id=worktree_id, accepted_events=accepted,
         ))
-        self.observed(self.pin, sid, accepted)
+        self.observed(self.pin, sid, accepted, held_live)
         return count
 
 
@@ -218,9 +224,9 @@ class HistoryBackfill:
     def ingest(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None, pin: ProducerPin | None = None,
                current: _CurrentBatch | None = None,
-               observed: _ObserveBatch | None = None) -> int:
+               observed: _ObserveBatch | None = None, deferred: Callable[[], None] | None = None) -> int:
         """Ingest a live batch, or hold it while the session's replay is awaited."""
-        batch = _Batch(raw, pin, current, observed)
+        batch = _Batch(raw, pin, current, observed, canonical_live=deferred is not None)
         with self._lock:
             pending = self._pending.get(session_id)
             if pending is not None:
@@ -228,7 +234,10 @@ class HistoryBackfill:
                 batch.held_order = self._held_order
                 pending["held"].append(batch)
                 self._bump(session_id)
-                return 0
+        if pending is not None:
+            if deferred is not None:
+                deferred()
+            return 0
         return batch.land(store, session_id, worktree_id)
 
     def replay(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
@@ -252,7 +261,13 @@ class HistoryBackfill:
                 return 0, False
             self._done.add(session_id)
             self._bump(session_id)
-        count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id)
+        held_live: dict[str, dict[str, Any]] = {}
+        for batch in pending["held"]:
+            if batch.canonical_live and batch.pin == pin:
+                for event in batch.raw:
+                    if isinstance(event_id := event.get("id"), str) and event_id:
+                        held_live.setdefault(event_id, event)
+        count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id, held_live)
         for batch in pending["held"]:
             count += batch.land(store, session_id, worktree_id)
         return count, True
@@ -316,7 +331,8 @@ def latest_id(store: Any, session_id: str) -> int:
 
 def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]], *,
            replay: bool, pin: ProducerPin | None = None, current: _CurrentBatch | None = None,
-           observed: _ObserveBatch | None = None) -> tuple[int, bool | None]:
+           observed: _ObserveBatch | None = None, deferred: Callable[[], None] | None = None,
+           ) -> tuple[int, bool | None]:
     """Return the ingest count and, only for replay, explicit owner acceptance."""
     store = request.app.state.live_event_store
     db = request.app.state.db
@@ -329,4 +345,5 @@ def ingest(request: Any, registration: dict[str, Any], raw: list[dict[str, Any]]
             store, sid, raw, worktree_id=wid, pin=pin, current=current, observed=observed,
         )
     bf.maybe_start(db, store, registration, now)
-    return bf.ingest(store, sid, raw, worktree_id=wid, pin=pin, current=current, observed=observed), None
+    return bf.ingest(store, sid, raw, worktree_id=wid, pin=pin, current=current,
+                     observed=observed, deferred=deferred), None

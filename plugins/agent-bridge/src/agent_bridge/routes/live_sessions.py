@@ -537,7 +537,6 @@ async def ingest_live_events(
     if registration is None:
         raise HTTPException(status_code=404, detail="live session not found")
     ingress_session_id = session_id
-    # Represent under the current ID; retained receipts keep the ingress ID.
     session_id = registration["session_id"]
     store = _store(request)
     raw = [e.model_dump() for e in body.events]
@@ -572,18 +571,19 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]]) -> None:
+    def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
+                held_live: dict[str, dict[str, Any]] | None) -> None:
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
                 db, selected, accepted_events, replay=replay, folding=bf.folding,
-                alias_only=ingress_session_id != session_id,
+                alias_only=ingress_session_id != session_id, held_live=held_live,
             )
 
     ingested, accepted = _backfill.ingest(
-        request, registration, raw, replay=replay, pin=pin,
-        current=current if pin is not None else None,
-        observed=observe if pin is not None else None,
+        request, registration, raw, replay=replay, pin=pin, current=current, observed=observe,
+        deferred=(lambda: pin.defer_activity(db, raw, already_seen))
+        if pin is not None and ingress_session_id == session_id else None,
     )
     if pin is not None and not current(pin, session_id):
         raise HTTPException(status_code=409, detail="event producer no longer owns this registration")

@@ -67,6 +67,15 @@ class ProducerPin:
             (now, *self.parameters()),
         )
 
+    def defer_activity(
+        self, db: Database, raw: list[dict[str, Any]], seen: frozenset[str],
+    ) -> None:
+        if derive_turn_state([ev for ev in raw if ev.get("id") not in seen])[1]:
+            db.execute_write(
+                f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} AND turn_state='idle'",
+                self.parameters(),
+            )
+
     def renamed(self, db: Database, session_id: str) -> ProducerPin | None:
         if session_id == self.session_id:
             return self
@@ -82,6 +91,7 @@ class ProducerFold:
 
     predecessor: ProducerPin
     successor: ProducerPin
+    withheld_idle: bool
 
     @property
     def destination(self) -> ProducerPin:
@@ -166,10 +176,15 @@ class ProducerTurnEvidence:
                 evidence.watermark = max((stamp for stamp in stamps if stamp is not None), default=None)
                 evidence.tools = evidence.tools.merge(other.tools, cap=_MAX_OPEN_TOOLS)
             evidence.tools.incomplete |= incomplete
-            evidence.projection = next(
+            persisted = row["turn_state"]
+            withheld = fold.withheld_idle and persisted is None
+            selected = next(
                 (p for history in histories if (p := history.projection) is not None
-                 and (p.state, p.activity) == (row["turn_state"], row["last_activity_at"])),
+                 and (p.state, p.activity) == ("idle" if withheld else persisted, row["last_activity_at"])),
                 None,
+            )
+            evidence.projection = (
+                replace(selected, state=None) if withheld and selected is not None else selected
             )
             if evidence.projection is None and (evidence.tools.incomplete or evidence.tools.open):
                 self._clear_idle(db, pin, row)
@@ -231,6 +246,7 @@ class ProducerTurnEvidence:
         replay: bool,
         folding: Callable[[str], bool],
         alias_only: bool = False,
+        held_live: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         if not accepted_events:
             return
@@ -262,6 +278,7 @@ class ProducerTurnEvidence:
             state = None
             activity, completed = None, None
             observed, tools_changed = False, False
+            live_confirmed = False
             for event in accepted_events:
                 signal, _ = derive_turn_state([event])
                 if signal is None:
@@ -285,10 +302,13 @@ class ProducerTurnEvidence:
                     tools_changed = True
                 if alias_only:
                     continue
+                event_id = event.get("id")
+                matched = held_live is not None and isinstance(event_id, str) and held_live.get(event_id) == event
                 if stamp is None:
                     if kind == "tool.execution_start":
                         evidence.tools.incomplete = True
                     state, observed = None, True
+                    live_confirmed = matched
                     continue
                 if kind == "tool.execution_start":
                     if not isinstance(tool_id, str) or not tool_id:
@@ -299,6 +319,7 @@ class ProducerTurnEvidence:
                 if evidence.watermark is not None and stamp < evidence.watermark:
                     continue
                 state, evidence.watermark, activity, observed = signal, stamp, stamp, True
+                live_confirmed = matched
                 if kind == "assistant.turn_end":
                     completed = stamp
             if not observed:
@@ -308,7 +329,8 @@ class ProducerTurnEvidence:
                     self._remember(pin, evidence)
                 return
             projection = _Projection(state, activity, evidence.project(state))
-            if self._persist(db, pin, evidence, projection, completed, replay=replay):
+            # Only the winning replay signal can borrow authority from an exact held live copy.
+            if self._persist(db, pin, evidence, projection, completed, replay=replay and not live_confirmed):
                 self._remember(pin, evidence)
 
     @staticmethod

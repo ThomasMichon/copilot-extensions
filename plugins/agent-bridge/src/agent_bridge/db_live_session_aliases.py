@@ -693,6 +693,14 @@ def _fold_in_predecessor(
     # Same process, so it keeps its place in the worktree's registration
     # order: a newer process that superseded it stays current.
     turn_state, last_activity_at = _newer_turn(predecessor, successor)
+    before = ProducerPin.from_registration(dict(successor))
+    prior = ProducerPin.from_registration(dict(predecessor), require_live=False)
+    proof = ProducerFold(prior, before, withheld_idle=turn_state == "idle") if (
+        prior is not None and before is not None
+        and prior.pid == before.pid and prior.process_started_at == before.process_started_at
+    ) else None
+    if proof is not None and proof.withheld_idle:
+        turn_state = None
     pred_completed = predecessor["last_turn_completed_at"] if "last_turn_completed_at" in predecessor.keys() else None
     succ_completed = successor["last_turn_completed_at"] if "last_turn_completed_at" in successor.keys() else None
     completed_vals = [v for v in (pred_completed, succ_completed) if isinstance(v, (int, float))]
@@ -733,12 +741,6 @@ def _fold_in_predecessor(
         "DELETE FROM live_sessions WHERE session_id=?",
         (predecessor_id,),
     )
-    before = ProducerPin.from_registration(dict(successor))
-    prior = ProducerPin.from_registration(dict(predecessor), require_live=False)
-    proof = ProducerFold(prior, before) if (
-        prior is not None and before is not None
-        and prior.pid == before.pid and prior.process_started_at == before.process_started_at
-    ) else None
     return _FoldedPredecessor(cast(str, predecessor_id), proof)
 
 
