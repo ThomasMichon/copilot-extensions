@@ -4720,9 +4720,10 @@ For a failed or interrupted launch that exceeds the stderr prefix, it also
 retains a separate redacted stderr tail from complete lines. It treats the
 first nonblank tail record as a possible fragment or credential continuation.
 The capture retains the leading fragment for this decision; the caller omits
-it once. If it is a split credential header, the caller also omits its possible
-value, even after blank separators (including Unicode whitespace) or another
-split header.
+it once. At the boundary and throughout the tail, the caller omits split
+credential headers and their possible values, including chains of headers
+separated by blank records. Records containing only Unicode whitespace or
+replacement characters do not end a credential chain.
 It drops the oldest complete records if redaction exceeds the 4 KiB limit.
 The caller does not archive opaque stdout.
 This evidence is not an

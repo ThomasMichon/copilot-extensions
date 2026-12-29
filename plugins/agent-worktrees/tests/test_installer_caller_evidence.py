@@ -177,7 +177,7 @@ def test_module_failure_omits_clipped_credential_after_blank_tail_records(
 
 @pytest.mark.parametrize(
     "blank_records",
-    [b"\t\r\n", b"\t\r\nAuthor" + b"ization:\r\n\t\r\n", "\u2003\r\n".encode("utf-8")],
+    [b"\t\r\n", b"\t\r\nAuthor" + b"ization:\r\n\t\r\n", "\u2003\r\n".encode("utf-8"), b"\xa0\r\n"],
 )
 def test_module_failure_omits_value_after_partial_header_at_tail_boundary(
     tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
@@ -190,6 +190,38 @@ def test_module_failure_omits_value_after_partial_header_at_tail_boundary(
     tail = _failed_stderr_tail(
         tmp_path, private_environment, monkeypatch, b"Auth" + records + padding + b"\n" + ending,
     )
+    assert opaque not in tail
+    assert tail.endswith(ending)
+
+
+@pytest.mark.parametrize("separator", [b"", " \t\r\n\u00a0\n".encode("utf-8")])
+def test_module_failure_omits_interior_split_header_chain(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    separator: bytes,
+) -> None:
+    opaque = b"-".join((b"fixture", b"opaque", b"value"))
+    header = b"Author" + b"ization:\n"
+    ending = b"callback failed\n"
+    prelude = b"preparing callback\n"
+    records = prelude + header + separator + header + separator + opaque + b"\n" + ending
+    data = b"p" * 5000 + b"\n" + records
+    tail = _failed_stderr_tail(tmp_path, private_environment, monkeypatch, data)
+    assert opaque not in tail
+    assert tail.startswith(prelude)
+    assert tail.endswith(ending)
+
+
+def test_module_failure_omits_credential_after_mid_codepoint_clip(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opaque = b"-".join((b"fixture", b"opaque", b"value"))
+    separator = "\u00a0\n".encode("utf-8")
+    ending = b"callback failed\n"
+    records = separator + opaque + b"\n"
+    padding = b"p" * (4096 - len(records + ending))
+    data = b"Author" + b"ization:\n" + records + padding + b"\n" + ending
+    assert data[-4096:].startswith(separator[1:])
+    tail = _failed_stderr_tail(tmp_path, private_environment, monkeypatch, data)
     assert opaque not in tail
     assert tail.endswith(ending)
 

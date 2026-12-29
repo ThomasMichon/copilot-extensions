@@ -252,16 +252,26 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
         handle.write(data)
 
 
+def _tail_record_is_blank(record: str) -> bool:
+    # Clipping can leave only the last byte of a UTF-8 whitespace character.
+    return not record.replace("\ufffd", "").strip()
+
+
 def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
-    """Omit the uncertain boundary record and any split credential it introduces."""
-    first, _, rest = text.lstrip().partition("\n")
-    compact = "".join(first.casefold().split())
+    """Omit the uncertain boundary record and split credentials anywhere in the tail."""
+    records = iter(text.split("\n"))
+    first = next((record for record in records if not _tail_record_is_blank(record)), "")
+    compact = "".join(first.casefold().split()).lstrip("\ufffd")
     markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
-    if split_header.search(first) or (compact and any(marker.endswith(compact) for marker in markers)):
-        # A possible value that looks like another split header can itself
-        # introduce a value. Omit both instead of sending either to the log.
-        while rest:
-            following, _, rest = rest.lstrip().partition("\n")
-            if not split_header.search(following):
-                break
-    return rest
+    omit_value = split_header.search(first) is not None or (
+        bool(compact) and any(marker.endswith(compact) for marker in markers)
+    )
+    kept = []
+    for record in records:
+        if omit_value and _tail_record_is_blank(record):
+            continue
+        is_header = split_header.search(record) is not None
+        if not (omit_value or is_header):
+            kept.append(record)
+        omit_value = is_header
+    return "\n".join(kept)
