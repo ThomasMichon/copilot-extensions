@@ -254,6 +254,86 @@ async def test_start_agent_roster_cache_names_indeterminate_discovery_namespace_
 
 
 @pytest.mark.asyncio
+async def test_start_agent_roster_cache_preserves_namespace_on_cold_indeterminate_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a cold indeterminate scan (empty `report.entries` and source-qualified
+    `finding.owner` like `agent-codespaces@copilot-extensions`), the parsed
+    namespace from the drop-in manifest is preserved through
+    `ProviderRegistryReport.indeterminate_namespaces` into logs and
+    `readiness_error`."""
+    import json
+    import os
+    from dropin_registry import ScanAuthority
+    from plugin_activation import ActivationReport
+    from agent_bridge.provider_sources import scan_provider_registry
+
+    providers_dir = tmp_path / "providers.d"
+    providers_dir.mkdir()
+    plugin_root = tmp_path / "plugins" / "agent-codespaces"
+    plugin_root.mkdir(parents=True)
+    cmd_path = tmp_path / ("agent-codespaces.cmd" if os.name == "nt" else "agent-codespaces")
+    cmd_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if os.name != "nt":
+        cmd_path.chmod(0o755)
+    manifest_path = providers_dir / "codespace.json"
+    manifest_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "namespace": "codespaces",
+            "command": [str(cmd_path)],
+            "plugin": "agent-codespaces@copilot-extensions",
+            "plugin_root": str(plugin_root),
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    report = scan_provider_registry(
+        providers_dir,
+        previous=None,
+        activation_report=ActivationReport(
+            authority=ScanAuthority.INDETERMINATE, decisions={},
+        ),
+        include_plugins=False,
+        use_cache=False,
+    )
+    assert report.entries == {}
+    assert report.indeterminate_namespaces == {str(manifest_path): "codespaces"}
+
+    real_wait = AgentRosterCache.wait_until_warm
+
+    async def _short_wait(
+        self: AgentRosterCache, *, timeout: float | None = None,
+    ) -> bool:
+        return await real_wait(self, timeout=0.15)
+
+    resolver = AgentResolver({}, {})
+    monkeypatch.setattr(
+        resolver,
+        "_scan_provider_report",
+        lambda *, force=False: (report, resolver._apply_generation),
+    )
+    monkeypatch.setattr(AgentRosterCache, "wait_until_warm", _short_wait)
+
+    app = _make_app()
+    try:
+        with pytest.raises(app_agent_roster.RosterWarmupError) as exc_info:
+            await app_agent_roster.start_agent_roster_cache(
+                app, resolver, _StubConfig(),
+            )
+    finally:
+        await app_agent_roster.stop_agent_roster_cache(app)
+
+    err = exc_info.value
+    assert err.reason == "discovery_indeterminate"
+    assert err.namespaces == ("codespaces",)
+    assert "codespaces" in err.readiness_error
+    assert "agent-codespaces@copilot-extensions" not in err.readiness_error
+    assert str(plugin_root) not in err.readiness_error
+
+
+@pytest.mark.asyncio
 async def test_start_agent_roster_cache_reports_in_flight_discovery_stall(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

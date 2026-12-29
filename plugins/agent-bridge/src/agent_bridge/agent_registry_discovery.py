@@ -298,15 +298,19 @@ class _ProviderDiscoveryMixin:
             finding for finding in report.findings if finding.status == "indeterminate"
         ]
         indeterminate = bool(indeterminate_findings)
+        indeterminate_map = getattr(report, "indeterminate_namespaces", None) or {}
         indeterminate_namespaces = sorted({
-            label
+            namespace
             for finding in indeterminate_findings
-            for label in (
-                report.entries[finding.entry].namespace
-                if finding.entry in report.entries
-                else (finding.owner or ""),
+            for namespace in (
+                indeterminate_map.get(finding.entry)
+                or (
+                    report.entries[finding.entry].namespace
+                    if finding.entry in report.entries
+                    else ""
+                ),
             )
-            if label
+            if namespace
         })
         # Only now -- actually applied -- is it safe to advance both the
         # generation (so a stale, still-in-flight scan is rejected rather
