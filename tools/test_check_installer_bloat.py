@@ -242,5 +242,129 @@ def test_text_byte_audit_normalizes_crlf_across_platforms(tmp_path: Path) -> Non
     assert bloat._normalized_byte_size(lf) == bloat._normalized_byte_size(crlf) == 12
 
 
+def test_matches_any_glob_enforces_segment_boundaries() -> None:
+    patterns = (
+        "scripts/*",
+        "scripts/_lifecycle_human/*",
+        "scripts/installation-context/*",
+        "scripts/project-manager-release/**/*",
+    )
+    assert bloat._matches_any_glob("scripts/installer_engine.py", patterns) is True
+    assert bloat._matches_any_glob("scripts/_lifecycle_human/helper.py", patterns) is True
+    assert bloat._matches_any_glob("scripts/installation-context/installation_context.py", patterns) is True
+    assert bloat._matches_any_glob("scripts/project-manager-release/runtime_recovery.py", patterns) is True
+    assert bloat._matches_any_glob("scripts/project-manager-release/tools/local_install_source.py", patterns) is True
+    assert bloat._matches_any_glob("scripts/_runtime_admission/libs/installer-engine/installer_engine.py", patterns) is False
+    assert bloat._matches_any_glob("scripts/_runtime_admission/toolkit.json", patterns) is False
+
+
+def test_packaged_assets_projection_counts_release_files_and_duplicates(
+    tmp_path: Path, monkeypatch: object,
+) -> None:
+    import pytest
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {\n'
+        '    "agent_worktrees": ("scripts/*", "scripts/project-manager-release/**/*"),\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    canonical = tmp_path / "libs" / "installer-engine" / "installer_engine.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    canonical.write_bytes(b"x" * 500)
+
+    plugin = tmp_path / "plugins" / "agent-worktrees"
+    (plugin / "scripts").mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text('[project]\nname = "agent-worktrees"\n', encoding="utf-8")
+    (plugin / "scripts" / "installer_engine.py").write_bytes(b"x" * 500)
+    (plugin / "packaged-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.packaged-assets",
+            "version": 2,
+            "groups": [{
+                "canonicalDir": "libs/installer-engine",
+                "payloadDir": "scripts/project-manager-release/libs/installer-engine",
+                "files": ["installer_engine.py"],
+            }],
+        }),
+        encoding="utf-8",
+    )
+    mp.setattr(bloat, "_materialized_file_projection", lambda _repo: {})
+    audit = bloat.audit_repo(tmp_path)
+    aw = audit["application_resources"]["agent_worktrees"]
+    assert aw["files"] == 2
+    assert aw["py_files"] == 2
+    assert aw["bytes"] == 1000
+    assert aw["duplicate_py_names"] == 1
+    assert aw["max_duplicate_copies"] == 2
+    # Checked-in plugin_scripts stays scoped to on-disk/installer-engine scripts only.
+    assert audit["plugin_scripts"]["total_scripts_py_files"] == 1
+
+
+def test_packaged_assets_projection_covers_launch_wrapper_and_ungrouped_formats(
+    tmp_path: Path, monkeypatch: object,
+) -> None:
+    import pytest
+
+    mp = monkeypatch
+    assert isinstance(mp, pytest.MonkeyPatch)
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {\n'
+        '    "agent_worktrees": ("scripts/*", "scripts/extra/**/*"),\n'
+        '    "worktree_manager": ("scripts/*", "scripts/libs/payload-invocation/*.py"),\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    payload_lib = tmp_path / "libs" / "payload-invocation"
+    payload_lib.mkdir(parents=True, exist_ok=True)
+    (payload_lib / "generate.py").write_bytes(b"g" * 300)
+    (payload_lib / "helper.py").write_bytes(b"h" * 200)
+
+    # 1. worktree-manager launch-wrapper-assets.json (v1)
+    wm = tmp_path / "worktree-manager"
+    (wm / "scripts").mkdir(parents=True)
+    (wm / "launch-wrapper-assets.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.launch-wrapper-assets",
+            "version": 1,
+            "canonicalDir": "libs/payload-invocation",
+            "payloadDir": "scripts/libs/payload-invocation",
+            "files": ["generate.py"],
+        }),
+        encoding="utf-8",
+    )
+    # 2. ungrouped packaged-assets.json v1 and v2
+    aw = tmp_path / "plugins" / "agent-worktrees"
+    (aw / "scripts").mkdir(parents=True)
+    (aw / "pyproject.toml").write_text('[project]\nname = "agent-worktrees"\n', encoding="utf-8")
+    mp.setattr(bloat, "_materialized_file_projection", lambda _repo: {})
+
+    for version, payload_dir in ((1, "scripts"), (2, "scripts/extra/nested")):
+        (aw / "packaged-assets.json").write_text(
+            json.dumps({
+                "schema": "copilot-extensions.packaged-assets",
+                "version": version,
+                "canonicalDir": "libs/payload-invocation",
+                "payloadDir": payload_dir,
+                "files": ["helper.py"],
+            }),
+            encoding="utf-8",
+        )
+        audit = bloat.audit_repo(tmp_path)
+        assert audit["application_resources"]["worktree_manager"]["files"] == 1
+        assert audit["application_resources"]["worktree_manager"]["bytes"] == 300
+        assert audit["application_resources"]["agent_worktrees"]["files"] == 1
+        assert audit["application_resources"]["agent_worktrees"]["bytes"] == 200
+
+
+
+
+
 
 

@@ -48,7 +48,13 @@ APPLICATION_RESOURCES = {
         "bin/**/*",
         "references/control-plane-provider.json", "references/uninstall-contract.json",
     ),
-    "agent_worktrees": ("scripts/**/*",),
+    "agent_worktrees": (
+        "scripts/*",
+        "scripts/_lifecycle_human/*",
+        "scripts/conduct/*",
+        "scripts/installation-context/*",
+        "scripts/project-manager-release/**/*",
+    ),
     "agent_remote_driver_app": ("plugin.json", "extensions/**/*.mjs", "extensions/**/native-connector.json"),
 }
 APPLICATION_METADATA_RESOURCES = {
