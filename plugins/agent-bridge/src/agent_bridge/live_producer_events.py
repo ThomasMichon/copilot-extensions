@@ -18,6 +18,7 @@ _PIN_WHERE = (
 )
 _MAX_WATERMARKS = 4096
 _MAX_OPEN_TOOLS = 128
+_RECLAIM_CHECKS = 8
 
 
 @dataclass(frozen=True)
@@ -65,13 +66,30 @@ class ProducerTurnEvidence:
 
     def __init__(self) -> None:
         self._watermarks: OrderedDict[str, tuple[ProducerPin, _TurnEvidence]] = OrderedDict()
+        self._skipped_through: float | None = None
         self._lock = Lock()
 
     def _remember(self, pin: ProducerPin, evidence: _TurnEvidence) -> None:
         self._watermarks[pin.session_id] = (pin, evidence)
         self._watermarks.move_to_end(pin.session_id)
-        if len(self._watermarks) > _MAX_WATERMARKS:
-            self._watermarks.popitem(last=False)
+
+    def _reserve_room(self, db: Database) -> bool:
+        if len(self._watermarks) < _MAX_WATERMARKS:
+            return True
+        for _ in range(min(_RECLAIM_CHECKS, len(self._watermarks))):
+            sid = next(iter(self._watermarks))
+            previous = self._watermarks[sid][0]
+            row = db.get_live_session(sid)
+            if (
+                row is not None
+                and (row["pid"], row["process_started_at"], row["registered_at"])
+                == previous.parameters()[1:]
+            ):
+                self._watermarks.move_to_end(sid)
+                continue
+            del self._watermarks[sid]
+            return True
+        return False
 
     def rebind_alias(self, old_id: str, pin: ProducerPin) -> None:
         """The durable CLI rename keeps its exact process and registration epoch."""
@@ -110,12 +128,29 @@ class ProducerTurnEvidence:
         *,
         replay: bool,
     ) -> None:
+        if not accepted_events:
+            return
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
-            if previous is not None and previous[0] == pin:
-                evidence = replace(previous[1], open_tools=previous[1].open_tools.copy())
+            if previous is not None:
+                evidence = (
+                    replace(previous[1], open_tools=previous[1].open_tools.copy())
+                    if previous[0] == pin
+                    else _TurnEvidence()
+                )
+            elif not self._reserve_room(db):
+                if self._skipped_through is None or pin.registered_at > self._skipped_through:
+                    self._skipped_through = pin.registered_at
+                return
             else:
-                evidence = _TurnEvidence()
+                # An older registration may have lost part of its tool history
+                # while the census was full. Its SDK clock has not advanced here.
+                evidence = _TurnEvidence(
+                    tools_incomplete=(
+                        self._skipped_through is not None
+                        and pin.registered_at <= self._skipped_through
+                    )
+                )
             state = None
             activity, completed = None, None
             observed, tools_changed = False, False

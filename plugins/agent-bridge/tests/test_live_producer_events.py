@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agent_bridge import live_producer_events
 from agent_bridge.db import Database
 from agent_bridge.live_backfill import HistoryBackfill
 from agent_bridge.live_exact_end_state import active_live_subagents
@@ -225,6 +226,32 @@ def test_same_process_rename_keeps_sdk_watermark_and_open_tool_evidence(tmp_db: 
     assert (row["turn_state"], row["last_activity_at"]) == ("running", 200)
     _send(client, renamed, producer, _event("assistant.turn_end", "next-end", 210))
     assert client.get(f"/api/v1/live-sessions/{renamed}").json()["turn_state"] == "running"
+
+
+def test_capacity_pressure_does_not_forget_a_live_pins_open_tool(
+    tmp_db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(live_producer_events, "_MAX_WATERMARKS", 2)
+    client, _store, producer = _setup(tmp_db)
+    _send(
+        client,
+        SID,
+        producer,
+        _event(
+            "tool.execution_start", "kept", 100, data={"toolCallId": "root", "toolName": "example"}
+        ),
+    )
+    for sid in ("other-a", "other-b"):
+        assert client.post(
+            "/api/v1/live-sessions", json={"session_id": sid, **producer}
+        ).is_success
+        _send(client, sid, producer, _event("assistant.turn_start", f"{sid}-start", 101))
+    _send(client, SID, producer, _event("assistant.idle", "cannot-settle-open-tool", 110))
+    assert client.get(ROOT).json()["turn_state"] == "running"
+    tmp_db.execute_write("DELETE FROM live_sessions WHERE session_id=?", ("other-a",))
+    _send(client, "other-b", producer, _event("assistant.idle", "incomplete-census", 120))
+    assert client.get("/api/v1/live-sessions/other-b").json()["turn_state"] is None
 
 
 def test_same_process_alias_can_finish_transferred_subagent(tmp_db: Database) -> None:

@@ -519,7 +519,9 @@ process identity with live and replayed batches. Only root events with explicit
 SDK timestamps provide positive turn evidence for that exact registration.
 Untimed signals cannot establish a current state or prove a tool finished.
 If the bounded tool census becomes incomplete, the bridge does not claim
-idle. The bridge rechecks registration before admitting held batches and
+idle. Capacity pressure retains evidence for known current producers; it
+cannot turn skipped observations into proof of an empty tool census. The
+bridge rechecks registration before admitting held batches and
 fences the turn write itself. A confirmed same-process rename keeps the SDK
 ordering and tool evidence; delayed alias batches can still settle sub-agent
 lifecycle without updating the new registration's turn state. Older
