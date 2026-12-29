@@ -703,6 +703,22 @@ def cmd_source_start(args: Any) -> int:
     return command(args)
 
 
+def cmd_boot_enrollment(args: Any) -> int:
+    from . import boot_enrollment
+
+    startup = args.command == "__serve-boot"
+    try:
+        if startup:
+            boot_enrollment.serve(source=args.source, native_default=args.native_default_owner)
+            return 1
+        print(boot_enrollment.enroll(dry_run=args.dry_run, expect_sha256=args.expect_sha256), end="")
+    except (OSError, ValueError, RuntimeError) as error:
+        action = "startup" if startup else "enrollment"
+        print(f"Vault boot {action} refused: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_stop(args: Any) -> int:
     resp = send_command({"action": "stop"})
     if resp and resp.get("ok"):
@@ -1262,6 +1278,16 @@ def _main(argv: list[str] | None = None) -> int | None:
     p = sub.add_parser("__source-start", help=argparse.SUPPRESS, allow_abbrev=False)
     p.add_argument("--no-service", action="store_true")
     p.set_defaults(func=cmd_source_start)
+
+    p = sub.add_parser("enroll-boot", help="Enroll the selected Linux application without restarting")
+    p.add_argument("--dry-run", action="store_true", help="Preview the unit and legacy fingerprint")
+    p.add_argument("--expect-sha256", help="Accept this exact historical unit as the replacement base")
+    p.set_defaults(func=cmd_boot_enrollment)
+
+    p = sub.add_parser("__serve-boot", help=argparse.SUPPRESS, allow_abbrev=False)
+    p.add_argument("--source", required=True, help=argparse.SUPPRESS)
+    p.add_argument("--native-default-owner", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_boot_enrollment)
 
     p = sub.add_parser("stop", help="Stop the vault service")
     p.set_defaults(func=cmd_stop)
