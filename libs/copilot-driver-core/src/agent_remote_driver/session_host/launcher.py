@@ -58,7 +58,7 @@ from .host_state import write_host_state as _write_host_state
 from .osutil import child_preexec, process_start_time
 from .startup_admission import (
     CONTEXT_ENV as _STARTUP_ENV, StartupAdmissionClient, StartupAdmissionServer,
-    StartupHandoff, finish_host_tasks, wait_for_startup_abandonment,
+    StartupHandoff, finish_host_tasks, prepare_private_startup_platform, wait_for_startup_abandonment,
 )
 
 class LaunchOwner(Protocol):
@@ -624,7 +624,10 @@ async def run_host(
     # TCP archive deliberately doesn't vendor third-party distributions.
     if ws_port is not None:
         from .ws_transport import WebSocketTransport
-    apply_host_survival()
+    if startup_commit_pipe:
+        prepare_private_startup_platform()
+    if not startup_commit_pipe or sys.platform != "win32":
+        apply_host_survival()
     nonce = nonce or (env or {}).get(_NONCE_ENV, "") or os.environ.get(_NONCE_ENV, "")
     if not nonce and lifetime_policy == "acp":
         nonce = secrets.token_hex(32)

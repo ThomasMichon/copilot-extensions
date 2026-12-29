@@ -28,9 +28,11 @@ from agent_bridge.session_host.index_writer import IndexJob
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_host.pinned_host import PinnedSpawnedHost
 from agent_bridge.session_manager import SessionManager
+from agent_remote_driver import winjob
 from agent_remote_driver.session_host import host_custody
 from agent_remote_driver.session_host import host_shutdown
 from agent_remote_driver.session_host import launcher
+from agent_remote_driver.session_host import startup_admission
 from agent_remote_driver.session_host.launcher import HostHandle, launch_session_host
 from agent_remote_driver.session_host.startup_admission import (
     StartupHandoff, finish_host_tasks, wait_for_startup_abandonment, write_startup_commit,
@@ -358,6 +360,30 @@ async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
         assert claimed is not None and claimed.owner_generation == manager._generation_id
         reap.assert_awaited_once_with(claimed, "failed hosted startup has no ACP identity")
     attach.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+async def test_startup_pipe_refuses_a_platform_without_tree_custody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
+    monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *args: None)
+    monkeypatch.setattr(startup_admission, "sys", SimpleNamespace(platform=platform))
+    job_requests: list[bool] = []
+
+    def deny_job(allow_breakaway: bool) -> bool:
+        job_requests.append(allow_breakaway)
+        return False
+
+    monkeypatch.setattr(winjob, "setup_kill_on_close_job", deny_job)
+    spawn = AsyncMock(side_effect=AssertionError("startup must refuse before exec"))
+    monkeypatch.setattr(launcher, "_spawn_child", spawn)
+    state = tmp_path / "host.json"
+    with pytest.raises(RuntimeError, match="requires owned descendant cleanup"):
+        await launcher.run_host(["fixture-command"], state_file=str(state), startup_commit_pipe=True)
+    spawn.assert_not_awaited()
+    assert not state.exists()
+    assert job_requests == ([False] if platform == "win32" else [])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux descendant custody")

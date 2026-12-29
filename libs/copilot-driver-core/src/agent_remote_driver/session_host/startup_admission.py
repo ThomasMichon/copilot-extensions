@@ -9,6 +9,7 @@ import os
 import secrets
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -20,6 +21,18 @@ CONTEXT_ENV = "AGENT_DRIVER_STARTUP_ADMISSION"
 _LIMIT = 1024 * 1024
 _REASON_LIMIT = 512
 _STARTUP_COMMITTED = b"\x01"
+
+
+def prepare_private_startup_platform() -> None:
+    """Require a tree owner for a Host that can be abandoned before indexing."""
+    if sys.platform.startswith("linux"):
+        return  # The receiving launcher preflights its pinned subreaper drain.
+    if sys.platform == "win32":
+        from ..winjob import setup_kill_on_close_job
+
+        if setup_kill_on_close_job(allow_breakaway=False):
+            return
+    raise RuntimeError("Private Session Host startup requires owned descendant cleanup")
 
 
 def write_startup_commit(writer: int) -> None:

@@ -1449,7 +1449,10 @@ are unchanged.
   On Linux, the dedicated Host uses its subreaper drain for this
   pre-commitment ACP path, even if descendants ignore SIGTERM.
   It refuses to execute the child if it cannot enumerate children,
-  open a pidfd, or verify pidfd signaling.
+  open a pidfd, or verify pidfd signaling. On Windows, the private startup
+  requires a kill-on-close Job Object that disallows breakaway. On macOS
+  and other platforms without either owner, private startup is refused
+  before executing the child. These checks do not change non-pipe launches.
   If the child exits before commitment, the Host still drains its surviving
   tree without waiting for the writer to close. This works even when neither
   the index record nor cleanup hold could be written. The final atomic
