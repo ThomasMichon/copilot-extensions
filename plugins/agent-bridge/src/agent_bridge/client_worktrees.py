@@ -200,25 +200,44 @@ class InventoryClientMixin:
                 fleet_hosts = (fleet_report.get("sources") or {}).get("hosts", {})
                 sources["fleet"] = fleet_report.get("sources", {})
                 local_host = local_report.get("host")
-                remote_rows = []
-                for row in fleet_report.get("bridges", []):
-                    route_host = (row.get("route") or {}).get("host")
-                    if not isinstance(route_host, str) or not route_host:
-                        remote_rows.append(row)
-                        continue
-                    host_meta = fleet_hosts.get(route_host, {})
-                    if host_meta.get("local") is True or (
-                        isinstance(local_host, str)
-                        and local_host
-                        and route_host.casefold() == local_host.casefold()
-                    ):
-                        continue
-                    remote_rows.append(row)
-                if remote_rows:
-                    observations.append((None, False, {"bridges": remote_rows}))
                 fleet_strict = bool(
                     fleet_report.get("complete_strict", fleet_report.get("complete"))
                 )
+                # Query each remote host individually so two remote admission
+                # owners for the same UUID/workspace are never merged before
+                # uniqueness checking.
+                per_host_strict = True
+                for remote_host, host_meta in sorted(fleet_hosts.items()):
+                    if not isinstance(remote_host, str) or not remote_host:
+                        continue
+                    if isinstance(host_meta, dict) and host_meta.get("local") is True:
+                        continue
+                    if (
+                        isinstance(local_host, str)
+                        and local_host
+                        and remote_host.casefold() == local_host.casefold()
+                    ):
+                        continue
+                    if not isinstance(host_meta, dict) or host_meta.get("availability") != "available":
+                        per_host_strict = False
+                        continue
+                    try:
+                        host_report = InventoryClientMixin._list_bridges(
+                            self,
+                            hosts=[remote_host],
+                            coverage=True,
+                            identity_version=2,
+                            **scope,
+                        )
+                    except (BridgeClientError, BridgeConnectionError):
+                        per_host_strict = False
+                        continue
+                    observations.append((remote_host, False, host_report))
+                    host_ok = bool(
+                        host_report.get("complete_strict", host_report.get("complete"))
+                    )
+                    per_host_strict = per_host_strict and host_ok
+                fleet_strict = fleet_strict and per_host_strict
             complete_strict = local_strict and fleet_strict
         try:
             resolved = resolve_uuid_observations(

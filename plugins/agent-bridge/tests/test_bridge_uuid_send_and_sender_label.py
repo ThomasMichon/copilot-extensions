@@ -755,3 +755,213 @@ def test_http_route_resolve_uuid_returns_typed_statuses(monkeypatch: pytest.Monk
     conflict = http.get(f"/api/v1/bridges/resolve-uuid/{UUID_B}")
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["reason"] == "ambiguous_bridge_selector"
+
+
+def test_managed_caller_nonzero_probe_exit_refuses_custody(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge import provider_process
+
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "active-child")
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(
+        provider_process,
+        "run_captured",
+        lambda _argv, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="config error"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kw: SimpleNamespace(
+            resolve_uuid_bridge=lambda *_a, **_k: pytest.fail("nonzero custody exit must block resolution"),
+        ),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "blocked on nonzero exit", "--all-projects"])
+    assert exc.value.code == 2
+    assert "custody lookup failed" in capsys.readouterr().err
+
+
+def test_legacy_fallback_reads_per_host_and_refuses_dual_remote_owners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        params = kwargs.get("params") or {}
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_inventory": 2, "bridge_fleet": 1},
+            }
+        if path == "/api/v1/bridges":
+            if params.get("local_only") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "host": "host-a",
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {"live": {"availability": "available"}},
+                    "bridges": [],
+                }
+            if params.get("fleet") == "true":
+                # Simulate a merged fleet response collapsing two remote owners
+                # for the same workspace/UUID into a single apparently-complete row.
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "host-a": {"availability": "available", "local": True, "complete": True},
+                            "host-b": {"availability": "available", "complete": True},
+                            "host-c": {"availability": "available", "complete": True},
+                        }
+                    },
+                    "bridges": [
+                        _row(UUID_A, host="host-b", machine="host-b", worktree_id="wt-shared"),
+                    ],
+                }
+            if params.get("hosts") == "host-b":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {"hosts": {"host-b": {"availability": "available", "complete": True}}},
+                    "bridges": [
+                        _row(
+                            UUID_A, host="host-b", machine="host-b", worktree_id="wt-shared",
+                            directory="/work/wt-shared", registered=True,
+                        ),
+                    ],
+                }
+            if params.get("hosts") == "host-c":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {"hosts": {"host-c": {"availability": "available", "complete": True}}},
+                    "bridges": [
+                        _row(
+                            UUID_A, host="host-c", machine="host-b", worktree_id="wt-shared",
+                            directory="/work/wt-shared", registered=False, managed_id="managed-c",
+                        ),
+                    ],
+                }
+        raise AssertionError(f"unexpected request {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_request", request)
+    with pytest.raises(BridgeClientError) as exc:
+        client.resolve_uuid_bridge(UUID_A)
+    assert exc.value.status == 409
+    assert isinstance(exc.value.detail, dict)
+    assert exc.value.detail["reason"] == "ambiguous_bridge_selector"
+
+
+@pytest.mark.parametrize("flags", [
+    ["--notify"],
+    ["--wait-reply"],
+    ["--legacy-selector"],
+    ["--notify", "--key", "spec-k1"],
+    ["--legacy-selector", "--key", "spec-k2"],
+])
+@pytest.mark.parametrize("status,reason,expected_exit", [
+    (409, "ambiguous_bridge_selector", 65),
+    (503, "bridge_inventory_incomplete", 69),
+])
+def test_specialized_and_keyed_uuid_sends_resolve_before_local_live_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    status: int,
+    reason: str,
+    expected_exit: int,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    client = SimpleNamespace(
+        resolve_live_session=lambda _target: {"session_id": UUID_A},
+        resolve_uuid_bridge=lambda _sid, **_kw: (_ for _ in ()).throw(
+            BridgeClientError(status, {"reason": reason, "selector": UUID_A})
+        ),
+        send_live_message=lambda *_a, **_k: pytest.fail("must not admit before scoped UUID resolution"),
+        submit_remote_exact_live_prompt=lambda *_a, **_k: pytest.fail("must not admit remotely"),
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--json", "send", UUID_A, "ping", *flags])
+    assert exc.value.code == expected_exit
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["reason"] == reason
+
+
+@pytest.mark.parametrize("key_flags", [[], ["--key", "local-alias-k1"]])
+def test_local_host_alias_stays_on_local_admission_for_initial_and_keyed_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+    key_flags: list[str],
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "demo"},
+    )
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, host="local-box", machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(
+        client,
+        "submit_remote_exact_live_prompt",
+        lambda *_a, **_k: pytest.fail("local --host alias must not use remote admission"),
+    )
+    monkeypatch.setattr(
+        client,
+        "submit_remote_native_prompt",
+        lambda *_a, **_k: pytest.fail("local --host alias must not use remote admission"),
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    cli.main(["--json", "send", UUID_A, "via local alias", "--host", "local-alias", *key_flags])
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] is True
+    assert out["session_id"] == UUID_A
+    rows = tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))
+    assert len(rows) == 1 and rows[0]["body"] == "via local alias"
+

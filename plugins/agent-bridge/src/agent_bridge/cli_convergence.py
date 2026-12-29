@@ -394,7 +394,7 @@ def _select_send_admission_identity(
         }
     get_client = getattr(core, "_get_client", None)
     if callable(get_client):
-        if bool(routing.get("bridge_enabled")) and is_bare_uuid(target_str):
+        if is_bare_uuid(target_str):
             try:
                 client = get_client(ensure=False)
                 bridge_info, resolved_host = resolve_send_target(client, args, core=core)

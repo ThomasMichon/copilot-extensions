@@ -212,7 +212,7 @@ def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
         logging.getLogger(__name__).warning(
             "Worktree lookup failed (%s): exit %s", key, r.returncode,
         )
-        return ("absent", None)
+        return ("error", f"exit-{r.returncode}")
     val = (r.stdout or "").strip()
     return ("ok", val) if val else ("absent", None)
 

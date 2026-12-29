@@ -146,8 +146,10 @@ def resolve_send_target(
         except (BridgeClientError, BridgeConnectionError) as exc:
             _refuse_selection_error(args, exc)
         row = result["bridge"]
-        if host:
-            effective_host: str | None = host
+        if result.get("local") is True:
+            effective_host: str | None = None
+        elif host:
+            effective_host = host
         elif result.get("local") is False:
             resolved_host = result.get("resolved_host") or (row.get("route") or {}).get("host")
             effective_host = resolved_host if isinstance(resolved_host, str) and resolved_host else None
@@ -207,7 +209,11 @@ def send(args: argparse.Namespace) -> None:
         _refuse(args, "bridge_selection_unavailable", str(exc))
     if isinstance(pinned_row, dict):
         row: dict[str, Any] = dict(pinned_row)
-        effective_host: str | None = host or getattr(args, "_pinned_resolved_host", None)
+        effective_host: str | None = (
+            getattr(args, "_pinned_resolved_host")
+            if hasattr(args, "_pinned_resolved_host")
+            else host
+        )
     else:
         row, effective_host = resolve_send_target(client, args, core=core)
     native = row.get("session_id")
