@@ -12,6 +12,7 @@ path that bypasses it.
 from __future__ import annotations
 
 import platform
+import re
 import shutil
 import subprocess
 
@@ -32,12 +33,24 @@ class NewWindowSpawnError(RuntimeError):
     argv in the caller's own (headless/TUI) process."""
 
 
-def _windows_spawn(argv: list[str], *, title: str, env: dict[str, str] | None) -> dict:
+def _sanitize_wt_title(title: str) -> str:
+    clean = re.sub(r"[\x00-\x1f\x7f]+", " ", title or "").strip()[:120]
+    # Windows Terminal treats bare ';' as a subcommand separator.
+    return clean.replace(";", r"\;")
+
+
+def _windows_spawn(argv: list[str], *, title: str, env: dict[str, str] | None) -> dict[str, object]:
     wt_bin = shutil.which("wt.exe") or shutil.which("wt")
     if wt_bin:
         # -w -1: always a brand-new window (never reuse/attach to an
         # existing Windows Terminal window that may not even be ours).
-        wt_argv = [wt_bin, "-w", "-1", "new-tab", "--title", title, "--", *argv]
+        # --suppressApplicationTitle keeps the worktree title visible even when
+        # inner shells/CLIs emit OSC title sequences or hide the CWD behind a form.
+        wt_argv = [wt_bin, "-w", "-1", "new-tab"]
+        safe_title = _sanitize_wt_title(title)
+        if safe_title:
+            wt_argv.extend(["--title", safe_title, "--suppressApplicationTitle"])
+        wt_argv.extend(["--", *argv])
         proc = subprocess.Popen(wt_argv, env=env)
         return {"spawner": "wt.exe", "pid": proc.pid}
     # No Windows Terminal on PATH: fall back to a plain new console host.
@@ -72,7 +85,7 @@ def _applescript_quote(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _posix_spawn(argv: list[str], *, title: str, env: dict[str, str] | None) -> dict:
+def _posix_spawn(argv: list[str], *, title: str, env: dict[str, str] | None) -> dict[str, object]:
     if platform.system() == "Darwin":
         # osascript can't easily accept an argv list; quote for a shell
         # command string, THEN escape the result for the AppleScript string
@@ -108,7 +121,7 @@ def _posix_spawn(argv: list[str], *, title: str, env: dict[str, str] | None) -> 
 
 def spawn_detached_new_window(
     argv: list[str], *, title: str, env: dict[str, str] | None = None,
-) -> dict:
+) -> dict[str, object]:
     """Open a brand-new, visible terminal window running ``argv``.
 
     ``env``, when given, is the exact environment the spawned process

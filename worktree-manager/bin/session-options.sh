@@ -41,6 +41,7 @@ aw_apply_tmux_session_options() {
     # #{@aw_seg} each tick, via `set-option`). Between updates the bar does zero
     # process work -- only the %H:%M clock. Unset (non-worktree) sessions render
     # a blank bar. The writer is spawned by the launcher.
+    tmux set -t "$sess" status on
     tmux set -t "$sess" status-interval 15
     tmux set -t "$sess" status-left-length 100
     tmux set -t "$sess" status-left '#{@aw_ctx} '
