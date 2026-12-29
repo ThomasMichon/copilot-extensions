@@ -1508,6 +1508,137 @@ def test_reconcile_completed_identity_first_inverse_drift_machine_projection_and
     assert sib_dir_exc.value.status == "pending"
     assert "companion checkout directory is missing" in str(sib_dir_exc.value)
 
+    # 7. Completed --no-owner allocation that later gains an owner and is finalized -> conflict (NOT terminal)!
+    unowned_facts = {**no_pair_facts, "owner_ref": None}
+    c_unowned = requests.create(config, "logical:unowned-gain-owner", unowned_facts, allocate)
+    u_path = records / f"{c_unowned['worktree']['id']}.yaml"
+    u_data = json.loads(u_path.read_text())
+    u_data["owner_ref"] = "machine/controller/new-owner"
+    u_data["status"] = "finalized"
+    u_path.write_text(json.dumps(u_data))
+    with pytest.raises(requests.CreationRequestFailure) as u_conf:
+        requests.create(config, "logical:unowned-gain-owner", unowned_facts, allocate)
+    assert u_conf.value.status == "conflict"
+    assert requests.inspect(config, "logical:unowned-gain-owner")["status"] == "complete"  # type: ignore[index]
+
+    # 8. Tool roster readiness: when copilot_plugin_profile is configured and prepare_tool_roster fails,
+    #    reconciliation stays pending rather than publishing complete with unfinished roster prep!
+    from dataclasses import replace
+    from agent_worktrees import local_cache_refresh
+
+    profile_config = replace(
+        config,
+        repos={
+            config.repo_name: cfg.RepoConfig(
+                anchor=str(tmp_path / "no-git-anchor"),
+                worktree_root=str(tmp_path / "worktrees"),
+                copilot_plugin_profile="strict-tools",
+            )
+        },
+    )
+    with pytest.raises(OSError):
+        requests.create(profile_config, "logical:roster-gap", no_pair_facts, interrupt_with_machine)
+    roster_should_fail = {"fail": True}
+    roster_calls: list[str] = []
+
+    def _stub_prepare_roster(repo_root: str | Path, *, config: cfg.Config | None = None, **_kw: Any) -> None:
+        _ = config
+        roster_calls.append(str(repo_root))
+        if roster_should_fail["fail"]:
+            raise local_cache_refresh.ToolRosterAdmissionError("tool roster interrupted")
+
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", _stub_prepare_roster)
+    with pytest.raises(requests.CreationRequestFailure) as roster_exc:
+        requests.reconcile_pending(profile_config, "logical:roster-gap", no_pair_facts)
+    assert roster_exc.value.status == "pending"
+    assert "tool roster preparation is incomplete" in str(roster_exc.value)
+    assert len(roster_calls) == 1
+    roster_should_fail["fail"] = False
+    rec_roster = requests.reconcile_pending(profile_config, "logical:roster-gap", no_pair_facts)
+    assert rec_roster["creation"]["reconciled"] is True
+    assert len(roster_calls) == 2
+
+    # 9. Git checkout family verification on BOTH pending AND completed reconciliation:
+    #    empty directory or unrelated Git repo replacing the checkout raises conflict!
+    import shutil
+
+    real_anchor = tmp_path / "real-anchor"
+    real_anchor.mkdir()
+    for git_args in (
+        ["init", "-q", "--initial-branch=main"],
+        ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "init"],
+    ):
+        subprocess.run(
+            ["git", "-C", str(real_anchor), *git_args], check=True,
+            capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+        )
+    git_cfg = replace(
+        config,
+        repos={
+            config.repo_name: cfg.RepoConfig(
+                anchor=str(real_anchor),
+                worktree_root=str(tmp_path / "git-worktrees"),
+            )
+        },
+    )
+    git_facts = {**no_pair_facts, "anchor": str(real_anchor)}
+    wt_real_dir = tmp_path / "git-worktrees" / "git-wt-1"
+    wt_real_dir.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "-C", str(real_anchor), "worktree", "add", "-q", "-b", "worktree/git-wt-1", str(wt_real_dir)],
+        check=True, capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+    )
+
+    def _alloc_real_git(reserve: Reserve) -> NoReturn:
+        wt = {
+            "id": "git-wt-1", "repo": "worker",
+            "path": str(wt_real_dir), "branch": "worktree/git-wt-1",
+        }
+        reserve({**wt, "creation_nonce": "nonce-git-wt-1"})
+        (records / "git-wt-1.yaml").write_text(json.dumps({
+            "worktree_id": "git-wt-1", "repo": "worker",
+            "worktree_path": str(wt_real_dir), "branch": "worktree/git-wt-1",
+            "status": "active", "creation_nonce": "nonce-git-wt-1",
+        }))
+        raise OSError("interrupted after git worktree add")
+
+    with pytest.raises(OSError):
+        requests.create(git_cfg, "logical:git-family", git_facts, _alloc_real_git)
+
+    # Replace registered checkout with an empty directory -> pending reconciliation refuses with conflict!
+    backup_dir = tmp_path / "git-wt-1-backup"
+    wt_real_dir.rename(backup_dir)
+    wt_real_dir.mkdir()
+    with pytest.raises(requests.CreationRequestFailure) as empty_exc:
+        requests.reconcile_pending(git_cfg, "logical:git-family", git_facts)
+    assert empty_exc.value.status == "conflict"
+
+    # Replace with an unrelated Git repository -> pending reconciliation refuses with conflict!
+    subprocess.run(
+        ["git", "-C", str(wt_real_dir), "init", "-q", "--initial-branch=main"],
+        check=True, capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+    )
+    with pytest.raises(requests.CreationRequestFailure) as foreign_exc:
+        requests.reconcile_pending(git_cfg, "logical:git-family", git_facts)
+    assert foreign_exc.value.status == "conflict"
+
+    # Restore real registered worktree -> pending reconciliation succeeds!
+    shutil.rmtree(wt_real_dir)
+    backup_dir.rename(wt_real_dir)
+    rec_git = requests.reconcile_pending(git_cfg, "logical:git-family", git_facts)
+    assert rec_git["creation"]["reconciled"] is True
+
+    # Completed-row reconciliation ALSO rejects an unrelated Git repo replacing the checkout!
+    wt_real_dir.rename(backup_dir)
+    wt_real_dir.mkdir()
+    subprocess.run(
+        ["git", "-C", str(wt_real_dir), "init", "-q", "--initial-branch=main"],
+        check=True, capture_output=True, text=True, timeout=15, **no_window_kwargs(),
+    )
+    with pytest.raises(requests.CreationRequestFailure) as comp_foreign_exc:
+        requests.reconcile_pending(git_cfg, "logical:git-family", git_facts)
+    assert comp_foreign_exc.value.status == "conflict"
+
 
 @pytest.mark.skipif(
     os.environ.get("AGENT_WORKTREES_CREATION_NATIVE") != "1",

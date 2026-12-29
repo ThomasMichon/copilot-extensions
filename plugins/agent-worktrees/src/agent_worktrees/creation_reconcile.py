@@ -295,7 +295,91 @@ def _verify_record_identity(
         raise cr.CreationRequestFailure("conflict", "The original allocation's caller worktree differs", worktree)
 
 
+def _verify_checkout_git_family(
+    config: cfg.Config,
+    record: tracking.WorktreeRecord,
+    original_facts: dict[str, Any],
+    worktree: dict[str, Any],
+) -> None:
+    """Verify a checkout directory still belongs to its anchor's Git family and worktree registry."""
+    from . import creation_requests as cr, git_ops
+
+    repo_cfg = config.repos.get(config.repo_name) if isinstance(config.repos, dict) else None
+    raw_anchor = (
+        repo_cfg.anchor
+        if repo_cfg is not None and isinstance(repo_cfg.anchor, str) and repo_cfg.anchor
+        else (original_facts.get("anchor") if isinstance(original_facts.get("anchor"), str) else None)
+    )
+    if not raw_anchor:
+        return
+    anchor_path = Path(raw_anchor)
+    if not (anchor_path / ".git").exists():
+        return
+    checkout_path = Path(record.worktree_path)
+    if not (checkout_path / ".git").exists():
+        raise cr.CreationRequestFailure(
+            "conflict",
+            "Original allocation checkout is not a registered Git worktree of its anchor",
+            worktree,
+        )
+    try:
+        anchor_res = git_ops.git(
+            "rev-parse", "--path-format=absolute", "--git-common-dir",
+            cwd=anchor_path, isolated_repository=True, input_data=b"", timeout=10.0, kill_tree=True,
+        )
+        checkout_res = git_ops.git(
+            "rev-parse", "--path-format=absolute", "--git-common-dir",
+            cwd=checkout_path, isolated_repository=True, input_data=b"", timeout=10.0, kill_tree=True,
+        )
+        registered = git_ops.list_worktree_paths(
+            cwd=anchor_path, fail_on_error=True, isolated_repository=True,
+        )
+    except (git_ops.GitError, TimeoutError, OSError, RuntimeError) as exc:
+        raise cr.CreationRequestFailure(
+            "pending",
+            f"Cannot verify original allocation Git checkout registration: {exc}",
+            worktree,
+        ) from exc
+    anchor_common = cr._canonical_path(os.fsdecode(anchor_res.stdout).strip())
+    checkout_common = cr._canonical_path(os.fsdecode(checkout_res.stdout).strip())
+    if checkout_common != anchor_common:
+        raise cr.CreationRequestFailure(
+            "conflict",
+            "Original allocation checkout belongs to a different Git repository family",
+            worktree,
+        )
+    registered_paths = {cr._canonical_path(str(p)) for p in registered}
+    if cr._canonical_path(str(checkout_path)) not in registered_paths:
+        raise cr.CreationRequestFailure(
+            "conflict",
+            "Original allocation checkout is not registered with its Git anchor",
+            worktree,
+        )
+
+
+def _verify_tool_roster_ready(
+    config: cfg.Config,
+    record: tracking.WorktreeRecord,
+    reserved: dict[str, Any],
+) -> None:
+    """When copilot_plugin_profile is configured, prove or resume owner-authorized roster preparation."""
+    from . import creation_requests as cr, local_cache_refresh
+
+    repo_cfg = config.repos.get(config.repo_name) if isinstance(config.repos, dict) else None
+    if repo_cfg is None or getattr(repo_cfg, "copilot_plugin_profile", None) is None:
+        return
+    try:
+        local_cache_refresh.prepare_tool_roster(record.worktree_path, config=config)
+    except (local_cache_refresh.ToolRosterAdmissionError, OSError, RuntimeError, ValueError) as exc:
+        raise cr.CreationRequestFailure(
+            "pending",
+            f"Original allocation tool roster preparation is incomplete: {exc}",
+            reserved,
+        ) from exc
+
+
 def _reconcile_completed_row(
+    config: cfg.Config,
     connection: Any,
     digest: str,
     row: tuple[Any, Any, Any, Any],
@@ -398,6 +482,7 @@ def _reconcile_completed_row(
         raise cr.CreationRequestFailure(
             "pending", "Completed allocation checkout is missing while tracking record is active; inspect before retrying", worktree,
         )
+    _verify_checkout_git_family(config, record, original_facts, worktree)
     if validate_replay is not None:
         validate_replay(record, receipt)
     elif validate_record is not None:
@@ -466,7 +551,7 @@ def reconcile_pending(
                 )
             if status == "complete":
                 return _reconcile_completed_row(
-                    connection, digest, row, encoded_facts, records, config.repo_name,
+                    config, connection, digest, row, encoded_facts, records, config.repo_name,
                     validate_record, validate_replay,
                 )
             if status != "pending":
@@ -592,6 +677,7 @@ def reconcile_pending(
                     "Original allocation checkout is missing while tracking record is active; inspect before retrying",
                     reserved,
                 )
+            _verify_checkout_git_family(config, record, original_facts, reserved)
             if original_facts.get("receiving_allocation") is not None and not isinstance(
                 reserved.get("receiving_ready"), dict
             ):
@@ -617,6 +703,7 @@ def reconcile_pending(
             _verify_record_identity(verified, reserved, reserved_nonce, original_facts, requested_facts)
             if validate_record is not None:
                 validate_record(verified)
+            _verify_tool_roster_ready(config, verified, reserved)
             canonical_wt = _worktree_projection(verified)
             receipt = {
                 "worktree": canonical_wt,

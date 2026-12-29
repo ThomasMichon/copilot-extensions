@@ -234,7 +234,9 @@ class WorktreesWorkspaceAuthority:
             raise WorkspaceAdapterError("agent-worktrees CLI is not available on this host")
         return list(resolved)
 
-    def resolve_project(self, repo: str | None) -> str:
+    def resolve_project(
+        self, repo: str | None, *, timeout_budget_s: float | None = None,
+    ) -> str:
         """Resolve a task ``repo`` (registered project name or ``owner/repo`` slug) to a Worktrees project."""
         if not repo or not repo.strip():
             if self._default_project:
@@ -247,7 +249,12 @@ class WorktreesWorkspaceAuthority:
         if "/" not in key and "\\" not in key:
             return key
         argv = [*self._prefix(), "repos", "list", "--json"]
-        res = self._runner(argv, self._timeout_s)
+        eff_timeout = (
+            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
+            if timeout_budget_s is not None
+            else self._timeout_s
+        )
+        res = self._runner(argv, eff_timeout)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()
             raise WorkspaceAdapterError(
@@ -589,7 +596,8 @@ class WorktreesWorkspaceAuthority:
         so the cleanup record is retained.
         """
         _ = task_id
-        project = self.resolve_project(repo)
+        started = self._clock()
+        project = self.resolve_project(repo, timeout_budget_s=timeout_budget_s)
         argv = [
             *self._prefix(),
             "-p",
@@ -599,11 +607,13 @@ class WorktreesWorkspaceAuthority:
             worktree_id,
             "--json",
         ]
-        eff_timeout = (
-            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
-            if timeout_budget_s is not None
-            else self._timeout_s
-        )
+        if timeout_budget_s is not None:
+            rem_fin = float(timeout_budget_s) - max(0.0, self._clock() - started)
+            if rem_fin <= 0.0:
+                return False
+            eff_timeout = min(self._timeout_s, max(1.0, rem_fin))
+        else:
+            eff_timeout = self._timeout_s
         res = self._runner(argv, eff_timeout)
         payload = _extract_last_json_object(res.stdout or "")
         if res.returncode == 0:
@@ -643,7 +653,10 @@ class WorktreesWorkspaceAuthority:
                 return None
             return float(timeout_budget_s) - max(0.0, self._clock() - started)
 
-        project = self.resolve_project(repo)
+        rem_proj = _remaining()
+        if rem_proj is not None and rem_proj <= 0.0:
+            return False
+        project = self.resolve_project(repo, timeout_budget_s=rem_proj)
         if self._keyed_lookup is not None:
             resolved = self._keyed_lookup(project, dedup_key)
             if resolved is None:

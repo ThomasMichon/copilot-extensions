@@ -202,6 +202,7 @@ def _owner_record(
     project: str,
     *,
     expected_nonce: str | None = None,
+    validate_identity: Callable[[tracking.WorktreeRecord], None] | None = None,
 ) -> tracking.WorktreeRecord:
     identity_fields = ("id", "repo", "branch", "path")
     if (
@@ -236,6 +237,8 @@ def _owner_record(
         creation_allocation.require_result_identity(record, worktree)
     except ValueError as exc:
         raise CreationRequestFailure("conflict", str(exc), worktree) from exc
+    if validate_identity is not None:
+        validate_identity(record)
     if record.status in ("finalized", "archived"):
         raise CreationRequestFailure(
             "terminal", "The original allocation was removed or retired", worktree,
@@ -309,21 +312,33 @@ def _replay(
     ):
         raise CreationRequestFailure("conflict", "Original creation root has no retained allocation proof", worktree)
     expected_nonce = receipt.get("creation_nonce") if isinstance(receipt.get("creation_nonce"), str) else None
-    record = _owner_record(worktree, records, project, expected_nonce=expected_nonce)
-    current_facts = json.loads(facts)
-    dispatch_cohort.require_record(record, current_facts)
-    if (
-        current_facts.get("kind") == "bridge"
-        and record.caller_worktree != current_facts.get("caller_worktree")
-    ):
-        raise CreationRequestFailure("conflict", "The original allocation's caller worktree differs", worktree)
+    current_facts = requested_facts
+
+    def _validate_retained_identity(rec: tracking.WorktreeRecord) -> None:
+        dispatch_cohort.require_record(rec, current_facts)
+        if (
+            current_facts.get("kind") == "bridge"
+            and rec.caller_worktree != current_facts.get("caller_worktree")
+        ):
+            raise CreationRequestFailure("conflict", "The original allocation's caller worktree differs", worktree)
+        if "owner_ref" in original_facts and (
+            creation_reconcile._normalized_owner_ref(rec.owner_ref)
+            != creation_reconcile._normalized_owner_ref(original_facts.get("owner_ref"))
+        ):
+            raise CreationRequestFailure("conflict", "The original allocation's owner_ref changed", worktree)
+        if "record_identity" in receipt:
+            try:
+                creation_allocation.require_record_evidence(rec, receipt["record_identity"])
+            except ValueError as exc:
+                raise CreationRequestFailure("conflict", str(exc), worktree) from exc
+
+    record = _owner_record(
+        worktree, records, project,
+        expected_nonce=expected_nonce,
+        validate_identity=_validate_retained_identity,
+    )
     if record.creation_nonce != receipt.get("creation_nonce"):
         raise CreationRequestFailure("conflict", "The original allocation was replaced", worktree)
-    if "record_identity" in receipt:
-        try:
-            creation_allocation.require_record_evidence(record, receipt["record_identity"])
-        except ValueError as exc:
-            raise CreationRequestFailure("conflict", str(exc), worktree) from exc
     if validate_replay is not None:
         validate_replay(record, receipt)
     elif validate_record is not None:

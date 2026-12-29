@@ -1505,6 +1505,32 @@ def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_wo
         assert slow_calls[0][2] == 20.0
         # Next retry for stuck_keys[0] MUST be scheduled from completion (200+22+15=237), NOT 215!
         assert sup_slow._ws_key_cleanup_next_retry[stuck_keys[0]] == 237.0
+
+        # Cold-cache owner/repo project lookup honors timeout_budget_s and aborts remaining probes if spent!
+        cold_mono = {"t": 2000.0}
+        cold_calls: list[tuple[list[str], float]] = []
+
+        def _cold_runner(argv: Sequence[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            cmd = list(argv)
+            cold_calls.append((cmd, timeout_s))
+            if "repos" in cmd and "list" in cmd:
+                cold_mono["t"] += 21.0  # cold lookup spends entire 20s budget
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"repos": [{"name": "my-proj", "remote": "https://github.com/org/repo.git"}]}), "",
+                )
+            raise AssertionError("must not invoke capabilities or reconcile after budget exhausted")
+
+        cold_auth = WorktreesWorkspaceAuthority(
+            launch_prefix=["agent-worktrees"],
+            runner=_cold_runner,
+            timeout_s=60.0,
+            clock=lambda: cold_mono["t"],
+        )
+        assert cold_auth.release_workspace_by_dedup_key(
+            "dk-cold", task_id="t-cold", repo="org/repo", timeout_budget_s=20.0
+        ) is False
+        assert len(cold_calls) == 1
+        assert cold_calls[0][1] == 20.0
     finally:
         store.close()
         bserver.shutdown()
