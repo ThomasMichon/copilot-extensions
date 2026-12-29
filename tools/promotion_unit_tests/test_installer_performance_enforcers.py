@@ -275,6 +275,131 @@ def test_enforcer2_closed_wheel_freeze_retains_dist_and_build_and_detects_mid_fr
     assert not bad_dest.exists()
 
 
+def test_enforcer2_closed_wheel_freeze_rejects_equal_length_dest_and_mtime_preserved_source_rewrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    engine = _load_installer_engine(monkeypatch)
+    plugin = tmp_path / "source" / "demo-plugin"
+    (plugin / "src" / "demo_plugin").mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "demo-plugin"\nversion = "1.0.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    src_file = plugin / "src" / "demo_plugin" / "__init__.py"
+    src_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+    class _InlineExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _InlineExecutor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+            fut: Future[Any] = Future()
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
+
+    fingerprint_mod = engine.runtime._runtime_component("versioned_runtime_fingerprint")
+    monkeypatch.setattr(fingerprint_mod, "ThreadPoolExecutor", _InlineExecutor)
+
+    # 1. Equal-length destination rewrite (VALUE = 1 -> VALUE = 2) must fail closed.
+    dest_corrupt = tmp_path / "frozen-dest-corrupt"
+
+    def _corrupt_dest_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        frozen_target = dest_corrupt / "src" / "demo_plugin" / "__init__.py"
+        frozen_target.write_text("VALUE = 2\n", encoding="utf-8")
+        return results
+
+    monkeypatch.setattr(engine, "_bounded_content_map", _corrupt_dest_map)
+    with pytest.raises(RuntimeError, match="Runtime input content changed while freezing inputs"):
+        engine.freeze_inputs(plugin, dest_corrupt, closed_wheel_source=True)
+    assert not dest_corrupt.exists()
+
+    # 2. Equal-length, mtime-preserving source rewrite must fail closed (even on Windows NTFS).
+    dest_src_rewrite = tmp_path / "frozen-src-rewrite"
+    orig_stat = src_file.lstat()
+
+    def _mtime_preserving_source_rewrite_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        src_file.write_text("VALUE = 2\n", encoding="utf-8")
+        os.utime(src_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        return results
+
+    monkeypatch.setattr(engine, "_bounded_content_map", _mtime_preserving_source_rewrite_map)
+    with pytest.raises(RuntimeError, match="Runtime input content changed while freezing inputs"):
+        engine.freeze_inputs(plugin, dest_src_rewrite, closed_wheel_source=True)
+    assert not dest_src_rewrite.exists()
+
+    # 3. Both stat sweeps report on_progress and enforce hard deadlines on fake clocks.
+    src_file.write_text("VALUE = 1\n", encoding="utf-8")
+    snapshot_mod = sys.modules["installer_wheel_snapshot"]
+    from installer_wheel_inputs import WheelDeadlineError
+
+    clock = [100.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    progress_hits = 0
+
+    def _bump_progress() -> None:
+        nonlocal progress_hits
+        progress_hits += 1
+
+    def _serial_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        return results
+
+    monkeypatch.setattr(engine, "_bounded_content_map", _serial_map)
+    dest_progress = tmp_path / "frozen-progress"
+    engine.freeze_inputs(
+        plugin, dest_progress, deadline=200.0, on_progress=_bump_progress, closed_wheel_source=True,
+    )
+    assert progress_hits >= 6
+
+    # Expiring the deadline mid-initial-sweep must fail closed immediately with WheelDeadlineError.
+    def _expiring_progress() -> None:
+        clock[0] = 250.0
+
+    dest_expired = tmp_path / "frozen-expired"
+    with pytest.raises(WheelDeadlineError):
+        snapshot_mod.snapshot_regular_file_sigs(
+            (plugin / "pyproject.toml", src_file),
+            native_path=engine._native_retained_path,
+            check_time=lambda: engine._check_deadline(200.0),
+            on_progress=_expiring_progress,
+        )
+    assert not dest_expired.exists()
+
+
 # ── Enforcer 3: Preflight subprocess-hop & -B cold-spawn accounting gate ────
 
 
