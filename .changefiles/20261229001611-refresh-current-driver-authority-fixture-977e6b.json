@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh current Driver authority fixtures for the headed survivor module",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
