@@ -104,7 +104,10 @@ async def finish_host_tasks(
     owner_stop: asyncio.Future[asyncio.Task[None]] | None, stop: Callable[[], asyncio.Task[None]] | None,
     native_child: Any,
 ) -> None:
-    if startup is not None:
+    if owner_stop is not None and owner_stop.done():
+        await asyncio.shield(owner_stop.result())
+        return
+    if startup is not None and not startup.done():
         assert owner_stop is not None and stop is not None
         async def watch_exit() -> None:
             # asyncio publishes returncode independently of pipe EOF and wait().
@@ -122,11 +125,12 @@ async def finish_host_tasks(
         if owner_stop in done:
             await asyncio.shield(owner_stop.result())
             return
-        if startup not in done:
+        # A terminal event racing unobserved commitment still owes our drain.
+        if startup not in done or child in done or server in done or native_child.returncode is not None:
             await asyncio.shield(stop())
             return
-        if not await startup:
-            return
+    if startup is not None and not await startup:
+        return
     done, _ = await asyncio.wait((server, child), return_when=asyncio.FIRST_COMPLETED)
     for task in done:
         if task is not server or not task.cancelled() or not host.closing:

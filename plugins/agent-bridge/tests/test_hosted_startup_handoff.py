@@ -275,6 +275,37 @@ async def test_child_exit_before_launcher_decision(
 
 
 @pytest.mark.asyncio
+async def test_unobserved_commit_does_not_skip_drain_on_same_wakeup() -> None:
+    exit_child, commit = asyncio.Event(), asyncio.Event()
+    native_child = SimpleNamespace(returncode=None)
+    server = asyncio.create_task(asyncio.Event().wait())
+    child_task = asyncio.create_task(exit_child.wait())
+
+    async def committed() -> bool:
+        await commit.wait()
+        return True
+
+    startup = asyncio.create_task(committed())
+    owner_stop: asyncio.Future[asyncio.Task[None]] = asyncio.get_running_loop().create_future()
+    drained = AsyncMock()
+    finished = asyncio.create_task(finish_host_tasks(
+        server, child_task, host=SimpleNamespace(closing=False), startup=startup,
+        owner_stop=owner_stop, stop=lambda: asyncio.create_task(drained()), native_child=native_child,
+    ))
+    try:
+        await asyncio.sleep(0)
+        native_child.returncode = 0
+        exit_child.set()
+        commit.set()
+        await asyncio.wait_for(finished, 2)
+        assert startup.result()
+        drained.assert_awaited_once()
+    finally:
+        server.cancel()
+        await asyncio.gather(server, child_task, startup, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("swapped", [False, True])
 @pytest.mark.parametrize("periodic", [False, True])
 async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
