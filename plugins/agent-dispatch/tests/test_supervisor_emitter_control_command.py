@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agent_dispatch import install_paths, pr_service_client, procutil, supervisor_registration
+from agent_dispatch import (
+    client_control,
+    config as dispatch_config,
+    install_paths,
+    pr_service_client,
+    procutil,
+    registrar_discovery,
+    supervisor_registration,
+)
 from agent_dispatch.producers import emitter, emitter_managed, emitter_relevance
+from agent_dispatch.registrar import RegistrarError
 from agent_dispatch.registrations import RegistrationKind
 from agent_dispatch.task_relevance_contract import emitter_spec_revision
 
@@ -93,34 +105,93 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     # 1. Absent service.env -> None.
     assert install_paths.resolve_emitter_control_token_command(tmp_path) is None
 
-    # 2. Valid declaration with variable expansion, alongside other service.env keys.
+    # 2. POSIX/systemd EnvironmentFile= parity: no $VAR expansion, strict whole-value unquoting.
+    monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
     _write_service_env(
         tmp_path,
         "# comment\n"
         "AGENT_DISPATCH_HOST=127.0.0.1\n"
         "AGENT_DISPATCH_TOKEN=sentinel-data-token\n"
         "AGENT_DISPATCH_CONTROL_TOKEN=sentinel-plaintext-never-copied\n"
-        'SENTINEL_BIN=C:/Sentinel/Bin\n'
-        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="$SENTINEL_BIN/helper.exe" get "Inert/Entry" --check\n',
+        "SENTINEL_BIN=/opt/sentinel/bin\n"
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/helper get "Inert/Entry" --lit "$SENTINEL_BIN"\n',
     )
-    resolved = install_paths.resolve_emitter_control_token_command(
-        tmp_path, base_env={"PATH": "/usr/bin"},
+    resolved_posix = install_paths.resolve_emitter_control_token_command(
+        tmp_path, base_env={"PATH": "/usr/bin", "SENTINEL_BIN": "/ignored"},
     )
-    assert resolved == '"C:/Sentinel/Bin/helper.exe" get "Inert/Entry" --check'
+    assert resolved_posix == '/opt/sentinel/helper get "Inert/Entry" --lit "$SENTINEL_BIN"'
+    assert shlex.split(resolved_posix) == ["/opt/sentinel/helper", "get", "Inert/Entry", "--lit", "$SENTINEL_BIN"]
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in os.environ
 
-    # 3. Windows %VAR% expansion parity when os.name == "nt".
+    # Systemd whole-value single and double quote stripping matches systemd EnvironmentFile=.
+    _write_service_env(
+        tmp_path,
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=\'/opt/sentinel/helper get "Inert/Entry"\'\n',
+    )
+    resolved_sq = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
+    assert resolved_sq == '/opt/sentinel/helper get "Inert/Entry"'
+    assert shlex.split(resolved_sq) == ["/opt/sentinel/helper", "get", "Inert/Entry"]
+
+    _write_service_env(
+        tmp_path,
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper get \\"Inert/Entry\\""\n',
+    )
+    resolved_dq = install_paths.resolve_emitter_control_token_command(tmp_path, base_env={})
+    assert resolved_dq == '/opt/sentinel/helper get "Inert/Entry"'
+    assert shlex.split(resolved_dq) == ["/opt/sentinel/helper", "get", "Inert/Entry"]
+
+    # Ambiguous multi-segment POSIX quotes and line continuations fail closed.
+    for bad_posix in (
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/helper" get "Inert/Entry"\n',
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/helper \\\n  get\n",
+    ):
+        _write_service_env(tmp_path, bad_posix)
+        assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+
+    # 3. Windows coordinator.ps1 parity: %VAR% expansion only (no $VAR), quotes preserved,
+    #    overwritten earlier assignments skipped, and unencodable paths fail closed.
     monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     _write_service_env(
         tmp_path,
-        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" --home "%USERPROFILE%/bin"\n',
+        "Helper=%AGENT_DISPATCH_CONTROL_TOKEN%\n"
+        "HELPER=C:/Sentinel/Clean\n"
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SystemRoot%/tool.exe" --dir "%HELPER%" --home "%USERPROFILE%/bin" --lit "$USERPROFILE"\n',
     )
     resolved_win = install_paths.resolve_emitter_control_token_command(
         tmp_path,
         base_env={"SystemRoot": "C:/Windows", "UserProfile": "C:/Users/sentinel"},
     )
-    assert resolved_win == '"C:/Windows/tool.exe" --home "C:/Users/sentinel/bin"'
-    monkeypatch.setattr(install_paths, "os", os)
+    assert resolved_win == '"C:/Windows/tool.exe" --dir "C:/Sentinel/Clean" --home "C:/Users/sentinel/bin" --lit "$USERPROFILE"'
+    assert shlex.split(resolved_win) == [
+        "C:/Windows/tool.exe", "--dir", "C:/Sentinel/Clean", "--home", "C:/Users/sentinel/bin", "--lit", "$USERPROFILE",
+    ]
+    if sys.platform == "win32":
+        # Native PowerShell coordinator.ps1 service.env parser parity check.
+        ps_host = procutil.powershell_host()
+        ps_file = tmp_path / "parse_service_env.ps1"
+        ps_file.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "$env:SystemRoot = 'C:/Windows'\n"
+            "$env:UserProfile = 'C:/Users/sentinel'\n"
+            "foreach ($line in Get-Content -LiteralPath $args[0]) {\n"
+            "  $t = $line.Trim(); if ($t -eq '' -or $t.StartsWith('#')) { continue }\n"
+            "  $kv = $t -split '=', 2\n"
+            "  if ($kv.Count -eq 2) { [Environment]::SetEnvironmentVariable($kv[0].Trim(), [Environment]::ExpandEnvironmentVariables($kv[1].Trim()), 'Process') }\n"
+            "}\n"
+            "[Console]::Out.Write($env:AGENT_DISPATCH_CONTROL_TOKEN_COMMAND)\n",
+            encoding="utf-8",
+        )
+        completed = subprocess.run(
+            [ps_host, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps_file), str(tmp_path / "service.env")],
+            capture_output=True, text=True, check=True, timeout=30, **procutil.no_window_kwargs(),
+        )
+        assert shlex.split(completed.stdout) == shlex.split(resolved_win)
+
+    # Unencodable surrogate-escaped env value returns None rather than raising UnicodeEncodeError.
+    _write_service_env(tmp_path, "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=%SURROGATE_DIR%/helper\n")
+    assert install_paths.resolve_emitter_control_token_command(
+        tmp_path, base_env={"SURROGATE_DIR": "/bad/\udcff/dir"},
+    ) is None
 
     # 4. Plaintext AGENT_DISPATCH_CONTROL_TOKEN alone (no _COMMAND) -> None!
     _write_service_env(tmp_path, "AGENT_DISPATCH_CONTROL_TOKEN=sentinel-plaintext-only\n")
@@ -130,18 +201,18 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     for tainted_content, base in (
         (
             "AGENT_DISPATCH_CONTROL_TOKEN=sentinel-secret\n"
-            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=printf %s "$AGENT_DISPATCH_CONTROL_TOKEN"\n',
+            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=printf %s "%AGENT_DISPATCH_CONTROL_TOKEN%"\n',
             {},
         ),
         (
             "AGENT_DISPATCH_TOKEN=sentinel-data\n"
-            "STEP1=$AGENT_DISPATCH_TOKEN\n"
-            "STEP2=$STEP1\n"
-            "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo $STEP2\n",
+            "STEP1=%AGENT_DISPATCH_TOKEN%\n"
+            "STEP2=%STEP1%\n"
+            "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo %STEP2%\n",
             {},
         ),
         (
-            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo "${AGENT_DISPATCH_SHARED_CONTROL_TOKEN}"\n',
+            'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo "%AGENT_DISPATCH_SHARED_CONTROL_TOKEN%"\n',
             {"AGENT_DISPATCH_SHARED_CONTROL_TOKEN": "sentinel-shared-secret"},
         ),
     ):
@@ -151,19 +222,20 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     # 4c. Bounded transitive expansion: reject expansion bombs, ignore unrelated huge vars!
     bomb_lines = ["B0=" + ("x" * 128)]
     for i in range(1, 10):
-        bomb_lines.append(f"B{i}=$B{i - 1}$B{i - 1}")
+        bomb_lines.append(f"B{i}=%B{i - 1}%%B{i - 1}%")
     # Unrelated bomb does not affect a clean command.
     _write_service_env(
         tmp_path,
-        "\n".join([*bomb_lines, "SAFE_BIN=/opt/sentinel", 'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="$SAFE_BIN/helper" get\n']),
+        "\n".join([*bomb_lines, "SAFE_BIN=C:/Sentinel/Bin", 'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="%SAFE_BIN%/helper.exe" get\n']),
     )
-    assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) == '"/opt/sentinel/helper" get'
+    assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) == '"C:/Sentinel/Bin/helper.exe" get'
     # Bomb referenced by AGENT_DISPATCH_CONTROL_TOKEN_COMMAND fails closed.
     _write_service_env(
         tmp_path,
-        "\n".join([*bomb_lines, "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo $B9\n"]),
+        "\n".join([*bomb_lines, "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=echo %B9%\n"]),
     )
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+    monkeypatch.setattr(install_paths, "os", os)
 
     # 4d. Windows/handle owner rejection fails closed.
     _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
@@ -172,14 +244,20 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
     monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", orig_owner_check)
 
-    # 5. Empty, unparseable quotes, and malformed service.env lines -> fail closed (None).
+    # 5. Empty, empty-executable, unparseable quotes, and malformed service.env lines -> fail closed (None).
     for bad_content in (
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=   \n",
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="" --flag\n',
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="   " --flag\n',
         'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="unterminated quote\n',
         "NOT A VALID ENV LINE\nAGENT_DISPATCH_CONTROL_TOKEN_COMMAND=sentinel-cmd\n",
     ):
         _write_service_env(tmp_path, bad_content)
         assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+
+    # 5b. Existing profile readers still enforce regular-file validation in _parse_env_file().
+    with pytest.raises(RegistrarError, match="regular file"):
+        registrar_discovery._parse_env_file(tmp_path, strict=True, content=b"A=1\n")
 
     # 6. Oversized service.env -> fail closed (None).
     _write_service_env(
@@ -219,6 +297,8 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
         "AGENT_DISPATCH_URL",
         "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_ROUTING_DIR",
+        "AGENT_DISPATCH_RUN_DIR",
         "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
         "AGENT_DISPATCH_TASK_AUTHORITY",
         "UNRELATED_SERVICE_VAR",
@@ -235,34 +315,41 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     monkeypatch.setattr(supervisor_registration, "spawn_instance", _fake_spawn)
     launcher = supervisor_registration.SubprocessLauncher(cwd=str(tmp_path))
 
-    # 1. Entitled local pr_service_reviewer emitter with relevance -> valid spec + pinned local authority!
+    # 1. Entitled local pr_service_reviewer emitter with relevance -> valid spec + --local CLI pin!
     pr_reg = _pr_reviewer_emitter_reg(with_relevance=True)
     emitter.validate_spec(pr_reg["spec"], resolve_resources=False)
     pr_cmd = supervisor_registration.build_command(
         pr_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "pr.emitter.json"),
     )
     launcher.launch(pr_reg, pr_cmd)
-    env1 = launched[-1][1].get("env")
+    cmd1, kw1 = launched[-1]
+    assert "--local" in cmd1 and cmd1.index("--local") < cmd1.index("emitter")
+    env1 = kw1.get("env")
     assert isinstance(env1, dict)
     assert env1["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
-    assert env1["AGENT_DISPATCH_TASK_AUTHORITY"] == "local"
+    assert env1[install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV] == str(tmp_path)
+    assert env1["AGENT_DISPATCH_ROUTING_DIR"] == str(tmp_path)
+    assert env1["AGENT_DISPATCH_RUN_DIR"] == str(tmp_path / "run")
+    assert "AGENT_DISPATCH_TASK_AUTHORITY" not in env1
     assert "AGENT_DISPATCH_HOST" not in env1
     assert "AGENT_DISPATCH_TOKEN" not in env1
     assert "UNRELATED_SERVICE_VAR" not in env1
     assert "AGENT_DISPATCH_CONTROL_TOKEN" not in env1
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in os.environ
 
-    # 2. Entitled local command emitter with relevance -> valid spec + pinned local authority!
+    # 2. Entitled local command emitter with relevance -> valid spec + --local CLI pin!
     cmd_reg = _command_emitter_reg(with_relevance=True)
     emitter.validate_spec(cmd_reg["spec"], resolve_resources=False)
     cmd_argv = supervisor_registration.build_command(
         cmd_reg, python="python", materialize=lambda _k, _s: str(tmp_path / "cmd.emitter.json"),
     )
     launcher.launch(cmd_reg, cmd_argv)
-    env2 = launched[-1][1].get("env")
+    cmd2, kw2 = launched[-1]
+    assert "--local" in cmd2 and cmd2.index("--local") < cmd2.index("emitter")
+    env2 = kw2.get("env")
     assert isinstance(env2, dict)
     assert env2["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == SENTINEL_CMD
-    assert env2["AGENT_DISPATCH_TASK_AUTHORITY"] == "local"
+    assert "AGENT_DISPATCH_TASK_AUTHORITY" not in env2
     assert "UNRELATED_SERVICE_VAR" not in env2
 
     # 3. Non-entitled units MUST NOT receive env injection from service.env!
@@ -383,11 +470,14 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
         launcher.launch(reg, cmd)
         assert launched[-1][1].get("env") is None, f"unexpected env injection for {reg['id']} / {cmd}"
 
-    # 4. Non-local authority, explicit URL/ENDPOINT, or WSL Windows-client mode -> no local injection!
+    # 4. Non-local authority, explicit URL/ENDPOINT, redirected ROUTING/RUN dirs, or WSL client -> no injection!
+    foreign_dir = tmp_path / "foreign-install"
     for env_key, env_val in (
         ("AGENT_DISPATCH_TASK_AUTHORITY", "central"),
         ("AGENT_DISPATCH_URL", "http://remote.example:9847"),
         ("AGENT_DISPATCH_ENDPOINT", "http://127.0.0.1:9999"),
+        ("AGENT_DISPATCH_ROUTING_DIR", str(foreign_dir)),
+        ("AGENT_DISPATCH_RUN_DIR", str(foreign_dir / "run")),
         ("AGENT_DISPATCH_WSL_WINDOWS_CLIENT", "1"),
     ):
         monkeypatch.setenv(env_key, env_val)
@@ -399,6 +489,71 @@ def test_subprocess_launcher_forwards_control_command_only_to_entitled_local_rel
     monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "explicit-operator-sentinel")
     launcher.launch(pr_reg, pr_cmd)
     assert launched[-1][1].get("env") is None
+
+
+def test_forwarded_control_command_binds_strictly_to_discovered_installation_coordinator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A supervisor-forwarded control command is supplied ONLY when local discovery verifies
+    the bound installation's coordinator URL, never on fallback host:port or redirected dirs."""
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", SENTINEL_CMD)
+    monkeypatch.setenv(install_paths.CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV, str(tmp_path))
+    monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
+    monkeypatch.setattr(dispatch_config, "_windows_application_discovery", lambda: False)
+
+    def _resolver() -> str:
+        return "sentinel-token"
+
+    local_args = argparse.Namespace(local=True, url=None, shared=False, control_token=None)
+
+    # 1. Verified routing URL from the bound installation -> allowed!
+    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: "http://127.0.0.1:54321")
+    monkeypatch.setattr(dispatch_config, "_discover_local_endpoint", lambda: None)
+    assert (
+        client_control.control_token_source(
+            local_args, _resolver, target_url="http://127.0.0.1:54321",
+        )
+        is _resolver
+    )
+
+    # 2. Target URL mismatches discovered URL -> withheld!
+    assert (
+        client_control.control_token_source(
+            local_args, _resolver, target_url="http://127.0.0.1:9847",
+        )
+        is None
+    )
+
+    # 3. Discovery falls back (neither routing nor rendezvous established) -> withheld!
+    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: None)
+    assert (
+        client_control.control_token_source(
+            local_args, _resolver, target_url="http://127.0.0.1:9847",
+        )
+        is None
+    )
+
+    # 4. Redirected ROUTING_DIR or RUN_DIR -> withheld even when routing_url answers!
+    monkeypatch.setattr(dispatch_config, "_routing_url", lambda: "http://127.0.0.1:54321")
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path / "other"))
+    assert (
+        client_control.control_token_source(
+            local_args, _resolver, target_url="http://127.0.0.1:54321",
+        )
+        is None
+    )
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(tmp_path / "other-run"))
+    assert (
+        client_control.control_token_source(
+            local_args, _resolver, target_url="http://127.0.0.1:54321",
+        )
+        is None
+    )
 
 
 def test_emitter_external_subprocesses_strip_control_credentials(

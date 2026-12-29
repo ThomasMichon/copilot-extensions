@@ -16,6 +16,7 @@ import argparse
 import os
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
 
 from .client_errors import DispatchError
@@ -25,14 +26,93 @@ from .client_errors import DispatchError
 ControlTokenSource = str | Callable[[], str | None] | None
 
 
+def _discovered_installation_coordinator_url(*, token: str | None = None) -> str | None:
+    """Return the selected installation's verified local coordinator URL, or None if unestablished."""
+    from . import config as cfg_mod
+
+    if (os.environ.get(cfg_mod.ENDPOINT_ENV) or "").strip():
+        return None
+    if cfg_mod._windows_application_discovery():
+        from .windows_application_endpoint import selected_url
+
+        return selected_url(
+            cfg_mod.routing_dir(),
+            cfg_mod.run_dir(),
+            client_observation=True,
+            token=token or cfg_mod.client_token(),
+        )
+    try:
+        from .netinfo import is_wsl
+
+        if is_wsl() and cfg_mod.wsl_windows_client():
+            return None
+        routed = cfg_mod._routing_url()
+        if routed:
+            return routed
+        ep = cfg_mod._discover_local_endpoint()
+        if ep is not None and ep.transport == "tcp":
+            host, port = ep.tcp_host_port
+            return f"http://{host}:{port}"
+    except Exception:
+        return None
+    return None
+
+
+def _forwarded_control_command_allowed(
+    args: object,
+    *,
+    shared: bool,
+    target_url: str | None,
+    token: str | None,
+) -> bool:
+    """Allow a supervisor-forwarded local control command only for its bound installation."""
+    from . import config as cfg_mod
+    from .client_authority import client_authority
+    from .install_paths import (
+        CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
+        _get_env_key,
+        install_dir,
+        normalized_path,
+    )
+
+    bound_raw = (_get_env_key(os.environ, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV) or "").strip()
+    if not bound_raw:
+        return True
+    if shared or getattr(args, "url", None) or getattr(args, "shared", False):
+        return False
+    if isinstance(args, argparse.Namespace):
+        if client_authority(args) != "local":
+            return False
+    elif not getattr(args, "local", False):
+        return False
+    if not target_url:
+        return False
+    bound_root = Path(bound_raw).expanduser()
+    if (
+        normalized_path(install_dir()) != normalized_path(bound_root)
+        or normalized_path(cfg_mod.routing_dir()) != normalized_path(bound_root)
+        or normalized_path(cfg_mod.run_dir()) != normalized_path(bound_root / "run")
+    ):
+        return False
+    discovered = _discovered_installation_coordinator_url(token=token)
+    return bool(discovered and discovered.rstrip("/") == target_url.rstrip("/"))
+
+
 def control_token_source(
-    args: object, resolve: Callable[[], str | None], *, shared: bool = False,
+    args: object,
+    resolve: Callable[[], str | None],
+    *,
+    shared: bool = False,
+    target_url: str | None = None,
+    token: str | None = None,
 ) -> ControlTokenSource:
     """An explicit ``--control-token``, else ``resolve``, deferred only for a fetch command.
 
     A direct value (or no configured source) costs nothing, so it is resolved
     now; only ``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN_COMMAND`` is postponed
-    until the first control call.
+    until the first control call. When the command was supervisor-forwarded for
+    a specific local installation, withhold it unless local discovery verifies
+    that installation's own coordinator destination.
     """
     explicit: str | None = getattr(args, "control_token", None)
     if explicit:
@@ -41,6 +121,10 @@ def control_token_source(
         "AGENT_DISPATCH_SHARED_CONTROL_TOKEN" if shared else "AGENT_DISPATCH_CONTROL_TOKEN"
     )
     if not os.environ.get(direct_var) and os.environ.get(direct_var + "_COMMAND"):
+        if not shared and not _forwarded_control_command_allowed(
+            args, shared=shared, target_url=target_url, token=token,
+        ):
+            return None
         return resolve
     return resolve()
 

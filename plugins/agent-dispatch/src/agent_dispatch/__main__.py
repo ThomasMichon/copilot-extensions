@@ -367,7 +367,7 @@ def _client(
     )
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
-        shared=use_shared_control,
+        shared=use_shared_control, target_url=url, token=token,
     )
     return DispatchClient(url, token=token, control_token=control)
 

@@ -640,9 +640,11 @@ def _emitter_entitled_to_local_control_command(
     reg: Mapping[str, Any],
     cmd: Sequence[str],
     env: Mapping[str, str],
+    *,
+    root: Path | None = None,
 ) -> bool:
     """True only for local relevance-enabled ``emitter serve`` registrations needing control authority."""
-    from .install_paths import CONTROL_TOKEN_COMMAND_ENV, _get_env_key
+    from .install_paths import CONTROL_TOKEN_COMMAND_ENV, _get_env_key, normalized_path
 
     if reg.get("kind") != RegistrationKind.EMITTER:
         return False
@@ -712,11 +714,35 @@ def _emitter_entitled_to_local_control_command(
         "1", "true", "yes", "on",
     }:
         return False
+    if root is not None:
+        routing_override = (_get_env_key(env, "AGENT_DISPATCH_ROUTING_DIR") or "").strip()
+        if routing_override and normalized_path(Path(routing_override)) != normalized_path(root):
+            return False
+        run_override = (_get_env_key(env, "AGENT_DISPATCH_RUN_DIR") or "").strip()
+        if run_override and normalized_path(Path(run_override)) != normalized_path(root / "run"):
+            return False
     if (_get_env_key(env, "AGENT_DISPATCH_CONTROL_TOKEN") or "").strip():
         return False
     if (_get_env_key(env, CONTROL_TOKEN_COMMAND_ENV) or "").strip():
         return False
     return True
+
+
+def _pin_local_cli_flag(command: list[str]) -> list[str]:
+    """Ensure ``--local`` is present before ``emitter`` without mutating server-visible env."""
+    idx = 1
+    if "-m" in command:
+        mod_idx = command.index("-m")
+        if mod_idx + 1 < len(command) and command[mod_idx + 1] == "agent_dispatch":
+            idx = mod_idx + 2
+    sub_idx = idx
+    while sub_idx < len(command) and command[sub_idx].startswith("-"):
+        flag = command[sub_idx]
+        if flag == "--local":
+            return command
+        opt, has_eq, _ = flag.partition("=")
+        sub_idx += 1 if (has_eq or opt not in {"--token"}) else 2
+    return [*command[:idx], "--local", *command[idx:]]
 
 
 def _registration_child_env(
@@ -729,19 +755,24 @@ def _registration_child_env(
     """Forward ONLY the declared local control-command reference to entitled relevance emitters."""
     from .install_paths import (
         CONTROL_TOKEN_COMMAND_ENV,
+        CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
+        INSTALL_DIR_ENV,
         _set_env_key,
         resolve_emitter_control_token_command,
     )
 
     source_env = os.environ if base_env is None else base_env
-    if not _emitter_entitled_to_local_control_command(reg, cmd, source_env):
+    if not _emitter_entitled_to_local_control_command(reg, cmd, source_env, root=root):
         return None
     command_ref = resolve_emitter_control_token_command(root, base_env=source_env)
     if not command_ref:
         return None
     child_env = dict(source_env)
     _set_env_key(child_env, CONTROL_TOKEN_COMMAND_ENV, command_ref)
-    _set_env_key(child_env, "AGENT_DISPATCH_TASK_AUTHORITY", "local")
+    _set_env_key(child_env, INSTALL_DIR_ENV, str(root))
+    _set_env_key(child_env, "AGENT_DISPATCH_ROUTING_DIR", str(root))
+    _set_env_key(child_env, "AGENT_DISPATCH_RUN_DIR", str(root / "run"))
+    _set_env_key(child_env, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV, str(root))
     return child_env
 
 
@@ -774,6 +805,8 @@ class SubprocessLauncher:
                     "agent_dispatch_install_dir=" + str(dispatch_root),
                 ]
         child_env = _registration_child_env(reg, command, root=dispatch_root)
+        if child_env is not None:
+            command = _pin_local_cli_flag(command)
         spec = DaemonInstanceSpec(
             "agent-dispatch-registration", root,
             Path(__file__).resolve(),

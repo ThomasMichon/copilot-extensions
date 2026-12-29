@@ -19,15 +19,20 @@ if TYPE_CHECKING:
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 CONTROL_TOKEN_COMMAND_ENV = "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"
+CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV = "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT"
 _CONTROL_CREDENTIAL_ENV_KEYS = frozenset({
     "AGENT_DISPATCH_CONTROL_TOKEN",
     "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
     "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
     "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
+    CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV,
 })
 _MAX_SERVICE_ENV_BYTES = 64 * 1024
 _MAX_EXPANDED_VALUE_LEN = 8 * 1024
 _MAX_TOTAL_EXPANDED_BYTES = 64 * 1024
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_WINDOWS_PERCENT_ENV_REFERENCE = re.compile(r"%([^%]+)%")
+_SYSTEMD_DQ_ESCAPES = {'"': '"', "\\": "\\", "'": "'", "$": "$", "`": "`"}
 _DISALLOWED_COMMAND_EXPANSION_KEYS = frozenset({
     "AGENT_DISPATCH_TOKEN",
     "AGENT_DISPATCH_TOKEN_COMMAND",
@@ -264,6 +269,7 @@ def coordinator_service_environment(
 ) -> dict[str, str]:
     """Select the coordinator registrar independently of its initiating profile."""
     env = dict(inherited)
+    _del_env_key(env, CONTROL_TOKEN_COMMAND_INSTALL_ROOT_ENV)
     key = "AGENT_DISPATCH_REGISTRAR_DIR"
     if os.name == "nt":
         env = {name: value for name, value in env.items() if name.upper() != key}
@@ -620,33 +626,72 @@ def strip_control_credential_env(env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k not in _CONTROL_CREDENTIAL_ENV_KEYS}
 
 
-def _extract_service_env_refs(value: str, *, windows: bool) -> list[str]:
-    pattern = _WINDOWS_ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
-    refs: list[str] = []
-    for match in pattern.finditer(value):
-        token = match.group(0)
-        if windows:
-            if token.startswith("'") or match.group("unclosed") is not None or token in ("$$", "%%"):
-                continue
-            name = next(group for group in match.groups() if group is not None).upper()
-        else:
-            if match.lastgroup == "unclosed":
-                continue
-            name = match.group(1)
-            if name.startswith("{"):
-                name = name[1:-1]
-        refs.append(name)
-    return refs
+def _parse_service_env_assignments(
+    raw_bytes: bytes, *, windows: bool,
+) -> list[tuple[str, str]] | None:
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if not windows and any(line.rstrip().endswith("\\") for line in lines):
+        return None
+    assignments: list[tuple[str, str]] = []
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "=" not in s:
+            return None
+        key, value = s.split("=", 1)
+        clean_key = key.strip()
+        if _ENV_KEY_RE.fullmatch(clean_key) is None:
+            return None
+        assignments.append((clean_key.upper() if windows else clean_key, value.strip()))
+    return assignments
 
 
-def _expand_service_env_value_bounded(
-    value: str, env: Mapping[str, str], *, windows: bool, max_len: int,
+def _parse_systemd_env_value(raw_value: str) -> str | None:
+    """Parse one systemd ``EnvironmentFile=`` value (no variable expansion; strict unquoting)."""
+    if not raw_value:
+        return ""
+    if raw_value[0] == "'":
+        if len(raw_value) < 2 or raw_value[-1] != "'" or "'" in raw_value[1:-1]:
+            return None
+        return raw_value[1:-1]
+    if raw_value[0] == '"':
+        out: list[str] = []
+        idx = 1
+        end = len(raw_value)
+        while idx < end:
+            ch = raw_value[idx]
+            if ch == "\\":
+                if idx + 1 >= end:
+                    return None
+                mapped = _SYSTEMD_DQ_ESCAPES.get(raw_value[idx + 1])
+                if mapped is None:
+                    return None
+                out.append(mapped)
+                idx += 2
+            elif ch == '"':
+                return "".join(out) if idx == end - 1 else None
+            else:
+                out.append(ch)
+                idx += 1
+        return None
+    if "\\" in raw_value:
+        return None
+    return raw_value
+
+
+def _expand_windows_percent_bounded(
+    value: str, env: Mapping[str, str], *, max_len: int,
 ) -> str | None:
-    pattern = _WINDOWS_ENV_REFERENCE if windows else _POSIX_ENV_REFERENCE
+    """Expand ``%VAR%`` references identically to .NET ``ExpandEnvironmentVariables``."""
     parts: list[str] = []
     pos = 0
     total_len = 0
-    for match in pattern.finditer(value):
+    for match in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(value):
         start, end = match.span()
         if start > pos:
             chunk = value[pos:start]
@@ -655,22 +700,7 @@ def _expand_service_env_value_bounded(
                 return None
             parts.append(chunk)
         token = match.group(0)
-        if windows:
-            if token.startswith("'") or match.group("unclosed") is not None:
-                replacement = token
-            elif token in ("$$", "%%"):
-                replacement = token[0]
-            else:
-                name = next(group for group in match.groups() if group is not None).upper()
-                replacement = env.get(name, token)
-        else:
-            if match.lastgroup == "unclosed":
-                replacement = token
-            else:
-                name = match.group(1)
-                if name.startswith("{"):
-                    name = name[1:-1]
-                replacement = env.get(name, token)
+        replacement = env.get(match.group(1).upper(), token)
         total_len += len(replacement)
         if total_len > max_len:
             return None
@@ -683,6 +713,13 @@ def _expand_service_env_value_bounded(
             return None
         parts.append(tail)
     return "".join(parts)
+
+
+def _utf8_byte_length(text: str) -> int | None:
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
 
 
 def _stat_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -816,56 +853,71 @@ def resolve_emitter_control_token_command(
     raw_bytes = _read_trusted_service_env_bytes(env_file)
     if raw_bytes is None:
         return None
-    from .registrar_discovery import _parse_env_file
-
-    try:
-        raw_service = _parse_env_file(env_file, strict=True, content=raw_bytes)
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
     windows = os.name == "nt"
-    items = [(key.upper() if windows else key, value) for key, value in raw_service.items()]
+    items = _parse_service_env_assignments(raw_bytes, windows=windows)
+    if items is None:
+        return None
     target_idx = -1
     for idx, (norm_key, _value) in enumerate(items):
         if norm_key == CONTROL_TOKEN_COMMAND_ENV:
             target_idx = idx
     if target_idx < 0:
         return None
-    needed_keys: set[str] = {CONTROL_TOKEN_COMMAND_ENV}
-    needed_indices: list[int] = []
-    for idx in range(target_idx, -1, -1):
-        norm_key, raw_value = items[idx]
-        if norm_key not in needed_keys:
-            continue
-        if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_value):
-            return None
-        needed_indices.append(idx)
-        for ref in _extract_service_env_refs(raw_value, windows=windows):
-            if ref.upper() in _DISALLOWED_COMMAND_EXPANSION_KEYS:
-                return None
-            needed_keys.add(ref)
-    needed_indices.reverse()
-    source = os.environ if base_env is None else base_env
-    scratch = {
-        (k.upper() if windows else k): v
-        for k, v in source.items()
-        if k.upper() not in _DISALLOWED_COMMAND_EXPANSION_KEYS
-    }
-    scratch[INSTALL_DIR_ENV] = str(root)
-    total_expanded_bytes = 0
     expanded: str | None = None
-    for idx in needed_indices:
-        norm_key, raw_value = items[idx]
-        val = _expand_service_env_value_bounded(
-            raw_value, scratch, windows=windows, max_len=_MAX_EXPANDED_VALUE_LEN,
-        )
-        if val is None:
+    if windows:
+        needed_keys: set[str] = {CONTROL_TOKEN_COMMAND_ENV}
+        needed_indices: list[int] = []
+        for idx in range(target_idx, -1, -1):
+            norm_key, raw_value = items[idx]
+            if norm_key not in needed_keys:
+                continue
+            needed_keys.discard(norm_key)
+            if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_value):
+                return None
+            needed_indices.append(idx)
+            for match in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(raw_value):
+                ref = match.group(1).upper()
+                if ref in _DISALLOWED_COMMAND_EXPANSION_KEYS:
+                    return None
+                needed_keys.add(ref)
+        needed_indices.reverse()
+        source = os.environ if base_env is None else base_env
+        scratch = {
+            k.upper(): v
+            for k, v in source.items()
+            if k.upper() not in _DISALLOWED_COMMAND_EXPANSION_KEYS
+        }
+        scratch[INSTALL_DIR_ENV] = str(root)
+        total_expanded_bytes = 0
+        for idx in needed_indices:
+            norm_key, raw_value = items[idx]
+            val = _expand_windows_percent_bounded(
+                raw_value, scratch, max_len=_MAX_EXPANDED_VALUE_LEN,
+            )
+            if val is None:
+                return None
+            encoded_len = _utf8_byte_length(val)
+            if encoded_len is None:
+                return None
+            total_expanded_bytes += encoded_len
+            if total_expanded_bytes > _MAX_TOTAL_EXPANDED_BYTES:
+                return None
+            scratch[norm_key] = val
+            if idx == target_idx:
+                expanded = val
+    else:
+        raw_target = items[target_idx][1]
+        if _DISALLOWED_CREDENTIAL_REF_RE.search(raw_target):
             return None
-        total_expanded_bytes += len(val.encode("utf-8"))
-        if total_expanded_bytes > _MAX_TOTAL_EXPANDED_BYTES:
+        parsed = _parse_systemd_env_value(raw_target)
+        if parsed is None or _DISALLOWED_CREDENTIAL_REF_RE.search(parsed):
             return None
-        scratch[norm_key] = val
-        if idx == target_idx:
-            expanded = val
+        if len(parsed) > _MAX_EXPANDED_VALUE_LEN:
+            return None
+        encoded_len = _utf8_byte_length(parsed)
+        if encoded_len is None or encoded_len > _MAX_TOTAL_EXPANDED_BYTES:
+            return None
+        expanded = parsed
     if not isinstance(expanded, str):
         return None
     cleaned = expanded.strip()
@@ -875,7 +927,7 @@ def resolve_emitter_control_token_command(
         argv = shlex.split(cleaned)
     except ValueError:
         return None
-    return cleaned if argv else None
+    return cleaned if (argv and argv[0].strip()) else None
 
 
 def resolve_plan_supervisor_environment(
