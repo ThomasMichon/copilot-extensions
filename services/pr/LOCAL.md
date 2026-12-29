@@ -142,6 +142,16 @@ promised retry time. An admitted stale-pending recovery can report
 Neither is a credential-budget deferral or a promise that the provider will
 be reached at that time. The next ordinary observation still owns the retry.
 
+For selected GitHub targets with stale-pending recovery enabled, passive
+`coverage` also includes `snapshot_recovery_slots_remaining`: the number of
+unused active-journal receipts before accounting for in-flight queries. A
+shrinking count is an early warning, not a readiness signal. When existing
+pending scopes reserve all headroom, or a full journal prevents settlement, the
+limiting reason is `snapshot_recovery_capacity` with no retry time. Inspect the
+recovery history and pending state through the existing owner procedure; use
+explicit stopped-owner archive and readback for a full journal with a pending
+fence. The diagnostic does not change readiness or restart observation.
+
 Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
 --target example-github` (optionally `--number`) for
 `{facts, observed_at, freshness, complete, generation, retry_at, more, next_after}`.

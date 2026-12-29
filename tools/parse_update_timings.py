@@ -40,8 +40,12 @@ _TS_ISO_RE = re.compile(
     r"^\[(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\]\s*(?P<body>.*)$"
 )
 _DURATION_RE = re.compile(r"\[duration\s+(?P<sec>\d+(?:\.\d+)?)s\]")
+_ELAPSED_RE = re.compile(r"\[elapsed\s+\d+(?:\.\d+)?s\]")
 _PHASE_DONE_RE = re.compile(
     r"^update/(?:engine/|manager/)?(?P<phase>[a-zA-Z0-9_.-]+)\s+(?P<state>done|failed|current|skipped)\b"
+)
+_APP_PREFIX_RE = re.compile(
+    r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\b"
 )
 _APP_START_RE = re.compile(
     r"^update/engine/(?:runtime_reconcile|engine_runtime|module_update)/(?P<app>[a-zA-Z0-9_.-]+)\s+starting\b"
@@ -158,6 +162,7 @@ def parse_log_text(
     saw_noop_completion = False
 
     current_attempt: str | None = None
+    active_app_attempts: dict[str, str] = {}
     app_attempt_counts: dict[str, int] = {}
     explicit_missing_diag = False
     timeout_attempts: set[str] = set()
@@ -167,7 +172,14 @@ def parse_log_text(
         line = raw_line.rstrip("\r\n")
         parsed = _parse_timestamp_seconds(line, prev_ts, day_offset)
         body_for_diag = line
-        line_attempt = current_attempt or "__global__"
+        if len(active_app_attempts) == 1:
+            line_attempt = next(iter(active_app_attempts.values()))
+        elif len(active_app_attempts) > 1:
+            # Multiple concurrent apps are running; unprefixed lines are ambiguous
+            # and must never satisfy another app's diagnostics completeness check.
+            line_attempt = "__ambiguous__"
+        else:
+            line_attempt = current_attempt or "__global__"
         if parsed is not None:
             ts_sec, day_offset, raw_ts, body = parsed
             body_for_diag = body
@@ -192,8 +204,16 @@ def parse_log_text(
             if start_match:
                 app_name = start_match.group("app")
                 app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
-                current_attempt = f"{app_name}#{app_attempt_counts[app_name]}"
-                line_attempt = current_attempt
+                attempt_id = f"{app_name}#{app_attempt_counts[app_name]}"
+                active_app_attempts[app_name] = attempt_id
+                current_attempt = attempt_id
+                line_attempt = attempt_id
+            else:
+                prefix_match = _APP_PREFIX_RE.match(body)
+                if prefix_match is not None:
+                    prefixed_app = prefix_match.group("app")
+                    if prefixed_app in active_app_attempts:
+                        line_attempt = active_app_attempts[prefixed_app]
 
             if _MANAGER_UPDATED_RE.match(body):
                 manager_updated = True
@@ -209,13 +229,16 @@ def parse_log_text(
             dur_match = _DURATION_RE.search(body)
             duration_s = float(dur_match.group("sec")) if dur_match else None
 
-            app_match = _APP_DONE_RE.match(body)
+            app_match = None if _ELAPSED_RE.search(body) else _APP_DONE_RE.match(body)
             if app_match:
                 app_name = app_match.group("app")
                 app_state = app_match.group("state")
                 detail = app_match.group("detail").strip()
                 detail_clean = _DURATION_RE.sub("", detail).strip()
-                if current_attempt is not None and current_attempt.startswith(f"{app_name}#"):
+                active = active_app_attempts.pop(app_name, None)
+                if active is not None:
+                    line_attempt = active
+                elif current_attempt is not None and current_attempt.startswith(f"{app_name}#"):
                     line_attempt = current_attempt
                 else:
                     app_attempt_counts[app_name] = app_attempt_counts.get(app_name, 0) + 1
@@ -241,6 +264,7 @@ def parse_log_text(
             else:
                 phase_match = _PHASE_DONE_RE.match(body)
                 if phase_match:
+                    active_app_attempts.clear()
                     current_attempt = None
                     if duration_s is not None:
                         phase_name = phase_match.group("phase")

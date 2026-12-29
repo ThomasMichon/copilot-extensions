@@ -1331,3 +1331,70 @@ def test_enforcer5_progress_heartbeats_keep_log_silence_within_budget(
     assert ledger["max_log_silence_s"] <= 15.01
     cfg = bloat.load_config(REPO / "tools" / "installer-performance-budget.json")
     assert bloat.check_timings_ledger(ledger, cfg) == []
+
+
+def test_enforcer4_interleaved_parallel_reconcile_attributes_diagnostics_per_app() -> None:
+    # Parallel runtime_reconcile emits interleaved app lines:
+    # agent-bridge starts, agent-dispatch starts, agent-bridge captures diagnostics
+    # and times out cleanly, while agent-dispatch succeeds -> missing_diagnostics is False.
+    ok_interleaved = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge installer diagnostics captured [elapsed 9.9s]",
+        "[08:00:11.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 10.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch done OK [duration 11.8s]",
+        "[08:00:12.100Z] update/engine/runtime_reconcile done [duration 12.1s]",
+    ])
+    ledger_ok = timings.parse_log_text(ok_interleaved)
+    assert ledger_ok["changed_apps"] == ["agent-dispatch"]
+    assert ledger_ok["failed_apps"] == ["agent-bridge"]
+    assert ledger_ok["missing_diagnostics"] is False
+
+    # Conversely, if agent-dispatch captures diagnostics but agent-bridge times out
+    # WITHOUT diagnostics, missing_diagnostics must remain True (no cross-app masking).
+    missing_interleaved = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-dispatch installer diagnostics captured [elapsed 9.8s]",
+        "[08:00:11.000Z] update/engine/runtime_reconcile/agent-bridge failed timed out [duration 10.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch failed timed out [duration 11.8s]",
+    ])
+    ledger_missing = timings.parse_log_text(missing_interleaved)
+    assert ledger_missing["failed_apps"] == ["agent-bridge", "agent-dispatch"]
+    assert ledger_missing["missing_diagnostics"] is True
+
+    # Interleaved raw (unprefixed) diagnostics emitted while both A and B are active
+    # are ambiguous and must NOT satisfy B's diagnostics completeness when B times out.
+    ambiguous_raw = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "installer diagnostics captured",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 9.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch failed timed out [duration 11.8s]",
+    ])
+    ledger_ambiguous = timings.parse_log_text(ambiguous_raw)
+    assert ledger_ambiguous["changed_apps"] == ["agent-bridge"]
+    assert ledger_ambiguous["failed_apps"] == ["agent-dispatch"]
+    assert ledger_ambiguous["missing_diagnostics"] is True
+
+    # Producer-shaped [elapsed ...] progress lines with "done"/"failed" (e.g. from
+    # HumanOperation translating legacy [OK]/[FAIL] installer lines) must NOT pop
+    # agent-bridge out of active_app_attempts prematurely; otherwise raw diagnostics
+    # emitted while both apps are still running would be misattributed to agent-dispatch.
+    elapsed_progress_interleaved = "\n".join([
+        "[08:00:00.000Z] update/engine/runtime_reconcile starting [elapsed 0.0s]",
+        "[08:00:00.100Z] update/engine/runtime_reconcile/agent-bridge starting [elapsed 0.0s]",
+        "[08:00:00.200Z] update/engine/runtime_reconcile/agent-dispatch starting [elapsed 0.0s]",
+        "[08:00:05.000Z] update/engine/runtime_reconcile/agent-bridge done staged wheel [elapsed 4.9s]",
+        "installer diagnostics captured",
+        "[08:00:10.000Z] update/engine/runtime_reconcile/agent-bridge done OK [duration 9.9s]",
+        "[08:00:12.000Z] update/engine/runtime_reconcile/agent-dispatch failed timed out [duration 11.8s]",
+    ])
+    ledger_elapsed = timings.parse_log_text(elapsed_progress_interleaved)
+    assert ledger_elapsed["changed_apps"] == ["agent-bridge"]
+    assert ledger_elapsed["failed_apps"] == ["agent-dispatch"]
+    assert ledger_elapsed["missing_diagnostics"] is True
+
