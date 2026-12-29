@@ -91,8 +91,11 @@ def _protected_app_versions(
             raise _DeadlineExceeded()
 
     try:
+        # Process liveness is enforced via ``_running_version_protected()`` plus
+        # ``_is_candidate_in_use()`` (backed by ``state.processes()``'s single
+        # sweep-wide census), avoiding O(R*P) per-candidate PID re-enumeration.
         canonical = runtime._gc_protected_versions(
-            app_root, None, True, runtime.CURRENT_LINK, check=check_deadline,
+            app_root, None, False, runtime.CURRENT_LINK, check=check_deadline,
         )
         protected: set[str] = {str(v).casefold() for v in canonical}
         protected.update(running_protected)
@@ -188,7 +191,20 @@ def _prune_retired_version_slots(
         except OSError as exc:
             state.error(versions_dir, exc)
             return
-        if state.budget_exhausted:
+        if state.budget_exhausted or not candidates:
+            return
+        # Ensure ``versions/.construction-leases`` exists before capturing O(1)
+        # ``versions_dir`` stat fingerprints so the first ``construction_lease``
+        # acquisition does not mutate ``versions_dir`` mtime under lock.
+        leases_dir = versions_dir / ".construction-leases"
+        if not os.path.lexists(leases_dir):
+            try:
+                leases_dir.mkdir(exist_ok=True)
+            except OSError as exc:
+                state.error(versions_dir, exc)
+                return
+        elif not _is_contained_ordinary(app_root, leases_dir) or classify(leases_dir) != "directory":
+            state.skip(versions_dir, "indirect-path")
             return
         for _mtime, name in sorted(candidates):
             if state.exhausted():
@@ -196,6 +212,7 @@ def _prune_retired_version_slots(
             candidate = versions_dir / name
             fp_paths = (
                 candidate,
+                versions_dir,
                 app_root / "current-version",
                 app_root / "last-known-good",
                 app_root / "current",
@@ -205,17 +222,15 @@ def _prune_retired_version_slots(
                 app_root / ".reference-transaction-leases",
             )
             before_fp = _stat_fingerprint(fp_paths)
-            try:
-                before_slots = tuple(
-                    sorted(e.name for e in _iter_scandir_bounded(versions_dir, state) if not e.name.startswith("."))
-                )
-            except OSError:
-                before_slots = ()
-                before_fp = None
             before_launchers = _launcher_fingerprint(app_root, state.home, state)
             if before_fp is None or before_launchers is None:
                 if not state.budget_exhausted:
                     state.skip(candidate, "unverifiable-fingerprint")
+                continue
+            # Recheck age AFTER capturing before_fp so a slot refreshed before
+            # the fingerprint cannot bypass ``min_age_seconds``.
+            pre_latest = _latest_mtime(candidate, state)
+            if pre_latest is None or state.now - pre_latest < state.min_age_seconds:
                 continue
             pre_protected = _protected_app_versions(app_root, runtime, state)
             if pre_protected is None or name.casefold() in pre_protected:
@@ -225,6 +240,7 @@ def _prune_retired_version_slots(
                 candidate,
                 (f"versions/{name}", f"versions\\{name}"),
                 state,
+                exact_component=True,
             )
             if in_use is not None:
                 if not state.budget_exhausted:
@@ -263,17 +279,9 @@ def _prune_retired_version_slots(
                     state.skip(candidate, "active-reference-transaction")
                     continue
                 after_fp = _stat_fingerprint(fp_paths)
-                try:
-                    after_slots = tuple(
-                        sorted(e.name for e in _iter_scandir_bounded(versions_dir, state) if not e.name.startswith("."))
-                    )
-                except OSError:
-                    after_slots = ()
-                    after_fp = None
                 if (
                     after_fp is None
                     or after_fp != before_fp
-                    or after_slots != before_slots
                     or not _revalidate_launcher_fingerprint(before_launchers, state)
                 ):
                     if not state.budget_exhausted:

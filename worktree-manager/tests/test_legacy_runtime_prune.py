@@ -1882,6 +1882,70 @@ def test_two_slot_auto_retention_respects_leases_incomplete_current_and_ssh_carr
     assert summary_guard.removed == ()
 
 
+def test_two_slot_auto_retention_prefix_launcher_single_census_and_refreshed_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_slots
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".copilot-extensions" / "apps" / "agent-logger"
+    _write_complete_slot(app, "1.2.30", old)
+    _write_complete_slot(app, "1.2.29", old)
+    slot_prefix = _write_complete_slot(app, "1.2.3", old - 300)
+    slot_extra1 = _write_complete_slot(app, "1.1.0", old - 200)
+    slot_extra2 = _write_complete_slot(app, "1.0.0", old - 100)
+    (app / "current-version").write_text("1.2.30\n", encoding="utf-8")
+    (app / "last-known-good").write_text("1.2.29\n", encoding="utf-8")
+
+    # Launcher referencing 1.2.30 must NOT block pruning retired prefix-sibling 1.2.3.
+    (app / "bin").mkdir(parents=True, exist_ok=True)
+    (app / "bin" / "agent-logger.sh").write_text(
+        f'#!/bin/sh\nexec "{app / "versions" / "1.2.30" / ".venv" / "bin" / "python"}" "$@"\n',
+        encoding="utf-8",
+    )
+
+    census_calls = {"count": 0}
+
+    def _counting_enum() -> list[footprint_migration_processes.ProcessInfo]:
+        census_calls["count"] += 1
+        return []
+
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=_counting_enum,
+    )
+    assert set(summary.removed) == {slot_prefix, slot_extra1, slot_extra2}
+    assert not slot_prefix.exists()
+    assert census_calls["count"] == 1
+
+    # Slot refreshed right before before_fp must be skipped when age is rechecked after before_fp.
+    slot_refreshed = _write_complete_slot(app, "0.9.0", old)
+    real_fp = legacy_runtime_prune_slots._stat_fingerprint
+
+    def _refresh_before_fp(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+        if slot_refreshed in paths:
+            _backdate(slot_refreshed, now - 10)
+        return real_fp(paths)
+
+    monkeypatch.setattr(legacy_runtime_prune_slots, "_stat_fingerprint", _refresh_before_fp)
+    summary2 = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert slot_refreshed.exists()
+    assert summary2.removed == ()
+
+
 
 def test_engine_slot_defers_when_running_version_marker_appears_before_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
