@@ -205,6 +205,7 @@ export async function activateBridgeExtension({
   const shutdownController = typeof AbortController === "function" ? new AbortController() : null;
   let healthCache = null; // { base, fetchedAt, data }
   let healthInFlight = null;
+  let eventRegistration = null;
 
   async function getCachedHealth() {
     if (!state.base || !state.token) return null;
@@ -238,7 +239,8 @@ export async function activateBridgeExtension({
     ensureBridgeEndpoint();
     const base = state.base;
     const health = await getCachedHealth();
-    return { fenced: health?.capabilities?.live_event_producer === 1, expectedBase: base };
+    if (!health || state.base !== base || !Number.isSafeInteger(health.protocol_version)) return null;
+    return { fenced: health.capabilities?.live_event_producer === 1, expectedBase: base };
   }
 
   function ensureBridgeEndpoint() {
@@ -369,11 +371,14 @@ export async function activateBridgeExtension({
     async (id, metadata) => {
       if (!state.base || !state.token) return false;
       try {
-        const { fenced, expectedBase } = await producerWire();
+        const wire = await producerWire();
+        if (!wire) return false;
+        const { fenced, expectedBase } = wire;
         const body = { session_id: id, ...processIdentity(), ...metadata,
           ...(fenced ? { qualified_events: true } : {}) };
         const res = await fetchBridge("POST", "/api/v1/live-sessions", body, { expectedBase });
         if (res.ok) {
+          eventRegistration = { id, ...wire };
           lastRegisterRefusal = null;
           return true;
         }
@@ -460,6 +465,13 @@ export async function activateBridgeExtension({
     if (state.pendingEvents.length === 0) return;
     state.flushing = true;
     try {
+      const wire = await producerWire();
+      if (!wire) return;
+      const { fenced, expectedBase } = wire;
+      const isRegistered = () => eventRegistration?.id === state.sessionId
+        && eventRegistration?.expectedBase === expectedBase && eventRegistration?.fenced === fenced
+        && state.base === expectedBase && state.registered;
+      if (!isRegistered() && (!await register() || !isRegistered())) return;
       if (state.receiptOverflow) {
         extLog("root-input receipt buffer overflow; original delivery receipts may remain unknown");
         state.receiptOverflow = false;
@@ -470,7 +482,6 @@ export async function activateBridgeExtension({
           && state.eventSessions.get(state.pendingEvents[count]) === sid) count++;
       const batch = state.pendingEvents.splice(0, count);
       if (batch.length === 0) return;
-      const { fenced, expectedBase } = await producerWire();
       const ok = await bridgeFetch(
         "POST",
         `/api/v1/live-sessions/${encodeURIComponent(sid)}/events`,
@@ -623,7 +634,9 @@ export async function activateBridgeExtension({
       await fh.close();
     }
     const { events, complete } = representedTranscript(text, REPRESENT_TYPES);
-    const { fenced, expectedBase } = await producerWire();
+    const wire = await producerWire();
+    if (!wire) return false;
+    const { fenced, expectedBase } = wire;
     const body = { events, ...(fenced ? { producer, replay_complete: fullRead && complete } : {}) };
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
     let ok;

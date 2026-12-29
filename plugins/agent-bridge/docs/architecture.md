@@ -516,11 +516,13 @@ predates the control rejects it.
 
 **Event producer identity.** On a daemon advertising `live_event_producer: 1`
 in `/health`, extensions qualify their registration and send its process
-identity with live and replayed batches. An older or unavailable handshake
+identity with live and replayed batches. An older daemon's valid handshake
 selects the legacy wire (registration PID/start unchanged, event bodies
 contain only `events`). Legacy delivery still represents events but does not
-establish producer-fenced turn evidence. An address change requires fresh
-selection, not a retry of a negotiated request on another daemon. Only root events with explicit
+establish producer-fenced turn evidence. An unavailable handshake defers
+event delivery without downgrading. An address change requires fresh
+selection and registration, not a retry of an attempted POST on another daemon.
+Only root events with explicit
 SDK timestamps provide positive turn evidence for that exact registration.
 Untimed signals cannot establish a current state or prove a tool finished.
 If the bounded tool census becomes incomplete, the bridge does not claim

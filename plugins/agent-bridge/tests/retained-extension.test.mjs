@@ -59,6 +59,7 @@ async function load(selected, version = 50, {
   let eventPosts = 0;
   let bridgeReady = !tokenInitiallyMissing;
   let compatibleReady = compatible;
+  let healthProbeMode = null;
   let now = Date.now();
   const endpointState = {
     base: "http://127.0.0.1:9280", token: bridgeReady ? "synthetic-secret" : null,
@@ -88,8 +89,18 @@ async function load(selected, version = 50, {
     })) } },
   };
   const binding = { installation: "synthetic-installation", epoch: 1 };
-  const call = async (method, route, body) => {
-    calls.push({ method, route, body });
+  const call = async (method, route, body, options) => {
+    if (options?.expectedBase !== undefined && endpointState.base !== options.expectedBase) {
+      throw new Error("synthetic endpoint moved");
+    }
+    calls.push({ method, route, body, base: endpointState.base });
+    if (route === "/health" && healthProbeMode === "fail") {
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    if (route === "/health" && healthProbeMode === "move") {
+      endpointState.base = "http://127.0.0.1:9281";
+      healthProbeMode = null;
+    }
     if (method === "POST" && route === "/api/v1/live-sessions") {
       registeredSessions.add(body.session_id);
     }
@@ -388,6 +399,7 @@ async function load(selected, version = 50, {
     closed: () => closed, runDeferred, registeredSessions,
     publishBridge: () => { bridgeReady = true; },
     publishRetained: () => { compatibleReady = true; now += 60_000; },
+    setHealthProbe: (mode) => { healthProbeMode = mode; now += 60_001; },
     rename: (sid) => { session.sessionId = sid; nativeId = sid; },
   };
 }
@@ -768,6 +780,33 @@ for (const capability of [false, 2, "1"]) {
     const flush = f.calls.find((call) => call.route.endsWith("/events"));
     assert.deepEqual(Object.keys(flush.body), ["events"]);
     assert.equal(flush.body.events[0].id, "legacy-live");
+  });
+}
+
+for (const mode of ["fail", "move"]) {
+  test(`ordinary SDK events survive a health probe that ${mode}s before any POST`, async () => {
+    const f = await load(undefined, 50);
+    const flush = f.timers.find((timer) => timer.ms === 1_000);
+    f.setHealthProbe(mode);
+    f.handlers[0]({
+      id: "queued-before-health", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+      timestamp: "2026-01-01T00:00:00.125Z",
+    });
+    flush.fn();
+    await settle();
+    assert.equal(f.calls.filter((call) => call.route.endsWith("/events")).length, 0);
+    f.setHealthProbe(null);
+    flush.fn();
+    await settle();
+    const posts = f.calls.filter((call) => call.route.endsWith("/events"));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.events[0].id, "queued-before-health");
+    assert.equal(posts[0].body.producer.pid, 102);
+    if (mode === "move") {
+      assert.equal(posts[0].base, "http://127.0.0.1:9281");
+      assert.ok(f.calls.slice(0, f.calls.indexOf(posts[0])).some((call) =>
+        call.route === "/api/v1/live-sessions" && call.base === posts[0].base && call.body.qualified_events));
+    }
   });
 }
 
