@@ -32,7 +32,7 @@ class Tasks:
 
     @staticmethod
     def render_linux_service_unit(
-        tier: str, *, home: Path, machine: str | None = None,
+        tier: str, *, home: Path, machine: str | None = None, legacy: bool = False,
     ) -> str:
         selector = f" --machine {machine}" if machine is not None else ""
         return (
