@@ -345,13 +345,11 @@ export function createPressureMonitor({
     clearTimeout(usageRetryTimer);
     usageRetryTimer = null;
     pendingNudge = null;
-    awaitingPostSwitchAccounting = previousLimits.size > 0
-      ? {
-        previousTokenLimits: previousLimits,
-        changedModel: nextChangedModel || !nextChangedTier,
-        changedTier: nextChangedTier,
-      }
-      : null;
+    awaitingPostSwitchAccounting = {
+      previousTokenLimits: previousLimits,
+      changedModel: nextChangedModel || !nextChangedTier,
+      changedTier: nextChangedTier,
+    };
 
     if (!state.handoffGenerated && !state.forceTriggered) {
       state.softReminderSent = false;
@@ -763,6 +761,7 @@ export function createPressureMonitor({
     if (!retrySample && awaitingPostSwitchAccounting) {
       const explicitMatchesActive = matchesPostSwitchFreshness(eventModel, eventTier);
       const limitChangedFromPreSwitch =
+        awaitingPostSwitchAccounting.previousTokenLimits.size > 0 &&
         Number.isFinite(d.tokenLimit) &&
         d.tokenLimit > 0 &&
         !awaitingPostSwitchAccounting.previousTokenLimits.has(d.tokenLimit);

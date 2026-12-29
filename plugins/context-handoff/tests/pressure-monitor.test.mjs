@@ -1007,3 +1007,37 @@ test("session.resume with a different model invalidates previous accounting even
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("model switch before first usage sample (tokenLimit: 0) still gates delayed untagged old-model usage", async () => {
+  const { root } = makeRepo("mode: auto\nnative_pressure: nudge\n");
+  try {
+    let forceTriggers = 0;
+    const { emit, state, sends } = makeHarness({
+      cwd: root,
+      nativeTools: false,
+      onTriggerHandoff: () => { forceTriggers++; },
+    });
+    // Start with unknown tokenLimit (0) before any usage sample arrives.
+    state.tokenLimit = 0;
+
+    await emit("session.start", { selectedModel: "model-a" });
+    await emit("session.model_change", { previousModel: "model-a", newModel: "model-b" });
+
+    // Delayed untagged high-usage sample from model-a must NOT trigger force or nudges.
+    await emit("session.usage_info", { currentTokens: 850, tokenLimit: 1000, messagesLength: 5 });
+    await emit("session.idle");
+    assert.equal(forceTriggers, 0);
+    assert.equal(state.forceTriggered, false);
+    assert.equal(sends.length, 0);
+    assert.equal(state.tokenLimit, 0);
+
+    // Once a post-switch turn starts on model-b, fresh untagged usage is accepted normally.
+    await emit("assistant.turn_start", {});
+    await emit("session.usage_info", { currentTokens: 750, tokenLimit: 1000, messagesLength: 6 });
+    await emit("session.idle");
+    assert.equal(sends.length, 1);
+    assert.match(sends[0].prompt, /75% \(750 \/ 1,000 tokens\)/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
