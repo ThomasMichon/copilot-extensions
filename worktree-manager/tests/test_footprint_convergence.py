@@ -544,11 +544,19 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     assert reader_path is not None
     reader = Path(reader_path).read_text(encoding="utf-8")
     _write(slot / ".runtime-bootstrap/_short_runtime_slot.py", reader)
-    bootstrap = Path(sys.executable).resolve(strict=True)
+    bootstrap = tmp_path / "python base/bin/python3.12"
+    bootstrap.parent.mkdir(parents=True)
+    shutil.copyfile(Path(sys.executable).resolve(strict=True), bootstrap)
+    bootstrap.chmod(0o700)
     python = slot / ".venv/bin/python"
     python.parent.mkdir(parents=True)
     shutil.copyfile(bootstrap, python)
     python.chmod(0o700)
+    metadata = _write(
+        python.parent.parent / "pyvenv.cfg",
+        f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {bootstrap}\n",
+    )
+    metadata.chmod(0o600)
     renderer = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))["global_binstubs"]
     publication = renderer(
         "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(bootstrap, reader),
@@ -584,6 +592,19 @@ def test_vault_convergence_requires_the_exact_compact_companion(
     assert state() == "launcher-unverified"
     entry.chmod(0o700)
     assert state() == "verified"
+    wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
+    wrong.chmod(0o700)
+    wrong_publication = renderer(
+        "agent-vault", "AGENT_VAULT_HOME", ".agent-vault", root=root, short_selector=(wrong, reader),
+    )
+    assert wrong_publication[companion.name] == publication[companion.name]
+    _write(launcher, wrong_publication[launcher.name]).chmod(0o700)
+    assert state() == "launcher-unverified"
+    _write(launcher, publication[launcher.name]).chmod(0o700)
+    original_metadata = metadata.read_text()
+    metadata.write_text(f"home = {bootstrap.parent}\nversion = 3.12.11\nexecutable = {wrong}\n")
+    assert state() == "launcher-unverified"
+    metadata.write_text(original_metadata)
     _write(launcher, publication[launcher.name] + "bootstrap=/bin/false\n").chmod(0o700)
     assert state() == "launcher-unverified"
 
