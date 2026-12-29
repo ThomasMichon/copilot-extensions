@@ -419,3 +419,82 @@ def test_compose_fails_closed_when_knowledge_local_manifest_is_malformed(
     assert second["excluded_enabled_plugins"] == []
     assert second["enabled_plugins"] == ["active-tool@personal-local"]
     assert _read_overlay(harness)["enabledPlugins"]["active-tool@personal-local"] is True
+
+
+def test_compose_preserves_tool_owned_enables_and_tool_marketplace_dependents_on_catalog_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import copilot_plugin_profile as cpp
+
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    harness.mkdir()
+    knowledge.mkdir()
+    _write_marketplace(knowledge, "personal-local", ["active-tool"])
+    _write_settings(harness, {})
+    _write_settings(
+        knowledge,
+        {
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": "./.ai"}},
+                "tool-mp": {"source": {"source": "directory", "path": "./.ai"}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "legacy-removed@personal-local": True,
+                "tool-removed@personal-local": True,
+                "dep-removed@tool-mp": True,
+            },
+        },
+    )
+    k_ai = (knowledge / ".ai").resolve().as_posix()
+    tool_receipt: dict[str, Any] = {
+        "version": 1,
+        "project": "harness",
+        "root": str(harness.resolve()),
+        "profile": str((harness / "profile.json").resolve()),
+        "extraKnownMarketplaces": {
+            "tool-mp": {"source": {"source": "directory", "path": k_ai}},
+        },
+        "enabledPlugins": {
+            "tool-removed@personal-local": True,
+        },
+    }
+    # Mixed-contributor settings with an empty version-2 personal guard (which
+    # activates markerless_legacy) plus tool-owned enable and marketplace receipts.
+    _write_settings(
+        harness,
+        {
+            overlay_mod._OVERLAY_KEY: {
+                "version": 2,
+                "marketplaces": {},
+                "enabledPlugins": {},
+            },
+            overlay_mod.KEY: tool_receipt,
+            "extraKnownMarketplaces": {
+                "personal-local": {"source": {"source": "directory", "path": k_ai}},
+                "tool-mp": {"source": {"source": "directory", "path": k_ai}},
+            },
+            "enabledPlugins": {
+                "active-tool@personal-local": True,
+                "legacy-removed@personal-local": True,
+                "tool-removed@personal-local": True,
+                "dep-removed@tool-mp": True,
+            },
+        },
+        local=True,
+    )
+    monkeypatch.setattr(cpp, "validate_marker", lambda existing, *_a, **_k: existing.get(overlay_mod.KEY))
+
+    summary = kp.compose(harness, knowledge, pair_id="pair-1")
+    overlay = _read_overlay(harness)
+
+    # Non-tool legacy absent plugin is retired; active personal plugin is composed.
+    assert "legacy-removed@personal-local" not in overlay["enabledPlugins"]
+    assert overlay["enabledPlugins"]["active-tool@personal-local"] is True
+    # Tool-owned enablement and dependent of tool-owned marketplace remain intact.
+    assert overlay["enabledPlugins"]["tool-removed@personal-local"] is True
+    assert overlay["enabledPlugins"]["dep-removed@tool-mp"] is True
+    assert overlay["extraKnownMarketplaces"]["tool-mp"] == tool_receipt["extraKnownMarketplaces"]["tool-mp"]
+    assert overlay[overlay_mod.KEY] == tool_receipt
+    assert "tool-mp" in summary["conflicts"]["marketplaces"]

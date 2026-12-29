@@ -703,3 +703,77 @@ def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
     assert resolved.current is not None and resolved.current.role == "knowledge"
     assert resolved.sibling is not None and resolved.sibling.role == "harness"
     assert Path(resolved.sibling.path).resolve() == harness.resolve()
+
+
+def _replace_copilot_dir_with_link_or_file(harness: Path, outside: Path) -> bool:
+    """Replace ``harness/.github/copilot`` with a symlink to ``outside`` (or file fallback)."""
+    import shutil
+
+    copilot_dir = harness / ".github" / "copilot"
+    if copilot_dir.is_symlink() or copilot_dir.is_file():
+        copilot_dir.unlink()
+    elif copilot_dir.exists():
+        shutil.rmtree(copilot_dir)
+    copilot_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        copilot_dir.symlink_to(outside, target_is_directory=True)
+        return True
+    except OSError:
+        copilot_dir.write_text("not a directory", encoding="utf-8")
+        return False
+
+
+def test_compose_retirement_and_update_sweep_reject_parent_path_change_during_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, knowledge, harness_rec, _k_rec, harness_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+
+    orig_enter = tracking._RecordLock.__enter__
+    armed = {"swap": True}
+
+    def _swap_on_lock_enter(self: tracking._RecordLock) -> Any:
+        entered = orig_enter(self)
+        if armed["swap"]:
+            armed["swap"] = False
+            _replace_copilot_dir_with_link_or_file(harness, outside)
+        return entered
+
+    monkeypatch.setattr(tracking._RecordLock, "__enter__", _swap_on_lock_enter)
+
+    # 1. Compose path (compose_for_record_best_effort): pre-lock check passes,
+    #    then parent directory changes during lock acquisition -> must refuse.
+    res = kor.compose_for_record_best_effort(harness_rec, harness_cfg, log_stderr=False)
+    assert res["action"] == "error"
+    assert res["changed"] is False
+    assert not (outside / "settings.local.json").exists()
+
+    # Restore clean directory + stale overlay, then test update sweep path.
+    copilot_dir = harness / ".github" / "copilot"
+    if copilot_dir.is_symlink() or copilot_dir.is_file():
+        copilot_dir.unlink()
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+    armed["swap"] = True
+
+    sweep = kor.refresh_paired_overlays()
+    assert sweep["processed"] == 0
+    assert sweep["changed"] == 0
+    assert len(sweep["errors"]) == 1
+    assert not (outside / "settings.local.json").exists()
+
+    # Restore clean directory + stale overlay, remove sibling to take the
+    # invalid-pair retirement transaction, and swap parent during lock enter.
+    if copilot_dir.is_symlink() or copilot_dir.is_file():
+        copilot_dir.unlink()
+    _seed_stale_retired_plugin_overlay(harness, knowledge)
+    (cfg.tracking_dir("knowledge") / "wt-knowledge.yaml").unlink()
+    armed["swap"] = True
+
+    retire_res = kor.compose_for_record_best_effort(harness_rec, harness_cfg, log_stderr=False)
+    assert retire_res["action"] == "error"
+    assert retire_res["changed"] is False
+    assert not (outside / "settings.local.json").exists()

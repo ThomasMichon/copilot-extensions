@@ -68,6 +68,17 @@ def _overlay_transaction(path: Path, *, timeout: float = 30.0) -> Iterator[None]
         ) from exc
 
 
+def _assert_ordinary_settings_path(harness: Path, output_path: Path) -> None:
+    """Revalidate checkout settings path under the overlay lock to block symlink TOCTOU."""
+    from .promoted_footprint_ledger import PromotedFootprintOverlayError
+    from .promoted_footprint_overlay import _check_ordinary_checkout_settings
+
+    try:
+        _check_ordinary_checkout_settings(harness, output_path)
+    except PromotedFootprintOverlayError as exc:
+        raise KnowledgePluginError(str(exc)) from exc
+
+
 def _retire_invalid_pair_overlay_locked(
     harness_path: str | Path,
     *,
@@ -169,6 +180,7 @@ def _retire_invalid_pair_overlay(
     harness = Path(harness_path).resolve()
     output_path = harness / ".github" / "copilot" / "settings.local.json"
     with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         return _retire_invalid_pair_overlay_locked(
             harness,
             pair_error=pair_error,
@@ -198,6 +210,7 @@ def compose(
     origin_slug = overlay.prepare_checkout_origin(harness, knowledge)
 
     with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         from .copilot_plugin_profile import validate_marker
         return overlay._compose_locked(
             harness,
@@ -359,6 +372,7 @@ def _retire_disabled_overlay(
         }
 
     with _overlay_transaction(output_path, timeout=timeout):
+        _assert_ordinary_settings_path(harness, output_path)
         existing = _load_json_object(output_path)
         marker = _managed_marker(existing, output_path)
         if marker is None or not marker.get("pairId"):

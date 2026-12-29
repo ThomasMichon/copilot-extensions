@@ -527,6 +527,9 @@ def _compose_locked(
         for name, value in marketplaces.items()
         if promoted_footprint_ledger.is_ledger_owned_marketplace(output_path, name, value)
     }
+    tool = existing.get(KEY, {})
+    tool_marketplaces = tool.get("extraKnownMarketplaces", {})
+    tool_enabled = tool.get("enabledPlugins", {})
     proven_legacy_names = (
         _legacy_local_marketplaces(
             existing=marketplaces,
@@ -536,6 +539,7 @@ def _compose_locked(
             legacy_knowledge_path=legacy_knowledge,
         )
         - ledger_owned_marketplaces
+        - set(tool_marketplaces)
         if markerless_legacy
         else set()
     )
@@ -544,6 +548,8 @@ def _compose_locked(
         for source in desired_local_enabled
         if split_source(source)[1] in proven_legacy_names
         and enabled.get(source) is True
+        and source not in tool_enabled
+        and split_source(source)[1] not in tool_marketplaces
     }
     native_local = {
         "extraKnownMarketplaces": marketplaces,
@@ -569,9 +575,6 @@ def _compose_locked(
         harness_settings.marketplaces, ledger_owned_marketplaces,
         origin_slug=origin_slug,
     )
-    tool = existing.get(KEY, {})
-    tool_marketplaces = tool.get("extraKnownMarketplaces", {})
-    tool_enabled = tool.get("enabledPlugins", {})
     aliases: dict[str, str] = {}
     alias_catalogs: dict[str, Marketplace] = {}
     for name, definition in sorted(desired_marketplaces.items()):
