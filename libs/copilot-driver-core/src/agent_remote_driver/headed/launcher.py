@@ -109,16 +109,27 @@ def consume_preadmitted_manifest(
     attempt_directory: str | os.PathLike[str],
     state_file: str | os.PathLike[str],
 ) -> dict[str, Any]:
-    """Consume and verify a one-shot pre-admitted headed launch handoff file."""
+    """Atomically claim and verify a one-shot pre-admitted headed launch handoff file."""
     path = Path(manifest_path)
     if not path.is_absolute() or not _regular_non_symlink(path):
         raise ValueError("Pre-admitted headed launch handoff is missing or invalid")
+    # Atomically claim via rename before reading so at most one coordinator can
+    # ever consume a given manifest file.
+    claimed = path.with_name(f".{path.name}.claimed.{os.getpid()}.{secrets.token_hex(8)}")
     try:
-        with path.open("rb") as stream:
+        os.replace(path, claimed)
+    except OSError as exc:
+        raise ValueError("Pre-admitted headed launch handoff is missing or already consumed") from exc
+    try:
+        if not _regular_non_symlink(claimed):
+            raise ValueError("Pre-admitted headed launch handoff is invalid")
+        with claimed.open("rb") as stream:
             raw = stream.read(_MANIFEST_MAX_BYTES + 1)
     finally:
         try:
-            path.unlink(missing_ok=True)
+            claimed.unlink()
+        except FileNotFoundError:
+            pass
         except OSError:
             pass
     if len(raw) > _MANIFEST_MAX_BYTES:

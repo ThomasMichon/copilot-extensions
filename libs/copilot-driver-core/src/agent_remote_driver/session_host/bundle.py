@@ -256,11 +256,17 @@ def build_session_host_bundle(
     dest.mkdir(parents=True, exist_ok=True)
     out = dest / bundle_filename(sha)
     if _regular_non_symlink(out):
+        expected_members = dict(sources)
         try:
             with zipfile.ZipFile(out, "r") as existing:
-                if "__main__.py" in existing.namelist():
+                names = existing.namelist()
+                if (
+                    len(names) == len(expected_members)
+                    and set(names) == set(expected_members)
+                    and all(existing.read(name) == expected_members[name] for name in names)
+                ):
                     return out, sha
-        except (OSError, zipfile.BadZipFile):
+        except (OSError, zipfile.BadZipFile, KeyError):
             pass
 
     with private_temp_dir(dest, prefix="agent-driver-bundle-") as td:

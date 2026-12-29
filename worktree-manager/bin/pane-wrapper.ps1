@@ -230,7 +230,8 @@ function Start-AwPaneBoundaryAsync {
             '--root', $awManagerRoot, '--project', $awProject, '--worktree-id', $awWt,
             '--mux-session', $awMuxSession, '--session-incarnation', $awSessionIncarnation,
             '--pane-id', $awNativePane,
-            '--worktree-path', $PWD.ProviderPath, '--mux-bin', $awPsmuxBin
+            '--worktree-path', $PWD.ProviderPath, '--mux-bin', $awPsmuxBin,
+            '--installation-file', $awInstallationFile
         )) { $info.ArgumentList.Add($arg) }
         $proc = [Diagnostics.Process]::Start($info)
         if ($proc) { $proc.Dispose(); return $true }
@@ -296,6 +297,7 @@ function Invoke-AwPaneBoundary {
 $awSessionIncarnation = ''
 $awNativePane = ''
 $awBoundaryInstallation = ''
+$awInstallationFile = Join-Path $env:TEMP "aw-pane-inst-$PID.txt"
 $awBoundaryAsyncStarted = $false
 $awChildAttempted = $false
 if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBin) {
@@ -305,7 +307,7 @@ if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBi
     if ($native -and $native.Trim() -match '^(\$[0-9]+:[0-9]+)\|(%[0-9]+)$') {
         $awSessionIncarnation = $Matches[1]
         $awNativePane = $Matches[2]
-        # Keep DB/mapping registration off the launch critical path; monotonic end tombstones win on fast exit.
+        # Keep DB/mapping registration off the launch critical path while retaining original installation binding.
         $awBoundaryAsyncStarted = Start-AwPaneBoundaryAsync 'start'
     }
 }
@@ -631,10 +633,15 @@ if ($receiptPath -and (
 }
 
 if ($awManagerRoot) {
+    if (-not $awBoundaryInstallation -and $awBoundaryAsyncStarted -and (Test-Path -LiteralPath $awInstallationFile -PathType Leaf)) {
+        try {
+            $capturedInst = [IO.File]::ReadAllText($awInstallationFile).Trim()
+            if ($capturedInst -match '^[0-9a-f]{64}$') { $awBoundaryInstallation = $capturedInst }
+        } catch {}
+    }
+    Remove-Item -LiteralPath $awInstallationFile -Force -ErrorAction SilentlyContinue
     if ($awBoundaryInstallation) {
         $null = Invoke-AwPaneBoundary 'end' $awBoundaryInstallation $exitCode -RecordTerminalTombstone
-    } elseif ($awBoundaryAsyncStarted -and $awSessionIncarnation -and $awNativePane) {
-        $null = Invoke-AwPaneBoundary 'end' '' $exitCode -RecordTerminalTombstone
     }
 } else {
 # Legacy callers retain their prior callbacks until migrated to copied shells.

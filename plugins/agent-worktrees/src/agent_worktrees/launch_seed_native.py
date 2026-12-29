@@ -111,6 +111,14 @@ def prepare(
     except (*_ERRORS, KeyboardInterrupt):
         execution.observed("unknown")
         raise
+    preadmitted_requested = (
+        headed
+        and preadmit_parent_pid is not None
+        and preadmit_parent_birth is not None
+        and type(preadmit_parent_pid) is int
+        and preadmit_parent_pid > 0
+        and bool(preadmit_parent_birth)
+    )
     try:
         # Admission-only preparation performs no seed mutation. Seeded preparation
         # uses the existing seed authority's own guards, never a nested lease.
@@ -121,6 +129,8 @@ def prepare(
                 native_resume_session=native_resume_session,
                 automatic_restore=automatic_restore, execution=execution,
                 planned_status=planned_status,
+                fast_admission=preadmitted_requested,
+                own_pane=own_pane,
             )
         if execution.failed:
             raise ValueError("Backend handoff observation is unconfirmed")
@@ -570,6 +580,7 @@ def main() -> int:
         ] if os.name == "posix" else [],
         "backend_process_receipts": ["direct-v1", "headed-native-child-v1"],
         "backend_preparation_modes": ["direct-v1", "headed-live-owner-v1"],
+        "backend_preadmission_modes": ["preadmitted-manifest-v1"],
         "setup_admission_modes": ["posix-live-owner-v1"] if os.name == "posix" else [],
     }))
     parser.add_argument("--contract-version", type=int, choices=[1], required=True)

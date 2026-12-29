@@ -102,6 +102,21 @@ def registry_path(root: Path | None = None) -> Path:
     return (root if root is not None else default_root()) / "mux-mapping.json"
 
 
+def _incarnation_created(incarnation: str | None) -> int | None:
+    if not isinstance(incarnation, str) or ":" not in incarnation:
+        return None
+    _sid, _, created = incarnation.partition(":")
+    return int(created) if created.isdecimal() else None
+
+
+def _is_older_incarnation(incoming: str | None, current: str | None) -> bool:
+    inc_ts = _incarnation_created(incoming)
+    cur_ts = _incarnation_created(current)
+    if inc_ts is None or cur_ts is None:
+        return False
+    return inc_ts < cur_ts
+
+
 def _normalize_mapping_entry(payload: dict[str, Any]) -> dict[str, Any]:
     """Validate + normalize one mapping-registration payload. Raises
     ``ValueError`` for anything structurally malformed. Shape mirrors the
@@ -511,6 +526,7 @@ class MuxMappingRegistry:
                         and exit_code is not None
                         and not current["live"]
                         and mux_session
+                        and not _is_older_incarnation(session_incarnation, current_incarnation)
                     ):
                         tombstone = _normalize_mapping_entry(
                             {
@@ -551,6 +567,33 @@ class MuxMappingRegistry:
                             and exit_code is not None and observed.get("exit_code") == exit_code
                         ):
                             return {"applied": True, "reason": "already-observed"}
+                        known_pane_ids = {pane["pane_id"] for pane in current["panes"]}
+                        if (
+                            record_terminal_tombstone
+                            and exit_code is not None
+                            and pane_id not in known_pane_ids
+                        ):
+                            # Fast end beat async start for a sibling pane in the same incarnation:
+                            # record this pane as dead while keeping live sibling panes intact.
+                            updated = dict(current)
+                            updated["panes"] = [
+                                *[dict(pane) for pane in current["panes"]],
+                                {"pane_id": pane_id, "role": "cli", "live": False},
+                            ]
+                            updated["live"] = any(
+                                pane["role"] == "cli" and pane["live"]
+                                for pane in updated["panes"]
+                            )
+                            updated["observed_end"] = {
+                                "pane_id": pane_id,
+                                "session_incarnation": session_incarnation,
+                                "exit_code": exit_code,
+                                "observed_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            updated["mapping_revision"] = current["mapping_revision"] + 1
+                            entries[key] = updated
+                            self._write_all(entries)
+                            return {"applied": True, "reason": "terminal-tombstone"}
                         return {
                             "applied": False,
                             "reason": "pane_mismatch",

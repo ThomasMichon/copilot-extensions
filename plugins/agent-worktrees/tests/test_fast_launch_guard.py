@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import shutil
 import threading
-import time
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
@@ -15,7 +14,7 @@ from uuid import uuid4
 import pytest
 
 from agent_worktrees import fast_launch_guard as guard
-from agent_worktrees import launch_execution, launch_seed_state, reclaim, reclaim_binding
+from agent_worktrees import launch_seed_native, launch_seed_state, reclaim, reclaim_binding
 from agent_worktrees import session_liveness, sessions, tracking
 
 
@@ -139,7 +138,6 @@ def test_launch_fences_serialize_competing_session_and_worktree_launches(tmp_pat
 
     entered = threading.Event()
     release = threading.Event()
-    competitor_error: list[str] = []
 
     def holder() -> None:
         with guard.launch_fences(record_path, sid, timeout=2.0):
@@ -242,3 +240,157 @@ def test_windows_admission_refusal_reason_surfaces_timeout_and_scrubs_local_path
     assert "timed out" in parsed["timeout"].lower()
     assert "C:\\Users" not in parsed["scrubbed"]
     assert "<local-path>" in parsed["scrubbed"]
+
+
+def test_prepare_preadmitted_path_bypasses_heavy_verify_worktree_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.headed import launcher as headed_launcher
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_worktrees import agent_policy
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracking_dir = tmp_path / "worktrees"
+    sid = str(uuid4())
+    session_dir = tmp_path / "session-state" / sid
+    session_dir.mkdir(parents=True)
+    rec = tracking.create_new_record(
+        "wt-prep", "worktree/wt-prep", str(checkout), "demo", "test", "windows", tracking_dir,
+    )
+    rec.sessions = [tracking.SessionEntry(session_id=sid, started_at="2026-12-29T00:00:00")]
+    tracking.save_record(rec, rec.yaml_path)
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: pytest.fail("preadmitted prepare must not call verify_worktree_active"),
+    )
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("absent", None))
+    monkeypatch.setattr(
+        headed_launcher, "prepare_headed_command",
+        lambda argv, **kwargs: ["python", "-I", "-S", "cached.pyz", "--startup-manifest", str(kwargs["startup_manifest"]), "--", *argv],
+    )
+
+    parent_birth = process_start_time(os.getpid())
+    assert parent_birth is not None
+    with launch_seed_state.local_launch_custody():
+        reply = launch_seed_native.prepare(
+            rec.yaml_path,
+            ["copilot", f"--resume={sid}"],
+            seed_id=None,
+            admission_only=True,
+            native_resume_session=sid,
+            headed=True,
+            preadmit_parent_pid=os.getpid(),
+            preadmit_parent_birth=parent_birth,
+        )
+    assert reply["headed"]["preadmitted"] is True
+    assert reply["headed"]["session_id"] == sid
+    assert "AGENT_BRIDGE_SESSION_HOST_NONCE" not in reply["environment"]
+    manifest_idx = reply["argv"].index("--startup-manifest")
+    manifest_path = Path(reply["argv"][manifest_idx + 1])
+    assert manifest_path.is_file()
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or shutil.which("pwsh") is None, reason="Windows PowerShell required",
+)
+def test_mixed_version_contract_without_preadmit_falls_back_to_legacy_callback() -> None:
+    from agent_procutil.owned_process import run_caller_owned
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "native-seed-boundary.ps1"
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    cmd = (
+        f". '{script}'; "
+        "function Invoke-AwNativeSeedPhase { param($Root, $Arguments, $Runtime, $Environment, $Diagnostics) "
+        "  return [pscustomobject]@{ contract='agent-worktrees.native-seed'; version=1; "
+        "    backend_preparation_modes=@('direct-v1','headed-live-owner-v1'); "
+        "    backend_process_receipts=@('direct-v1','headed-native-child-v1') } }; "
+        "$diag = @{}; "
+        "$supported = Test-AwHeadedPreparation 'C:\\fake' @{ Python='p'; Bootstrap='b' } -Diagnostics $diag; "
+        "ConvertTo-Json -Compress -InputObject @{ supported = $supported; preadmit = [bool]$diag['preadmit_supported'] }"
+    )
+    result = run_caller_owned(
+        [pwsh, "-NoProfile", "-NoLogo", "-Command", cmd],
+        timeout=15, max_stdout_bytes=4096, max_stderr_bytes=4096,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed["supported"] is True
+    assert parsed["preadmit"] is False
+
+
+def test_windows_access_denied_recycled_non_copilot_pid_proves_stale_and_fails_closed_for_copilot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import platform
+
+    class _DeniedKernel32:
+        def OpenProcess(self, _access: int, _inherit: bool, _pid: int) -> int:
+            return 0
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sessions, "_get_kernel32", lambda: _DeniedKernel32())
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: session_liveness._ERROR_ACCESS_DENIED, raising=False)
+
+    # Recycled PID owned by protected non-Copilot process -> provably False (stale)
+    monkeypatch.setattr(session_liveness, "_windows_snapshot_exe_name", lambda _pid: "svchost.exe")
+    assert session_liveness.copilot_pid_state(4242) is False
+
+    # Already exited before snapshot -> provably False (stale)
+    monkeypatch.setattr(session_liveness, "_windows_snapshot_exe_name", lambda _pid: "")
+    assert session_liveness.copilot_pid_state(4242) is False
+
+    # Inaccessible elevated copilot.exe or node.exe -> MUST still fail closed (None)
+    monkeypatch.setattr(session_liveness, "_windows_snapshot_exe_name", lambda _pid: "copilot.exe")
+    assert session_liveness.copilot_pid_state(4242) is None
+    monkeypatch.setattr(session_liveness, "_windows_snapshot_exe_name", lambda _pid: "node.exe")
+    assert session_liveness.copilot_pid_state(4242) is None
+
+
+def test_windows_birth_postdating_stale_lock_beats_unreadable_node_cmdline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_lock = tmp_path / "inuse.5151.lock"
+    stale_lock.write_text("", encoding="utf-8")
+    # Set lock mtime far in the past so any current process birth postdates it
+    os.utime(stale_lock, (1_700_000_000, 1_700_000_000))
+
+    def _open_process(_access: int, _inherit: bool, _pid: int) -> int:
+        return 123
+
+    def _get_exit_code(_h: int, code_ptr: Any) -> bool:
+        code_ptr._obj.value = 259
+        return True
+
+    def _query_image(_h: int, _flags: int, buf: Any, _size_ptr: Any) -> bool:
+        buf.value = r"C:\Program Files\nodejs\node.exe"
+        return True
+
+    def _close_handle(_h: int) -> bool:
+        return True
+
+    fake_kernel32 = SimpleNamespace(
+        OpenProcess=_open_process,
+        GetExitCodeProcess=_get_exit_code,
+        QueryFullProcessImageNameW=_query_image,
+        CloseHandle=_close_handle,
+    )
+
+    import platform
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sessions, "_get_kernel32", lambda: fake_kernel32)
+    monkeypatch.setattr(
+        session_liveness, "_windows_handle_creation_filetime",
+        lambda *_a: (True, session_liveness._WINDOWS_EPOCH_DIFF_100NS + 1_750_000_000 * 10_000_000),
+    )
+    # Even if node.exe cmdline is unreadable (would return None), birth check proves stale -> False!
+    monkeypatch.setattr(session_liveness, "_windows_process_cmdline", lambda _pid: None)
+    assert session_liveness.copilot_pid_state(5151, lock_path=stale_lock) is False

@@ -328,6 +328,7 @@ function Test-AwHeadedPreparation {
         return $false
     }
     if (-not $script:AwNativeSeedContracts) { $script:AwNativeSeedContracts = @{} }
+    if (-not $script:AwNativeSeedPreadmitContracts) { $script:AwNativeSeedPreadmitContracts = @{} }
     $key = $Runtime.Python + '|' + $Runtime.Bootstrap
     if (-not $script:AwNativeSeedContracts.ContainsKey($key)) {
         $probeDiagnostics = if ($null -ne $Diagnostics) { $Diagnostics } else { @{} }
@@ -344,10 +345,19 @@ function Test-AwHeadedPreparation {
             $contract.backend_preparation_modes -ccontains 'headed-live-owner-v1' -and
             $contract.backend_process_receipts -ccontains 'headed-native-child-v1'
         )
+        $preadmitSupported = [bool](
+            $supported -and
+            $contract.PSObject.Properties['backend_preadmission_modes'] -and
+            $contract.backend_preadmission_modes -is [array] -and
+            $contract.backend_preadmission_modes -ccontains 'preadmitted-manifest-v1'
+        )
         $script:AwNativeSeedContracts[$key] = $supported
+        $script:AwNativeSeedPreadmitContracts[$key] = $preadmitSupported
         $probeDiagnostics['status'] = if ($supported) { 'supported' } else { 'unsupported' }
+        $probeDiagnostics['preadmit_supported'] = $preadmitSupported
     } elseif ($null -ne $Diagnostics) {
         $Diagnostics['status'] = if ($script:AwNativeSeedContracts[$key]) { 'supported' } else { 'unsupported' }
+        $Diagnostics['preadmit_supported'] = [bool]$script:AwNativeSeedPreadmitContracts[$key]
     }
     return $script:AwNativeSeedContracts[$key]
 }
@@ -734,7 +744,8 @@ function Invoke-AwNativeSeedBackend {
     }
     $headFence = $null
     $sessionFence = $null
-    $useFastPreadmit = $IsWindows -and $headedSupported -and -not $BeforeResume -and -not $RequireDirectClient
+    $preadmitSupported = [bool]($contractDiagnostics['preadmit_supported'] -eq $true)
+    $useFastPreadmit = $IsWindows -and $headedSupported -and $preadmitSupported -and -not $BeforeResume -and -not $RequireDirectClient
     if ($headedSupported) {
         $prepareArgs += @('--backend-mode', 'headed-live-owner-v1')
     }
@@ -967,10 +978,10 @@ function Invoke-AwNativeSeedBackend {
             $spawnArgs = @('--phase', 'spawned', '--pid', [string]$process.Id, '--process-start-time', $birth) + $callbackArgs
             $callbackEnvironment = @{}
             $canRecord = $true
+            $nativeOwned = $false
             if ($prepared.headed -and $isPreadmitted) {
                 # Hold head + session fences until native ownership is verified (not merely Popen/native_starting).
                 $ownerDeadline = [Diagnostics.Stopwatch]::StartNew()
-                $nativeOwned = $false
                 while (-not $process.HasExited -and $ownerDeadline.ElapsedMilliseconds -lt 10000) {
                     if (Test-AwNativeOwnershipConfirmed ([string]$prepared.headed.session_id) ([string]$prepared.headed.state_file)) {
                         $nativeOwned = $true
@@ -987,10 +998,10 @@ function Invoke-AwNativeSeedBackend {
                         '--headed-session-id', [string]$prepared.headed.session_id,
                         '--headed-nonce-file', $nonceFile
                     )
-                    # Record spawn asynchronously off the critical path; failure stays observable.
-                    $dispatched = Start-AwAsyncNativeSeedPhase -Root $Root -Arguments $spawnArgs -Runtime $runtime `
-                        -StateDir (Split-Path -Parent $Record) -WorktreeId ([IO.Path]::GetFileNameWithoutExtension($Record)) -PhaseName 'spawned'
-                    $receiptUncertain = $receiptUncertain -or -not $dispatched
+                    # Native Copilot is already live in the pane; record spawn/seed completion
+                    # synchronously in local custody so returned() never races a missing spawn receipt.
+                    $spawned = Invoke-AwNativeSeedPhase $Root $spawnArgs -Runtime $runtime
+                    $receiptUncertain = $receiptUncertain -or -not ($spawned -and $spawned.recorded -eq $true)
                 } else {
                     $receiptUncertain = $true
                 }
@@ -1019,10 +1030,18 @@ function Invoke-AwNativeSeedBackend {
                 $receiptUncertain = $receiptUncertain -or -not ($spawned -and $spawned.recorded -eq $true)
             }
         } catch { $receiptUncertain = $true }
-        if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
-        if ($headFence -and (-not $receiptUncertain -or $isPreadmitted)) {
-            $headFence.Dispose()
-            $headFence = $null
+        # Retain both fences through child exit when native ownership was not confirmed.
+        if ($isPreadmitted) {
+            if ($nativeOwned) {
+                if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+                if ($headFence) { $headFence.Dispose(); $headFence = $null }
+            }
+        } else {
+            if ($sessionFence) { $sessionFence.Dispose(); $sessionFence = $null }
+            if ($headFence -and -not $receiptUncertain) {
+                $headFence.Dispose()
+                $headFence = $null
+            }
         }
         # Keep the actual child handle until exit; detaching the mux is not exit.
         Wait-AwNativeSeedBackend $process $outputCopies.ToArray()

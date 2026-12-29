@@ -189,7 +189,7 @@ def probe_session_liveness_o1(
         if pid <= 0:
             unknown = True
             continue
-        state = session_liveness.copilot_pid_state(pid)
+        state = session_liveness.lock_pid_state(pid, lock_path=sdir / name)
         if state is True:
             return "live"
         if state is None:
@@ -369,8 +369,10 @@ def wait_for_native_ownership(
                 data = None
             if isinstance(data, dict) and data.get("state") == "running":
                 child_pid = data.get("child_pid")
+                child_birth = data.get("child_process_start_time")
                 if isinstance(child_pid, int) and not isinstance(child_pid, bool) and child_pid > 0:
-                    if session_liveness.copilot_pid_state(child_pid) is True:
+                    expected_birth = child_birth if isinstance(child_birth, (str, int)) else None
+                    if session_liveness.lock_pid_state(child_pid, expected_birth=expected_birth) is True:
                         return True, child_pid
         if probe_session_liveness_o1(session_id, allow_absent=True) == "live":
             return True, None

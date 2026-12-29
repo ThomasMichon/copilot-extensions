@@ -80,7 +80,30 @@ def _register_pane(payload: dict[str, Any], root: Path) -> dict[str, Any]:
             )
             candidate.pop("mapping_revision")
         elif current is not None and current["session_incarnation"] == payload["session_incarnation"]:
-            return {"applied": False, "reason": "incumbent-tombstone"}
+            pane = payload["panes"][0]
+            prior = [item for item in current["panes"] if item["pane_id"] == pane["pane_id"]]
+            if prior or not (
+                current.get("mux_session") == payload["mux_session"]
+                and (
+                    not current.get("worktree_path")
+                    or mappings._same_worktree_path(current["worktree_path"], payload["worktree_path"])
+                )
+                and (
+                    current.get("mux_bin") == "(tombstone)"
+                    or mappings._same_mux_executable(current["mux_bin"], payload["mux_bin"])
+                )
+            ):
+                return {"applied": False, "reason": "incumbent-tombstone"}
+            # Another sibling pane exited before this sibling's async start landed:
+            # admit only this still-live sibling while retaining the exited pane's tombstone.
+            candidate = dict(
+                current,
+                live=True,
+                worktree_path=current.get("worktree_path") or payload["worktree_path"],
+                mux_bin=payload["mux_bin"],
+                panes=[*current["panes"], pane],
+            )
+            candidate.pop("mapping_revision")
         elif current is not None:
             try:
                 from .mux_discovery import confirm_creation_cli
@@ -330,7 +353,7 @@ def admit(
             "panes": [{"pane_id": pane_id, "role": "cli", "live": True}],
         }, root)
     elif action in {"end", "cancel"}:
-        if expected_installation is None and not (action == "end" and record_terminal_tombstone):
+        if expected_installation is None:
             raise ValueError("Pane teardown requires its original installation")
         if action == "end" and type(exit_code) is not int:
             raise ValueError("Pane end requires its observed exit code")
@@ -415,9 +438,11 @@ def main() -> int:
     parser.add_argument("--runtime", type=int)
     parser.add_argument("--launch-id")
     parser.add_argument("--record-terminal-tombstone", action="store_true")
+    parser.add_argument("--installation-file", type=Path)
     parser.add_argument("--shell", action="store_true")
     args = parser.parse_args()
     shell = vars(args).pop("shell")
+    installation_file: Path | None = vars(args).pop("installation_file")
     vars(args).pop("contract_version")
     try:
         require_current_runtime(args.root)
@@ -425,6 +450,13 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(json.dumps({"schema": SCHEMA, "version": VERSION, "error": str(error)}))
         return 3
+    if installation_file is not None and result["result"].get("applied"):
+        try:
+            tmp_inst = installation_file.with_name(f".{installation_file.name}.{os.getpid()}.tmp")
+            tmp_inst.write_text(str(result["installation"]), encoding="ascii")
+            os.replace(tmp_inst, installation_file)
+        except OSError:
+            pass
     if shell:
         print("\t".join((
             "worktree-pane-boundary-v1", result["action"], result["installation"],

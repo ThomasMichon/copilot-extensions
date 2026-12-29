@@ -82,7 +82,9 @@ def apply_session_conclude(args: dict) -> dict:
     handoff_token = args.get("handoff_token")
     only_if_active = bool(args.get("only_if_active"))
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             require_project_record_mutation(record)
@@ -147,7 +149,9 @@ def apply_session_link_succession(args: dict) -> dict:
     predecessor_state = args.get("predecessor_state", "handed-off")
     handoff_token = args.get("handoff_token")
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             retained_record_writer.require_record(record)
@@ -248,7 +252,9 @@ def apply_resolve_handoff_successor(args: dict) -> dict:
     linked_at = args.get("linked_at")
     expected_worktree_path = args.get("expected_worktree_path")
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             require_project_record_mutation(record)

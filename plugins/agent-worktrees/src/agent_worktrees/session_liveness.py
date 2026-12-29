@@ -30,6 +30,7 @@ _MAX_PROMPT_MARKER_BYTES = 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _MAX_BINDING_DESCRIPTORS = 1024
 
+_ERROR_ACCESS_DENIED = 5
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess on a PID that doesn't exist
 _WINDOWS_EPOCH_DIFF_100NS = 116444736000000000
 _LOCK_BIRTH_TOLERANCE_SECONDS = 5.0
@@ -639,6 +640,79 @@ def _windows_birth_matches(
     return True
 
 
+def _windows_snapshot_exe_name(pid: int) -> str | None:
+    """Look up a Windows PID's executable basename via Toolhelp32 without OpenProcess.
+
+    Returns the lowercased ``szExeFile`` when found, ``""`` when the snapshot
+    succeeded and the PID is absent, or ``None`` if enumeration itself failed.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    try:
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (AttributeError, OSError):
+        return None
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return None
+        while True:
+            if int(entry.th32ProcessID) == pid:
+                return Path(entry.szExeFile).name.casefold()
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                return ""
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def _windows_access_denied_state(pid: int) -> bool | None:
+    """Disprove a Copilot holder when OpenProcess returns ERROR_ACCESS_DENIED.
+
+    A stale ``inuse.<pid>.lock`` whose PID was recycled by a protected/elevated
+    non-Copilot process (e.g., ``svchost.exe``, ``MsMpEng.exe``) can be proved
+    non-Copilot via Toolhelp32 without opening the process. An inaccessible
+    ``copilot*.exe`` or ``node*.exe`` still fails closed (returns ``None``).
+    """
+    exe_name = _windows_snapshot_exe_name(pid)
+    if exe_name is None:
+        return None
+    if exe_name == "":
+        return False
+    if _is_windows_copilot_cli_exe(exe_name) or exe_name in _WINDOWS_NODE_EXES:
+        return None
+    return False
+
+
 def copilot_pid_state(
     pid: int,
     *,
@@ -657,7 +731,11 @@ def copilot_pid_state(
         if not handle:
             get_last_error = getattr(ctypes, "get_last_error", None)
             err = get_last_error() if callable(get_last_error) else None
-            return False if err == _ERROR_INVALID_PARAMETER else None
+            if err == _ERROR_INVALID_PARAMETER:
+                return False
+            if err == _ERROR_ACCESS_DENIED:
+                return _windows_access_denied_state(pid)
+            return None
         try:
             query_exit = kernel32.GetExitCodeProcess
             query_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -667,16 +745,22 @@ def copilot_pid_state(
                 return None
             if code.value != 259:  # STILL_ACTIVE
                 return False
+            # Verify birth before image/cmdline inspection so a recycled PID
+            # (e.g., an unrelated node.exe with unreadable cmdline) born after
+            # a stale lock is proved dead immediately.
+            birth_ok = _windows_birth_matches(
+                kernel32, handle, pid, lock_path=lock_path, expected_birth=expected_birth,
+            )
+            if birth_ok is False:
+                return False
             buf = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(len(buf))
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                return None
+                return _windows_access_denied_state(pid)
             image_ok = _windows_image_is_copilot_cli(buf.value, pid)
             if image_ok is not True:
                 return image_ok
-            return _windows_birth_matches(
-                kernel32, handle, pid, lock_path=lock_path, expected_birth=expected_birth,
-            )
+            return birth_ok
         finally:
             kernel32.CloseHandle(handle)
     if platform.system() == "Darwin":

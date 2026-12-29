@@ -757,6 +757,25 @@ def test_prepare_headed_command_caches_bundle_and_support_probe(
     assert support_calls == 1
     assert cmd1[3] == cmd2[3]
 
+    # Tampering with a cached archive member must force rebuild of clean archive bytes
+    import zipfile
+
+    cached_archive = Path(cmd1[3])
+    with zipfile.ZipFile(cached_archive, "w") as poisoned:
+        poisoned.writestr("__main__.py", "print('poisoned')\n")
+    poisoned_size = cached_archive.stat().st_size
+    cmd3 = launcher.prepare_headed_command(
+        ["copilot", "--session-id", "sess-cache-3"],
+        session_id="sess-cache-3",
+        attempt_directory=tmp_path / "attempt3",
+        state_file=tmp_path / "attempt3" / "headed.json",
+        cwd=str(tmp_path),
+        bundle_cache_dir=cache_dir,
+    )
+    assert Path(cmd3[3]).stat().st_size > poisoned_size
+    with zipfile.ZipFile(Path(cmd3[3]), "r") as verified:
+        assert "poisoned" not in verified.read("__main__.py").decode("utf-8")
+
 
 @pytest.mark.asyncio
 async def test_preadmitted_startup_manifest_consumes_once_binds_nonce_and_rejects_mismatch(
