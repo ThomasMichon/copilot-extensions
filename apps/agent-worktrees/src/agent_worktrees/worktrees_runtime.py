@@ -22,7 +22,6 @@ from .worktrees_projection_index import (
     ProjectionError,
     ProjectionOwnershipChanged,
     ProjectionUnavailable,
-    Selection,
 )
 from .worktrees_runtime_contract import (
     _FIELDS as _FIELDS,
@@ -255,12 +254,12 @@ class WorktreesRuntime:
 
     def health(self) -> _Document:
         from .worktrees_feed import BOOTSTRAP_CAPABILITY, FEED_CAPABILITY
-        from .worktrees_refresh import CAPABILITY as REFRESH_CAPABILITY
+        from .worktrees_refresh import CAPABILITY as REFRESH_CAPABILITY, PROJECT_REFRESH_CAPABILITY
 
         with self._lock:
             result: _Document = {
                 "capabilities": [
-                    CAPABILITY, CHARTER_CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY,
+                    CAPABILITY, CHARTER_CAPABILITY, FEED_CAPABILITY, BOOTSTRAP_CAPABILITY, REFRESH_CAPABILITY, PROJECT_REFRESH_CAPABILITY,
                     observations.CAPABILITY, "picker-bootstrap-v1",
                     worktrees_reporting.CAPABILITY,
                     "worktree-agendas-v1", "worktree-agendas-v2", "worktree-agendas-graph-v1",
@@ -533,8 +532,8 @@ class WorktreesRuntime:
                     self._wake.set()
 
     def pending_refresh_ids(self) -> dict[str, set[str]]:
-        """Pending point-refresh request IDs plus coalesced cold-observation demand tokens."""
-        pending = {proj: set(ids) for proj, ids in self.refreshes.pending_request_ids().items()}
+        """Pending point/project refresh IDs plus coalesced cold-observation demand tokens."""
+        pending = {proj: set(ids) for proj, ids in self.refreshes.pending_request_ids(now=self._now()).items()}
         with self._lock:
             for proj, tokens in self._unready_tokens.items():
                 if tokens:
@@ -551,6 +550,8 @@ class WorktreesRuntime:
         demand = payload.get("passive") is not True
         if self._read_elected is not None and not self._read_elected():
             self.close_admission("superseded")
+        from .worktrees_refresh import admit_refresh, attach_refresh_receipt
+
         with self._lock:
             if not self._admitting:
                 return self._failure(
@@ -560,18 +561,16 @@ class WorktreesRuntime:
                 self._record_demand_locked(project)
             publication_error = self._publication_errors.get(project)
             refreshed_at = self._refreshed.get(project)
-            refresh_receipt = None
-            if "refresh_id" in payload:
-                try:
-                    refresh_receipt = self.refreshes.request(
-                        project, Selection(**selection), payload["refresh_id"],
-                    )
-                except ProjectionError as exc:
-                    return self._failure(getattr(exc, "code", "invalid-request"), str(exc))
-                if refresh_receipt is None:
-                    if self._wake is not None:
-                        self._wake.set()
-                    return self._failure("unready", "requested point refresh is awaiting publication")
+            try:
+                refresh_receipt, project_receipt, wake_refresh, pending_msg = admit_refresh(
+                    self.refreshes, project, selection, payload, now=self._now(),
+                )
+            except ProjectionError as exc:
+                return self._failure(getattr(exc, "code", "invalid-request"), str(exc))
+            if pending_msg is not None:
+                if wake_refresh and self._wake is not None:
+                    self._wake.set()
+                return self._failure("unready", pending_msg)
         try:
             result = self.read_publication(
                 project, **selection, contract_version=payload["contract_version"],
@@ -593,14 +592,9 @@ class WorktreesRuntime:
             "ok": True, "contract_version": payload["contract_version"], **result,
             "reporting_context": reporting,
         }
-        if refresh_receipt is not None:
-            from .worktrees_refresh import receipt_matches
-
-            if not receipt_matches(refresh_receipt, result):
-                return self._failure(
-                    "refresh-unavailable", "Point-refresh receipt does not match the selected record",
-                )
-            result["point_refresh"] = refresh_receipt
+        receipt_err = attach_refresh_receipt(result, refresh_receipt, project_receipt)
+        if receipt_err is not None:
+            return self._failure("refresh-unavailable", receipt_err)
         if payload["contract_version"] == observations.VERSION:
             result["project"] = project
         if publication_error is not None:
@@ -751,6 +745,7 @@ class WorktreesRuntime:
         record_heads: dict[str, _Document] | None = None,
         collected_from: float | None = None,
         refresh_requests: Iterable[tuple[str, _Document]] = (),
+        project_refresh_ids: Iterable[str] = (),
         publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
         expected_epoch: tuple[str, int] | tuple[str, int, int] | tuple[str, int, int, int] | None = None,
         active_claimed: Iterable[tuple[str, str]] | None = None,
@@ -865,6 +860,9 @@ class WorktreesRuntime:
             self.incremental.clear_targets(project)
             if refresh_requests and not mid_sweep_changed:
                 self.refreshes.complete(project, refresh_requests, read=self.read_publication)
+            if project_refresh_ids and not mid_sweep_changed and incremental is None:
+                if (pub_rev := store.current_revision(project)) is not None:
+                    self.refreshes.complete_projects(project, project_refresh_ids, generation=store.generation, revision=pub_rev)
         if wake_for_followup and self._wake is not None:
             self._wake.set()
         self.feed.changed(project)

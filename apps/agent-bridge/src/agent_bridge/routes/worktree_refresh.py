@@ -85,6 +85,30 @@ def is_classify_unsupported(stderr: str) -> bool:
     return is_option_unsupported(stderr, "--classify")
 
 
+def _validate_project_refresh_receipt(
+    data: dict[str, Any], projection: dict[str, Any],
+) -> float:
+    receipt = data["project_refresh"]
+    proj_gen = projection.get("generation")
+    proj_rev = projection.get("revision")
+    req_id = receipt.get("request_id") if isinstance(receipt, dict) else None
+    raw_wait = receipt.get("wait_s") if isinstance(receipt, dict) else None
+    if (
+        data.get("ok") is not True or not isinstance(receipt, dict)
+        or not isinstance(req_id, str) or len(req_id) != 32
+        or any(c not in "0123456789abcdef" for c in req_id)
+        or not isinstance(proj_gen, str) or not proj_gen or receipt.get("generation") != proj_gen
+        or type(proj_rev) is not int or type(receipt.get("revision")) is not int
+        or not (1 <= receipt["revision"] <= proj_rev)
+        or (
+            raw_wait is not None
+            and (type(raw_wait) not in (int, float) or not math.isfinite(cast(float, raw_wait)) or cast(float, raw_wait) < 0)
+        )
+    ):
+        raise DiscoveryReadError("source-malformed")
+    return 0.0 if raw_wait is None else float(cast(float, raw_wait))
+
+
 def validate_inventory(raw: str, *, fresh: bool = False) -> float | None:
     """Reject failed/partial/unknown envelopes before replacing good rows."""
     return inventory_window(raw, fresh=fresh)[0]
@@ -132,6 +156,11 @@ def inventory_window(
             age = time.time() - timestamp_value
             source_age = max(0.0, age)
             bound = FRESH_SECONDS
+            wait_s = (
+                _validate_project_refresh_receipt(data, projection)
+                if fresh and "project_refresh" in data
+                else 0.0
+            )
             freshness = projection.get("freshness")
             if freshness is not None:
                 if (
@@ -146,14 +175,15 @@ def inventory_window(
                     raise DiscoveryReadError("source-malformed")
                 bound = freshness["bound_s"]
                 read_elapsed = 0.0 if read_started is None else max(0.0, observed - read_started)
-                source_age = max(source_age, freshness["refreshed_age_s"] + read_elapsed)
+                transport_elapsed = max(0.0, read_elapsed - min(wait_s, read_elapsed))
+                source_age = max(source_age, freshness["refreshed_age_s"] + transport_elapsed)
                 if source_age >= bound:
                     raise DiscoveryReadError("source-stale")
             if timestamp_value < 0 or age < -1 or age >= bound:
                 raise DiscoveryReadError("source-stale")
-            if fresh:
-                # Current-roster-v1 dispatch ignores --fresh; it acknowledges
-                # a projection read, not a requested source-owner refresh.
+            if fresh and "project_refresh" not in data:
+                # Current-roster-v1 requires an explicit producer project_refresh
+                # receipt; an unacknowledged projection read is not a live refresh.
                 raise DiscoveryReadError("source-refresh-unsupported")
             observed -= source_age
             valid_until = observed + bound
@@ -263,7 +293,7 @@ class WorktreeRefreshOwner:
 
     def sync_sources(
         self, resolver: AgentResolver | None, rows: dict[str, list[_Row]],
-        *unsupported: set[str],
+        *unsupported: set[str] | dict[str, Any],
     ) -> dict[str, list[_Row]]:
         eligible = [
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
@@ -293,7 +323,11 @@ class WorktreeRefreshOwner:
             self.sources.update(evidence)
             self._admissions.update(admissions)
             for verdicts in unsupported:
-                verdicts.intersection_update(kept)
+                if isinstance(verdicts, set):
+                    verdicts.intersection_update(kept)
+                else:
+                    for key in [k for k in verdicts if k not in kept]:
+                        del verdicts[key]
             return {name: entries for name, entries in rows.items() if name in kept}
         return rows
 

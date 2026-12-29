@@ -36,7 +36,7 @@ ARGUMENTS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("--codename", {"default": None,
                     "help": "Restrict the listing to the worktree with this codename (alternative to --worktree-id)"}),
     ("--refresh", {"action": "store_true",
-                   "help": "Before listing one --worktree-id, repair its missing session registry and refresh bound/mux liveness"}),
+                   "help": "Reconcile before listing: with --worktree-id, repair missing session registry and bound/mux liveness; without --worktree-id on one-shot JSON current-roster reads, run a full project publication sweep"}),
     ("--glance", {"action": "store_true",
                   "help": "Compact, agent-digestible summary of active worktrees."}),
     ("--all-projects", {"action": "store_true",
