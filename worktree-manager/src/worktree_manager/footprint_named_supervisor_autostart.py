@@ -42,6 +42,8 @@ def _ordinary(path: Path, *, directory: bool = False) -> bool:
 
 
 def _read(path: Path) -> bytes:
+    if sys.platform != "linux":
+        raise ValueError("named systemd registration requires Linux")
     before = path.lstat()
     if not _ordinary(path):
         raise ValueError("registration input is not an ordinary owned file")
