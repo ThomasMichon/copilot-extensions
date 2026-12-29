@@ -1,0 +1,9 @@
+{
+  "comment": "Add a three-line quickstart to top-level agent-dispatch --help and concise flag examples to list, show, claim, card show, create, suspend, and complete",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

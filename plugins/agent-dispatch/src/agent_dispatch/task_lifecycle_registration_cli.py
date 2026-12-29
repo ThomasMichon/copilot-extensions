@@ -12,8 +12,14 @@ def _core() -> Any:
 
 
 def register_task_lifecycle_commands(sub: Any) -> None:
+    import argparse
+    from .cli_help_examples import CLAIM_HELP_EPILOG, COMPLETE_HELP_EPILOG, SUSPEND_HELP_EPILOG
+
     p = sub.add_parser(
-        "claim", help="atomically lease one eligible task (identity auto-resolved from CWD)"
+        "claim",
+        help="atomically lease one eligible task (identity auto-resolved from CWD)",
+        epilog=CLAIM_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "task_id",
@@ -125,6 +131,8 @@ def register_task_lifecycle_commands(sub: Any) -> None:
     p = sub.add_parser(
         "suspend",
         help="park a started task as dormant while retaining its owner",
+        epilog=SUSPEND_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("task_id")
     p.add_argument(
@@ -272,6 +280,8 @@ def register_task_lifecycle_commands(sub: Any) -> None:
     p = sub.add_parser(
         "complete",
         help="mark a started or suspended task completed under its owner",
+        epilog=COMPLETE_HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("task_id")
     p.add_argument(
