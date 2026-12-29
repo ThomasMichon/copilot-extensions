@@ -8,6 +8,7 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -462,3 +463,69 @@ async def test_exact_retirement_refuses_changed_group_evidence_before_stopping(
         await manager._reap_launch(record, "stale group evidence")
     assert original.retirement is None and _UNSETTLED[SID] is original
     assert manager._host_index.get(SID) == unproved
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [None, False])
+async def test_background_weakened_row_preserves_original_group_across_restart(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: bool | None,
+) -> None:
+    manager = manager_at(tmp_path)
+    original = LocalRetirement(indexed_host(manager))
+    monkeypatch.setitem(_UNSETTLED, SID, original)
+    weakened = indexed_host(manager, group=flag)
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    monkeypatch.setattr(ledger, "group_gone", lambda *_: False)
+
+    def forbid(*_: object, **__: object) -> None:
+        pytest.fail("the background pass cannot stop a launch using weakened pins")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_bridge.session_host_launch_fence.retire_hosted_record", forbid)
+        assert manager._schedule_hosted_reap(weakened, "synthetic weakened background snapshot")
+        await manager._hosted_reap_tasks[SID][0]
+    assert original.retirement is None and _UNSETTLED[SID] is original
+    receipt = ledger._read(ledger._path(SID, NONCE))
+    assert receipt is not None and receipt["groups"] == [{"pgid": 123, "leader_start": "original-host"}]
+    assert manager._host_index is not None and manager._host_index.get(SID) == weakened
+
+    monkeypatch.delitem(_UNSETTLED, SID)
+    restarted = manager_at(tmp_path)
+    with pytest.raises(ledger.HostedCleanupPendingError):
+        await settle_local_launch_for_admission(restarted, SID)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrival", ["already-indexed", "while-reading-ledger", "after-empty-index"])
+async def test_hosted_admission_does_not_clear_holder_beside_indexed_replacement(
+    retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    arrival: str,
+) -> None:
+    manager = manager_at(tmp_path)
+    index = manager._host_index
+    assert index is not None
+    replacement = HostRecord(SID, 1235, 125, 126, nonce="replacement")
+    if arrival == "already-indexed":
+        await asyncio.to_thread(index.register, replacement)
+    monkeypatch.setattr(ledger, "exited", lambda *_: True)
+    run_job = index_writer.run_index_job
+
+    async def ledger_then_index(job: Any, what: str) -> Any:
+        result = await run_job(job, what)
+        if arrival == "while-reading-ledger" and job.op == "check-incomplete-index":
+            await asyncio.to_thread(index.register, replacement)
+        return result
+
+    monkeypatch.setattr(index_writer, "run_index_job", ledger_then_index)
+    if arrival == "after-empty-index":
+        admitted = await settle_local_launch_for_admission(manager, SID)
+        assert admitted and SID not in _UNSETTLED
+        await asyncio.to_thread(index.register, replacement)
+        with pytest.raises(LaunchFencePendingError, match=r"\(superseded\)"):
+            await manager._retire_before_owned_spawn(SimpleNamespace(session_id=SID), require_empty=admitted)
+    else:
+        with pytest.raises(ledger.HostedCleanupPendingError):
+            await settle_local_launch_for_admission(manager, SID)
+        assert _UNSETTLED[SID] is retained
+    assert index.get(SID) == replacement

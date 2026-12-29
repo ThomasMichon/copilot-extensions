@@ -313,8 +313,8 @@ async def _settle_unsettled(
         raise hosted_cleanup_pending.HostedCleanupPendingError()
 
 
-async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> None:
-    """Require positive evidence rather than retrying a stop against an unusable index."""
+async def settle_local_launch_for_admission(manager: SessionManager, session_id: str) -> bool:
+    """Require positive evidence; report if a cleared holder required an empty index."""
     from .hosted_relaunch import LocalRetirement
     from .session_host.index_writer import IndexWriterStoppedError, LedgerJob, run_index_job
     from .session_host.pinned_host import PinnedSpawnedHost
@@ -355,7 +355,7 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
                 if pending:
                     raise hosted_cleanup_pending.HostedCleanupPendingError()
                 verify_holder()
-                observed_exit = True
+                observed_exit = record is None
     try:
         clear = await run_index_job(
             LedgerJob("check-incomplete-index", session_id),
@@ -366,24 +366,26 @@ async def settle_local_launch_for_admission(manager: SessionManager, session_id:
     if not clear:
         raise hosted_cleanup_pending.HostedCleanupPendingError()
     verify_holder()
-    if isinstance(custody, LocalRetirement) and custody.settled_for_admission():
+    def exit_settled() -> bool:
+        return observed_exit or (isinstance(custody, LocalRetirement) and custody.settled_for_admission())
+
+    if exit_settled():
         try:
             current = await manager._admitted_record_off_loop(session_id)
         except (LaunchFencePendingError, IndexWriterStoppedError) as exc:
             raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
         verify_holder()
-        if current is None and custody.settled_for_admission():
+        if current is None and exit_settled():
             del _UNSETTLED[session_id]
-            return
+            return True
     if custody is not None:
-        if not observed_exit:
-            if isinstance(custody, LocalRetirement):
-                raise hosted_cleanup_pending.HostedCleanupPendingError(
-                    "A retained LocalRetirement holder blocks admission; "
-                    "the existing session owner must settle it through explicit retirement"
-                )
-            raise hosted_cleanup_pending.HostedCleanupPendingError()
-        del _UNSETTLED[session_id]
+        if isinstance(custody, LocalRetirement):
+            raise hosted_cleanup_pending.HostedCleanupPendingError(
+                "A retained LocalRetirement holder blocks admission; "
+                "the existing session owner must settle it through explicit retirement"
+            )
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+    return False
 
 
 async def settle_local_launch_for_session_end(

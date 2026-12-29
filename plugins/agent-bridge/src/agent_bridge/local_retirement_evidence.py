@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .session_host.host_record import HostRecord, launch_identity
-from .session_host.index_writer import held_wait
+from .session_host.index_writer import LedgerJob, held_wait, run_index_job
 
 log = logging.getLogger(__name__)
 
@@ -18,8 +18,10 @@ log = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class LocalRetirementIdentity:
     launch: tuple[object, ...]
+    nonce: str
     owner_generation: str
     owner_pid: int
+    hosted_transport: bool
     host: tuple[int, str]
     child: tuple[int, str]
     group: tuple[int, str] | None
@@ -40,7 +42,10 @@ class LocalRetirementIdentity:
         if sys.platform != "win32" and extra.get("host_group_leader") is not True:
             return None
         group = (record.host_pid, host) if sys.platform != "win32" else None
-        return cls(identity, generation, owner, (record.host_pid, host), (record.child_pid, child), group)
+        return cls(
+            identity, record.nonce, generation, owner, bool(extra.get("hosted_transport")),
+            (record.host_pid, host), (record.child_pid, child), group,
+        )
 
 
 @dataclass(frozen=True)
@@ -56,12 +61,20 @@ async def reap_and_publish(
 ) -> LocalRetirementResult | None:
     from .hosted_relaunch import LocalRetirement
     from .hosted_transport_prepare import _UNSETTLED
+    from .session_host_launch_fence import LaunchFencePendingError
 
     sid = record.session_id
     holder = _UNSETTLED.get(sid)
     if not isinstance(holder, LocalRetirement):
         holder = None
     identity = holder.identity if holder is not None else None
+    if identity is not None and LocalRetirementIdentity.from_record(record) != identity:
+        job = LedgerJob("incomplete-index", sid, (identity.nonce, identity.host, identity.child, identity.group))
+        try:
+            await run_index_job(job, f"Retained local retirement evidence for {sid}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise LaunchFencePendingError(sid, "read") from exc
+        raise LaunchFencePendingError(sid, "read")
     work, interrupted = await held_wait(reap)
     error = None if work.cancelled() else work.exception()
     result = getattr(error, "local_retirement", None) if error else None

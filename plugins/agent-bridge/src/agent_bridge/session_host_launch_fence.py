@@ -725,7 +725,7 @@ class _SessionHostLaunchFenceMixin:
         except HostIndexFenceError as exc:
             raise LaunchFencePendingError(session_id, exc.reason) from None
 
-    async def _admit_relaunch(self, session: Any) -> Any:
+    async def _admit_relaunch(self, session: Any, *, require_empty: bool = False) -> Any:
         """Admit a resume of ``session``; returns its still-indexed launch.
 
         Under the caller's launch lock: a strict fresh read
@@ -742,6 +742,8 @@ class _SessionHostLaunchFenceMixin:
             session.session_id, getattr(session, "_lifecycle_lock", None),
         )
         rec = await self._admitted_record_off_loop(session.session_id)
+        if rec is not None and require_empty:
+            raise LaunchFencePendingError(session.session_id, "superseded", standing=rec)
         if rec is not None and is_retiring(rec):
             await self._finish_retirement(rec, "finishing an interrupted retirement before relaunch")
             return None
@@ -767,7 +769,7 @@ class _SessionHostLaunchFenceMixin:
 
     async def _retire_before_owned_spawn(
         self, session: Any, spawn_target: Any = None, *,
-        reason: str = "replaced by a bridge-owned relaunch",
+        reason: str = "replaced by a bridge-owned relaunch", require_empty: bool = False,
     ) -> None:
         """Retire ``session``'s still-indexed launch before a relaunch.
 
@@ -799,8 +801,8 @@ class _SessionHostLaunchFenceMixin:
         """
         self = cast("SessionManager", self)
         from .hosted_transport_prepare import settle_local_launch_for_admission
-        await settle_local_launch_for_admission(self, session.session_id)
-        rec = await self._admit_relaunch(session)
+        cleared = await settle_local_launch_for_admission(self, session.session_id)
+        rec = await self._admit_relaunch(session, **({"require_empty": True} if cleared or require_empty else {}))
         if rec is None:
             return
         from .venue_launch_policy import gate_raw_codespace_spawn
