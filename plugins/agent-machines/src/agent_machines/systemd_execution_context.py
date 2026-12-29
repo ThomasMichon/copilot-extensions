@@ -254,7 +254,7 @@ def execution_context_properties_match(
     if (
         not _defaults_valid(defaults)
         or not isinstance(expected_working_directory, str)
-        or any(c in expected_working_directory for c in "\0\n\r%")
+        or any(c in expected_working_directory for c in "\0\n\r")
         or not expected_working_directory.startswith("/")
         or expected_working_directory.startswith("//")
         or ".." in PurePosixPath(expected_working_directory).parts
