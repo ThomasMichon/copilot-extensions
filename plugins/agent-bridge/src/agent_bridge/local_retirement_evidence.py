@@ -132,9 +132,12 @@ async def settle_observed_local_retirement(manager: Any, sid: str, holder: Any) 
     if not isinstance(record, HostRecord) or members is None or members != LocalRetirementMembers.from_record(record):
         return
     expected = replace(record, extra=dict(record.extra))
-    current = await manager._admitted_record_off_loop(sid) if manager._host_index is not None else None
+    if manager._host_index is None:
+        return
+    current = await manager._admitted_record_off_loop(sid)
     if (
-        not _same_local_retirement(current, expected) or launch_identity(current) != launch_identity(expected)
+        (current is not None and (not _same_local_retirement(current, expected)
+                                  or launch_identity(current) != launch_identity(expected)))
         or _UNSETTLED.get(sid) is not holder or await members.retain(sid)
     ):
         return
@@ -151,7 +154,9 @@ async def settle_observed_local_retirement(manager: Any, sid: str, holder: Any) 
             holder.reaped = {"retired": True}
 
     await manager._fence_launch_off_loop(
-        sid, expected, retire=True, confirmed_stop=True, exact_local=True, apply=finish,
+        sid, expected if current is not None else None,
+        retire=current is not None, confirmed_stop=current is not None,
+        exact_local=current is not None, apply=finish,
     )
 
 

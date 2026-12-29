@@ -283,12 +283,8 @@ class _SessionHostConnectionMixin(
                 preference_options.update(
                     local_target_settings=True, launch_preferences={}, provider_intent=False,
                 )
-            # Bootstrap the Session Host through the boundary Spawner seam (P2a).
-            # The seam is boundary-agnostic: LocalSpawner binds a loopback port
-            # directly; CodeSpaceSpawner ships+launches the Host on the CS and
-            # stands up an -L forward so the frontend below still dials
-            # 127.0.0.1:<local_port>. spawn() blocks briefly on host readiness,
-            # so it is already off-loop.
+            # Each spawner waits off-loop for the Host's loopback endpoint,
+            # forwarded when the Host is remote.
             step_started = time.monotonic()
             if remote_child_argv is None and hosted_launch is None:
                 require_path_hosting(work_dir)
@@ -317,6 +313,10 @@ class _SessionHostConnectionMixin(
                 # cancellation returns at once, leaving the launch in the
                 # drain census until it is reconciled.
                 host_options["journaled_launch"] = True
+            if hosted_launch is not None:
+                from .hosted_transport_prepare import require_hosted_spawn_slot
+
+                await require_hosted_spawn_slot(self, session_id, recheck=True)
             spawning = spawner.spawn(
                 args, cwd=work_dir, env=child_env, session_id=session_id,
                 **host_options,

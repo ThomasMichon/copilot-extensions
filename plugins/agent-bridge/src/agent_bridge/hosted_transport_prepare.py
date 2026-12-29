@@ -469,6 +469,24 @@ async def settle_local_launch_for_session_end(
         raise RemoteHostRecoveryPendingError(message) from exc
 
 
+async def require_hosted_spawn_slot(manager: SessionManager, session_id: str, *, recheck: bool = False) -> None:
+    from .local_retirement_evidence import empty_slot_guard
+    from .session_host.host_index import is_retiring
+
+    if recheck:
+        if _UNSETTLED.get(session_id) is not None:
+            raise hosted_cleanup_pending.HostedCleanupPendingError()
+    else:
+        await settle_local_launch_for_admission(manager, session_id)
+    guard = empty_slot_guard(session_id)
+    await hosted_cleanup_pending.require_settled_async(session_id)
+    previous = await manager._admitted_record_off_loop(session_id)
+    if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not guard or (
+        previous is not None and (guard is not None or is_retiring(previous))
+    ):
+        raise hosted_cleanup_pending.HostedCleanupPendingError()
+
+
 class _HostedTransportMixin:
     """Connect a command target's ACP session through a local Session Host."""
 
@@ -516,21 +534,10 @@ class _HostedTransportMixin:
         """
         from .connect import ConnectTracker
         from .owned_workspace import prepare_session as prepare_owned_workspace
-        from .session_host.host_index import is_retiring
         from .session_manager import _default_cwd, _venue_workspace_cwd
 
         manager = cast("SessionManager", self)
-        require_empty = await settle_local_launch_for_admission(manager, session.session_id)
-        await hosted_cleanup_pending.require_settled_async(session.session_id)
-        # A strict fresh read: another writer's committed ``retiring`` marker
-        # must not hide behind this process's cache, and unreadable storage
-        # refuses (``LaunchFencePendingError``) instead of reading as none.
-        # On the index writer: the read waits on the cross-process index lock.
-        previous = await manager._admitted_record_off_loop(session.session_id)
-        if previous is not None and (require_empty or is_retiring(previous)):
-            # A committed reap whose exit is not yet confirmed: a launch now
-            # would run a second agent beside the stopping one.
-            raise hosted_cleanup_pending.HostedCleanupPendingError()
+        await require_hosted_spawn_slot(manager, session.session_id)
         await prepare_owned_workspace(session, manager._db)
         target = target if target is not None else session.target
         tracker = tracker if tracker is not None else ConnectTracker(session_id=session.session_id)

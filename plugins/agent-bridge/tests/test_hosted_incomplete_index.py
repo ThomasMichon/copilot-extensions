@@ -683,8 +683,10 @@ async def test_admission_persists_pinned_local_retirement_group_for_restart(
 @pytest.mark.skipif(os.name == "nt", reason="POSIX group leadership is a launch pin")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["gone", "survives", "replacement", "writer"])
+@pytest.mark.parametrize("index_present", [True, False])
 async def test_explicit_end_settles_matching_incomplete_holder_only_after_observed_exit(
     retained: HostedLaunchCustody, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str,
+    index_present: bool,
 ) -> None:
     manager = manager_at(tmp_path)
     record = indexed_host(manager)
@@ -692,6 +694,8 @@ async def test_explicit_end_settles_matching_incomplete_holder_only_after_observ
     assert index is not None
     incomplete = replace(record, extra={k: v for k, v in record.extra.items() if k != "host_process_start"})
     await asyncio.to_thread(index.register, incomplete)
+    if not index_present:
+        assert await asyncio.to_thread(index.remove, SID)
     holder = LocalRetirement(incomplete)
     assert holder.identity is None
     monkeypatch.setitem(_UNSETTLED, SID, holder)
@@ -720,5 +724,6 @@ async def test_explicit_end_settles_matching_incomplete_holder_only_after_observ
         with pytest.raises(RemoteHostRecoveryPendingError):
             await settle_local_launch_for_session_end(manager, SID, exact=False)
         assert holder.reaped is None and _UNSETTLED[SID] is holder
-        assert index.get(SID) == (replacement if outcome == "replacement" else incomplete)
+        expected = replacement if outcome == "replacement" else incomplete if index_present else None
+        assert index.get(SID) == expected
     stop.assert_not_awaited()

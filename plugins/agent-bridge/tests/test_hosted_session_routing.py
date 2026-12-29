@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent_bridge import hosted_cleanup_pending, hosted_transport_prepare
+from agent_bridge.connect import CleanupPendingConnectError
 from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import HostedLaunch
@@ -190,6 +192,47 @@ def _hosted_record(sid: str, **extra: Any) -> HostRecord:
         session_id=sid, port=5555, host_pid=4243, child_pid=4242, nonce="launch-1",
         boundary="local", created_at=100.0, endpoint={}, extra={"hosted_transport": True, **extra},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["ledger", "index", "preparation", "final-ledger", "final-index"])
+async def test_hosted_connector_refuses_holder_arriving_before_local_spawn(
+    session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str,
+) -> None:
+    sid = "s1"
+    monkeypatch.setattr(hosted_cleanup_pending, "_directory", lambda: tmp_path / "ledger")
+    target = SpawnTarget(type="command", spawn_command=["provider"], cwd=str(tmp_path))
+    session = Session(sid, "fixture", target)
+    holder = SimpleNamespace(reaped=None, reap=AsyncMock())
+    prepared = False
+    spawn = AsyncMock(side_effect=AssertionError("a replacement holder must block spawn"))
+    monkeypatch.setattr(HostedLaunchCustody, "spawn", spawn)
+
+    async def ledger_read(_sid: str) -> None:
+        if boundary == ("final-ledger" if prepared else "ledger"):
+            monkeypatch.setitem(hosted_transport_prepare._UNSETTLED, sid, holder)
+
+    async def index_read(_sid: str) -> Any:
+        if boundary == ("final-index" if prepared else "index"):
+            monkeypatch.setitem(hosted_transport_prepare._UNSETTLED, sid, holder)
+        return None
+
+    async def prepare(_target: SpawnTarget, **_kwargs: Any) -> HostedLaunch:
+        nonlocal prepared
+        prepared = True
+        if boundary == "preparation":
+            monkeypatch.setitem(hosted_transport_prepare._UNSETTLED, sid, holder)
+        return HostedLaunch(argv=["provider"], policy_checked=True)
+
+    monkeypatch.setattr(hosted_cleanup_pending, "require_settled_async", ledger_read)
+    monkeypatch.setattr(session_manager, "_admitted_record_off_loop", index_read)
+    monkeypatch.setattr(hosted_transport_prepare, "prepare_hosted_launch", prepare)
+    refusal = CleanupPendingConnectError if boundary in ("preparation", "final-ledger", "final-index") else HostedCleanupPendingError
+    with pytest.raises(refusal):
+        await session_manager._connect_owned_host(session, on_acp_event=None, permission_callback=None)
+    assert hosted_transport_prepare._UNSETTLED[sid] is holder
+    spawn.assert_not_awaited()
+    holder.reap.assert_not_awaited()
 
 
 @pytest.mark.asyncio
