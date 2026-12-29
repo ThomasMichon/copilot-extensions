@@ -228,12 +228,12 @@ def freeze_inputs(
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
         buffer_limit = 32 * 1024 * 1024
-        with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=_native_retained_path(destination)) as buffer:
+        spool_dir = _native_retained_path(destination.parent if closed_wheel_source else destination)
+        with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
-            source_digests: dict[Path, bytes] = {}
             before = ""
             if closed_wheel_source:
-                offsets, source_digests = _buf_c(files, buffer, buffer_limit, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress)
+                offsets = _buf_c(files, buffer, buffer_limit, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
             else:
                 def retain_source(source: Path, data: bytes) -> None:
                     check_time()
@@ -270,32 +270,32 @@ def freeze_inputs(
                 write_source, retained_sources(),
                 **({"on_result": lambda _result: on_progress()} if on_progress is not None else {}),
             )
-        frozen_roots = tuple(destination / root.relative_to(common) for root in roots)
-        frozen_plugin = destination / plugin.relative_to(common)
-        frozen_applications = tuple(
-            destination / application.resolve(strict=True).relative_to(common)
-            for application in applications
-        )
-        if tuple(sorted({
-            package for application in frozen_applications for package in _package_roots(
-                application, **({"closed_wheels": True} if closed_wheel_source else {}),
+            frozen_roots = tuple(destination / root.relative_to(common) for root in roots)
+            frozen_plugin = destination / plugin.relative_to(common)
+            frozen_applications = tuple(
+                destination / application.resolve(strict=True).relative_to(common)
+                for application in applications
             )
-        })) != tuple(sorted(frozen_roots)):
-            raise RuntimeError("Runtime dependency graph changed while freezing inputs")
-        after_files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
-        if after_files != files:
-            changed = sorted(set(after_files).symmetric_difference(files))
-            detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
-            raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
-        native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
-        frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
-        if closed_wheel_source:
-            frozen_hash = _ver_c(files, before_stats, offsets, source_digests, common=common, dest=destination, frozen_files=frozen_files, fp=runtime.fingerprint_source, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress)
-        else:
-            after = runtime.fingerprint_source(files, **progress)
-            frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
-            if before != after or before != frozen_hash:
-                raise RuntimeError("Runtime input content changed while freezing inputs")
+            if tuple(sorted({
+                package for application in frozen_applications for package in _package_roots(
+                    application, **({"closed_wheels": True} if closed_wheel_source else {}),
+                )
+            })) != tuple(sorted(frozen_roots)):
+                raise RuntimeError("Runtime dependency graph changed while freezing inputs")
+            after_files = _source_input_files(roots, closed_wheel_source=closed_wheel_source, **progress)
+            if after_files != files:
+                changed = sorted(set(after_files).symmetric_difference(files))
+                detail = ", ".join(str(path.relative_to(common)) for path in changed[:10])
+                raise RuntimeError(f"Runtime input file set changed while freezing inputs: {detail}")
+            native_roots = tuple(Path(_native_retained_path(root)) for root in frozen_roots)
+            frozen_files = _source_input_files(native_roots, closed_wheel_source=closed_wheel_source, **progress)
+            if closed_wheel_source:
+                frozen_hash = _ver_c(files, before_stats, offsets, buffer, common=common, dest=destination, frozen_files=frozen_files, fp=runtime.fingerprint_source, np=_native_retained_path, check_time=check_time, on_progress=on_progress)
+            else:
+                after = runtime.fingerprint_source(files, **progress)
+                frozen_hash = runtime.fingerprint_source(frozen_files, **progress)
+                if before != after or before != frozen_hash:
+                    raise RuntimeError("Runtime input content changed while freezing inputs")
         check_time()
         return FrozenInputs(frozen_plugin, frozen_roots, frozen_hash, closed_wheel_source=closed_wheel_source)
     except BaseException:

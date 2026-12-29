@@ -15,6 +15,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 from types import MappingProxyType, ModuleType
 from typing import Any, BinaryIO, Mapping, Protocol, TypeVar
 import zipfile
@@ -691,11 +692,10 @@ def _file_sig(src: Path, native: Callable[[Path], str]) -> _FileSig:
                 f = os.fstat(fd)
                 if not stat.S_ISREG(f.st_mode) or (f.st_size, f.st_mtime_ns, f.st_ino, f.st_dev) != (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev):
                     raise RuntimeError(_MUTATED)
-                buf = ctypes.create_string_buffer(40)
-                if getattr(ctypes, "windll").kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, buf, 40):
-                    val = struct.unpack_from("<q", buf.raw, 24)[0]
-                    if val > 0:
-                        chg = int(val)
+                b = ctypes.create_string_buffer(40)
+                if getattr(ctypes, "windll").kernel32.GetFileInformationByHandleEx(ctypes.c_void_p(msvcrt.get_osfhandle(fd)), 0, b, 40):
+                    v = struct.unpack_from("<q", b.raw, 24)[0]
+                    chg = int(v) if v > 0 else None
             finally:
                 os.close(fd)
     return (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_dev, chg)
@@ -716,46 +716,53 @@ def snapshot_regular_file_sigs(
 
 def buffer_closed_sources(
     files: tuple[Path, ...], buf: tempfile.SpooledTemporaryFile[bytes], limit: int, *,
-    native_path: Callable[[Path], str], check_time: Callable[[], None],
+    np: Callable[[Path], str], check_time: Callable[[], None],
     on_progress: Callable[[], None] | None = None,
-) -> tuple[dict[Path, tuple[int, int]], dict[Path, bytes]]:
+) -> dict[Path, tuple[int, int]]:
     offs: dict[Path, tuple[int, int]] = {}
-    digs: dict[Path, bytes] = {}
     for s in files:
         check_time()
-        d = Path(native_path(s)).read_bytes()
+        d = Path(np(s)).read_bytes()
         pos = buf.tell()
         offs[s] = (pos, len(d))
         if pos + len(d) > limit:
             buf.rollover()
         if buf.write(d) != len(d):
-            raise OSError("Frozen source buffer write was incomplete")
-        digs[s] = hashlib.sha256(d).digest()
+            raise OSError(_MUTATED)
         if on_progress:
             on_progress()
-    return offs, digs
+    return offs
 
 
 def verify_closed_freeze(
     files: tuple[Path, ...], before: Mapping[Path, _FileSig], offs: Mapping[Path, tuple[int, int]],
-    digs: Mapping[Path, bytes], *, common: Path, dest: Path, frozen_files: tuple[Path, ...],
-    fp: Callable[..., str], native_path: Callable[[Path], str],
+    buf: tempfile.SpooledTemporaryFile[bytes], *, common: Path, dest: Path, frozen_files: tuple[Path, ...],
+    fp: Callable[..., str], np: Callable[[Path], str],
     check_time: Callable[[], None], on_progress: Callable[[], None] | None = None,
 ) -> str:
+    lk = threading.Lock()
+    def _rb(loc: tuple[int, int]) -> bytes:
+        with lk:
+            buf.seek(loc[0])
+            raw = buf.read(loc[1])
+        if len(raw) != loc[1]:
+            raise OSError(_MUTATED)
+        return raw
     for s in files:
         check_time()
-        bs, af = before[s], _file_sig(s, native_path)
-        if af != bs or offs[s][1] != af[0] or (os.name == "nt" and None in (bs[5], af[5]) and hashlib.sha256(Path(native_path(s)).read_bytes()).digest() != digs[s]):
+        bs, af = before[s], _file_sig(s, np)
+        if af != bs or offs[s][1] != af[0] or (os.name == "nt" and None in (bs[5], af[5]) and Path(np(s)).read_bytes() != _rb(offs[s])):
             raise RuntimeError(_MUTATED)
         if on_progress:
             on_progress()
-    exp = {Path(native_path(dest / s.relative_to(common))): digs[s] for s in files}
+    exp = {Path(np(dest / s.relative_to(common))): offs[s] for s in files}
     if set(frozen_files) != set(exp):
         raise RuntimeError(_MUTATED)
     seen: set[Path] = set()
     def _chk(t: Path, data: bytes) -> None:
         check_time()
-        if exp.get(t) != hashlib.sha256(data).digest():
+        loc = exp.get(t)
+        if loc is None or data != _rb(loc):
             raise RuntimeError(_MUTATED)
         seen.add(t)
     h = fp(frozen_files, on_file=_chk, **({"on_progress": on_progress} if on_progress else {}))
