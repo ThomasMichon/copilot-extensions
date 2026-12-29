@@ -20,6 +20,23 @@ from .promoted_footprint_overlay import (
 _MANAGED_REPO_CLASSES = frozenset({"worktree", "knowledge"})
 
 
+def _lexical_path_key(raw: str | os.PathLike[str]) -> str:
+    """Normalize a path lexically without touching the filesystem."""
+    norm = os.path.normcase(os.path.normpath(os.fspath(raw)))
+    if norm in ("/", "\\") or (len(norm) == 3 and norm[1:] == ":\\"):
+        return norm
+    return norm.rstrip("/\\")
+
+
+def _key_matches_root(target: str, root: str) -> bool:
+    if not root:
+        return False
+    if target == root:
+        return True
+    prefix = root if root.endswith(os.sep) else root + os.sep
+    return target.startswith(prefix)
+
+
 def _is_bare_git_repo(path: Path) -> bool:
     return (
         (path / "HEAD").is_file()
@@ -105,13 +122,17 @@ def _find_admitted_record_for_checkout(
 ) -> tuple[tracking.WorktreeRecord, cfg.Config] | None:
     """Resolve the deepest locally admitted non-terminal record matching ``checkout``.
 
-    Matches checkout paths first so unrelated projects and worktrees avoid
-    config loading and record-admission checks.
+    Matches checkout paths lexically (like ``tracking.find_worktree_id_by_cwd``)
+    so unrelated and remote records avoid ``Path.resolve()``, config loading,
+    and record-admission checks.
     """
+    target_keys: list[str] = [_lexical_path_key(os.path.abspath(os.fspath(checkout)))]
     try:
-        target_key = _normalize_key(checkout)
+        resolved_key = _lexical_path_key(checkout.resolve())
     except OSError:
-        return None
+        resolved_key = ""
+    if resolved_key and resolved_key not in target_keys:
+        target_keys.append(resolved_key)
 
     matched: list[tuple[int, str, tracking.WorktreeRecord]] = []
     for repo_name in _discover_tracked_repo_names():
@@ -124,11 +145,8 @@ def _find_admitted_record_for_checkout(
         for record in records:
             if not record.worktree_path:
                 continue
-            try:
-                rec_key = _normalize_key(Path(record.worktree_path))
-            except OSError:
-                continue
-            if target_key == rec_key or target_key.startswith(rec_key + os.sep):
+            rec_key = _lexical_path_key(record.worktree_path)
+            if any(_key_matches_root(target_key, rec_key) for target_key in target_keys):
                 matched.append((len(rec_key), repo_name, record))
 
     if not matched:

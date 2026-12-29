@@ -496,9 +496,28 @@ def test_refresh_for_checkout_avoids_loading_unrelated_projects_or_admitting_unr
         )
         tracking.save_record(rec, pdir / "worktrees" / f"wt-{name}.yaml")
 
+    # Add a remote-style record in an unrelated project to prove non-local paths
+    # are never resolved via Path.resolve() during checkout matching.
+    remote_rec = tracking.WorktreeRecord(
+        worktree_id="wt-remote",
+        repo="unrelated-b",
+        branch="worktree/wt-remote",
+        worktree_path="//remote-host/share/worktrees/remote-wt",
+        machine="remote-host",
+        platform="linux",
+        status="active",
+        started_at="2026-01-01T00:00:00",
+        last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0,
+        title="remote",
+        completed_at=None,
+    )
+    tracking.save_record(remote_rec, extra_dirs["unrelated-b"] / "worktrees" / "wt-remote.yaml")
+
     configs = {"harness": harness_cfg, "knowledge": knowledge_cfg}
     config_loads: list[str] = []
     admission_checks: list[str] = []
+    resolved_paths: list[Path] = []
 
     monkeypatch.setattr(
         installer,
@@ -517,15 +536,149 @@ def test_refresh_for_checkout_avoids_loading_unrelated_projects_or_admitting_unr
         admission_checks.append(rec.worktree_id)
         return rec.status == "active"
 
+    orig_resolve = Path.resolve
+
+    def _spy_resolve(self: Path, strict: bool = False) -> Path:
+        resolved_paths.append(self)
+        return orig_resolve(self, strict=strict)
+
     monkeypatch.setattr(cfg, "load_config", _spy_load_config)
     monkeypatch.setattr(kor, "is_local_admitted_record", _spy_admitted)
+    monkeypatch.setattr(Path, "resolve", _spy_resolve)
 
     found = kor._find_admitted_record_for_checkout(harness)
     assert found is not None
     assert found[0].worktree_id == "wt-harness"
-    # Deterministic work bounds: never loads unrelated projects or admits unrelated records.
+    # Deterministic work bounds: never loads unrelated projects, admits
+    # unrelated records, or resolves unrelated/remote checkout paths.
     assert config_loads == ["harness"]
     assert admission_checks == ["wt-harness"]
+    tracked_checkouts = {
+        harness,
+        knowledge,
+        tmp_path / "unrelated-a-wt",
+        tmp_path / "unrelated-b-wt",
+        Path("//remote-host/share/worktrees/remote-wt"),
+    }
+    resolved_checkouts = [p for p in resolved_paths if p in tracked_checkouts]
+    assert resolved_checkouts == [harness]
+    assert not any(
+        token in str(p)
+        for p in resolved_paths
+        for token in ("unrelated-a-wt", "unrelated-b-wt", "remote-host", "knowledge-wt")
+    )
+
+
+def test_local_cache_worker_pending_rerun_refreshes_newly_paired_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, _knowledge, harness_rec, _k_rec, _h_cfg, _k_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    # Start with no harness record on disk so pass 1 observes a lookup miss.
+    harness_yaml = cfg.tracking_dir("harness") / "wt-harness.yaml"
+    harness_yaml.unlink()
+    assert not (harness / ".github" / "copilot" / "settings.local.json").exists()
+
+    from agent_worktrees import guarded_anchors
+
+    h_dir = tmp_path / "h-worker-newly-paired"
+    h_dir.mkdir()
+    calls = 0
+
+    def _refresh_and_pair(_root: Path, *, timeout: float = 0.0) -> lcr.RefreshResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert not (harness / ".github" / "copilot" / "settings.local.json").exists()
+            tracking.save_record(harness_rec, harness_yaml)
+            req = worker._read(h_dir / "request.json")
+            assert req is not None
+            req["pending_rerun"] = True
+            worker._save(h_dir, req)
+        return lcr.RefreshResult("ready", changed=0)
+
+    monkeypatch.setattr(pfo, "sync_checkout_overlay_best_effort", lambda *_a, **_k: {"changed": False})
+    monkeypatch.setattr(guarded_anchors, "prepare", lambda *_a, **_k: "")
+    monkeypatch.setattr(lcr, "refresh_local_cache", _refresh_and_pair)
+
+    assert worker.run(harness, h_dir) == 0
+    assert calls == 2
+    state = worker._read(h_dir / "request.json")
+    assert state is not None
+    assert state["phase"] == "done"
+    assert state["result"]["restart_required"] is True
+    composed = _read_local_settings(harness)
+    assert composed["enabledPlugins"]["active-tool@personal-local"] is True
+
+
+def test_local_cache_worker_pending_rerun_refreshes_changed_composition_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness, _knowledge, harness_rec, _k_rec, harness_cfg, knowledge_cfg = _setup_paired_fixture(
+        tmp_path, monkeypatch,
+    )
+    # Pre-compose cleanly so pass 1 is a no-op (changed=False), then disable
+    # composition during pass 1 and request a coalesced rerun.
+    initial = kor.compose_for_record_best_effort(harness_rec, harness_cfg, log_stderr=False)
+    assert initial["changed"] is True
+    assert _read_local_settings(harness)["enabledPlugins"]["active-tool@personal-local"] is True
+
+    configs: dict[str, cfg.Config] = {"harness": harness_cfg, "knowledge": knowledge_cfg}
+    monkeypatch.setattr(
+        cfg,
+        "load_config",
+        lambda path=None, *, project=None, **_k: configs[
+            project or Path(path).parent.name
+        ],
+    )
+
+    from agent_worktrees import guarded_anchors
+
+    h_dir = tmp_path / "h-worker-policy-change"
+    h_dir.mkdir()
+    calls = 0
+
+    def _refresh_and_disable(_root: Path, *, timeout: float = 0.0) -> lcr.RefreshResult:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            configs["harness"] = cfg.Config(
+                srcroot=harness_cfg.srcroot,
+                repo_name="harness",
+                platform=harness_cfg.platform,
+                machine=harness_cfg.machine,
+                knowledge_repo="knowledge",
+                repos={
+                    "harness": cfg.RepoConfig(
+                        anchor=str(harness),
+                        worktree_root=str(tmp_path),
+                        stateless=True,
+                        compose_knowledge_plugins=False,
+                    ),
+                },
+            )
+            req = worker._read(h_dir / "request.json")
+            assert req is not None
+            req["pending_rerun"] = True
+            worker._save(h_dir, req)
+        return lcr.RefreshResult("ready", changed=0)
+
+    monkeypatch.setattr(pfo, "sync_checkout_overlay_best_effort", lambda *_a, **_k: {"changed": False})
+    monkeypatch.setattr(guarded_anchors, "prepare", lambda *_a, **_k: "")
+    monkeypatch.setattr(lcr, "refresh_local_cache", _refresh_and_disable)
+
+    assert worker.run(harness, h_dir) == 0
+    assert calls == 2
+    state = worker._read(h_dir / "request.json")
+    assert state is not None
+    assert state["phase"] == "done"
+    assert state["result"]["restart_required"] is True
+    settings_local = harness / ".github" / "copilot" / "settings.local.json"
+    if settings_local.exists():
+        data = _read_local_settings(harness)
+        assert "_agentWorktreesKnowledgePluginOverlay" not in data
+        assert "active-tool@personal-local" not in data.get("enabledPlugins", {})
 
 
 def test_resolve_pair_keeps_cwd_lookup_independent_of_harness_config(
