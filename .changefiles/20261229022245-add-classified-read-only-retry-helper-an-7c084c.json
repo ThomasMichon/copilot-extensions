@@ -1,0 +1,9 @@
+{
+  "comment": "Add classified read-only retry helper and opt-in GitHub metadata retry in pr-research",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
