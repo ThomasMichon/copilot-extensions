@@ -20,7 +20,7 @@ import time
 import warnings
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, TypeVar, cast
+from typing import Any, Callable, Iterable, TypeVar, cast
 
 
 _PERMISSION_LOCK_TIMEOUT = 2.0
@@ -348,6 +348,40 @@ def _ensure_trusted_folder(worktree_path: str) -> bool:
         raise FolderTrustError(f"Could not ensure Copilot folder trust: {exc}") from exc
 
 
+def _add_trusted_folders(config_file: Path, worktree_paths: list[str]) -> set[str]:
+    if not worktree_paths:
+        return set()
+    header, data = _read_config_jsonc(config_file) if config_file.exists() else ("", {})
+    if not isinstance(data, dict):
+        raise ValueError("Copilot config.json must contain an object")
+    folders = data.get("trustedFolders", [])
+    if not isinstance(folders, list) or not all(isinstance(item, str) for item in folders):
+        raise ValueError("Copilot trustedFolders must be a list of paths")
+    existing = set(folders)
+    added: set[str] = set()
+    for worktree_path in worktree_paths:
+        if worktree_path not in existing:
+            folders.append(worktree_path)
+            existing.add(worktree_path)
+            added.add(worktree_path)
+    if added:
+        data["trustedFolders"] = folders
+        _atomic_json_write(config_file, data, header=header)
+    return added
+
+
+@_serialized(lambda: _config_path(), strict=True)
+def _ensure_trusted_folders(worktree_paths: list[str]) -> set[str]:
+    try:
+        for worktree_path in worktree_paths:
+            root = Path(worktree_path)
+            if not root.is_dir() or root.is_symlink():
+                raise ValueError("native checkout disappeared before folder trust could be established")
+        return _add_trusted_folders(_config_path(), worktree_paths)
+    except (OSError, ValueError, TypeError) as exc:
+        raise FolderTrustError(f"Could not ensure Copilot folder trust: {exc}") from exc
+
+
 def ensure_trusted_folder(worktree_path: str) -> bool:
     """Ensure native folder trust after the caller admits this checkout.
 
@@ -362,6 +396,37 @@ def ensure_trusted_folder(worktree_path: str) -> bool:
         ):
             raise ValueError("folder trust requires an existing native checkout directory")
         return _ensure_trusted_folder(str(root.resolve()))
+    except (OSError, ValueError, TypeError) as exc:
+        raise FolderTrustError(f"Could not ensure Copilot folder trust: {exc}") from exc
+
+
+_DEFAULT_ENSURE_TRUSTED_FOLDER = ensure_trusted_folder
+
+
+def ensure_trusted_folders(worktree_paths: Iterable[str]) -> set[str]:
+    """Batch-ensure native folder trust for admitted checkouts in one lock/write cycle.
+
+    Returns the set of resolved path strings newly added to ``trustedFolders``.
+    """
+    resolved: list[str] = []
+    seen: set[str] = set()
+    try:
+        for raw_path in worktree_paths:
+            root = Path(raw_path)
+            if (
+                not root.is_absolute() or not root.is_dir() or root.is_symlink()
+                or root.resolve() == Path(root.anchor)
+            ):
+                raise ValueError("folder trust requires an existing native checkout directory")
+            resolved_str = str(root.resolve())
+            if resolved_str not in seen:
+                seen.add(resolved_str)
+                resolved.append(resolved_str)
+        if not resolved:
+            return set()
+        return _ensure_trusted_folders(resolved)
+    except FolderTrustError:
+        raise
     except (OSError, ValueError, TypeError) as exc:
         raise FolderTrustError(f"Could not ensure Copilot folder trust: {exc}") from exc
 
