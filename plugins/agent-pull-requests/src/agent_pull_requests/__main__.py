@@ -828,10 +828,11 @@ def _cmd_serve_restart(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     from .cli_hints import MigratingArgumentParser
     from .native_cli import MergeMethodAction, validate_selector
+    from .standalone_branch_discovery import TOP_LEVEL_HELP_DESCRIPTION
 
     parser = MigratingArgumentParser(
-        prog="agent-pull-requests",
-        description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
+        prog="agent-pull-requests", description=TOP_LEVEL_HELP_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
