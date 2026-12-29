@@ -474,6 +474,8 @@ async def require_hosted_spawn_slot(
 ) -> None:
     from .local_retirement_evidence import empty_slot_guard
     from .session_host.host_index import is_retiring
+    from .session_host.index_writer import IndexWriterStoppedError
+    from .session_host_launch_fence import LaunchFencePendingError
 
     if recheck:
         if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not expected_guard:
@@ -481,8 +483,15 @@ async def require_hosted_spawn_slot(
     else:
         await settle_local_launch_for_admission(manager, session_id)
     guard = empty_slot_guard(session_id)
-    await hosted_cleanup_pending.require_settled_async(session_id)
-    previous = await manager._admitted_record_off_loop(session_id)
+    try:
+        await hosted_cleanup_pending.require_settled_async(session_id)
+        previous = await manager._admitted_record_off_loop(session_id)
+    except IndexWriterStoppedError as exc:
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
+    except (LaunchFencePendingError, OSError, ValueError) as exc:
+        if not recheck:
+            raise
+        raise hosted_cleanup_pending.HostedCleanupPendingError() from exc
     if _UNSETTLED.get(session_id) is not None or empty_slot_guard(session_id) is not guard or (
         previous is not None and (guard is not None or is_retiring(previous))
     ):

@@ -24,6 +24,7 @@ from agent_bridge.connect import CleanupPendingConnectError
 from agent_bridge.hosted_cleanup_pending import HostedCleanupPendingError
 from agent_bridge.hosted_transport_launch import HostedLaunchCustody
 from agent_bridge.hosted_transport_prepare import HostedLaunch
+from agent_bridge.session_host import index_writer
 from agent_bridge.session_host.host_index import HostIndex, HostRecord
 from agent_bridge.session_host.local_spawner import LocalSpawner
 from agent_bridge.session_manager import Session, SessionManager
@@ -197,7 +198,7 @@ def _hosted_record(sid: str, **extra: Any) -> HostRecord:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["row", "ledger", "guard"])
+@pytest.mark.parametrize("change", ["row", "ledger", "guard", "writer-ledger", "writer-index"])
 async def test_real_stderr_preparation_rechecks_before_underlying_spawn(
     session_manager: SessionManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -217,29 +218,46 @@ async def test_real_stderr_preparation_rechecks_before_underlying_spawn(
     monkeypatch.setattr(hosted_cleanup_pending, "exited", lambda *_: False)
     monkeypatch.setattr("agent_bridge.config.config_dir", lambda: tmp_path)
     new_log = hosted_transport_launch._new_stderr_log
+    stderr_ready = False
+    outcome = index_writer.index_job_outcome
 
     def replace_guard() -> None:
         local_retirement_evidence.settle_empty_slot_guard(sid, original)
         local_retirement_evidence.keep_empty_slot_guard(sid)
 
     def prepare_log(session_id: str, index_path: str | None) -> str:
+        nonlocal stderr_ready
         log = new_log(session_id, index_path)
         if change == "row":
             index.register(replacement)
         elif change == "ledger":
             hosted_cleanup_pending.record_incomplete_index(sid, "replacement", (123, None), (124, None), None)
-        else:
+        elif change == "guard":
             loop.call_soon_threadsafe(replace_guard)
+        stderr_ready = True
         return log
 
+    async def writer(job: index_writer.IndexJob | index_writer.LedgerJob) -> tuple[asyncio.Future[Any], bool]:
+        stopped = (
+            (change == "writer-ledger" and job.op == "sweep")
+            or (change == "writer-index" and job.op == "admit")
+        )
+        if stderr_ready and stopped:
+            cancelled = asyncio.get_running_loop().create_future()
+            cancelled.cancel()
+            return cancelled, False
+        return await outcome(job)
+
     monkeypatch.setattr(hosted_transport_launch, "_new_stderr_log", prepare_log)
+    monkeypatch.setattr(index_writer, "index_job_outcome", writer)
     session = Session(sid, "fixture", SpawnTarget(type="command", spawn_command=["provider"], cwd=str(tmp_path)))
-    with pytest.raises(CleanupPendingConnectError):
+    with pytest.raises(CleanupPendingConnectError) as raised:
         await session_manager._connect_owned_host(
             session, hosted=HostedLaunch(argv=["provider"], policy_checked=True),
             on_acp_event=None, permission_callback=None,
         )
     launches.assert_not_awaited()
+    assert not raised.value.retryable
     assert index.get(sid) == (replacement if change == "row" else None)
     assert (local_retirement_evidence.empty_slot_guard(sid) is original) is (change != "guard")
 
