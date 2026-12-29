@@ -157,7 +157,12 @@ class InventoryClientMixin:
                 raise
 
         # Older daemon predating bridge_uuid_resolution: fall back to strict
-        # Option-B resolution over local and fleet /api/v1/bridges reads.
+        # Option-B resolution over local and per-host /api/v1/bridges reads,
+        # revalidating every collected snapshot's freshness at final selection.
+        import time
+        from types import SimpleNamespace
+        from .bridge_fleet_coverage import CoverageRound
+
         scope: dict[str, Any] = {
             "project": project,
             "machine": machine,
@@ -165,9 +170,40 @@ class InventoryClientMixin:
             "all_projects": project is None,
         }
         observations: list[tuple[str | None, bool, dict[str, Any]]] = []
+        freshness_snapshots: list[tuple[str, float, dict[str, Any]]] = []
         complete_strict = True
         sources: dict[str, Any] = {}
+
+        def _local_aliases(local_host: str | None) -> set[str]:
+            names: set[str] = set()
+            if isinstance(local_host, str) and local_host:
+                names.add(local_host.casefold())
+            try:
+                machines, _errors = self.list_machines_with_diagnostics()
+            except Exception:
+                machines = []
+            for entry in machines:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("key") or entry.get("name")
+                key_cf = key.casefold() if isinstance(key, str) and key else None
+                is_self = entry.get("is_local") is True or entry.get("local") is True or (
+                    key_cf is not None and key_cf in names
+                )
+                if not is_self:
+                    continue
+                if key_cf:
+                    names.add(key_cf)
+                for env in entry.get("ssh_environments") or ():
+                    if isinstance(env, dict) and isinstance(env.get("alias"), str) and env["alias"]:
+                        names.add(env["alias"].casefold())
+                for alias in entry.get("aliases") or ():
+                    if isinstance(alias, str) and alias:
+                        names.add(alias.casefold())
+            return names
+
         if host is not None:
+            host_started = time.monotonic()
             try:
                 host_report = InventoryClientMixin._list_bridges(
                     self, hosts=[host], coverage=True, identity_version=2, **scope,
@@ -178,16 +214,37 @@ class InventoryClientMixin:
                     {"reason": "bridge_inventory_incomplete", "selector": session_uuid},
                 ) from exc
             host_evidence = (host_report.get("sources") or {}).get("hosts", {}).get(host, {})
-            is_local = host_evidence.get("local") is True
+            if isinstance(host_evidence, dict) and "local" in host_evidence:
+                is_local = host_evidence.get("local") is True
+            else:
+                local_host_name: str | None = None
+                try:
+                    local_probe = InventoryClientMixin._list_bridges(
+                        self, local_only=True, identity_version=2, **scope,
+                    )
+                    probe_host = local_probe.get("host")
+                    if isinstance(probe_host, str) and probe_host:
+                        local_host_name = probe_host
+                except (BridgeClientError, BridgeConnectionError):
+                    local_host_name = None
+                is_local = host.casefold() in _local_aliases(local_host_name)
             observations.append((host, is_local, host_report))
             complete_strict = bool(host_report.get("complete_strict", host_report.get("complete")))
+            if isinstance(host_evidence, dict):
+                freshness_snapshots.append((host, host_started, host_evidence))
+            else:
+                complete_strict = False
             sources = host_report.get("sources", {})
         else:
+            local_started = time.monotonic()
             local_report = InventoryClientMixin._list_bridges(
                 self, local_only=True, identity_version=2, **scope,
             )
             local_strict = bool(local_report.get("complete_strict", local_report.get("complete")))
-            observations.append((local_report.get("host"), True, local_report))
+            local_host = local_report.get("host")
+            local_key = local_host if isinstance(local_host, str) and local_host else "__local__"
+            observations.append((local_host, True, local_report))
+            freshness_snapshots.append((local_key, local_started, local_report))
             sources["local"] = local_report.get("sources", {})
             fleet_strict = False
             try:
@@ -199,7 +256,7 @@ class InventoryClientMixin:
             if fleet_report is not None:
                 fleet_hosts = (fleet_report.get("sources") or {}).get("hosts", {})
                 sources["fleet"] = fleet_report.get("sources", {})
-                local_host = local_report.get("host")
+                local_names = _local_aliases(local_host if isinstance(local_host, str) else None)
                 fleet_strict = bool(
                     fleet_report.get("complete_strict", fleet_report.get("complete"))
                 )
@@ -212,15 +269,12 @@ class InventoryClientMixin:
                         continue
                     if isinstance(host_meta, dict) and host_meta.get("local") is True:
                         continue
-                    if (
-                        isinstance(local_host, str)
-                        and local_host
-                        and remote_host.casefold() == local_host.casefold()
-                    ):
+                    if remote_host.casefold() in local_names:
                         continue
                     if not isinstance(host_meta, dict) or host_meta.get("availability") != "available":
                         per_host_strict = False
                         continue
+                    remote_started = time.monotonic()
                     try:
                         host_report = InventoryClientMixin._list_bridges(
                             self,
@@ -237,8 +291,26 @@ class InventoryClientMixin:
                         host_report.get("complete_strict", host_report.get("complete"))
                     )
                     per_host_strict = per_host_strict and host_ok
+                    remote_ev = (host_report.get("sources") or {}).get("hosts", {}).get(remote_host)
+                    if isinstance(remote_ev, dict):
+                        freshness_snapshots.append((remote_host, remote_started, remote_ev))
+                    else:
+                        per_host_strict = False
                 fleet_strict = fleet_strict and per_host_strict
             complete_strict = local_strict and fleet_strict
+
+        cov = CoverageRound(SimpleNamespace())
+        for snap_key, snap_started, snap_ev in freshness_snapshots:
+            if not complete_strict:
+                break
+            if type(snap_ev.get("source_freshness_version")) is not int or snap_ev["source_freshness_version"] != 1:
+                complete_strict = False
+                break
+            cov.started[snap_key] = snap_started
+            fresh, strict_fresh = cov.refresh_host(snap_key, snap_ev)
+            if not (fresh and strict_fresh is not False):
+                complete_strict = False
+                break
         try:
             resolved = resolve_uuid_observations(
                 session_uuid,

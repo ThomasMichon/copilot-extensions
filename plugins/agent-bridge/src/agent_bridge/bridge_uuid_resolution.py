@@ -216,13 +216,23 @@ async def resolve_uuid_inventory(
                 namespace=namespace,
                 sources={"local": local_report.get("sources", {})},
             )
-        observed = await _observe_hosts(request, [host], coverage=round_)
+        observed = await _observe_hosts(
+            request, [host], coverage=round_, include_retained_managed=True,
+        )
         evidence = observed.get(host, {})
         strict = False
+        retained_ok = (
+            evidence.get("retained_complete") is True
+            or (
+                type(evidence.get("identity_version")) is int
+                and evidence["identity_version"] >= 3
+            )
+        )
         if (
             evidence.get("availability") == "available"
             and evidence.get("complete") is True
             and evidence.get("identity_complete") is True
+            and retained_ok
             and evidence.get("complete_strict") is not False
         ):
             fresh, strict_fresh = round_.refresh_host(host, evidence)
@@ -264,7 +274,13 @@ async def resolve_uuid_inventory(
     )
     remote_task = (
         asyncio.create_task(
-            _observe_hosts(request, remote_routes, deadline=FLEET_TIMEOUT, coverage=round_)
+            _observe_hosts(
+                request,
+                remote_routes,
+                deadline=FLEET_TIMEOUT,
+                coverage=round_,
+                include_retained_managed=True,
+            )
         )
         if remote_routes
         else None
@@ -296,9 +312,17 @@ async def resolve_uuid_inventory(
             remote_strict = False
             continue
         observations.append((remote_host, False, evidence))
+        retained_ok = (
+            evidence.get("retained_complete") is True
+            or (
+                type(evidence.get("identity_version")) is int
+                and evidence["identity_version"] >= 3
+            )
+        )
         host_ok = (
             evidence.get("complete") is True
             and evidence.get("identity_complete") is True
+            and retained_ok
             and evidence.get("complete_strict") is not False
         )
         if host_ok:

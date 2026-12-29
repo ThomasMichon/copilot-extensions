@@ -1343,4 +1343,284 @@ def test_keyed_legacy_selector_managed_uuid_deduplicates_after_lost_response(
     assert len(tmp_db.execute_read("SELECT * FROM pending_prompts")) == 1
 
 
+@pytest.mark.asyncio
+async def test_federated_retained_anchor_collision_and_missing_retained_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import (
+        bridge_declared_fleet,
+        bridge_fleet_inventory,
+        bridge_inventory,
+    )
+
+    def fresh_snap(budget: float = 60.0) -> dict[str, Any]:
+        return {
+            "availability": "available",
+            "state": "within_budget",
+            "health": "healthy",
+            "age_seconds": 1.0,
+            "budget_s": budget,
+        }
+
+    def fresh_sources() -> dict[str, Any]:
+        return {
+            "managed": fresh_snap(),
+            "session_host": fresh_snap(),
+            "standalone_session_host": fresh_snap(),
+            "extension": fresh_snap(),
+            "worktrees": {
+                "completeness": "complete",
+                "freshness": "fresh",
+                "sources": {"demo": fresh_snap()},
+            },
+        }
+
+    async def fake_local(_req: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "identity_version": 3,
+            "host": "local-box",
+            "complete": True,
+            "complete_strict": True,
+            "source_freshness_version": 1,
+            "freshness_sample_offset_s": 0.0,
+            "sources": fresh_sources(),
+            "bridges": [_row(UUID_A, machine="local-box")],
+        }
+
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="local-box", ssh_environments=()),
+        _local_platform="linux",
+        machines={"local-box": SimpleNamespace(), "host-b": SimpleNamespace()},
+        topology_errors=(),
+        namespace_resolvers={},
+    )
+    monkeypatch.setattr(bridge_inventory, "inventory", fake_local)
+    monkeypatch.setattr(
+        bridge_declared_fleet,
+        "declared_sources",
+        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+    )
+
+    # 1. Remote host returns identity_version=2 (no retained expansion) -> 503 incomplete.
+    async def remote_v2(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        assert hosts == ["host-b"]
+        return {
+            "host-b": {
+                "version": 1,
+                "identity_version": 2,
+                "availability": "available",
+                "complete": True,
+                "complete_strict": True,
+                "identity_complete": True,
+                "retained_complete": False,
+                "source_freshness_version": 1,
+                "freshness_sample_offset_s": 0.0,
+                "sources": fresh_sources(),
+                "bridges": [],
+            }
+        }
+
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", remote_v2)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resolver=resolver)))
+    with pytest.raises(BridgeSelectionError) as missing_retained:
+        await resolve_uuid_inventory(req, UUID_A)
+    assert (missing_retained.value.status, missing_retained.value.reason) == (
+        503, "bridge_inventory_incomplete",
+    )
+
+    # 2. Remote host returns identity_version=3 with dormant retained managed anchor
+    #    carrying the same UUID -> 409 ambiguity, never false unique local match.
+    retained_remote = _row(
+        UUID_A, host="host-b", machine="host-b", worktree_id="anchor-wt",
+        status="dormant", registered=False, managed_id=None,
+    )
+    retained_remote["retained_managed_session_id"] = "retained-mgd-1"
+
+    async def remote_v3_collision(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        return {
+            "host-b": {
+                "version": 1,
+                "identity_version": 3,
+                "availability": "available",
+                "complete": True,
+                "complete_strict": True,
+                "identity_complete": True,
+                "retained_complete": True,
+                "source_freshness_version": 1,
+                "freshness_sample_offset_s": 0.0,
+                "sources": fresh_sources(),
+                "bridges": [retained_remote],
+            }
+        }
+
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", remote_v3_collision)
+    with pytest.raises(BridgeSelectionError) as collision:
+        await resolve_uuid_inventory(req, UUID_A)
+    assert (collision.value.status, collision.value.reason) == (
+        409, "ambiguous_bridge_selector",
+    )
+
+
+def test_legacy_fallback_detects_local_host_without_local_field_and_revalidates_freshness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fresh_snap(age: float = 1.0, budget: float = 10.0) -> dict[str, Any]:
+        return {
+            "availability": "available",
+            "state": "within_budget",
+            "health": "healthy",
+            "age_seconds": age,
+            "budget_s": budget,
+        }
+
+    def fresh_sources(budget: float = 10.0) -> dict[str, Any]:
+        return {
+            "managed": fresh_snap(budget=budget),
+            "session_host": fresh_snap(budget=budget),
+            "standalone_session_host": fresh_snap(budget=budget),
+            "extension": fresh_snap(budget=budget),
+            "worktrees": {
+                "completeness": "complete",
+                "freshness": "fresh",
+                "sources": {"demo": fresh_snap(budget=budget)},
+            },
+        }
+
+    # 1. Older daemon omits sources.hosts[host].local; --host local-alias must still
+    #    resolve as local=True, resolved_host=None.
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request_local_alias(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        params = kwargs.get("params") or {}
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_inventory": 2, "bridge_fleet": 1},
+            }
+        if path == "/api/v1/machines":
+            return {
+                "machines": [
+                    {
+                        "key": "local-box",
+                        "is_local": True,
+                        "ssh_environments": [{"name": "linux", "alias": "local-alias"}],
+                    }
+                ],
+                "topology_errors": [],
+            }
+        if path == "/api/v1/bridges":
+            if params.get("hosts") == "local-alias":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "local-alias": {
+                                "availability": "available",
+                                "complete": True,
+                                "source_freshness_version": 1,
+                                "freshness_sample_offset_s": 0.0,
+                                "sources": fresh_sources(budget=60.0),
+                            }
+                        }
+                    },
+                    "bridges": [_row(UUID_A, host="local-alias", machine="local-box")],
+                }
+            if params.get("local_only") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "host": "local-box",
+                    "complete": True,
+                    "complete_strict": True,
+                    "source_freshness_version": 1,
+                    "freshness_sample_offset_s": 0.0,
+                    "sources": fresh_sources(budget=60.0),
+                    "bridges": [_row(UUID_A, machine="local-box")],
+                }
+        raise AssertionError(f"unexpected request {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_request", request_local_alias)
+    resolved = client.resolve_uuid_bridge(UUID_A, host="local-alias")
+    assert resolved["local"] is True
+    assert resolved["resolved_host"] is None
+
+    # 2. Legacy fallback revalidates every snapshot's freshness at final selection:
+    #    if local expires while reading a remote host, return 503 incomplete.
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    def request_expiring(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        params = kwargs.get("params") or {}
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_inventory": 2, "bridge_fleet": 1},
+            }
+        if path == "/api/v1/machines":
+            return {"machines": [], "topology_errors": []}
+        if path == "/api/v1/bridges":
+            if params.get("local_only") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "host": "local-box",
+                    "complete": True,
+                    "complete_strict": True,
+                    "source_freshness_version": 1,
+                    "freshness_sample_offset_s": 0.0,
+                    "sources": fresh_sources(budget=10.0),
+                    "bridges": [],
+                }
+            if params.get("fleet") == "true":
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "local-box": {"availability": "available", "complete": True},
+                            "host-b": {"availability": "available", "complete": True},
+                        }
+                    },
+                    "bridges": [],
+                }
+            if params.get("hosts") == "host-b":
+                # Local 10s budget expires while reading host-b.
+                clock[0] = 125.0
+                return {
+                    "version": 1,
+                    "identity_version": 2,
+                    "complete": True,
+                    "complete_strict": True,
+                    "sources": {
+                        "hosts": {
+                            "host-b": {
+                                "availability": "available",
+                                "complete": True,
+                                "source_freshness_version": 1,
+                                "freshness_sample_offset_s": 0.0,
+                                "sources": fresh_sources(budget=60.0),
+                            }
+                        }
+                    },
+                    "bridges": [_row(UUID_A, host="host-b", machine="host-b")],
+                }
+        raise AssertionError(f"unexpected request {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_request", request_expiring)
+    with pytest.raises(BridgeClientError) as expired:
+        client.resolve_uuid_bridge(UUID_A)
+    assert expired.value.status == 503
+    assert isinstance(expired.value.detail, dict)
+    assert expired.value.detail["reason"] == "bridge_inventory_incomplete"
+
+
+
 

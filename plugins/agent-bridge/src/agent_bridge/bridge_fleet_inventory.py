@@ -143,7 +143,10 @@ def validate_report(value: Any) -> dict[str, Any]:
 async def _observe_hosts(
     request: Any,
     hosts: list[str],
-    *, deadline: float | None = None, coverage: CoverageRound | None = None,
+    *,
+    deadline: float | None = None,
+    coverage: CoverageRound | None = None,
+    include_retained_managed: bool = False,
 ) -> dict[str, dict[str, Any]]:
     from .bridge_declared_fleet import is_local_route
     from .remote_operations import RemoteOperationService, validate_host
@@ -185,10 +188,22 @@ async def _observe_hosts(
                         coverage.observe_answer(host)
                 if local_route:
                     result = await asyncio.wait_for(
-                        inventory(request, local_only=True), HOST_TIMEOUT
+                        inventory(
+                            request,
+                            local_only=True,
+                            **({"include_retained_managed": True} if include_retained_managed else {}),
+                        ),
+                        HOST_TIMEOUT,
                     )
                 else:
-                    result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
+                    if include_retained_managed:
+                        try:
+                            coro = service.bridge_inventory(host, include_retained_managed=True)
+                        except TypeError:
+                            coro = service.bridge_inventory(host)
+                    else:
+                        coro = service.bridge_inventory(host)
+                    result = await asyncio.wait_for(coro, HOST_TIMEOUT)
                 validated = validate_report(result)
                 if coverage is not None:
                     coverage.observe_answer(host)
@@ -200,6 +215,11 @@ async def _observe_hosts(
                     **validated,
                     "availability": "available",
                     **({"local": True} if local_route else {}),
+                    **(
+                        {"retained_complete": type(result.get("identity_version")) is int and result["identity_version"] >= 3}
+                        if include_retained_managed
+                        else {}
+                    ),
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1

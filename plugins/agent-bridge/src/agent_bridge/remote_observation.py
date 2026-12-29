@@ -171,9 +171,19 @@ async def read_observation(
     if operation == "bridge.inventory":
         from .client import BridgeClientError
 
+        include_retained = payload.get("include_retained_managed") is True
         try:
+            client = client_factory()
+            if include_retained:
+                return await asyncio.to_thread(
+                    client._list_bridges,
+                    all_projects=True,
+                    local_only=True,
+                    identity_version=3,
+                    include_retained_managed=True,
+                )
             return await asyncio.to_thread(
-                client_factory().list_bridges, all_projects=True, local_only=True
+                client.list_bridges, all_projects=True, local_only=True
             )
         except BridgeClientError as error:
             raise RemoteBridgeError(
@@ -197,10 +207,15 @@ class ResultTransport(Protocol):
 
 
 class RemoteObservationMixin:
-    async def bridge_inventory(self: ResultTransport, host: str) -> dict[str, Any]:
+    async def bridge_inventory(
+        self: ResultTransport, host: str, *, include_retained_managed: bool = False,
+    ) -> dict[str, Any]:
         from .bridge_fleet_inventory import validate_report
 
-        response = await self._request(host, {"operation": "bridge.inventory"}, timeout=15.0)
+        payload: dict[str, Any] = {"operation": "bridge.inventory"}
+        if include_retained_managed:
+            payload["include_retained_managed"] = True
+        response = await self._request(host, payload, timeout=15.0)
         return validate_report(response.get("result"))
 
     async def result_snapshot(
