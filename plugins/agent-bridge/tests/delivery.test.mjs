@@ -88,6 +88,35 @@ test("pending notification cannot resurrect input consumed while the inbox read 
   assert.deepEqual(acks, [[1]]);
 });
 
+for (const newline of ["\n", "\n\n", "\r\n", "\r\n\r\n"]) {
+  test(`legacy ACK requires a leading envelope after ${JSON.stringify(newline)}`, async () => {
+    const message = { id: 1, body: "original" };
+    const inFlight = new InFlightMessages();
+    const acks = [], sends = [];
+    const deps = {
+      inFlight, getJson: async () => ({ messages: [message] }),
+      session: { send: async (options) => { sends.push(options); return "accepted"; } },
+      post: async (_method, _path, body) => { acks.push(body.ids); return true; },
+    };
+    await drainInbox("root", deps);
+    const delivery = buildDeliveredSendOptions({ id: 2, body: renderDeliveredPrompt(message) });
+    const observe = (content, transformedContent) => inFlight.observe({
+      type: "user.message", data: { source: DELIVERY_SOURCE, content, transformedContent },
+    });
+    const runtimePrefix = "<current_datetime>2026-01-02T00:00:00Z</current_datetime>" + newline;
+    observe(delivery.displayPrompt);
+    observe(runtimePrefix + delivery.displayPrompt);
+    observe(delivery.displayPrompt, delivery.prompt);
+    await drainInbox("root", deps);
+    assert.deepEqual(acks, []);
+    assert.equal(sends.length, 1);
+    observe(runtimePrefix + renderDeliveredPrompt(message));
+    await drainInbox("root", deps);
+    assert.deepEqual(acks, [[1]]);
+    assert.equal(sends.length, 1);
+  });
+}
+
 test("successful submission clears only its own notice while a failed send stays pending", async () => {
   const notice = new PendingInputNotice();
   const inFlight = new InFlightMessages();
@@ -526,6 +555,22 @@ test("buildDeliveredSendOptions carries source even with minimal message fields"
   assert.equal(options.source, "agent-bridge");
   assert.equal(typeof options.prompt, "string");
   assert.equal(typeof options.displayPrompt, "string");
+});
+
+test("native visible prompt includes attributed peer text without changing the agent envelope", () => {
+  const msg = { id: 20, sender: "peer\nother", reply_to: "route", body: "First\r\nsecond\tline\u001b" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt, "Message from peer (via agent-bridge)\n\nFirst\nsecond\tline");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
+  assert.equal(options.source, DELIVERY_SOURCE);
+});
+
+test("visible peer text has a bounded preview without splitting a surrogate pair", () => {
+  const msg = { id: 21, body: "a".repeat(3999) + "🙂private-tail" };
+  const options = buildDeliveredSendOptions(msg);
+  assert.equal(options.displayPrompt,
+    "Message from peer (via agent-bridge)\n\n" + "a".repeat(3999) + "\n[Message preview truncated]");
+  assert.equal(options.prompt, renderDeliveredPrompt(msg));
 });
 
 test("buildDeliveredSendOptions never omits source regardless of message shape", () => {

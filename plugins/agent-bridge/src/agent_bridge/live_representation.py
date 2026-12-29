@@ -93,10 +93,9 @@ def _relayed(d: dict[str, Any]) -> dict[str, Any]:
     """What a message delivered through this bridge said, and who sent it.
 
     The live extension delivers an inbox message as an attributed turn: the
-    CLI records only the one-line ``Message from <sender> (via agent-bridge)``
-    header as ``content`` and the ``<agent-message ...>`` envelope (with the
-    text) as ``transformedContent``. Carrying the text as ``relay_body`` (plus
-    ``relay_from`` / ``relay_kind``) lets a viewer show the actual message.
+    Native visible ``content`` is an attributed preview (or only its header
+    in older sessions). The full ``transformedContent`` envelope remains the
+    source of relay text and metadata for viewers.
     Only bridge deliveries (``source == "agent-bridge"``) are read; anything
     else returns ``{}``.
     """

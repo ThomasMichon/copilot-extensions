@@ -190,8 +190,7 @@ export class SessionModel {
     switch (type) {
       case "user_message": {
         const text = String(d.content || "");
-        // A message delivered through the bridge inbox is represented only by
-        // its attribution header; show it as a quiet relay marker.
+        // Older inbox turns may contain only the attribution header.
         const relay = /^Message from .* \(via agent-bridge\)\s*$/.test(text.trim());
         changed.push(this._push({ type: "user", text, relay, ts }));
         break;
