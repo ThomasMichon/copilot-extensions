@@ -61,9 +61,9 @@ class _Batch:
         self, store: Any, sid: str, worktree_id: str | None,
         held_live: dict[str, dict[str, Any]] | None = None,
         *, history_missing: bool = False,
-    ) -> int:
+    ) -> int | None:
         if self.pin is not None and self.current is not None and not self.current(self.pin, sid):
-            return 0
+            return None
         if self.pin is None or self.observed is None:
             return cast(int, store.ingest(sid, self.raw, worktree_id=worktree_id))
         if history_missing:
@@ -246,6 +246,7 @@ class HistoryBackfill:
                     for batch in pending["held"] if batch.pin in (None, prior, pin)
                 ]
                 carried.append(pending)
+                history_missing |= bool(pending.get("interrupted"))
             if not carried:
                 if history_missing:
                     self._done[sid] = pin.parameters()[1:]
@@ -323,20 +324,33 @@ class HistoryBackfill:
         for sid, pending in expired:
             if reporter := pending.get("missing_reporter"):
                 reporter(pending["producer_pin"])
-            self._drain(store, sid, pending, worktree_of(sid), history_missing=True)
+            _, remaining = self._drain(store, sid, pending, worktree_of(sid), history_missing=True)
+            if remaining:
+                self._restore_interrupted(sid, pending, remaining)
+
+    def _restore_interrupted(self, sid: str, pending: dict[str, Any], remaining: list[_Batch]) -> None:
+        with self._lock:
+            if sid not in self._pending:
+                pending.update(held=remaining, interrupted=True, deadline=time.time())
+                self._pending[sid] = pending
+                self._done.pop(sid, None)
+                self._bump(sid)
 
     @staticmethod
     def _drain(
         store: Any, sid: str, pending: dict[str, Any], worktree_id: str | None,
         *, history_missing: bool = False,
-    ) -> int:
+    ) -> tuple[int, list[_Batch]]:
         held = cast("list[_Batch]", pending["held"])
-        count = sum(
-            batch.land(store, sid, worktree_id, history_missing=history_missing) for batch in held
-        )
+        count = 0
+        for index, batch in enumerate(held):
+            landed = batch.land(store, sid, worktree_id, history_missing=history_missing)
+            if landed is None:
+                return count, held[index:]
+            count += landed
         if settled := pending.get("settled"):
             settled()
-        return count
+        return count, []
 
     def held_event_ids(self, session_id: str) -> frozenset[str]:
         """Return SDK event IDs currently held while *session_id*'s replay is pending."""
@@ -372,7 +386,7 @@ class HistoryBackfill:
             if deferred is not None:
                 deferred()
             return 0
-        return batch.land(store, session_id, worktree_id, history_missing=history_missing)
+        return batch.land(store, session_id, worktree_id, history_missing=history_missing) or 0
 
     def replay(self, store: Any, session_id: str, raw: list[dict[str, Any]], *,
                worktree_id: str | None) -> int:
@@ -402,7 +416,14 @@ class HistoryBackfill:
                     if isinstance(event_id := event.get("id"), str) and event_id:
                         held_live.setdefault(event_id, event)
         count = _Batch(raw, pin, current, observed).land(store, session_id, worktree_id, held_live)
-        return count + self._drain(store, session_id, pending, worktree_id), True
+        if count is None:
+            self._restore_interrupted(session_id, pending, pending["held"])
+            return 0, False
+        drained, remaining = self._drain(store, session_id, pending, worktree_id)
+        if remaining or (pin is not None and current is not None and not current(pin, session_id)):
+            self._restore_interrupted(session_id, pending, remaining)
+            return count + drained, False
+        return count + drained, True
 
     def snapshot_prune_candidates(self) -> dict[str, int]:
         """Capture current backfill keys and their touch generations."""

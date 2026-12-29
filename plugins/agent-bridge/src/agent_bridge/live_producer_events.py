@@ -251,13 +251,22 @@ class ProducerTurnEvidence:
             evidence.awaiting_drain = False
 
     @staticmethod
-    def _clear_idle(db: Database, pin: ProducerPin, row: dict[str, Any]) -> None:
-        if row["turn_state"] == "idle":
-            db.execute_write(
-                f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} "
-                "AND turn_state='idle' AND last_activity_at IS ?",
-                (*pin.parameters(), row["last_activity_at"]),
-            )
+    def _clear_idle(db: Database, pin: ProducerPin, row: dict[str, Any]) -> bool:
+        return row["turn_state"] == "idle" and db.execute_write(
+            f"UPDATE live_sessions SET turn_state=NULL WHERE {_PIN_WHERE} "
+            "AND turn_state='idle' AND last_activity_at IS ?",
+            (*pin.parameters(), row["last_activity_at"]),
+        ).rowcount == 1
+
+    def _invalidate_idle(self, db: Database, pin: ProducerPin, evidence: _TurnEvidence) -> None:
+        if not (evidence.tools.open or evidence.tools.incomplete):
+            return
+        row = db.get_live_session_exact(pin.session_id)
+        anchor = evidence.projection
+        if row is not None and (
+            anchor is None or (anchor.state, anchor.activity) == ("idle", row["last_activity_at"])
+        ) and self._clear_idle(db, pin, row) and anchor is not None:
+            evidence.projection = replace(anchor, state=None)
 
     @staticmethod
     def _reproject(db: Database, pin: ProducerPin, evidence: _TurnEvidence) -> None:
@@ -381,12 +390,8 @@ class ProducerTurnEvidence:
                     return
                 row = db.get_live_session_exact(pin.session_id)
                 if row is not None and pin.matches(row):
-                    if (alias_only or evidence.projection is None) and (
-                        evidence.tools.open or evidence.tools.incomplete
-                    ):
-                        self._clear_idle(db, pin, row)
-                        if evidence.projection is not None and evidence.projection.state == "idle":
-                            evidence.projection = replace(evidence.projection, state=None)
+                    if alias_only or replay or evidence.projection is None:
+                        self._invalidate_idle(db, pin, evidence)
                     elif not alias_only and not replay and not evidence.awaiting_drain:
                         self._reproject(db, pin, evidence)
                     self._remember(pin, evidence)
@@ -403,10 +408,8 @@ class ProducerTurnEvidence:
                 projection = replace(projection, state=None)
             # Only the winning replay signal can borrow authority from an exact held live copy.
             if self._persist(db, pin, evidence, projection, completed, replay=replay and not live_confirmed):
-                if evidence.projection is None and (evidence.tools.open or evidence.tools.incomplete):
-                    row = db.get_live_session_exact(pin.session_id)
-                    if row is not None and pin.matches(row):
-                        self._clear_idle(db, pin, row)
+                if replay and not live_confirmed:
+                    self._invalidate_idle(db, pin, evidence)
                 self._remember(pin, evidence)
 
     @staticmethod

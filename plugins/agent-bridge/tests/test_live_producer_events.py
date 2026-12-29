@@ -1224,6 +1224,78 @@ def test_a_reconstructed_open_tool_invalidates_unanchored_retained_idle(
     assert client.get(ROOT).json()["turn_state"] == "idle"
 
 
+def test_replay_disproves_a_carried_idle_even_without_held_batches(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True, backfill=True)
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.started_at = 0
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    assert _rename(client, tmp_db, producer) == successor
+    assert client.get(target).json()["turn_state"] == "idle"
+    response = client.post(f"{target}/events?replay=true", json={
+        "producer": producer, "replay_complete": True,
+        "events": [_event("tool.execution_start", "history-tool", 220, data={"toolCallId": "root"})],
+    })
+    assert response.is_success and response.json()["replay_accepted"] is True
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (None, 200)
+
+
+def test_a_fold_during_replay_preserves_the_held_tool_or_its_uncertainty(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, producer = _setup(tmp_db, cli=True, backfill=True)
+    _send(client, SID, producer, _event(
+        "tool.execution_start", "held-at-restart", 150, data={"toolCallId": "root"},
+    ))
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.history_backfill.started_at = 0
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    payload = {"session_id": successor, **producer}
+    assert client.post("/api/v1/live-sessions", json=payload).is_success
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    preparing, write_fold, committed = Event(), Event(), Event()
+    translate = store.ingest
+
+    def pause_fold(*args: Any, **kwargs: Any) -> str:
+        preparing.set()
+        assert write_fold.wait(5)
+        result = register_live_session_fenced(*args, **kwargs)
+        committed.set()
+        return result
+
+    def commit_during_replay(*args: Any, **kwargs: Any) -> int:
+        count = translate(*args, **kwargs)
+        write_fold.set()
+        assert committed.wait(5)
+        return count
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_fold)
+    monkeypatch.setattr(store, "ingest", commit_during_replay)
+
+    async def race() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={**payload, **_CLI_REGISTRATION}))
+            assert await asyncio.to_thread(preparing.wait, 3)
+            replay = await api.post(f"{ROOT}/events?replay=true", json={
+                "producer": producer, "replay_complete": True,
+                "events": [_event("assistant.turn_end", "older-end", 180)],
+            })
+            assert (await fold).is_success and replay.status_code == 409
+            assert (await api.get(target)).json()["turn_state"] != "idle"
+            idle = await api.post(f"{target}/events", json={
+                "producer": producer, "events": [_event("assistant.idle", "next-idle", 250)],
+            })
+            assert idle.is_success and (await api.get(target)).json()["turn_state"] != "idle"
+
+    asyncio.run(race())
+
+
 @pytest.mark.parametrize("qualified", [True, False])
 def test_expiry_with_no_held_events_withholds_only_qualified_idle(
     tmp_db: Database, qualified: bool,
