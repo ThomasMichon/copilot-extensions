@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from ..live_event_models import QualifiedLiveSessionRegistration
 from ..live_registration_info import (
     live_liveness,
     parse_progress as _parse_progress,
@@ -42,7 +43,6 @@ from ..models import (
     LiveProgressRequest,
     LiveSessionInfo,
     LiveSessionListResponse,
-    RegisterLiveSessionRequest,
     SendMessageRequest,
     SendMessageResult,
 )
@@ -163,7 +163,7 @@ def _require_finite_start(started: float | None) -> None:
 
 @router.post("", response_model=LiveSessionInfo)
 async def register_live_session(
-    body: RegisterLiveSessionRequest, request: Request
+    body: QualifiedLiveSessionRegistration, request: Request
 ) -> LiveSessionInfo:
     """Register (or heartbeat-refresh) a live interactive CLI session.
 
@@ -173,7 +173,7 @@ async def register_live_session(
     return await asyncio.shield(_register_and_rebind(body, request))
 
 
-async def _register_and_rebind(body: RegisterLiveSessionRequest, request: Request) -> LiveSessionInfo:
+async def _register_and_rebind(body: QualifiedLiveSessionRegistration, request: Request) -> LiveSessionInfo:
     bf = _backfill.backfill(request.app.state)
     async with bf.registration(body.worktree_id or body.session_id):
         ready = asyncio.Event()
@@ -184,7 +184,7 @@ async def _register_and_rebind(body: RegisterLiveSessionRequest, request: Reques
 
 
 async def _register_with_fold_receipt(
-    body: RegisterLiveSessionRequest, request: Request, bf: _backfill.HistoryBackfill, ready: asyncio.Event,
+    body: QualifiedLiveSessionRegistration, request: Request, bf: _backfill.HistoryBackfill, ready: asyncio.Event,
 ) -> LiveSessionInfo:
     from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality

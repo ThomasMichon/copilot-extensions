@@ -6,6 +6,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
 
+from .cli_mode_models import RegisterLiveSessionRequest
+
+
+class QualifiedLiveSessionRegistration(RegisterLiveSessionRequest):
+    qualified_events: StrictBool = False
+
 
 class SdkEventIn(BaseModel):
     """A raw SDK event; its opaque data and parent attribution reach the translator."""

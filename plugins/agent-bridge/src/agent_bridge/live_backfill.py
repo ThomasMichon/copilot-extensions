@@ -31,7 +31,7 @@ from weakref import WeakValueDictionary
 from .live_turn_state import derive_turn_state
 
 if TYPE_CHECKING:
-    from .cli_mode_models import RegisterLiveSessionRequest
+    from .live_event_models import QualifiedLiveSessionRegistration
     from .live_producer_events import ProducerFold, ProducerPin
 
 #: The ``live_messages.kind`` of a history replay request (a session control).
@@ -361,7 +361,7 @@ def backfill(app_state: Any) -> HistoryBackfill:
 
 
 def on_registration(
-    request: Any, row: dict[str, Any] | None, producer: RegisterLiveSessionRequest | None = None,
+    request: Any, row: dict[str, Any] | None, producer: QualifiedLiveSessionRegistration | None = None,
 ) -> dict[str, Any] | None:
     """From a registration (a heartbeat): release overdue holds, and ask a
     session that lost its log in a restart for its history."""
