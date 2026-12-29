@@ -134,6 +134,7 @@ class _SessionHostLaunchCustodyMixin:
                     IndexJob(manager._host_index, "register_hosted_startup", (record, writer)),
                 )
                 cast(Any, manager._host_index).set_local_baseline(record)
+                settle_empty_slot_guard(session_id, guard)
                 job = None
         if job is not None:
             await run_index_job(job, f"Session Host registration for {session_id}")

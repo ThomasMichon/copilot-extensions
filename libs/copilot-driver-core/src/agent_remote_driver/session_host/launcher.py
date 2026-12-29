@@ -257,35 +257,14 @@ def launch_session_host(
     lifetime_policy: str = "acp",
     startup_handoff: StartupHandoff | None = None,
 ) -> HostHandle:
-    """Spawn a **survivable** Session Host process that owns ``child_argv``.
+    """Start a survivable Host and wait for its loopback endpoint and state.
 
-    The host uses canonical daemon admission so it outlives this
-    frontend (verified Windows Job escape / POSIX lifetime admission). It serves a loopback
-    reattach endpoint and writes a ``pid``/``child_pid``/``port`` state file,
-    which this call waits for. The child inherits ``env`` (so worktree/plan env
-    vars reach copilot). Raises ``TimeoutError`` if the host never reports ready.
-    ``state_dir`` is lexically anchored to the frontend's cwd before the host
-    changes cwd; filesystem links are not dereferenced.
-
-    ``nonce`` is the connect-auth token (generated for ACP when omitted,
-    returned on the handle): it is handed to the host
-    process **via its environment** (not the command line, so it does not leak
-    to ``ps``/Task Manager) and the host requires a matching nonce on ATTACH.
-    The copilot child never sees it -- ``run_host`` strips it before spawn.
-
-    An explicit original local owner disables autonomous timeout retirement.
-    Its custody cannot expire into an ordinary resumable replacement; STATUS/
-    DETACH retain their custody predicate and explicit retirement is separate.
-
-    Early exit includes a bounded stdout/stderr tail. After readiness the Host
-    redirects that output to ``os.devnull`` and no longer needs the frontend.
-    With ``startup_handoff``, the Host retains its original launcher lifetime
-    until the caller commits durable registration over the private pipe.
-    Without ``state_dir`` the host's records live in a labeled scratch
-    directory (``scratch-owner.json`` breadcrumb). A launch that fails before
-    spawning, or whose host is confirmed to have exited, removes that
-    directory; any other outcome keeps it because a live host or a later
-    authority read may still need it.
+    ACP generates a nonce when absent; the Host receives it only in its
+    environment and strips it before spawn. An explicit local owner retains
+    custody instead of autonomously expiring into a replacement.
+    ``startup_handoff`` retains the launcher's lifetime until durable
+    registration; otherwise readiness detaches the bootstrap output.
+    Scratch state survives any uncertain launch or exit.
     """
     # Frontend-only helper; the compact host archive does not carry it.
     from .launcher_scratch import launch_state
@@ -620,16 +599,9 @@ async def run_host(
     terminate_on_sigterm: bool = False,
     startup_commit_pipe: bool = False,
 ) -> None:
-    """Spawn the child, serve the reattachable endpoint, run until closed.
+    """Serve the child until closed; only legacy can be unauthenticated.
 
-    ``nonce`` or ``AGENT_BRIDGE_SESSION_HOST_NONCE`` selects connect-auth.
-    ACP generates a private token when neither is supplied; only explicit
-    legacy execution permits an unauthenticated listener.
-    ``unexpected_reap_seconds`` bounds how long an idle, front-less child lingers
-    after an *unexpected* disconnect before the host self-reaps it (0 disables).
-    ``active_reap_seconds`` bounds how long a still-active (mid-turn) front-less
-    child is held after an unexpected disconnect before the host lets it go (0
-    disables -- an active child then lives until its own stop).
+    The idle and active disconnect timeouts are independently disabled by zero.
     """
     if lifetime_policy not in {"acp", "legacy"}:
         raise ValueError("Unsupported Session Host lifetime policy")
@@ -839,7 +811,7 @@ async def run_host(
                 startup_task = asyncio.create_task(wait_for_startup_abandonment(sys.stdin.fileno(), stop=stop))
                 tasks.append(startup_task)
             await finish_host_tasks(
-                server_task, child_task, host=host, startup=startup_task, owner_stop=owner_stop,
+                server_task, child_task, host=host, startup=startup_task, owner_stop=owner_stop, stop=stop,
             )
     finally:
         if uninstall_stop is not None:

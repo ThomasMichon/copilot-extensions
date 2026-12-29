@@ -63,7 +63,7 @@ class _SessionHostRecoveryMixin:
             self._sessions, getattr(self, "_reattached_session_ids", set()),
         )
 
-    def _claim_host_record(self, rec: Any, *, exact: bool = False) -> bool:
+    def _claim_host_record(self, rec: Any) -> bool:
         """Claim ``rec`` for this process's own generation (Phase 3).
 
         Returns True when this generation now owns the claim (either it
@@ -76,9 +76,8 @@ class _SessionHostRecoveryMixin:
         """
         self = cast("SessionManager", self)
         if self._host_index is None or not getattr(self, "_generation_id", None):
-            return not exact
+            return True
         from .session_host.host_index import ClaimConflict
-        from .session_host.host_inventory import HostInventoryError
         from agent_remote_driver.session_host.osutil import pid_alive
 
         try:
@@ -87,7 +86,6 @@ class _SessionHostRecoveryMixin:
                 generation=self._generation_id,
                 owner_pid=os.getpid(),
                 pid_alive=pid_alive,
-                **({"expected": rec} if exact else {}),
             )
         except ClaimConflict as exc:
             log.info(
@@ -106,11 +104,7 @@ class _SessionHostRecoveryMixin:
             # the reattach) rather than blocking, since the safety net this
             # method exists for -- a durably tracked claim -- simply isn't in
             # play for an untracked record.
-            return not exact
-        except HostInventoryError:
-            if exact:
-                return False
-            raise
+            return True
         return True
 
     async def reattach_session_hosts(
@@ -225,10 +219,9 @@ class _SessionHostRecoveryMixin:
                 if (
                     claim_hosts
                     and abandoned_first_hosted_start(rec, session.status.value, session.acp_session_id)
-                    and self._claim_host_record(rec, exact=True)
                 ):
                     await self._reap_unless_busy(
-                        rec, "failed hosted startup has no ACP identity", require_exit=False,
+                        rec, "failed hosted startup has no ACP identity",
                     )
                 log.info(
                     "Skipping startup reattach for terminal session %s (%s)",

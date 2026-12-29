@@ -590,8 +590,6 @@ class _SessionHostConnectionMixin(
                 # A later reattach (a restart has no callback) keeps this posture.
                 **({"manual_permissions": True} if manual_permissions else {}),
             }
-            # A hosted launch's custody reaps it on cancellation; an unowned
-            # launch's custody keeps a committed record to reap it through.
             startup_custody = cast("HostedLaunchCustody", spawner) if hosted_launch is not None else None
             record = await (
                 self._register_host_launch_off_loop(
@@ -610,8 +608,6 @@ class _SessionHostConnectionMixin(
                 with contextlib.suppress(Exception):
                     on_acp_event("host_launch_bound", {"launch_id": bound_key})
         if hosted_launch is not None:
-            # A transport child is not a local copilot: no local privileged
-            # launch evidence or worktree bridge lock describes it.
             return client, acp_sid
         if record is not None:
             from .privileged_plugins import remember_host_launch

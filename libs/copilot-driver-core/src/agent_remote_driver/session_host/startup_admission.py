@@ -9,7 +9,6 @@ import os
 import secrets
 import socket
 import struct
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -26,21 +25,6 @@ _STARTUP_COMMITTED = b"\x01"
 def write_startup_commit(writer: int) -> None:
     if os.write(writer, _STARTUP_COMMITTED) != 1:
         raise OSError("The Host did not receive its startup commitment")
-
-
-def detach_stdio_from_frontend() -> None:
-    """Release startup output after readiness so the original frontend can exit."""
-    try:
-        devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        return
-    try:
-        os.dup2(devnull_fd, sys.stdout.fileno())
-        os.dup2(devnull_fd, sys.stderr.fileno())
-    except (OSError, ValueError):
-        pass
-    finally:
-        os.close(devnull_fd)
 
 
 class StartupHandoff:
@@ -117,15 +101,16 @@ async def wait_for_startup_abandonment(
 async def finish_host_tasks(
     server: asyncio.Task[Any], child: asyncio.Task[Any], *,
     host: Any, startup: asyncio.Task[bool] | None,
-    owner_stop: asyncio.Future[asyncio.Task[None]] | None,
+    owner_stop: asyncio.Future[asyncio.Task[None]] | None, stop: Callable[[], asyncio.Task[None]] | None,
 ) -> None:
-    # A direct child can exit while its workers still run. Until the startup
-    # pipe resolves, those workers are still owed the uncommitted owner stop.
     if startup is not None:
-        assert owner_stop is not None
-        done, _ = await asyncio.wait((startup, owner_stop), return_when=asyncio.FIRST_COMPLETED)
+        assert owner_stop is not None and stop is not None
+        done, _ = await asyncio.wait((startup, owner_stop, child, server), return_when=asyncio.FIRST_COMPLETED)
         if owner_stop in done:
             await asyncio.shield(owner_stop.result())
+            return
+        if startup not in done:
+            await asyncio.shield(stop())
             return
         if not await startup:
             return

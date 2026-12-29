@@ -240,22 +240,22 @@ async def test_child_exit_before_launcher_decision(
     assert handoff.reader is not None
     server = asyncio.create_task(asyncio.Event().wait())
     exited = asyncio.Event()
-    exited.set()
     child_task = asyncio.create_task(exited.wait())
     try:
         with os.fdopen(os.dup(handoff.reader), "rb") as reader:
             startup = asyncio.create_task(wait_for_startup_abandonment(reader.fileno(), stop=stop))
-            finished = asyncio.create_task(finish_host_tasks(
-                server, child_task, host=host, startup=startup, owner_stop=owner_stop,
-            ))
-            await child_task
-            await asyncio.sleep(0)
-            assert not finished.done()
             if committed:
                 handoff.commit()
-            else:
-                handoff.close()
+                assert await startup
+            finished = asyncio.create_task(finish_host_tasks(
+                server, child_task, host=host, startup=startup, owner_stop=owner_stop, stop=stop,
+            ))
+            exited.set()
             await asyncio.wait_for(finished, 2)
+            if not committed:
+                assert handoff.writer >= 0
+                startup.cancel()
+                await asyncio.gather(startup, return_exceptions=True)
         assert group_signals == ([] if committed else [(0, signal.SIGTERM)])
         assert host.close.await_count == (0 if committed else 1)
         assert group_members == ({"provider", "provider-worker"} if committed else set())
@@ -268,8 +268,9 @@ async def test_child_exit_before_launcher_decision(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("swapped", [False, True])
-async def test_restart_retires_failed_first_handoff_without_adopting_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped: bool,
+@pytest.mark.parametrize("periodic", [False, True])
+async def test_failed_first_handoff_recovery_does_not_adopt_or_reap_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swapped: bool, periodic: bool,
 ) -> None:
     db = Database(tmp_path / "sessions.db")
     record = _record()
@@ -282,28 +283,38 @@ async def test_restart_retires_failed_first_handoff_without_adopting_it(
     replacement = _record(nonce="fixture-replacement")
 
     def scan() -> list[HostRecord]:
+        return [record]
+
+    original_claim = index.recover_dead_claim
+
+    def claim(*args: Any, **kwargs: Any) -> HostRecord:
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
         if swapped:
             index.register(replacement)
-        return [record]
+        return original_claim(*args, **kwargs)
 
     monkeypatch.setattr(manager, "_prune_dead_hosts", lambda: None)
     monkeypatch.setattr(manager, "_live_host_records", scan)
+    monkeypatch.setattr(index, "recover_dead_claim", claim)
     reap = AsyncMock(return_value=True)
     attach = AsyncMock(side_effect=AssertionError("failed first start cannot be adopted"))
-    monkeypatch.setattr(manager, "_reap_unless_busy", reap)
+    monkeypatch.setattr(manager, "_reap_if_current", reap)
     monkeypatch.setattr(manager, "_reattach_one", attach)
     assert await manager.reattach_session_hosts(claim_hosts=False) == 0
     reap.assert_not_awaited()
-    assert await manager.reattach_session_hosts(claim_hosts=True) == 0
+    if periodic:
+        await manager.sweep_stranded_hosts()
+    else:
+        assert await manager.reattach_session_hosts(claim_hosts=True) == 0
+    await manager._hosted_reap_tasks[record.session_id][0]
     if swapped:
         reap.assert_not_awaited()
         assert index.admit(record.session_id) == replacement
     else:
-        reap.assert_awaited_once_with(
-            record, "failed hosted startup has no ACP identity", require_exit=False,
-        )
         claimed = index.admit(record.session_id)
         assert claimed is not None and claimed.owner_generation == manager._generation_id
+        reap.assert_awaited_once_with(claimed, "failed hosted startup has no ACP identity")
     attach.assert_not_awaited()
 
 
