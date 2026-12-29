@@ -12,10 +12,10 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 PROGRAM = """
 import signal
-import atexit
 import os
 import runpy
 import sys
+import threading
 from pathlib import Path
 
 scripts, suite, mode = sys.argv[1:]
@@ -39,12 +39,12 @@ def confirm_lease():
 
 def acquire():
     if mode in {"during-registration", "fallback-registration"}:
-        register = atexit.register
-        def interrupt(callback):
-            confirm_lease()
-            signal.raise_signal(signal.SIGTERM)
-            return register(callback)
-        atexit.register = interrupt
+        def interrupt(frame, event, result):
+            if event == "call" and frame.f_code.co_name == "register_writer_release":
+                sys.settrace(None)
+                confirm_lease()
+                signal.raise_signal(signal.SIGTERM)
+        sys.settrace(interrupt)
     assert _follow_lease(Path(suite)) is True
     assert not mode.endswith("registration"), "pending termination should run after acquisition"
     confirm_lease()
@@ -62,23 +62,15 @@ def existing_fixture():
         signal.raise_signal(signal.SIGTERM)
     return 0
 
-if mode in {"callback-entry", "normal-return"}:
+if mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
     script = Path(scripts) / "hook_client.py"
     unrelated = Path(suite) / "footprint-writers" / "unrelated"
-    register = atexit.register
-    lease_code = None
     lease_inode = None
     lease_path = None
     closed = False
     returned = False
     raise_signal = signal.raise_signal
     close = os.close
-
-    def observe_register(callback):
-        global lease_code
-        if callback.__name__ == "settle" and callback.__module__ == "_aw_writer_identity":
-            lease_code = callback.__code__
-        return register(callback)
 
     def observe_close(fd):
         global closed
@@ -105,17 +97,28 @@ if mode in {"callback-entry", "normal-return"}:
                 info = lease_path.stat()
                 lease_inode = (info.st_dev, info.st_ino)
                 unrelated.write_bytes(b"unrelated")
+                if mode == "active-thread":
+                    ready = threading.Event()
+                    never = threading.Event()
+                    def worker():
+                        ready.set()
+                        never.wait()
+                    threading.Thread(target=worker, daemon=False).start()
+                    assert ready.wait(2)
             elif event == "return":
                 assert result == 0
                 returned = True
             return trace
-        if event == "call" and frame.f_code is lease_code and mode == "callback-entry":
+        if (event == "call" and frame.f_code.co_name == "settle"
+                and frame.f_globals.get("__name__") == "_aw_writer_identity"
+                and mode in {"callback-entry", "active-thread"}):
             assert returned and lease_path.is_file()
             sys.settrace(None)
             signal.raise_signal(signal.SIGTERM)
         return None
 
-    atexit.register = observe_register
+    if mode == "after-restore":
+        threading._register_atexit(lambda: signal.raise_signal(signal.SIGTERM))
     signal.raise_signal = observe_signal
     os.close = observe_close
     sys.argv = [str(script)]
@@ -129,7 +132,7 @@ else:
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux SIGTERM and owner-only writer lease")
 @pytest.mark.parametrize("mode", [
     "default", "during-registration", "fallback-registration", "during-cleanup", "custom",
-    "callback-entry", "normal-return",
+    "callback-entry", "normal-return", "active-thread", "after-restore",
 ])
 def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) -> None:
     suite = tmp_path / ".copilot-extensions"
@@ -137,13 +140,13 @@ def test_linux_sigterm_settles_only_the_hook_lease(tmp_path: Path, mode: str) ->
         [sys.executable, "-I", "-S", "-B", "-c", PROGRAM, str(SCRIPTS), str(suite), mode],
         capture_output=True, text=True, timeout=15, check=False,
     )
-    if mode in {"callback-entry", "normal-return"}:
-        assert result.returncode == (-signal.SIGTERM if mode == "callback-entry" else 0), (
+    if mode in {"callback-entry", "normal-return", "active-thread", "after-restore"}:
+        assert result.returncode == (0 if mode == "normal-return" else -signal.SIGTERM), (
             result.stdout + result.stderr
         )
         assert result.stdout.splitlines() == (
-            ["lease held", "released before signal exit"] if mode == "callback-entry"
-            else ["lease held"]
+            ["lease held"] if mode == "normal-return"
+            else ["lease held", "released before signal exit"]
         )
         remaining = list((suite / "footprint-writers").iterdir())
         assert [path.name for path in remaining] == ["unrelated"]

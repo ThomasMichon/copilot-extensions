@@ -13,7 +13,7 @@ import signal
 import socket
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import FrameType
 
@@ -93,6 +93,7 @@ class _HookTermination:
         self.received = False
         self.unwinding = False
         self.exiting = False
+        self.releases = ExitStack()
 
     def __call__(self, _signum: int, _frame: FrameType | None) -> None:
         self.received = True
@@ -104,8 +105,8 @@ class _HookTermination:
             raise SystemExit(128 + signal.SIGTERM)
 
     def restore_native_exit(self) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if self.received:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.raise_signal(signal.SIGTERM)
 
     @contextmanager
@@ -119,17 +120,19 @@ class _HookTermination:
 
 
 def run_with_linux_writer_shutdown(main: Callable[[], int]) -> int:
-    """Keep signal deferral in force before interpreter shutdown can invoke releases."""
+    """Settle owned leases before interpreter shutdown can join worker threads."""
     if sys.platform != "linux" or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
         return main()
     termination = _HookTermination()
-    # Register first: owned releases registered by main run before native termination.
-    atexit.register(termination.restore_native_exit)
     signal.signal(signal.SIGTERM, termination)
     try:
         return main()
     finally:
         termination.exiting = True
+        try:
+            termination.releases.close()
+        finally:
+            termination.restore_native_exit()
 
 
 @contextmanager
@@ -159,10 +162,9 @@ def register_writer_release(release: Callable[[], None]) -> None:
         return
 
     def settle() -> None:
-        handler.exiting = True
         release()
 
-    atexit.register(settle)
+    handler.releases.callback(settle)
 
 
 def _start_time_darwin(pid: int) -> str | None:
