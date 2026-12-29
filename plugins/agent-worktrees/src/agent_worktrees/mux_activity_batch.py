@@ -9,9 +9,11 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+import psutil  # type: ignore[import-untyped]
 from agent_procutil.owned_process import run_caller_owned
 from agent_remote_driver.mux_creation import is_psmux
 
@@ -24,6 +26,7 @@ _MAX_EVENTS = 256
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})")
 _BOUNDARIES = frozenset({"session.start", "session.resume", "session.reset"})
+_IDLE = frozenset({"session.idle", "assistant.idle"})
 _EVENTS = _BOUNDARIES | {
     "user.message", "assistant.turn_start", "assistant.turn_end", "assistant.idle",
     "session.idle", "abort", "session.shutdown", "session.error", "session.autopilot_stopped",
@@ -60,6 +63,20 @@ def _panes(mux: str, names: set[str]) -> list[str]:
             if line.endswith("|0") and line.count("|") == 4 and line.partition("|")[0] in names]
 
 
+def _birth_order(token: str | None) -> tuple[int, ...] | None:
+    if not token or not token.isascii():
+        return None
+    parts = token.split(":")
+    if not all(part.isdecimal() and len(part) <= 20 for part in parts):
+        return None
+    if sys.platform == "darwin":
+        if len(parts) != 2 or int(parts[0]) == 0 or int(parts[1]) >= 1_000_000:
+            return None
+    elif len(parts) != 1:
+        return None
+    return tuple(map(int, parts))
+
+
 def _lineage(directory: Path) -> dict[int, dict[str, Any]]:
     """Read only the named conversation's lock PIDs and their ancestry."""
     table: dict[int, dict[str, Any]] = {}
@@ -76,18 +93,28 @@ def _lineage(directory: Path) -> dict[int, dict[str, Any]]:
         if len(pids) > 4:
             return {}
         for pid in pids:
+            expected_born: str | None = None
             for _ in range(24):
                 if not pid or pid in table:
                     break
                 born = locks.process_start_time(pid)
-                parent = procs.parent_pid(pid)
-                if not born or not parent or locks.process_start_time(pid) != born:
+                if not born or (expected_born is not None and born != expected_born):
+                    break
+                try:
+                    parent: object = (
+                        psutil.Process(pid).ppid() if sys.platform == "darwin" else procs.parent_pid(pid)
+                    )
+                except psutil.Error:
+                    break
+                if type(parent) is not int or parent <= 0 or locks.process_start_time(pid) != born:
                     break
                 parent_born = locks.process_start_time(parent)
-                if not born.isdecimal() or not parent_born or not parent_born.isdecimal() or int(parent_born) > int(born):
+                child_order, parent_order = _birth_order(born), _birth_order(parent_born)
+                if child_order is None or parent_order is None or parent_order > child_order:
                     break
                 table[pid] = {"ppid": parent}
                 pid = parent
+                expected_born = parent_born
     except OSError:
         return {}
     return table
@@ -137,7 +164,7 @@ def _compact_events(data: bytes, *, clipped: bool) -> list[dict[str, Any]] | Non
         events.append({"type": kind, "timestamp": timestamp, "data": fields})
         if len(events) > _MAX_EVENTS:
             return None
-        if kind in _BOUNDARIES or (kind in {"session.idle", "assistant.idle"} and clipped):
+        if kind in _BOUNDARIES or kind in _IDLE:
             return list(reversed(events))
     return None
 
@@ -172,20 +199,21 @@ def _tail(
 def _binding(
     native: str, worktree: str, mux: str, table: dict[int, dict[str, Any]], panes: list[str],
 ) -> dict[str, Any] | None:
+    expected_name = sessions.mux_session_name(worktree)
     result = sessions.mux_binding_for_session(
-        native, mux=mux, expected_session_name=sessions.mux_session_name(worktree),
+        native, mux=mux, expected_session_name=expected_name,
         include_incarnation=True, _snapshot=(table, panes),
     )
     if result is None:
         return None
     if (
-        result.get("worktree_id") != worktree
+        result.get("session_name") != expected_name
         or not re.fullmatch(r"%[0-9]+", str(result.get("pane_id", "")))
         or not re.fullmatch(r"\$[0-9]+:[0-9]+", str(result.get("session_incarnation", "")))
         or not result.get("pane_start_time") or not result.get("copilot_start_time")
     ):
         return None
-    return result
+    return {**result, "worktree_id": worktree}
 
 
 def read_batch(stream: TextIO) -> dict[str, Any]:
@@ -204,12 +232,19 @@ def read_batch(stream: TextIO) -> dict[str, Any]:
             raise ValueError("invalid mux activity identity")
         requests[native, worktree] = row.get("prior")
 
+    identities: dict[str, set[str]] = {}
+    for _, worktree in requests:
+        identities.setdefault(sessions.mux_session_name(worktree), set()).add(worktree)
+    names = {name for name, worktrees in identities.items() if len(worktrees) == 1}
+    if not names:
+        return {"version": 1, "rows": []}
     mux = sessions._mux_bin()
-    names = {sessions.mux_session_name(worktree) for _, worktree in requests}
     initial = _panes(mux, names)
     root = sessions._session_state_dir()
     rows = []
     for (native, worktree), prior in requests.items():
+        if sessions.mux_session_name(worktree) not in names:
+            continue
         directory = root / native
         table = _lineage(directory) if initial else {}
         if not table or (binding := _binding(native, worktree, mux, table, initial)) is None:
