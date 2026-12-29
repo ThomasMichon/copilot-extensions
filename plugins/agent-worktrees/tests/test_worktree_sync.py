@@ -1083,11 +1083,11 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
             return fake_cfg if load_calls["n"] == 1 else reloaded_cfg
 
         monkeypatch.setattr(cfg, "load_config", _load_config_advancing)
-        monkeypatch.setattr(
-            local_cache_refresh,
-            "prepare_for_launch",
-            lambda _path, config=None: (seen_configs.append(config), SimpleNamespace(status="ready", detail=""))[1],
-        )
+        def _record_prepare(_path: Path, config: Any = None) -> SimpleNamespace:
+            seen_configs.append(config)
+            return SimpleNamespace(status="ready", detail="")
+
+        monkeypatch.setattr(local_cache_refresh, "prepare_for_launch", _record_prepare)
         rc_reload = worktree_sync.cmd_sync(
             argparse.Namespace(
                 worktree_id="wt-narrow", paired=False, require_verified_sync=True, json=True, stream=False,
