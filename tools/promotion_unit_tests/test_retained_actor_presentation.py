@@ -63,3 +63,16 @@ def test_retained_presentation_projection_refuses_reordered_insertions(block: st
     relocated = source.replace(block, "", 1).replace(anchor, block + anchor, 1)
     with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
         dynamic_loads(ast.parse(relocated), _ACTOR_SOURCE)
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ('("-c", held["_installer_process.py"])', '("-c", held["other.py"])'),
+    ('"-I", *entry, "--owner-fd"', '"-I", str(Path(__file__).resolve()), "--owner-fd"'),
+    ('not name.startswith("_construction_procutil/")', 'True'),
+    ("held[name] for name in members", "held.get(name, b'') for name in members"),
+])
+def test_retained_snapshot_projection_refuses_other_input_routes(before: str, after: str) -> None:
+    source = _actor_source()
+    assert before in source
+    with pytest.raises(UnitEvidenceError, match="retained runtime actor source shape changed"):
+        dynamic_loads(ast.parse(source.replace(before, after, 1)), _ACTOR_SOURCE)

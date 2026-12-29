@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from argparse import ArgumentParser, Namespace, REMAINDER
+from argparse import Namespace
 from contextlib import contextmanager
 import logging
 import importlib.util
@@ -964,7 +964,9 @@ def _supervise(owner_fd: int, argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    parser = ArgumentParser()
+    import argparse
+
+    parser = argparse.ArgumentParser()
     ownership = parser.add_mutually_exclusive_group(required=True)
     ownership.add_argument("--owner-fd", type=int)
     ownership.add_argument("--owner-handle", type=int)
@@ -978,7 +980,7 @@ if __name__ == "__main__":
     parser.add_argument("--progress-output", action="store_true")
     parser.add_argument("--allow-breakaway", action="store_true")
     parser.add_argument("--retention-scope", type=Path)
-    parser.add_argument("command", nargs=REMAINDER)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if not args.command or args.command[0] != "--" or len(args.command) < 2:
         parser.error("a child argv after -- is required")
