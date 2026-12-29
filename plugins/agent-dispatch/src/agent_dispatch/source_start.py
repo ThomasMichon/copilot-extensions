@@ -330,9 +330,11 @@ def run_coordinator(
         )
 
     def probe(host: str, port: int, *, active: bool = False) -> bool:
+        if old is not None and (host, port) == (old.client_host, old.port):
+            return not active and predecessor_probe(host, port)
         handle = handles.get(port)
         if handle is None:
-            return not active and predecessor_probe(host, port)
+            return False
         return accept_readiness(
             read_health(host, port), handle=handle, version=__version__, config_identity=identity, active=active,
             expected_behavior=behavior,

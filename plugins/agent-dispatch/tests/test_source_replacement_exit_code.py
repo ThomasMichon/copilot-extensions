@@ -30,7 +30,10 @@ def test_windows_source_replacement_preserves_effective_bind_and_incumbent_check
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incumbent_host: str, pin: str | None,
     mismatch: str | None, accepted: bool, rollback: bool,
 ) -> None:
-    from agent_dispatch import client, coordinator_cli, install_paths, netinfo, publication_lease, source_coordinator_options
+    from agent_dispatch import (
+        client, coordinator_cli, cutover_process, install_paths, netinfo, procutil, publication_lease,
+        source_coordinator_options,
+    )
     from zdd import cutover, diagnostics, routing
 
     automatic_host = "192.0.2.17"
@@ -95,7 +98,8 @@ def test_windows_source_replacement_preserves_effective_bind_and_incumbent_check
         def run(**_kw: object) -> SimpleNamespace:
             if not rollback:
                 return SimpleNamespace(to_dict=lambda: {"ok": True})
-            # Simulate the rollback availability check after a failed published successor.
+            # The replacement can use the same port on its different interface.
+            _kwargs["spawn_passive"](active.port)
             assert _kwargs["predecessor_health_check"](active.client_host, active.port)
             assert _kwargs["health_check"](active.client_host, active.port)
             assert not _kwargs["serving_health_check"](active.client_host, active.port)
@@ -106,6 +110,11 @@ def test_windows_source_replacement_preserves_effective_bind_and_incumbent_check
     monkeypatch.setattr(client, "DispatchClient", Health)
     monkeypatch.setattr(cutover, "CutoverOrchestrator", orchestrator)
     if rollback:
+        monkeypatch.setattr(cutover_process, "is_windows", lambda: False)
+        monkeypatch.setattr(procutil, "resolve_own_runtime_python", lambda: "fixture")
+        monkeypatch.setattr(procutil, "spawn_dispatch_daemon", lambda *_a, **_kw: (
+            SimpleNamespace(pid=43, poll=lambda: 1)
+        ))
         monkeypatch.setattr(publication_lease, "confirm_rolled_back_exit_and_settle_breadcrumb", lambda *_a, **_kw: True)
     args = argparse.Namespace(json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0)
     if accepted:
