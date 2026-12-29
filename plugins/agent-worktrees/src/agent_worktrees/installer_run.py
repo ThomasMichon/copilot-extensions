@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -115,8 +116,11 @@ def _spawn(
             {"allow_breakaway": False, **no_window_kwargs()}
             if require_tree_exit else {}
         )
-        return spawn_sync_in_kill_on_close_job(
-            list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio)
+        return cast(
+            "tuple[subprocess.Popen[Any], Any | None]",
+            spawn_sync_in_kill_on_close_job(
+                list(argv), cwd=cwd, env=dict(env), require_job=True, **strict, **stdio),
+        )
     # Contained test mode keeps the child in the harness's own group.
     session: dict[str, Any] = {} if contained_test_mode() else {"start_new_session": True}
     return subprocess.Popen(list(argv), cwd=cwd, env=dict(env), **session, **stdio), None
@@ -424,6 +428,17 @@ def _run_with_resources(
         )
 
 
+_CUSTODY_LOCK = threading.Lock()
+
+
+def _participant_environment() -> dict[str, str]:
+    """Serialize shared ``BorrowedCustody`` IPC round trips across parallel workers."""
+    from update_driver import participant_environment
+
+    with _CUSTODY_LOCK:
+        return dict(participant_environment())
+
+
 def _run_posix_owned(
     argv: Sequence[str], *, cwd: Path | None, env: Mapping[str, str], deadline_s: float,
     target_version: str | None, receipt: Callable[[], str | None] | None,
@@ -432,11 +447,10 @@ def _run_posix_owned(
 ) -> InstallerRun:
     from agent_procutil import SyncProcessLaunchError
     from agent_procutil.owned_process import OwnedCleanupError, _PreparationTimeout, run_owned
-    from update_driver import participant_environment
 
     started = time.monotonic()
     try:
-        env = {**env, **participant_environment()}
+        env = {**env, **_participant_environment()}
         fds = (
             {name: spool.fileno() for name, spool in spools.items()} if spools is not None
             else {name: output_fd for name in ("stdout", "stderr")} if output_fd is not None
@@ -509,9 +523,14 @@ def _run_installer(
         raise ValueError("installer output_fd and log are mutually exclusive")
     if require_tree_exit and os.name != "nt":
         raise ValueError("confirmed process-tree exit requires a Windows Job")
-    from update_driver import participant_environment
+    helper = globals().get("_participant_environment")
+    if callable(helper):
+        participant_env = helper()
+    else:
+        from update_driver import participant_environment
 
-    env = {**env, **participant_environment()}
+        participant_env = dict(participant_environment())
+    env = {**env, **participant_env}
     decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
                 for name in ("stdout", "stderr")}
     pending = {"stdout": "", "stderr": ""}
@@ -556,6 +575,17 @@ def _run_installer(
             launch.observed_native_exit = native_exit
         return InstallerRelayError(error, native_exit)
 
+    cancel_event = None
+    cancel_error: type[BaseException] = KeyboardInterrupt
+    try:
+        from ._update_parallel import _ParallelUpdateCancelled, current_cancel_event
+
+        cancel_event = current_cancel_event()
+        cancel_error = _ParallelUpdateCancelled
+    except ImportError:
+        cancel_event = None
+    if cancel_event is not None and cancel_event.is_set():
+        raise cancel_error("parallel runtime update cancelled")
     if native_write_deadline is not None and time.monotonic() >= native_write_deadline:
         raise InstallerLaunchError("payload absolute budget expired before launch")
     try:
@@ -589,6 +619,14 @@ def _run_installer(
                 "activity_observer": JobWriteActivity(cast(JobHandle, job)),
                 "deadline": native_write_deadline,
             }
+        if cancel_event is not None:
+            active_cancel = cancel_event
+
+            def _check_cancelled() -> None:
+                if active_cancel.is_set():
+                    raise cancel_error("parallel runtime update cancelled")
+
+            activity["on_wait"] = _check_cancelled
         try:
             capture.wait(deadline_s, wait_for_eof=False, **activity)
             rc: int | None = proc.returncode
