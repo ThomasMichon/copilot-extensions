@@ -738,3 +738,65 @@ def test_create_pr_new_on_checked_out_live_feature_branch_preflights_reused_cand
     res = pr_ops.create_pr("wt-reuse-new-1", conf, title="Reuse on new", new=True, branch="pr/live-feature")
     assert res["success"] is False
     assert "Encrypted PR attribution is required" in str(res.get("error", ""))
+
+
+def test_verify_windows_private_sddl_enforces_owner_and_system_only() -> None:
+    sid = "S-1-5-21-100-200-300-1001"
+    for valid in (
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})",
+        f"O:{sid}D:PAI(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;OW)(A;;FA;;;SY)",
+    ):
+        gh_id._verify_windows_private_sddl(valid, sid)
+
+    for invalid in (
+        f"O:S-1-5-21-9-9-9-500D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FR;;;BU)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;WD)",
+        "D:P(A;;FA;;;SY)",
+    ):
+        with pytest.raises(ValueError):
+            gh_id._verify_windows_private_sddl(invalid, sid)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS ACL protection test")
+def test_windows_cache_uses_owner_acl_without_dpapi_and_reads_legacy_dpapi(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    # Simulate an OpenSSH/S4U session where user-scope DPAPI is unavailable.
+    monkeypatch.setattr(
+        gh_id, "_dpapi_unprotect",
+        lambda _data: (_ for _ in ()).throw(gh_id.IdentityGitHubError("DPAPI unavailable in S4U")),
+    )
+    created = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    doc = json.loads(gh_id.cache_path().read_text(encoding="utf-8"))
+    assert doc["protected"] == "windows-acl"
+    loaded = gh_id.load_cached_github_keyring()
+    assert loaded is not None
+    active_kid, keys = loaded
+    assert active_kid == created["active_kid"]
+    assert len(keys[active_kid]) == gh_id.KEY_BYTES
+
+    # Permissive / failed ACL verification fails closed.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            gh_id, "_verify_windows_private_file",
+            lambda _path: (_ for _ in ()).throw(ValueError("overly broad ACL")),
+        )
+        assert gh_id.load_cached_github_keyring() is None
+
+    # Legacy DPAPI-protected cache entries remain readable when DPAPI is available.
+    legacy_key = b"\x77" * gh_id.KEY_BYTES
+    doc["protected"] = "dpapi"
+    doc["keys"] = {active_kid: base64.b64encode(b"fake-dpapi-blob").decode("ascii")}
+    gh_id.cache_path().write_text(json.dumps(doc), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(gh_id, "_dpapi_unprotect", lambda blob: legacy_key if blob == b"fake-dpapi-blob" else b"")
+        legacy = gh_id.load_cached_github_keyring()
+        assert legacy == (active_kid, {active_kid: legacy_key})
