@@ -267,6 +267,18 @@ def execute_merge_dry_run(
         if resolved_tok is not None
         else driver.get_status(repo, number, config=config)
     )
+    from .standalone_branch_discovery import rediscover_merge_status_if_terminal
+
+    number, pr_status = rediscover_merge_status_if_terminal(
+        args,
+        driver=driver,
+        repo=repo,
+        number=number,
+        pr_status=pr_status,
+        config=config,
+        raw_key=str(getattr(args, "key", "") or "").strip(),
+        token=resolved_tok,
+    )
     immediate_merge = not eff_auto and not eff_label
     consent_mode = bool(eff_auto or eff_label or explicit_consent)
     eligible, ineligible_reason, head_sha = check_eligibility(

@@ -792,6 +792,7 @@ def rediscover_merge_status_if_terminal(
     pr_status: dict[str, Any],
     config: ResolvedRepoConfig,
     raw_key: str,
+    token: Any = None,
 ) -> tuple[int, dict[str, Any]]:
     """Re-discover and re-fetch merge status when an implicit unkeyed merge hits a terminal PR."""
     if raw_key or getattr(args, "number", None) is not None:
@@ -813,4 +814,9 @@ def rediscover_merge_status_if_terminal(
     )
     if replacement is None:
         return number, pr_status
-    return replacement, driver.get_status(repo, replacement, config=config)
+    new_status = (
+        driver.get_status(repo, replacement, config=config, token=token)
+        if token is not None
+        else driver.get_status(repo, replacement, config=config)
+    )
+    return replacement, new_status

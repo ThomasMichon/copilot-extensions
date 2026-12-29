@@ -903,6 +903,134 @@ def test_ineligible_paths_skip_staleness_probe_when_tracking_present(
     capsys.readouterr()
 
 
+def test_review_round2_fixes_master_reuse_dry_run_terminal_ghe_identity_and_same_second_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. `status` refines master config once and reuses the returned client.
+    wt = _init_git_repo(tmp_path / "wt-r2", branch="feat/demo")
+    drv = _DiscoveryFakeDriver(
+        "github",
+        open_pulls=[_open_pr_item(11, branch="feat/demo")],
+        status_overrides={10: {"state": "CLOSED", "merged": False}},
+    )
+    home = _isolate(tmp_path, monkeypatch, {"github": drv})
+    rec = _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 10, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    monkeypatch.chdir(wt)
+
+    refine_calls = 0
+
+    class _DummyMasterClient:
+        def __init__(self) -> None:
+            self.checks = 0
+
+        def supports_dynamic_subscriptions(self) -> bool:
+            self.checks += 1
+            return False
+
+    sentinel_client = _DummyMasterClient()
+
+    def _counting_refine(_a: Any, _r: str, cfg: ResolvedRepoConfig, **_kw: Any) -> tuple[ResolvedRepoConfig, Any]:
+        nonlocal refine_calls
+        refine_calls += 1
+        return cfg, sentinel_client
+
+    monkeypatch.setattr(standalone_cli, "_refine_config_from_master", _counting_refine)
+    assert cli.main(["status", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["number"] == 11
+    assert refine_calls == 1
+    assert sentinel_client.checks >= 1
+
+    # 2. `merge --dry-run` on remotely closed #12 (YAML still open, no cache) discovers #11 without writing YAML.
+    _write_worktree_record(
+        home,
+        wt,
+        prs=[{"repo": "org/app", "number": 12, "state": "open", "branch": "feat/demo", "provider": "github"}],
+    )
+    before_yaml = rec.read_text(encoding="utf-8")
+    drv.status_overrides[12] = {"state": "CLOSED", "merged": False}
+    drv.calls.clear()
+    assert cli.main(["merge", "--now", "--dry-run", "--json"]) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert any(name == "get_checks" and p["number"] == 11 for name, p in drv.calls)
+    assert rec.read_text(encoding="utf-8") == before_yaml
+    assert not any(name == "merge_pull" for name, _ in drv.calls)
+
+    # 3. GHE origin preserves distinct same-number public github.com entry during reconciliation.
+    wt_ghe = _init_git_repo(tmp_path / "wt-ghe", branch="feat/demo", remote_url="https://ghe.example.test/org/app.git")
+    rec_ghe = _write_worktree_record(
+        home,
+        wt_ghe,
+        wt_id="ghe-wt",
+        prs=[{
+            "repo": "org/app",
+            "number": 7,
+            "state": "closed",
+            "provider": "github",
+            "url": "https://github.com/org/app/pull/7",
+            "branch": "feat/demo",
+            "opened_at": "2026-12-27T00:00:00Z",
+        }],
+    )
+    assert standalone_worktree.reconcile_discovered_tracked_pr(
+        wt_ghe,
+        repo="org/app",
+        number=7,
+        branch="feat/demo",
+        url="https://ghe.example.test/org/app/pull/7",
+        protocol="github",
+        api_base="https://ghe.example.test/api/v3",
+        local_branch="feat/demo",
+        home=home,
+    ) == "reconciled"
+    saved_ghe = yaml.safe_load(rec_ghe.read_text(encoding="utf-8"))
+    assert len(saved_ghe["prs"]) == 2
+    assert saved_ghe["prs"][0]["url"] == "https://github.com/org/app/pull/7"
+    assert saved_ghe["prs"][0]["state"] == "closed"
+    assert saved_ghe["pr"]["url"] == "https://ghe.example.test/org/app/pull/7"
+    assert saved_ghe["pr"]["state"] == "open"
+
+    # 4. Same-second reopen with nonzero microseconds gets strictly greater opened_at than later stale entry.
+    from datetime import datetime, timezone
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> _FrozenDateTime:
+            return cls(2026, 12, 28, 10, 0, 5, 456789, tzinfo=tz or timezone.utc)
+
+    wt_ts = _init_git_repo(tmp_path / "wt-ts", branch="feat/reopen")
+    rec_ts = _write_worktree_record(
+        home,
+        wt_ts,
+        wt_id="ts-wt",
+        prs=[
+            {"repo": "org/app", "number": 1, "state": "closed", "provider": "github", "url": "https://github.com/org/app/pull/1", "branch": "feat/reopen", "opened_at": "2026-12-28T09:00:00Z"},
+            {"repo": "org/app", "number": 2, "state": "open", "provider": "github", "url": "https://github.com/org/app/pull/2", "branch": "feat/other", "opened_at": "2026-12-28T10:00:05Z"},
+        ],
+    )
+    monkeypatch.setattr(standalone_worktree, "datetime", _FrozenDateTime)
+    assert standalone_worktree.reconcile_discovered_tracked_pr(
+        wt_ts,
+        repo="org/app",
+        number=1,
+        branch="feat/reopen",
+        url="https://github.com/org/app/pull/1",
+        protocol="github",
+        api_base="",
+        local_branch="feat/reopen",
+        home=home,
+    ) == "reconciled"
+    saved_ts = yaml.safe_load(rec_ts.read_text(encoding="utf-8"))
+    assert saved_ts["prs"][0]["opened_at"] == "2026-12-28T10:00:06Z"
+    assert standalone_worktree.resolve_active_tracked_pr(wt_ts, home=home) == ("org/app", 1)
+
+
 def test_top_level_help_includes_three_line_quickstart_near_top() -> None:
     help_text = cli.build_parser().format_help()
     qs_idx = help_text.index("Quickstart:")

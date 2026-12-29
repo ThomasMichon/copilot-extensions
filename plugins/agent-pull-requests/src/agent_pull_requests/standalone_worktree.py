@@ -559,7 +559,13 @@ def _entry_matches_binding(
     eff_proto = entry_proto or normalize_protocol(inherited_protocol) or ""
     if want_proto and eff_proto and eff_proto != want_proto:
         return False
-    eff_api = entry_api or inherited_api_base
+    raw_url = str(entry.get("url") or "").strip()
+    explicit_public_github = (
+        not entry_api
+        and "://" in raw_url
+        and (urlsplit(raw_url).hostname or "").lower() == "github.com"
+    )
+    eff_api = "https://github.com" if explicit_public_github else (entry_api or inherited_api_base)
     want_auth = canonical_provider_authority(want_proto, api_base)
     entry_auth = canonical_provider_authority(eff_proto or want_proto, eff_api)
     if want_auth and entry_auth and want_auth != entry_auth:
@@ -795,7 +801,7 @@ def reconcile_discovered_tracked_pr(
         entry.pop("closed_at", None)
         entry.pop("provider_confirmed_terminal", None)
 
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
         latest_dt: datetime | None = None
         for idx_ex, existing in enumerate(prs):
             if target_idx is not None and idx_ex == target_idx:
@@ -806,13 +812,14 @@ def reconcile_discovered_tracked_pr(
                     parsed_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
                     if parsed_dt.tzinfo is None:
                         parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                    parsed_dt = parsed_dt.astimezone(timezone.utc).replace(microsecond=0)
                     if latest_dt is None or parsed_dt > latest_dt:
                         latest_dt = parsed_dt
                 except ValueError:
                     pass
         if latest_dt is not None and now_dt <= latest_dt:
             now_dt = latest_dt + timedelta(seconds=1)
-        entry["opened_at"] = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        entry["opened_at"] = now_dt.isoformat().replace("+00:00", "Z")
 
         if target_idx is not None:
             prs[target_idx] = entry

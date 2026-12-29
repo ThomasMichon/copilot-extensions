@@ -244,6 +244,9 @@ def resolve_pr_target(
     return repo, number, config
 
 
+_DEFAULT_RESOLVE_PR_TARGET = resolve_pr_target
+
+
 def snapshot_from_status(
     status: dict[str, Any],
     *,
@@ -591,9 +594,17 @@ def run_status(
 
         no_live = bool(getattr(args, "no_live", False))
         want_resolve = bool(getattr(args, "resolve_threads", False))
-        repo, number, config = resolve_pr_target(
-            args, verb="status", state_root=None if no_live else root, allow_branch_discovery=not no_live and not want_resolve,
-        )
+        master_client: Any = None
+        if resolve_pr_target is not _DEFAULT_RESOLVE_PR_TARGET:
+            repo, number, config = resolve_pr_target(
+                args, verb="status", state_root=None if no_live else root, allow_branch_discovery=not no_live and not want_resolve,
+            )
+            if not no_live:
+                config, master_client = _refine_config_from_master(args, repo, config, state_root=root)
+        else:
+            repo, number, config, master_client = resolve_pr_target_with_master(
+                args, verb="status", state_root=None if no_live else root, allow_branch_discovery=not no_live and not want_resolve,
+            )
         if want_resolve:
             from .shadow_only import enforce_mutation_allowed
 
@@ -604,9 +615,6 @@ def run_status(
             )
         m_cfg = getattr(args, "master_config", None)
         want_threads = bool(getattr(args, "threads", False) or want_resolve)
-        master_client: Any = None
-        if not no_live:
-            config, master_client = _refine_config_from_master(args, repo, config, state_root=root)
         if getattr(args, "resolve_threads", False):
             enroll_for_review_lifecycle(
                 repo, number, config=config, watch_request=watch_request, state_root=root,
