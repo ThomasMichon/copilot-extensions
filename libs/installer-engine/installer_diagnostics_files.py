@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
 from typing import TYPE_CHECKING, Any, Callable, cast
 
@@ -249,3 +250,19 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
         data = data[-4097:].partition(b"\n")[2]
     with os.fdopen(open_file(path, create=True), "wb") as handle:
         handle.write(data)
+
+
+def stderr_tail_records(data: bytes, split_header: re.Pattern[str]) -> bytes:
+    """Omit the uncertain boundary record and any split credential it introduces."""
+    first, _, rest = data.lstrip().partition(b"\n")
+    text = first.decode("utf-8", errors="replace")
+    compact = "".join(text.casefold().split())
+    markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
+    if split_header.search(text) or (compact and any(marker.endswith(compact) for marker in markers)):
+        # A possible value that looks like another split header can itself
+        # introduce a value. Omit both instead of sending either to the log.
+        while rest:
+            following, _, rest = rest.lstrip().partition(b"\n")
+            if not split_header.search(following.decode("utf-8", errors="replace")):
+                break
+    return rest

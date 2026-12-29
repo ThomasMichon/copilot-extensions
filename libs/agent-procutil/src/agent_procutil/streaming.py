@@ -332,12 +332,12 @@ class SyncProcessOutput:
             }
 
     def diagnostic_stderr_tail(self) -> bytes:
-        """Return complete trailing lines only when stderr exceeded the prefix."""
+        """Return the bounded tail with its leading fragment for caller redaction."""
         with self._lock:
             if not self._diagnostic_stderr_truncated:
                 return b""
             tail = self._diagnostic_stderr_tail
-            return bytes(tail[tail.find(b"\n") + 1:tail.rfind(b"\n") + 1])
+            return bytes(tail[:tail.rfind(b"\n") + 1])
 
     def _archive(self, name: str, chunk: bytes) -> None:
         descriptor = self._archive_fds.get(name)

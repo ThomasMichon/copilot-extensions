@@ -26,6 +26,7 @@ class _FileAccess(Protocol):
     def open_file(self, path: Path, create: bool = False) -> int: ...
     def private_directory(self, path: Path, create: bool = False) -> Path: ...
     def write_caller_stderr(self, path: Path, text: str, *, tail: bool) -> None: ...
+    def stderr_tail_records(self, data: bytes, split_header: re.Pattern[str]) -> bytes: ...
 
 
 _FILES: _FileAccess | None = None
@@ -336,8 +337,7 @@ def _caller_output(directory: Path, prefix: Mapping[str, bytes], *, failed: bool
         lines: list[str] = []
         records = Lines(lambda text: lines.append(_safe(redact, text)))
         if tail := channel == "stderr_tail":
-            first, _, data = data.partition(b"\n")
-            records.credential = match[0] if (match := Lines._PREFIX.search(first.decode("utf-8", "replace"))) else ""
+            data = files().stderr_tail_records(data, Lines._PREFIX)
         records.feed(data.decode("utf-8", errors="replace"))
         records.finish()
         name = "caller-stderr-tail.log" if tail else "caller-stderr.log"

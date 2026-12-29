@@ -160,6 +160,65 @@ def test_module_failure_redacts_intact_split_header_at_start_of_tail(
     assert tail.endswith(b"callback failed\n")
 
 
+@pytest.mark.parametrize("separator", [b"\n", b"\r\n", b" \t\r\n"])
+def test_module_failure_omits_clipped_credential_after_blank_tail_records(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    separator: bytes,
+) -> None:
+    opaque = b"-".join((b"fixture", b"opaque", b"value"))
+    ending = b"callback failed\n"
+    boundary = separator * 4
+    padding = b"p" * (4096 - len(boundary + opaque + ending) - 2)
+    data = b"Author" + b"ization:\n" + boundary + opaque + b"\n" + padding + b"\n" + ending
+    tail = _failed_stderr_tail(tmp_path, private_environment, monkeypatch, data)
+    assert opaque not in tail
+    assert tail.endswith(ending)
+
+
+@pytest.mark.parametrize("nested_header", [b"", b"Author" + b"ization:\r\n\t\r\n"])
+def test_module_failure_omits_value_after_partial_header_at_tail_boundary(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    nested_header: bytes,
+) -> None:
+    opaque = b"-".join((b"fixture", b"opaque", b"value"))
+    ending = b"callback failed\n"
+    records = b"orization:\r\n\t\r\n" + nested_header + opaque + b"\r\n"
+    padding = b"p" * (4095 - len(records + ending))
+    tail = _failed_stderr_tail(
+        tmp_path, private_environment, monkeypatch, b"Auth" + records + padding + b"\n" + ending,
+    )
+    assert opaque not in tail
+    assert tail.endswith(ending)
+
+
+def test_module_failure_keeps_terminal_record_after_clipped_long_line(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _failed_stderr_tail(
+        tmp_path, private_environment, monkeypatch, b"x" * 5000 + b"\nfailed\n",
+    ) == b"failed\n"
+
+
+def _failed_stderr_tail(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    data: bytes,
+) -> bytes:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({data!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert result.rc == 1
+    assert result.diagnostics is not None
+    directory = Path(result.diagnostics["directory"])
+    filename = result.diagnostics["caller_output"]["stderr_tail_log"]
+    assert isinstance(filename, str)
+    return (directory / filename).read_bytes()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows native Job and relay plumbing")
 @pytest.mark.parametrize("require_tree_exit", [False, True])
 def test_receiptless_relay_exit_does_not_invent_an_installer_exit(

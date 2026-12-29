@@ -4718,10 +4718,11 @@ per stream before presentation, plus the last 4 KiB of stderr. It retains
 recognized phase labels and a redacted stderr log from complete lines.
 For a failed or interrupted launch that exceeds the stderr prefix, it also
 retains a separate redacted stderr tail from complete lines. It treats the
-first tail record as a possible continuation of an omitted credential line.
-It discards that record but preserves any recognized split credential header
-for redaction of the next line. It drops the oldest complete records if
-redaction exceeds the 4 KiB limit.
+first nonblank tail record as a possible fragment or credential continuation.
+The capture retains the leading fragment for this decision; the caller omits
+it once. If it is a split credential header, the caller also omits its possible
+value, even after blank separators or another split header.
+It drops the oldest complete records if redaction exceeds the 4 KiB limit.
 The caller does not archive opaque stdout.
 This evidence is not an
 installer-owned log or proof that the installer entered. The terminal record
