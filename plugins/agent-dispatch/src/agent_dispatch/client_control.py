@@ -279,8 +279,11 @@ def _make_verified_local_transport(
 ) -> Any:
     """Build an ``httpx.HTTPTransport(trust_env=False)`` that verifies peer ownership on every connect."""
     from collections.abc import Iterable
+    import time
     import httpcore
     import httpx
+
+    from .client_transport import _DeadlineNetworkStream, _clamp_stream_timeout
 
     def _safe_verify() -> bool:
         try:
@@ -291,6 +294,15 @@ def _make_verified_local_transport(
     class _VerifiedPeerBackend(httpcore.NetworkBackend):
         def __init__(self, inner: httpcore.NetworkBackend) -> None:
             self._inner = inner
+            self._deadline: float | None = None
+
+        def set_deadline(self, deadline: float | None) -> None:
+            self._deadline = deadline
+
+        def _remaining(self) -> float | None:
+            if self._deadline is None:
+                return None
+            return self._deadline - time.monotonic()
 
         def connect_tcp(
             self,
@@ -300,15 +312,21 @@ def _make_verified_local_transport(
             local_address: str | None = None,
             socket_options: Iterable[Any] | None = None,
         ) -> httpcore.NetworkStream:
+            eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.ConnectTimeout)
             if host != expected_host or port != expected_port or not _safe_verify():
                 raise httpcore.ConnectError("forwarded coordinator peer ownership could not be verified")
+            eff = _clamp_stream_timeout(eff, self._remaining, httpcore.ConnectTimeout)
             stream = self._inner.connect_tcp(
-                host, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
+                host, port, timeout=eff, local_address=local_address, socket_options=socket_options,
             )
             if not _safe_verify():
                 stream.close()
                 raise httpcore.ConnectError("forwarded coordinator peer changed during connect")
-            return stream
+            rem = self._remaining()
+            if rem is not None and rem <= 0:
+                stream.close()
+                raise httpcore.ConnectTimeout("forwarded coordinator readiness deadline exceeded")
+            return _DeadlineNetworkStream(stream, self._remaining)
 
         def connect_unix_socket(
             self,
@@ -319,7 +337,8 @@ def _make_verified_local_transport(
             raise httpcore.ConnectError("unexpected unix socket on verified coordinator transport")
 
         def sleep(self, seconds: float) -> None:
-            self._inner.sleep(seconds)
+            eff = _clamp_stream_timeout(seconds, self._remaining, httpcore.PoolTimeout)
+            self._inner.sleep(seconds if eff is None else eff)
 
     transport = httpx.HTTPTransport(trust_env=False)
     pool = getattr(transport, "_pool", None)
@@ -344,6 +363,8 @@ def _verified_transport_health_ok(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return False
+    backend = getattr(getattr(transport, "_pool", None), "_network_backend", None)
+    set_deadline = getattr(backend, "set_deadline", None)
     scheme = "Bear" + "er "
     headers = {"Authorization": scheme + token} if token else {}
     req = httpx.Request(
@@ -359,27 +380,35 @@ def _verified_transport_health_ok(
             }
         },
     )
+    if callable(set_deadline):
+        set_deadline(deadline)
     try:
-        resp = transport.handle_request(req)
-    except Exception:
-        return False
-    try:
-        status = int(resp.status_code)
-        total = 0
-        for chunk in resp.iter_bytes():
+        try:
+            resp = transport.handle_request(req)
+        except Exception:
+            return False
+        try:
             if time.monotonic() > deadline:
                 return False
-            total += len(chunk)
-            if total > _MAX_HEALTH_RESPONSE_BYTES:
-                return False
-    except Exception:
-        return False
-    finally:
-        try:
-            resp.close()
+            status = int(resp.status_code)
+            total = 0
+            for chunk in resp.iter_bytes():
+                if time.monotonic() > deadline:
+                    return False
+                total += len(chunk)
+                if total > _MAX_HEALTH_RESPONSE_BYTES:
+                    return False
         except Exception:
-            pass
-    return 200 <= status < 400 or status in {401, 403}
+            return False
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        return 200 <= status < 400 or status in {401, 403}
+    finally:
+        if callable(set_deadline):
+            set_deadline(None)
 
 
 def _resolve_local_verified_target(

@@ -207,12 +207,13 @@ def apply_service_env_overlay(
     """
     env_file = install_dir_path / "service.env"
     windows = os.name == "nt"
+    pre_overlay = dict(env)
     if strict:
         try:
             env_file.lstat()
         except FileNotFoundError:
             return env
-        from .emitter_control_env import apply_ordered_service_env
+        from .emitter_control_env import resolve_control_command_occurrences
         from .registrar_discovery import _parse_env_file
 
         raw_bytes = env_file.read_bytes() if env_file.is_file() else None
@@ -224,32 +225,50 @@ def apply_service_env_overlay(
                 line for line in parse_bytes.decode("utf-8").splitlines()
                 if not line.lstrip().startswith(";")
             ).encode("utf-8")
-        _parse_env_file(env_file, strict=True, content=parse_bytes)
-        if raw_bytes is not None:
-            apply_ordered_service_env(
-                env,
-                raw_bytes,
-                install_dir_path,
-                windows=windows,
-                strict=True,
-                expand_ordinary=_expand_service_env_value,
+        parsed_map = _parse_env_file(env_file, strict=True, content=parse_bytes)
+        cmd_values = (
+            resolve_control_command_occurrences(
+                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=True,
             )
+            if raw_bytes is not None
+            else []
+        )
+        final_cmd = cmd_values[-1] if cmd_values else None
+        for key, value in parsed_map.items():
+            norm_key = key.upper() if windows else key
+            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                if final_cmd is not None:
+                    env[norm_key] = final_cmd
+                continue
+            env[norm_key] = _expand_service_env_value(value, env)
         return env
     if env_file.is_file():
         try:
             raw_bytes = env_file.read_bytes()
         except OSError:
             return env
-        from .emitter_control_env import apply_ordered_service_env
+        from .emitter_control_env import resolve_control_command_occurrences
 
-        apply_ordered_service_env(
-            env,
-            raw_bytes,
-            install_dir_path,
-            windows=windows,
-            strict=False,
-            expand_ordinary=_expand_service_env_value,
+        cmd_iter = iter(
+            resolve_control_command_occurrences(
+                raw_bytes, pre_overlay, install_dir_path, windows=windows, strict=False,
+            )
         )
+        text = raw_bytes.decode("utf-8-sig" if windows else "utf-8", errors="replace")
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or (not windows and s.startswith(";")) or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            norm_key = k.strip().upper() if windows else k.strip()
+            if norm_key == CONTROL_TOKEN_COMMAND_ENV:
+                resolved_val = next(cmd_iter, None)
+                if resolved_val is None:
+                    env.pop(norm_key, None)
+                else:
+                    env[norm_key] = resolved_val
+                continue
+            env[norm_key] = _expand_service_env_value(v.strip(), env)
     return env
 
 

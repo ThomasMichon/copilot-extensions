@@ -215,15 +215,61 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
         + "END_CMD=%AGENT_DISPATCH_CONTROL_TOKEN_COMMAND%\n"
     )
     (tmp_path / "service.env").write_bytes(win_repeated.encode("utf-8"))
-    for strict_mode in (False, True):
-        overlay_win: dict[str, str] = {
-            "SYSTEMROOT": "C:/Windows",
-            "USERPROFILE": "C:/Users/sentinel",
-        }
-        install_paths.apply_service_env_overlay(overlay_win, tmp_path, strict=strict_mode)
-        assert overlay_win["MID_CMD"] == resolved_win
-        assert overlay_win["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"C:/Windows/second.exe" --final'
-        assert overlay_win["END_CMD"] == '"C:/Windows/second.exe" --final'
+    overlay_win_best: dict[str, str] = {
+        "SYSTEMROOT": "C:/Windows",
+        "USERPROFILE": "C:/Users/sentinel",
+    }
+    install_paths.apply_service_env_overlay(overlay_win_best, tmp_path, strict=False)
+    assert overlay_win_best["MID_CMD"] == resolved_win
+    assert overlay_win_best["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"C:/Windows/second.exe" --final'
+    assert overlay_win_best["END_CMD"] == '"C:/Windows/second.exe" --final'
+    overlay_win_strict: dict[str, str] = {
+        "SYSTEMROOT": "C:/Windows",
+        "USERPROFILE": "C:/Users/sentinel",
+    }
+    install_paths.apply_service_env_overlay(overlay_win_strict, tmp_path, strict=True)
+    assert overlay_win_strict["AGENT_DISPATCH_CONTROL_TOKEN_COMMAND"] == '"C:/Windows/second.exe" --final'
+    assert overlay_win_strict["END_CMD"] == '"C:/Windows/second.exe" --final'
+
+    # Ordinary strict settings preserve _parse_env_file dict semantics (reassigned BASE applies to DB).
+    _write_service_env(
+        tmp_path,
+        "BASE=C:/Old\n"
+        "AGENT_DISPATCH_DB=%BASE%/tasks.db\n"
+        "BASE=C:/New\n",
+    )
+    strict_db_env: dict[str, str] = {}
+    install_paths.apply_service_env_overlay(strict_db_env, tmp_path, strict=True)
+    assert strict_db_env["AGENT_DISPATCH_DB"] == "C:/New/tasks.db"
+
+    # Best-effort overlay clears an earlier control command when a replacement declaration is rejected
+    # (over-limit on Windows, unsupported quoting on POSIX), while keeping ordinary settings intact.
+    _write_service_env(
+        tmp_path,
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="C:/Sentinel/first.exe"\n'
+        "B0=" + ("x" * 2048) + "\n"
+        "B1=%B0%%B0%%B0%%B0%%B0%\n"
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=%B1%\n"
+        "AGENT_DISPATCH_HOST=127.0.0.1\n",
+    )
+    best_clear_win: dict[str, str] = {}
+    install_paths.apply_service_env_overlay(best_clear_win, tmp_path, strict=False)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in best_clear_win
+    assert best_clear_win["AGENT_DISPATCH_HOST"] == "127.0.0.1"
+
+    monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
+    _write_service_env(
+        tmp_path,
+        'OTHER="multiline start\n'
+        'AGENT_DISPATCH_HOST=127.0.0.1\n'
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND=/opt/sentinel/first\n'
+        'AGENT_DISPATCH_CONTROL_TOKEN_COMMAND="/opt/sentinel/bad" trailing\n',
+    )
+    best_clear_posix: dict[str, str] = {}
+    install_paths.apply_service_env_overlay(best_clear_posix, tmp_path, strict=False)
+    assert best_clear_posix["AGENT_DISPATCH_HOST"] == "127.0.0.1"
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in best_clear_posix
+    monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
 
     # Legacy Windows supervisor handoff scrubs BOTH old ($VAR-expanded) and new (%VAR%-only)
     # control commands while preserving explicit supervisor-profile overrides.
@@ -396,12 +442,18 @@ def test_resolve_emitter_control_token_command_reads_only_valid_command_and_fail
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
     monkeypatch.setattr(install_paths, "os", os)
 
-    # 4d. Windows/handle owner rejection fails closed.
-    _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
+    # 4d. Windows/handle owner rejection fails closed; POSIX group/world-writable files fail closed.
+    env_p = _write_service_env(tmp_path, f"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND={SENTINEL_CMD}\n")
     orig_owner_check = emitter_control_env.windows_handle_owner_trusted
     monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", lambda _fd: False)
     assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
     monkeypatch.setattr(install_paths, "_windows_handle_owner_trusted", orig_owner_check)
+    if os.name != "nt":
+        env_p.chmod(0o660)
+        try:
+            assert install_paths.resolve_emitter_control_token_command(tmp_path, base_env={}) is None
+        finally:
+            env_p.chmod(0o600)
 
     # 5. Empty, empty-executable, unparseable quotes, and malformed service.env lines -> fail closed (None).
     for bad_content in (
@@ -1007,14 +1059,43 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
         )
         assert resolver_calls == [SENTINEL_CMD]
 
-        # Case A2: Owned but unresponsive listener (accepts TCP, never answers HTTP /health)
-        # MUST NOT skip _ensure_local_coordinator() AND keeps control command disabled if still hung!
+        # Case A2: Owned listener that drips partial HTTP headers without finishing MUST time out
+        # within the single recovery deadline, enter _ensure_local_coordinator(), and keep forwarding disabled!
         monkeypatch.delenv("HTTP_PROXY", raising=False)
         monkeypatch.delenv("ALL_PROXY", raising=False)
+        import time
+
         hung_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         hung_sock.bind(("127.0.0.1", 0))
-        hung_sock.listen(1)
+        hung_sock.listen(4)
         hung_port = hung_sock.getsockname()[1]
+        stop_drip = threading.Event()
+
+        def _drip_partial_headers() -> None:
+            hung_sock.settimeout(0.2)
+            conns: list[socket.socket] = []
+            try:
+                while not stop_drip.is_set():
+                    try:
+                        conn, _ = hung_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conns.append(conn)
+                    try:
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n")
+                    except OSError:
+                        pass
+            finally:
+                for c in conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        drip_thread = threading.Thread(target=_drip_partial_headers, daemon=True)
+        drip_thread.start()
         try:
             hung_entry = {**active_entry, "port": hung_port}
             (tmp_path / "active.json").write_text(
@@ -1022,14 +1103,19 @@ def test_forwarded_control_command_full_emitter_tick_wiring_and_instance_verific
                 encoding="utf-8",
             )
             hung_ensure: list[int] = []
+            started = time.monotonic()
             res_hung = client_control.ensure_or_resolve_forwarded_target(
                 argparse.Namespace(local=True, url=None, shared=False, token=None, control_token=None),
                 ensure_local=lambda _a: hung_ensure.append(1),
             )
+            elapsed = time.monotonic() - started
             assert hung_ensure == [1]
             assert res_hung is not None and res_hung[2] is None
+            assert elapsed < 4.5, f"partial-header readiness check exceeded bounded budget: {elapsed:.2f}s"
         finally:
+            stop_drip.set()
             hung_sock.close()
+            drip_thread.join(timeout=2.0)
         (tmp_path / "active.json").write_text(
             json.dumps({"schema_version": 1, "active": active_entry}),
             encoding="utf-8",

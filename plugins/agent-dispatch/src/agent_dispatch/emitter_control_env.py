@@ -244,56 +244,95 @@ def _expand_windows_command_assignments(
     return expanded
 
 
-def apply_ordered_service_env(
-    env: dict[str, str],
+def resolve_control_command_occurrences(
     raw_bytes: bytes,
+    base_env: Mapping[str, str],
     root: Path,
     *,
     windows: bool,
     strict: bool,
-    expand_ordinary: Callable[[str, dict[str, str]], str],
-) -> None:
-    """Overlay ``service.env`` in exact file order so repeated command declarations work natively."""
-    items = _parse_service_env_assignments(raw_bytes, windows=windows, strict=strict)
-    if items is None:
+) -> list[str | None]:
+    """Compute file-order resolved values for each ``AGENT_DISPATCH_CONTROL_TOKEN_COMMAND`` line.
+
+    Returns one entry per declaration in file order; an invalid/over-limit
+    declaration yields ``None`` (or raises ``ValueError`` when ``strict=True``)
+    so callers clear any earlier command instead of leaving a stale one active.
+    """
+    encoding = "utf-8-sig" if windows else "utf-8"
+    try:
+        text = raw_bytes.decode(encoding, errors="strict" if strict else "replace")
+    except UnicodeDecodeError:
         if strict:
-            raise ValueError("invalid service.env declaration")
-        return
-    win_cmd_env = {k.upper(): v for k, v in env.items()} if windows else {}
+            raise
+        return []
+    lines = text.splitlines()
+    posix_multiline_or_cont = (not windows) and any(
+        line.rstrip().endswith("\\") for line in lines
+    )
+    win_cmd_env = {k.upper(): v for k, v in base_env.items()} if windows else {}
     if windows:
         win_cmd_env[INSTALL_DIR_ENV] = str(root)
-    for norm_key, raw_value in items:
+    overflowed_keys: set[str] = set()
+    results: list[str | None] = []
+    posix_poisoned = posix_multiline_or_cont
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#") or (not windows and s.startswith(";")) or "=" not in s:
+            continue
+        key, value = s.split("=", 1)
+        clean_key = key.strip()
+        norm_key = clean_key.upper() if windows else clean_key
+        raw_value = value.strip()
+        if not windows and _has_unclosed_systemd_quote(raw_value):
+            posix_poisoned = True
         if norm_key == CONTROL_TOKEN_COMMAND_ENV:
             if windows:
-                expanded = _expand_windows_percent_bounded(
+                refs_overflow = any(
+                    m.group(1).upper() in overflowed_keys
+                    for m in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(raw_value)
+                )
+                expanded = None if refs_overflow else _expand_windows_percent_bounded(
                     raw_value, win_cmd_env, max_len=_MAX_EXPANDED_VALUE_LEN,
                 )
                 if expanded is None:
                     if strict:
                         raise ValueError("control-token command exceeds expansion bounds in service.env")
-                    continue
-                env[norm_key] = expanded
-                if expanded == "":
                     win_cmd_env.pop(norm_key, None)
+                    overflowed_keys.add(norm_key)
+                    results.append(None)
                 else:
-                    win_cmd_env[norm_key] = expanded
+                    overflowed_keys.discard(norm_key)
+                    if expanded == "":
+                        win_cmd_env.pop(norm_key, None)
+                    else:
+                        win_cmd_env[norm_key] = expanded
+                    results.append(expanded)
             else:
-                parsed = _parse_systemd_env_value(raw_value)
+                parsed = None if posix_poisoned else _parse_systemd_env_value(raw_value)
                 if parsed is None:
                     if strict:
                         raise ValueError("unsupported control-token command quoting in service.env")
-                    continue
-                env[norm_key] = parsed
-            continue
-        env[norm_key] = expand_ordinary(raw_value, env)
-        if windows:
-            win_val = _expand_windows_percent_bounded(
+                    results.append(None)
+                else:
+                    results.append(parsed)
+        elif windows:
+            refs_overflow = any(
+                m.group(1).upper() in overflowed_keys
+                for m in _WINDOWS_PERCENT_ENV_REFERENCE.finditer(raw_value)
+            )
+            win_val = None if refs_overflow else _expand_windows_percent_bounded(
                 raw_value, win_cmd_env, max_len=_MAX_EXPANDED_VALUE_LEN,
             )
-            if win_val == "":
+            if win_val is None:
                 win_cmd_env.pop(norm_key, None)
-            elif win_val is not None:
+                overflowed_keys.add(norm_key)
+            elif win_val == "":
+                overflowed_keys.discard(norm_key)
+                win_cmd_env.pop(norm_key, None)
+            else:
+                overflowed_keys.discard(norm_key)
                 win_cmd_env[norm_key] = win_val
+    return results
 
 
 def _stat_stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -309,7 +348,7 @@ def _ordinary_regular_file(info: os.stat_result) -> bool:
 
 
 def windows_handle_owner_trusted(fd: int) -> bool:
-    """Verify an opened Windows file handle is owned by the current process token."""
+    """Verify an opened Windows file handle is owned by the current token and has no untrusted write ACEs."""
     if sys.platform != "win32":
         return True
     import ctypes
@@ -326,29 +365,59 @@ def windows_handle_owner_trusted(fd: int) -> bool:
             wintypes.DWORD,
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.c_void_p,
-            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_void_p),
         ]
         advapi.GetSecurityInfo.restype = wintypes.DWORD
-        owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        advapi.GetAclInformation.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int,
+        ]
+        advapi.GetAclInformation.restype = wintypes.BOOL
+        advapi.GetAce.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi.GetAce.restype = wintypes.BOOL
+        owner, acl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        # SE_FILE_OBJECT = 1; OWNER_SECURITY_INFORMATION (1) | DACL_SECURITY_INFORMATION (4) = 5
         error = advapi.GetSecurityInfo(
             wintypes.HANDLE(handle),
             1,
-            1,
+            5,
             ctypes.byref(owner),
             None,
-            None,
+            ctypes.byref(acl),
             None,
             ctypes.byref(descriptor),
         )
         if error:
             return False
         try:
+            current_sids = set(_daemon_instance_owner._current_sids(os.getpid()))
             owner_sid = _daemon_instance_owner._sid_text(owner)
+            if not owner_sid or owner_sid not in current_sids or not acl:
+                return False
+            trusted_writers = current_sids | {"S-1-5-18", "S-1-5-32-544", "S-1-3-4"}
+            info = (wintypes.DWORD * 3)()
+            if not advapi.GetAclInformation(acl, info, ctypes.sizeof(info), 2):
+                return False
+            write_mask = 0x500D0156
+            for idx in range(info[0]):
+                ace = ctypes.c_void_p()
+                if not advapi.GetAce(acl, idx, ctypes.byref(ace)) or ace.value is None:
+                    return False
+                header = ctypes.string_at(ace, 8)
+                kind = header[0]
+                if kind in (1, 2, 17):  # Deny, audit, integrity.
+                    continue
+                if kind != 0:
+                    return False
+                mask = int.from_bytes(header[4:8], "little")
+                if mask & write_mask and _daemon_instance_owner._sid_text(ace.value + 8) not in trusted_writers:
+                    return False
+            return True
         finally:
             kernel.LocalFree(descriptor)
-        return bool(owner_sid) and owner_sid in _daemon_instance_owner._current_sids(os.getpid())
     except (OSError, ValueError):
         return False
 
@@ -385,7 +454,13 @@ def _read_trusted_service_env_bytes(
                 not stat.S_ISREG(actual.st_mode)
                 or actual.st_size > _MAX_SERVICE_ENV_BYTES
                 or _stat_stamp(before) != _stat_stamp(actual)
-                or (getuid is not None and actual.st_uid != getuid())
+                or (
+                    getuid is not None
+                    and (
+                        actual.st_uid != getuid()
+                        or bool(actual.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+                    )
+                )
                 or not owner_check(stream.fileno())
             ):
                 return None
