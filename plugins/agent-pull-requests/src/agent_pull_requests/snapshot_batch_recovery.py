@@ -184,12 +184,12 @@ def _read_single_archive(
 
     try:
         info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid snapshot query recovery archive path")
+        with path.open("rb") as stream:
+            data = stream.read(_ARCHIVE_BYTES + 1)
     except FileNotFoundError as exc:
         raise ValueError("snapshot query recovery archive missing or changed during read") from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("invalid snapshot query recovery archive path")
-    with path.open("rb") as stream:
-        data = stream.read(_ARCHIVE_BYTES + 1)
     if len(data) > _ARCHIVE_BYTES:
         raise ValueError("snapshot query recovery archive exceeds its bound")
     value = json_object(data)

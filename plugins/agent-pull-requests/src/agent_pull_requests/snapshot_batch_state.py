@@ -321,7 +321,7 @@ class BatchAdmission:
             )
             recovered = recover_stale_pending(
                 self.store, key, cooldown_seconds=cooldown,
-                expires_at=expires_at, checkpoint=checkpoint,
+                expires_at=expires_at, checkpoint=admitted,
             )
             if recovered is None:
                 return BatchDeferral("native-admission-pending")
