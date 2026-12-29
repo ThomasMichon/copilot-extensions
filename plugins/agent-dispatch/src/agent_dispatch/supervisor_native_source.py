@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -20,11 +21,11 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def primary_unit(root: Path) -> str:
-    """Match the POSIX installer's unit name, including its path normalization."""
+def primary_unit(root: str | Path) -> str:
+    """Hash the original POSIX installer spelling, not a reconstructed Path."""
     from .install_paths import SCOPED_SERVICE_HASH_LENGTH, legacy_install_dir
 
-    def identity(path: Path) -> bytes:
+    def identity(path: str | Path) -> bytes:
         return os.fsencode(path).replace(b"\\", b"/").lower()
 
     selected = identity(root)
@@ -52,16 +53,23 @@ def serve_entry(args: Any) -> int:
         return _cmd_supervise_serve(args, native_source=(root, binding, guard))
 
 
-def in_primary_unit(pid: int, unit: str) -> bool:
+def supervisor_unit(pid: int) -> str | None:
     if sys.platform != "linux" or pid <= 0:
-        return False
+        return None
     try:
         cgroup = Path(f"/proc/{pid}/cgroup").read_text()
     except FileNotFoundError:
-        return False
+        return None
     except OSError as error:
         raise NativeOwnershipUnconfirmed("native supervisor cgroup is unavailable") from error
-    return any(line.rsplit("/", 1)[-1] == unit for line in cgroup.splitlines())
+    units = {
+        member for line in cgroup.splitlines()
+        if re.fullmatch(r"agent-dispatch-supervisor(?:-[A-Za-z0-9_-]+)?\.service",
+                        member := line.rsplit("/", 1)[-1])
+    }
+    if len(units) > 1:
+        raise NativeOwnershipUnconfirmed("native supervisor cgroup has conflicting unit identities")
+    return next(iter(units), None)
 
 
 def require_primary_main_pid(pid: int, unit: str) -> None:
@@ -72,7 +80,7 @@ def require_primary_main_pid(pid: int, unit: str) -> None:
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise NativeOwnershipUnconfirmed("native primary supervisor MainPID is unavailable") from error
-    if result.returncode != 0 or result.stdout.strip() != str(pid) or not in_primary_unit(pid, unit):
+    if result.returncode != 0 or result.stdout.strip() != str(pid) or supervisor_unit(pid) != unit:
         raise NativeOwnershipUnconfirmed("native primary supervisor MainPID does not match the owner")
 
 
@@ -104,17 +112,13 @@ def primary_binding(args: Any, arguments: list[str]) -> tuple[Path, Any] | None:
     if unit is None:
         return None
     root = _path_name(require_selected_source())
-    if unit != primary_unit(root):
+    if unit != _installed_primary_unit(root, _installed_profile_spelling()):
         return None
-    require_primary_main_pid(os.getpid(), unit)
     plan = supervisor_plan(root)
     if not isinstance(plan, SupervisorStartupPlan) or plan.profile != root / "supervisor.env":
         return None
     values = plan.profile_values or {}
-    if (
-        os.environ.get("AGENT_DISPATCH_SUPERVISOR_ENV_FILE") != str(plan.profile)
-        or any(os.environ.get(key) != value for key, value in values.items())
-    ):
+    if any(os.environ.get(key) != value for key, value in values.items()):
         return None
     native_args = build_profile_parser().parse_args(_native_arguments(plan))
     if (
@@ -128,32 +132,66 @@ def primary_binding(args: Any, arguments: list[str]) -> tuple[Path, Any] | None:
     )
 
 
+def _installed_profile_spelling() -> str:
+    return os.environ.get("AGENT_DISPATCH_SUPERVISOR_ENV_FILE", "")
+
+
+def _installed_primary_unit(root: Path, spelling: str) -> str | None:
+    if not spelling.endswith("/supervisor.env") or Path(spelling) != root / "supervisor.env":
+        return None
+    return primary_unit(spelling.removesuffix("/supervisor.env"))
+
+
 def primary_publisher(root: Path, binding: Any, guard: Any, args: Any, daemon: Any, clients: Any) -> Any:
+    from agent_procutil._daemon_instance_identity import path_identity
     from .action_controls import action_inhibited
+    from .client_authority import supervisor_authority_target
     from .source_start import require_selected_source
-    from .supervisor_source import CandidateAdmission, _profile_current
+    from .supervisor_source import CandidateAdmission, _profile_current, read_prepared
 
     receipt = CandidateAdmission(root, __version__, guard, lambda: None, probe=lambda: None)
     clients.callback(receipt.close)
-    unit = primary_unit(root)
+    spelling = _installed_profile_spelling()
+    unit = _installed_primary_unit(root, spelling)
+    registered = False
+    retry_after = 0.0
+    retry_delay = 1.0
 
     def publish() -> None:
-        if receipt.artifact is not None:
+        nonlocal registered, retry_after, retry_delay
+        if registered or unit is None or time.monotonic() < retry_after:
             return
-        if (
-            action_inhibited("supervisor-reconcile", root=root, automatic=False, logger=log)
-            or not require_selected_source().samefile(root)
-            or not _profile_current(binding.preparation())
-        ):
-            return
-        require_primary_main_pid(os.getpid(), unit)
-        receipt._publish(daemon, args=args, binding=binding, native_unit=unit)
+        try:
+            if (
+                action_inhibited("supervisor-reconcile", root=root, automatic=False, logger=log)
+                or not require_selected_source().samefile(root) or not _profile_current(binding.preparation())
+            ):
+                return
+            require_primary_main_pid(os.getpid(), unit)
+            if receipt.artifact is None:
+                receipt._publish(daemon, args=args, binding=binding, native={
+                    "native_unit": unit, "native_profile_spelling": spelling,
+                })
+            else:
+                path, identity = receipt.artifact
+                if path_identity(path) != identity or receipt.record is None:
+                    raise NativeOwnershipUnconfirmed("native supervisor preparation file was replaced")
+                if read_prepared(
+                    root, __version__, receipt.record["scope"], instance_id=path.stem, pid=os.getpid(),
+                    authority=supervisor_authority_target(args), expected=receipt.record,
+                ) is None:
+                    guard.add_artifact(path)
+            registered = True
+        except (OSError, ValueError, RuntimeError):
+            retry_after = time.monotonic() + retry_delay
+            retry_delay = min(retry_delay * 2, 30.0)
+            log.warning("native supervisor readiness publication is unconfirmed", exc_info=True)
 
     return publish
 
 
 def wait_for_primary(
-    plan: SupervisorStartupPlan, lock: Path, pid: int, *, timeout: float,
+    plan: SupervisorStartupPlan, lock: Path, pid: int, unit: str, *, timeout: float,
 ) -> dict[str, Any]:
     """Observe the native lease; never start a candidate or restart the unit."""
     from .client_authority import supervisor_authority_target
@@ -169,7 +207,6 @@ def wait_for_primary(
     token = process_start_token(pid)
     if not token:
         raise NativeOwnershipUnconfirmed("native primary supervisor process birth is unavailable")
-    unit = primary_unit(plan.root)
     require_primary_main_pid(pid, unit)
     arguments = _native_arguments(plan)
     args = build_profile_parser().parse_args(arguments)
@@ -205,7 +242,12 @@ def wait_for_primary(
                 proof = read_prepared(
                     plan.root, __version__, plan.scope, pid=pid, authority=authority, expected=expected,
                 )
-                if proof is not None and proof["generation"] == generation and proof["owner"] == owner:
+                profile_spelling = proof.get("native_profile_spelling") if proof is not None else None
+                if (
+                    proof is not None and proof["generation"] == generation and proof["owner"] == owner
+                    and isinstance(profile_spelling, str)
+                    and _installed_primary_unit(plan.root, profile_spelling) == unit
+                ):
                     require_primary_main_pid(pid, unit)
                     if (
                         is_locked(lock) and read_holder_pid(lock) == pid and process_start_token(pid) == token

@@ -174,7 +174,7 @@ class CandidateAdmission:
             t_pub - t0, t_gov - t0, t_decl - t_gov, t_probe - t_decl, t_pub - t_probe,
         )
 
-    def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native_unit: str | None = None) -> None:
+    def _publish(self, daemon: Any, *, args: Any = None, binding: Any = None, native: Mapping[str, str] | None = None) -> None:
         from agent_procutil._daemon_instance_identity import birth_identity, path_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
@@ -197,7 +197,7 @@ class CandidateAdmission:
             "owner": {"pid": os.getpid(), "authority_target": supervisor_authority_target(arguments)},
             "instance_id": receipt.instance_id, "registry_root": str(receipt.registry_root),
             "birth": birth_identity(os.getpid()), "settings": effective_settings(arguments),
-            **({"native_unit": native_unit} if native_unit is not None else {}),
+            **(native or {}),
         }
         binding = binding if binding is not None else getattr(daemon, "_master_profile", None)
         if binding is not None:

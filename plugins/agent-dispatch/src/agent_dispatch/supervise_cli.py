@@ -7,7 +7,6 @@ from agent_procutil.daemon_instances import daemon_entrypoint
 import argparse
 import contextlib
 import json
-import logging
 import math
 import os
 import sys
@@ -530,13 +529,10 @@ def _cmd_supervise_serve(
                     supervisor_lease_scope(machine, env), completed,
                     cycle_id=cycle_id, started_at=started_at,
                 )
+                if publish_native is not None:
+                    publish_native()
 
             daemon.queue_final_runtime_status(summary, publish_completion)
-            if publish_native is not None:
-                try:
-                    publish_native()
-                except (OSError, ValueError, RuntimeError):
-                    logging.getLogger(__name__).warning("native supervisor readiness publication is unconfirmed", exc_info=True)
             changed = summary.started or summary.stopped or summary.restarted or summary.revived
             if changed:
                 print(

@@ -217,14 +217,15 @@ def test_stable_supervisor_launcher_resolves_active_slot_instead_of_installer_pi
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy, trailing_slash", [(False, False), (True, False), (False, True)])
 def test_primary_unit_matches_the_posix_installer(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, legacy: bool, trailing_slash: bool,
 ) -> None:
     from agent_dispatch.supervisor_native_source import primary_unit
 
     monkeypatch.setenv("HOME", str(tmp_path))
     root = tmp_path / (".agent-dispatch" if legacy else "Test Space/apps/agent-dispatch")
+    spelling = str(root) + ("/" if trailing_slash else "")
     installer = (PLUGIN / "scripts/install.sh").read_text()
     start = installer.index('INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-dispatch}"')
     suffix_script = installer[start:installer.index('VENV_DIR="$INSTALL_DIR/.venv"', start)]
@@ -233,15 +234,16 @@ def test_primary_unit_matches_the_posix_installer(
     result = subprocess.run(
         ["/bin/bash"], input=suffix_script + unit_script + 'printf "%s\\n" "$SUPERVISOR_UNIT"',
         capture_output=True, check=True, text=True, timeout=5,
-        env={**os.environ, "INSTALL_DIR": str(root)},
+        env={**os.environ, "INSTALL_DIR": spelling},
     )
-    assert primary_unit(root) == result.stdout.strip()
+    assert primary_unit(spelling) == result.stdout.strip()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd primary supervisor")
 @pytest.mark.parametrize("observation", [
     "ready", "main-pid", "foreign-pid", "wrong-owner", "reused-birth", "missing-artifact", "wrong-settings",
     "wrong-profile", "wrong-cycle", "forward", "detached-coordinator", "foreign-unit-receipt",
+    "trailing-slash", "trailing-slash-forward", "mismatched-unit-spelling", "registration-retry",
 ])
 def test_source_start_requires_the_native_primarys_own_completed_cycle(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, observation: str,
@@ -255,10 +257,12 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     from agent_dispatch.single_instance import SingleInstance, lock_path_for
     from agent_dispatch.supervise_registration_cli import build_profile_parser
     from agent_dispatch.supervisor_registration import ReconcileSummary, supervisor_lease_scope
+    from agent_procutil.daemon_instances import DaemonInstanceGuard
 
     root = tmp_path / "Test Space" / "apps" / "agent-dispatch"
     root.mkdir(parents=True)
-    suffix = hashlib.sha256(os.fsencode(root).lower()).hexdigest()[:12]
+    spelling = str(root) + ("/" if observation.startswith("trailing-slash") else "")
+    suffix = hashlib.sha256(os.fsencode(spelling).lower()).hexdigest()[:12]
     unit = f"agent-dispatch-supervisor-{suffix}.service"
     profile = root / "supervisor.env"
     profile.write_text(
@@ -270,7 +274,7 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     for module in (agent_dispatch, source_start, supervise_cli, supervisor_native_source, supervisor_source):
         monkeypatch.setattr(module, "__version__", version)
     _native_identity(monkeypatch, unit)
-    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_ENV_FILE", str(profile))
+    monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_ENV_FILE", f"{spelling}/supervisor.env")
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MODE", "serve")
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISE_MACHINE", "fixture")
     monkeypatch.setenv("AGENT_DISPATCH_SUPERVISOR_SELF_UPDATE", "0")
@@ -287,6 +291,21 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
     )
     pid = os.getpid()
     authoritative_pid = pid
+    adds: list[Path] = []
+    clock = [time.monotonic()]
+    if observation == "registration-retry":
+        original_add = DaemonInstanceGuard.add_artifact
+
+        def fail_then_register(guard: DaemonInstanceGuard, path: Path | str) -> None:
+            adds.append(Path(path))
+            if len(adds) == 1:
+                raise OSError("test registry temporarily unavailable")
+            original_add(guard, path)
+
+        monkeypatch.setattr(DaemonInstanceGuard, "add_artifact", fail_then_register)
+        monkeypatch.setattr(supervisor_native_source, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], sleep=time.sleep,
+        ))
     original_read = Path.read_text
 
     def read(path: Path, *args: Any, **kwargs: Any) -> str:
@@ -352,27 +371,33 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
                 record["settings"]["interval"] = 5
             elif observation == "foreign-unit-receipt":
                 record["native_unit"] = UNIT
+            elif observation == "mismatched-unit-spelling":
+                record["native_profile_spelling"] = str(profile.parent) + "//supervisor.env"
             elif observation == "wrong-profile":
                 status["profile_binding"]["generation"] = "wrong-profile"
             elif observation == "wrong-cycle":
                 status["completed_cycle"]["generation"]["start_token"] = "previous-process"
-            elif observation == "forward":
+            elif observation in {"forward", "trailing-slash-forward"}:
                 status["runtime_version"] = "older-generation"
             if observation in {
-                "foreign-pid", "wrong-owner", "reused-birth", "wrong-settings", "foreign-unit-receipt",
+                "foreign-pid", "wrong-owner", "reused-birth", "wrong-settings",
+                "foreign-unit-receipt", "mismatched-unit-spelling",
             }:
                 path.write_text(json.dumps(record))
-            if observation in {"wrong-profile", "wrong-cycle", "forward"}:
+            if observation in {"wrong-profile", "wrong-cycle", "forward", "trailing-slash-forward"}:
                 status_path.write_text(json.dumps(status))
-        if observation == "ready":
+        if observation in {"ready", "trailing-slash", "registration-retry"}:
             assert source_start.ensure_supervisor(root, plan=plan) == {"status": "ready", "pid": pid}
         else:
             message = {
                 "main-pid": "MainPID does not match",
                 "forward": "requires cutover by its native unit owner",
+                "trailing-slash-forward": "requires cutover by its native unit owner",
             }.get(observation, "prepared owner and completed cycle remain unconfirmed")
             with pytest.raises(RuntimeError, match=message):
                 source_start.ensure_supervisor(root, plan=plan)
+
+    publications: list[Callable[[], None]] = []
 
     def serve(daemon: SupervisorDaemon, **callbacks: Any) -> int:
         assert "source_admission" not in callbacks
@@ -381,6 +406,19 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
             if observation != "detached-coordinator":
                 callbacks["on_cycle_start"](1, time.time() - 1)
                 callbacks["on_cycle"](ReconcileSummary())
+                assert not (root / "run" / "supervisor-candidates").exists()
+                publications.pop()()
+                if observation == "registration-retry":
+                    assert len(adds) == 1
+                    with pytest.raises(RuntimeError, match="prepared owner and completed cycle remain unconfirmed"):
+                        source_start.ensure_supervisor(root, plan=plan)
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    assert len(adds) == 1
+                    clock[0] += 2
+                    callbacks["on_cycle"](ReconcileSummary())
+                    publications.pop()()
+                    assert len(adds) == 2 and adds[0] == adds[1]
             verify()
         return 0
 
@@ -388,7 +426,7 @@ def test_source_start_requires_the_native_primarys_own_completed_cycle(
         publish(cycle, started)
 
     def publish_completion(_daemon: Any, summary: Any, publish: Any) -> None:
-        publish(summary, 1, time.time() - 1)
+        publications.append(lambda: publish(summary, 1, time.time() - 1))
 
     monkeypatch.setattr(supervisor_daemon.SupervisorDaemon, "serve", serve)
     monkeypatch.setattr(supervisor_daemon.SupervisorDaemon, "queue_cycle_start", publish_start)
