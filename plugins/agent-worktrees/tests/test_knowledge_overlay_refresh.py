@@ -928,7 +928,7 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     tracking.save_record(second_rec, second_dir / "worktrees" / "wt-harness2.yaml")
 
     clock = [1000.0]
-    monkeypatch.setattr(inrepo_config_source.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
 
     observed_deadlines: list[tuple[str, float | None, bool]] = []
 
@@ -937,10 +937,12 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
         if name == "harness2":
             # Advance clock well past any 120s shared budget before loading project 2.
             clock[0] += 500.0
+        # Outer snapshot_reuse() keeps _shared_snapshots active with no shared deadline.
+        outer_snap = inrepo_config_source._shared_snapshots.get() is not None
+        assert inrepo_config_source._shared_deadline.get() is None
         with inrepo_config_source.resolution_budget(reuse_snapshots=True):
             dl = inrepo_config_source._shared_deadline.get()
-            snap_present = inrepo_config_source._shared_snapshots.get() is not None
-            observed_deadlines.append((name, dl, snap_present))
+            observed_deadlines.append((name, dl, outer_snap))
             assert dl is not None and dl > clock[0]
         return configs[name]
 

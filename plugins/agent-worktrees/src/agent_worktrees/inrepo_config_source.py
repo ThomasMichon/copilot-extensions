@@ -24,7 +24,7 @@ import logging
 import subprocess
 import time
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import Any
 
 import yaml
@@ -52,25 +52,6 @@ _shared_snapshots: contextvars.ContextVar[
 
 
 @contextlib.contextmanager
-def snapshot_reuse() -> Iterator[None]:
-    """Reuse committed-config snapshots across independent per-load deadlines.
-
-    Unlike :func:`resolution_budget`, this scope does not impose a shared
-    wall-clock deadline across unrelated project loads: each uncached probe or
-    nested :func:`resolution_budget` keeps its own fresh probe deadline while
-    inheriting this snapshot cache.
-    """
-    if _shared_snapshots.get() is not None:
-        yield
-        return
-    token = _shared_snapshots.set({})
-    try:
-        yield
-    finally:
-        _shared_snapshots.reset(token)
-
-
-@contextlib.contextmanager
 def resolution_budget(
     seconds: float | None = None, *, reuse_snapshots: bool = False, deadline: float | None = None,
 ):
@@ -91,17 +72,11 @@ def resolution_budget(
     if outer is not None:
         selected = min(selected, outer)
     token = _shared_deadline.set(selected)
-    outer_snapshots = _shared_snapshots.get()
-    snapshots = (
-        None
-        if (reuse_snapshots and outer_snapshots is not None)
-        else _shared_snapshots.set({} if reuse_snapshots else None)
-    )
+    snapshots = _shared_snapshots.set({} if reuse_snapshots else None)
     try:
         yield
     finally:
-        if snapshots is not None:
-            _shared_snapshots.reset(snapshots)
+        _shared_snapshots.reset(snapshots)
         _shared_deadline.reset(token)
 
 

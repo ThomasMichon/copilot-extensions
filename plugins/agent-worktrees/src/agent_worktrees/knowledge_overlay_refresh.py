@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import inrepo_config_source, installer, knowledge_plugins, output, repos, state_root, tracking
-from ._promoted_overlay_discovery import is_local_admitted_record, load_config_cached
+from . import installer, knowledge_plugins, output, repos, state_root, tracking
+from ._promoted_overlay_discovery import is_local_admitted_record, load_config_cached, snapshot_reuse
 from .promoted_footprint_ledger import PromotedFootprintOverlayError, _normalize_key
 from .promoted_footprint_overlay import (
     _SETTINGS_REL,
@@ -285,7 +285,7 @@ def refresh_paired_overlays(
     last_heartbeat = time.monotonic()
     checked = 0
 
-    with inrepo_config_source.snapshot_reuse():
+    with snapshot_reuse():
         for repo_name in _discover_tracked_repo_names():
             try:
                 records = tracking.list_records(

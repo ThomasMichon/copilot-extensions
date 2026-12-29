@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +121,24 @@ def gitignore_has_negation(checkout: Path) -> bool:
         except OSError:
             return True
     return False
+
+
+@contextlib.contextmanager
+def snapshot_reuse() -> Iterator[None]:
+    """Reuse committed-config snapshots across independent per-project probe deadlines.
+
+    Unlike ``inrepo_config_source.resolution_budget``, this scope sets only the
+    snapshot cache and leaves ``_shared_deadline`` unset so each uncached probe
+    or nested ``load_config()`` keeps its own fresh probe deadline.
+    """
+    if inrepo_config_source._shared_snapshots.get() is not None:
+        yield
+        return
+    token = inrepo_config_source._shared_snapshots.set({})
+    try:
+        yield
+    finally:
+        inrepo_config_source._shared_snapshots.reset(token)
 
 
 def load_config_cached(
@@ -381,7 +400,7 @@ def collect_managed_checkouts(
         project_anchors.setdefault(normalize_key(resolved), resolved)
 
     loaded_configs: dict[str, cfg.Config | None] = {}
-    with inrepo_config_source.snapshot_reuse():
+    with snapshot_reuse():
         for project_name, meta in project_entries.items():
             _record_repo_name(project_name)
             anchor = meta.get("anchor") if isinstance(meta, dict) else None

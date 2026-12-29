@@ -1607,9 +1607,10 @@ def test_refresh_managed_overlays_cas_preserves_concurrent_sync_ledger_entry(
 
     # Simulate a concurrent writer advancing wt1 to gen-2 after wt1's checkout
     # lock is released in the batch loop, right before the batch flush runs.
+    from plugin_resolve import resolve_promoted_marketplace_override as real_resolve
+
     gen2_market: Path | None = None
     real_sync = pfo.sync_checkout_overlay
-    real_resolve = pfo.resolve_promoted_marketplace_override
     injected = {"done": False}
 
     def _interleaving_sync(checkout_path: str | Path, *args: Any, **kwargs: Any) -> dict[str, Any]:
