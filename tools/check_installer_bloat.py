@@ -26,6 +26,7 @@ import ast
 from collections import Counter
 from collections.abc import Mapping, Sequence
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -37,6 +38,9 @@ TIMINGS_SCHEMA = "copilot-extensions.update-phase-timings/v1"
 
 _IGNORED_DUP_NAMES = frozenset({"__init__.py", "setup.py"})
 _SUBPROCESS_ATTRS = frozenset({"run", "Popen", "check_output", "check_call"})
+_RESOURCE_SUFFIXES = frozenset({
+    ".py", ".ps1", ".sh", ".cmd", ".conf", ".pyz", ".json", ".yaml", ".awk", ".cs", ".mjs",
+})
 
 APP_PROJECT_DIRS: dict[str, str] = {
     "worktree_manager": "worktree-manager",
@@ -79,49 +83,89 @@ DEFAULT_TARGETS: dict[str, dict[str, int]] = {
 }
 
 
-def _load_application_resource_patterns(repo: Path) -> dict[str, tuple[str, ...]]:
+def _load_standalone_resource_declarations(
+    repo: Path,
+) -> tuple[
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[str, ...]],
+    dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]],
+]:
     standalone = repo / "libs" / "versioned-runtime" / "standalone_build.py"
     if not standalone.is_file():
-        return {}
+        return {}, {}, {}
     tree = ast.parse(standalone.read_text(encoding="utf-8"))
+    resources: dict[str, tuple[str, ...]] = {}
+    metadata: dict[str, tuple[str, ...]] = {}
+    fallbacks: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign):
             continue
         for target in node.targets:
-            if isinstance(target, ast.Name) and target.id == "APPLICATION_RESOURCES":
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id == "APPLICATION_RESOURCES":
                 raw = ast.literal_eval(node.value)
                 if not isinstance(raw, dict):
                     raise ValueError("APPLICATION_RESOURCES must be a dict")
-                result: dict[str, tuple[str, ...]] = {}
                 for key, pats in raw.items():
                     if isinstance(key, str) and isinstance(pats, (tuple, list)):
-                        result[key] = tuple(str(p) for p in pats)
-                return result
-    return {}
+                        resources[key] = tuple(str(p) for p in pats)
+            elif target.id == "APPLICATION_METADATA_RESOURCES":
+                raw = ast.literal_eval(node.value)
+                if not isinstance(raw, dict):
+                    raise ValueError("APPLICATION_METADATA_RESOURCES must be a dict")
+                for key, pats in raw.items():
+                    if isinstance(key, str) and isinstance(pats, (tuple, list)):
+                        metadata[key] = tuple(str(p) for p in pats)
+            elif target.id == "APPLICATION_SOURCE_FALLBACKS":
+                raw = ast.literal_eval(node.value)
+                if not isinstance(raw, dict):
+                    raise ValueError("APPLICATION_SOURCE_FALLBACKS must be a dict")
+                for key, entries in raw.items():
+                    if isinstance(key, str) and isinstance(entries, (tuple, list)):
+                        parsed: list[tuple[str, str, tuple[str, ...]]] = []
+                        for entry in entries:
+                            if isinstance(entry, (tuple, list)) and len(entry) == 3:
+                                dest, rel, names = entry
+                                parsed.append((str(dest), str(rel), tuple(str(n) for n in names)))
+                        fallbacks[key] = tuple(parsed)
+    return resources, metadata, fallbacks
 
 
 def _audit_application_resources(repo: Path) -> dict[str, dict[str, int]]:
-    patterns_by_pkg = _load_application_resource_patterns(repo)
+    patterns_by_pkg, meta_by_pkg, fallbacks_by_pkg = _load_standalone_resource_declarations(repo)
     audited: dict[str, dict[str, int]] = {}
     for pkg, rel_dir in sorted(APP_PROJECT_DIRS.items()):
         project_dir = repo / rel_dir
         if not project_dir.is_dir():
             continue
-        patterns = patterns_by_pkg.get(pkg, ())
-        matched = sorted(
-            {
-                path
-                for pattern in patterns
-                for path in project_dir.glob(pattern)
-                if path.is_file() and "__pycache__" not in path.parts
-            }
-        )
+        selected: dict[str, Path] = {}
+        for pattern in patterns_by_pkg.get(pkg, ()):
+            for path in project_dir.glob(pattern):
+                if (
+                    path.is_file()
+                    and "__pycache__" not in path.parts
+                    and path.suffix in _RESOURCE_SUFFIXES
+                ):
+                    selected[path.relative_to(project_dir).as_posix()] = path
+        for pattern in meta_by_pkg.get(pkg, ()):
+            for path in project_dir.glob(pattern):
+                if path.is_file() and "__pycache__" not in path.parts:
+                    selected[path.relative_to(project_dir).as_posix()] = path
+        if selected:
+            for dest, rel_src, fallback_names in fallbacks_by_pkg.get(pkg, ()):
+                for name in fallback_names:
+                    key = f"{dest}/{name}"
+                    candidate = project_dir / rel_src / name
+                    if key not in selected and candidate.is_file():
+                        selected[key] = candidate
+        matched = [selected[k] for k in sorted(selected)]
         py_files = [path for path in matched if path.suffix == ".py"]
-        names = Counter(
+        py_name_counts = Counter(
             path.name for path in py_files if path.name not in _IGNORED_DUP_NAMES
         )
-        dup_names = sum(1 for count in names.values() if count > 1)
-        max_copies = max(names.values(), default=0)
+        dup_names = sum(1 for count in py_name_counts.values() if count > 1)
+        max_copies = max(py_name_counts.values(), default=0)
         audited[pkg] = {
             "files": len(matched),
             "py_files": len(py_files),
@@ -156,8 +200,7 @@ def _audit_plugin_scripts(repo: Path) -> dict[str, int]:
         total_bytes += sum(path.stat().st_size for path in py_files)
         if count > max_plugin_files:
             max_plugin_files = count
-        if any(path.name == "installer_engine.py" for path in py_files):
-            engine_copies += 1
+        engine_copies += sum(1 for path in py_files if path.name == "installer_engine.py")
     return {
         "total_scripts_py_files": total_files,
         "total_scripts_bytes": total_bytes,
@@ -302,8 +345,13 @@ def check_timings_ledger(
         errors.append(f"timings ledger has invalid update_kind: {mode!r}")
         return errors
     total_s = ledger.get("total_s")
-    if not isinstance(total_s, (int, float)) or isinstance(total_s, bool) or total_s < 0:
-        errors.append("timings ledger missing valid non-negative total_s")
+    if (
+        not isinstance(total_s, (int, float))
+        or isinstance(total_s, bool)
+        or not math.isfinite(total_s)
+        or total_s < 0
+    ):
+        errors.append("timings ledger missing valid finite non-negative total_s")
     else:
         limit = targets[mode_key_map[mode]]
         if total_s > limit:
@@ -311,16 +359,21 @@ def check_timings_ledger(
                 f"timings ledger total_s={total_s:.2f}s exceeds {mode} ceiling {limit}s"
             )
     silence_s = ledger.get("max_log_silence_s")
-    if not isinstance(silence_s, (int, float)) or isinstance(silence_s, bool) or silence_s < 0:
-        errors.append("timings ledger missing valid non-negative max_log_silence_s")
+    if (
+        not isinstance(silence_s, (int, float))
+        or isinstance(silence_s, bool)
+        or not math.isfinite(silence_s)
+        or silence_s < 0
+    ):
+        errors.append("timings ledger missing valid finite non-negative max_log_silence_s")
     else:
         silence_limit = targets["max_log_silence_s"]
         if silence_s > silence_limit:
             errors.append(
                 f"timings ledger max_log_silence_s={silence_s:.2f}s exceeds ceiling {silence_limit}s"
             )
-    if ledger.get("missing_diagnostics") is True:
-        errors.append("timings ledger reported missing_diagnostics=true")
+    if ledger.get("missing_diagnostics") is not False:
+        errors.append("timings ledger requires missing_diagnostics to be exactly false")
     return errors
 
 

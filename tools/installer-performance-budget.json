@@ -2,21 +2,21 @@
   "baselines": {
     "application_resources": {
       "agent_worktrees": {
-        "bytes": 12503387,
+        "bytes": 12500966,
         "duplicate_py_names": 63,
-        "files": 539,
+        "files": 537,
         "max_duplicate_copies": 2,
         "py_files": 406
       },
       "worktree_manager": {
-        "bytes": 2702537
+        "bytes": 2713530
       }
     },
     "plugin_scripts": {
       "max_plugin_scripts_py_files": 406,
       "total_scripts_bytes": 25933317,
       "total_scripts_py_files": 1241,
-      "vendored_installer_engine_copies": 12
+      "vendored_installer_engine_copies": 13
     },
     "preflight": {
       "subprocess_call_sites": 3

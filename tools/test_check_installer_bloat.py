@@ -97,7 +97,23 @@ def test_timings_ledger_enforces_5min_ceiling_log_liveness_and_diagnostics(tmp_p
     errors = bloat.check_timings_ledger(bad_ledger, cfg)
     assert any("total_s=6472.90s exceeds full_suite ceiling 300s" in e for e in errors)
     assert any("max_log_silence_s=4513.00s exceeds ceiling 30s" in e for e in errors)
-    assert any("missing_diagnostics=true" in e for e in errors)
+    assert any("missing_diagnostics to be exactly false" in e for e in errors)
+
+    # Reject NaN / Inf and missing or non-boolean missing_diagnostics values.
+    nan_ledger = {
+        "schema": bloat.TIMINGS_SCHEMA,
+        "update_kind": "full_suite",
+        "total_s": float("nan"),
+        "max_log_silence_s": float("inf"),
+    }
+    nan_errors = bloat.check_timings_ledger(nan_ledger, cfg)
+    assert any("finite non-negative total_s" in e for e in nan_errors)
+    assert any("finite non-negative max_log_silence_s" in e for e in nan_errors)
+    assert any("missing_diagnostics to be exactly false" in e for e in nan_errors)
+
+    for bad_diag in (None, 0, 1, "false", True):
+        diag_errors = bloat.check_timings_ledger({**ok_ledger, "missing_diagnostics": bad_diag}, cfg)
+        assert any("missing_diagnostics to be exactly false" in e for e in diag_errors)
 
     ledger_path = tmp_path / "timings.json"
     ledger_path.write_text(json.dumps(bad_ledger), encoding="utf-8")
@@ -107,3 +123,37 @@ def test_timings_ledger_enforces_5min_ceiling_log_liveness_and_diagnostics(tmp_p
     assert bloat.main([
         "--repo", str(tmp_path), "--baseline", str(bpath), "--timings-ledger", str(ledger_path),
     ]) == 1
+
+
+def test_inventory_matches_builder_suffixes_metadata_fallbacks_and_engine_copy_count(
+    tmp_path: Path,
+) -> None:
+    sb = tmp_path / "libs" / "versioned-runtime" / "standalone_build.py"
+    sb.parent.mkdir(parents=True, exist_ok=True)
+    sb.write_text(
+        'APPLICATION_RESOURCES = {"agent_worktrees": ("scripts/**/*",)}\n'
+        'APPLICATION_METADATA_RESOURCES = {"agent_worktrees": ("scripts/meta.txt",)}\n'
+        'APPLICATION_SOURCE_FALLBACKS = {"agent_worktrees": (("scripts/fb", "../../shared", ("extra.py",)),)}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "shared").mkdir(parents=True)
+    (tmp_path / "shared" / "extra.py").write_text("y = 2\n", encoding="utf-8")
+    aw_scripts = tmp_path / "plugins" / "agent-worktrees" / "scripts"
+    aw_scripts.mkdir(parents=True)
+    (tmp_path / "plugins" / "agent-worktrees" / "pyproject.toml").write_text(
+        '[project]\nname = "agent-worktrees"\n', encoding="utf-8",
+    )
+    (aw_scripts / "installer_engine.py").write_text("x = 1\n", encoding="utf-8")
+    (aw_scripts / "nested").mkdir()
+    (aw_scripts / "nested" / "installer_engine.py").write_text("x = 1\n", encoding="utf-8")
+    (aw_scripts / "meta.txt").write_text("version=1\n", encoding="utf-8")
+    # Excluded by builder suffix allowlist and not in metadata: must not be counted.
+    (aw_scripts / "README.md").write_text("# ignored\n", encoding="utf-8")
+
+    audit = bloat.audit_repo(tmp_path)
+    app = audit["application_resources"]["agent_worktrees"]
+    # 2 installer_engine.py + 1 meta.txt + 1 fallback extra.py = 4 files (README.md excluded)
+    assert app["files"] == 4
+    assert app["py_files"] == 3
+    assert audit["plugin_scripts"]["vendored_installer_engine_copies"] == 2
+
