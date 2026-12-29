@@ -264,6 +264,40 @@ def test_a_metadata_fold_preserves_the_newer_successor_watermark_and_both_tool_h
     assert (row["turn_state"], row["last_activity_at"]) == ("idle", 300)
 
 
+def test_a_fold_cannot_restore_idle_over_untimed_predecessor_activity(tmp_db: Database) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    assert client.post("/api/v1/live-sessions", json={"session_id": successor, **producer}).is_success
+    _send(client, SID, producer, _event("assistant.turn_start", "prior", 100))
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    _send(client, SID, producer, _event("assistant.message", "untimed", data={"content": "unknown"}))
+    assert _rename(client, tmp_db, producer) == successor
+    assert client.get(target).json()["turn_state"] is None
+    _send(client, successor, producer, _event("assistant.idle", "later-canonical-idle", 220))
+    assert client.get(target).json()["turn_state"] == "idle"
+
+
+@pytest.mark.parametrize("with_cached_projection", [True, False])
+def test_a_delayed_alias_start_prevents_canonical_idle_without_advancing_the_clock(
+    tmp_db: Database, with_cached_projection: bool,
+) -> None:
+    client, _store, producer = _setup(tmp_db, cli=True)
+    if with_cached_projection:
+        _send(client, SID, producer, _event("assistant.idle", "established-idle", 150))
+    successor = _rename(client, tmp_db, producer)
+    target = f"/api/v1/live-sessions/{successor}"
+    _send(client, SID, producer, _event(
+        "tool.execution_start", "alias-start", 170, data={"toolCallId": "root"},
+    ))
+    row = client.get(target).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (
+        None, 150 if with_cached_projection else None,
+    )
+    _send(client, successor, producer, _event("assistant.idle", "canonical-idle", 200))
+    assert client.get(target).json()["turn_state"] == "running"
+
+
 def test_a_metadata_fold_releases_exact_held_batches_from_both_ids(tmp_db: Database) -> None:
     client, store, producer = _setup(tmp_db, cli=True, backfill=True)
     successor = "renamed-producer"
@@ -897,6 +931,57 @@ def test_same_id_replacement_during_ingest_fences_the_turn_write(
         200,
         None,
     )
+
+
+@pytest.mark.parametrize("ingress", ["predecessor", "successor"])
+def test_confirmed_rename_during_ingest_transfers_accepted_tool_evidence(
+    tmp_db: Database, monkeypatch: pytest.MonkeyPatch, ingress: str,
+) -> None:
+    client, store, producer = _setup(tmp_db, cli=True)
+    successor = "renamed-producer"
+    target = f"/api/v1/live-sessions/{successor}"
+    payload = {"session_id": successor, **producer}
+    assert client.post("/api/v1/live-sessions", json=payload).is_success
+    _send(client, successor, producer, _event("assistant.idle", "separate-idle", 200))
+    preparing, write_fold, committed = Event(), Event(), Event()
+    original = store.ingest
+
+    def pause_before_fold(*args: Any, **kwargs: Any) -> str:
+        preparing.set()
+        assert write_fold.wait(5)
+        result = register_live_session_fenced(*args, **kwargs)
+        committed.set()
+        return result
+
+    def race_after_translation(*args: Any, **kwargs: Any) -> int:
+        count = original(*args, **kwargs)
+        write_fold.set()
+        assert committed.wait(5)
+        return count
+
+    monkeypatch.setattr(live_sessions, "register_live_session_fenced", pause_before_fold)
+    monkeypatch.setattr(store, "ingest", race_after_translation)
+
+    async def race() -> None:
+        app = client.app
+        assert isinstance(app, FastAPI)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as api:
+            fold = asyncio.create_task(api.post("/api/v1/live-sessions", json={**payload, **_CLI_REGISTRATION}))
+            assert await asyncio.to_thread(preparing.wait, 3)
+            source = ROOT if ingress == "predecessor" else target
+            landed = await api.post(f"{source}/events", json={
+                "producer": producer,
+                "events": [_event("tool.execution_start", "racing-tool", 180, data={"toolCallId": "root"})],
+            })
+            assert (await fold).is_success
+            assert landed.is_success and landed.json()["session_id"] == successor
+            assert (await api.get(target)).json()["turn_state"] != "idle"
+            idle = await api.post(f"{target}/events", json={
+                "producer": producer, "events": [_event("assistant.idle", "canonical-idle", 250)],
+            })
+            assert idle.is_success and (await api.get(target)).json()["turn_state"] == "running"
+
+    asyncio.run(race())
 
 
 def test_backfill_folds_replay_before_held_live_uncertainty(tmp_db: Database) -> None:

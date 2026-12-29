@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio as asyncio
 from collections.abc import AsyncIterator
-from functools import partial
 import json
 import math
 import sqlite3
@@ -234,11 +233,9 @@ async def _register_with_fold_receipt(
     if row is None:  # pragma: no cover -- write-then-read on the same connection
         raise HTTPException(status_code=500, detail="registration not persisted")
     if store is not None:
-        evidence = store.producer_turn_evidence
         for fold in producer_folds:
             if fold.destination.matches(row):
-                held, missing = bf.rebind_alias(fold, settled=partial(evidence.settle_held, db, fold.destination))
-                evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing, folding=bf.folding)
+                bf.complete_fold(db, store, fold, ready)
                 row = db.get_live_session(body.session_id) or row
         for alias_id in db.live_session_aliases_to(row["session_id"]):
             store.alias(alias_id, row["session_id"])
@@ -522,14 +519,7 @@ async def deregister_live_session(
 async def ingest_live_events(
     session_id: str, body: IngestLiveEventsRequest, request: Request, replay: bool = False
 ) -> IngestLiveEventsResult:
-    """Ingest a batch of raw SDK events from a represented session's extension.
-
-    The bridge translates each SDK event into its existing event vocabulary
-    (see ``live_representation.translate_sdk_event``) and appends the result to
-    the session's in-memory represented event log, which the SSE read endpoint
-    below streams to viewers (e.g. Neuron Forge). 404 if ``session_id`` is not a
-    registered live session -- representation follows registration.
-    """
+    """Translate and retain SDK events from a registered session's extension."""
     db = _db(request)
     bf = _backfill.backfill(request.app.state)
     registration = await bf.registration_row(db, session_id)
@@ -570,8 +560,11 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
+    admitted: list[dict[str, Any]] | None = []
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
                 held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
+        if admitted is not None and original == pin and release_id == session_id:
+            admitted.extend(accepted_events)
         selected = original.renamed(db, release_id)
         if selected is not None:
             store.producer_turn_evidence.apply(
@@ -585,8 +578,14 @@ async def ingest_live_events(
         deferred=(lambda: pin.defer_activity(db, raw, already_seen))
         if pin is not None and ingress_session_id == session_id else None,
     )
+    captured, admitted = admitted, None
     if pin is not None and not current(pin, session_id):
-        raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        destination = await bf.finish_ingest(db, pin, captured or []) if not replay else None
+        if destination is None:
+            raise HTTPException(status_code=409, detail="event producer no longer owns this registration")
+        record_consumption(db, ingress_session_id, raw)
+        return IngestLiveEventsResult(session_id=destination.session_id, ingested=ingested,
+                                      last_id=_backfill.latest_id(store, destination.session_id))
     if pin is not None and not replay and raw and ingress_session_id == session_id:
         pin.renew_lease(db, time.time())
     record_consumption(db, ingress_session_id, raw)

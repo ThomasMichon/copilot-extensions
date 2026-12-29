@@ -87,6 +87,7 @@ class HistoryBackfill:
         self.started_at = started_at
         self._registrations: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._folds: dict[str, set[asyncio.Event]] = {}
+        self._fold_events: dict[asyncio.Event, dict[ProducerFold, list[dict[str, Any]]]] = {}
         self._pending: dict[str, dict[str, Any]] = {}
         # A failed recovery retains its exact registration, not just that replay is over.
         self._done: dict[str, tuple[Any, ...] | None] = {}
@@ -111,13 +112,47 @@ class HistoryBackfill:
     def preparing_fold(self, fold: ProducerFold, ready: asyncio.Event) -> None:
         # The durable fold is still uncommitted. Publish only the affected IDs.
         with self._lock:
+            self._fold_events.setdefault(ready, {})[fold] = []
             for pin in (fold.predecessor, fold.successor):
                 self._folds.setdefault(pin.session_id, set()).add(ready)
+
+    def _stage_ingest(
+        self, original: ProducerPin, destination: ProducerPin, events: list[dict[str, Any]],
+    ) -> bool:
+        with self._lock:
+            for ready in self._folds.get(original.session_id, ()):
+                for fold, accumulated in self._fold_events[ready].items():
+                    if original in (fold.predecessor, fold.successor) and destination == fold.destination:
+                        accumulated.extend(events)
+                        return True
+        return False
+
+    async def finish_ingest(
+        self, db: Any, original: ProducerPin, events: list[dict[str, Any]],
+    ) -> ProducerPin | None:
+        from .live_producer_events import ProducerPin
+
+        destination = ProducerPin.from_registration(db.get_live_session(original.session_id) or {})
+        if destination is None or not self._stage_ingest(original, destination, events):
+            return None
+        row = await self.registration_row(db, destination.session_id)
+        return destination if destination.matches(row) else None
+
+    def complete_fold(self, db: Any, store: Any, fold: ProducerFold, ready: asyncio.Event) -> None:
+        from functools import partial
+
+        evidence, pin = store.producer_turn_evidence, fold.destination
+        with self._lock:
+            staged = self._fold_events.get(ready, {}).pop(fold, [])
+        held, missing = self.rebind_alias(fold, settled=partial(evidence.settle_held, db, pin))
+        evidence.rebind_alias(db, fold, held_activity=held, history_missing=missing,
+                              folding=self.folding, in_flight=staged)
 
     def finish_folds(self, ready: asyncio.Event) -> None:
         if ready.is_set():
             return
         with self._lock:
+            self._fold_events.pop(ready, None)
             for sid, pending in list(self._folds.items()):
                 pending.discard(ready)
                 if not pending:

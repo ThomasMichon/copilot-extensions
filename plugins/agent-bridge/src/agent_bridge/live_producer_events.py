@@ -119,6 +119,25 @@ class _TurnEvidence:
         return "running" if self.tools.open else "idle"
 
 
+def _sdk_stamp(event: dict[str, Any]) -> float | None:
+    stamp = event.get("timestamp")
+    return float(stamp) if isinstance(stamp, (int, float)) and math.isfinite(stamp) and stamp > 0 else None
+
+
+def _track_tool(tools: ProducerTools, event: dict[str, Any], stamp: float | None) -> bool | None:
+    """False means a start was already settled; None means no tool-census update."""
+    kind, tool_id = event["type"], event["data"].get("toolCallId")
+    if kind == "tool.execution_start":
+        if not isinstance(tool_id, str) or not tool_id or stamp is None:
+            tools.incomplete = True
+            return True
+        return tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
+    if kind == "tool.execution_complete" and isinstance(tool_id, str) and stamp is not None:
+        tools.settle(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
+        return True
+    return None
+
+
 class ProducerTurnEvidence:
     """An SDK-only watermark per registration, reconstructed from accepted replay."""
 
@@ -159,13 +178,14 @@ class ProducerTurnEvidence:
 
     def rebind_alias(
         self, db: Database, fold: ProducerFold, *, held_activity: bool, history_missing: bool,
-        folding: Callable[[str], bool],
+        folding: Callable[[str], bool], in_flight: list[dict[str, Any]],
     ) -> None:
         pin = fold.destination
         with self._lock:
             row = db.get_live_session_exact(pin.session_id)
             if row is None or not pin.matches(row):
                 return
+            in_flight = [event for event in in_flight if derive_turn_state([event])[0] is not None]
             histories = []
             incomplete = history_missing
             for prior in (fold.successor, fold.predecessor):
@@ -175,6 +195,12 @@ class ProducerTurnEvidence:
                     del self._watermarks[prior.session_id]
                 elif self._might_have_skipped(prior):
                     incomplete = True
+            if not histories and in_flight:
+                if not self._reserve_room(db, folding):
+                    self._record_skip(pin)
+                    self._clear_idle(db, pin, row)
+                    return
+                histories.append(_TurnEvidence())
             if not histories:
                 if incomplete:
                     if self._reserve_room(db, folding):
@@ -195,6 +221,8 @@ class ProducerTurnEvidence:
                 evidence.watermark = max((stamp for stamp in stamps if stamp is not None), default=None)
                 evidence.tools = evidence.tools.merge(other.tools, cap=_MAX_OPEN_TOOLS)
             evidence.tools.incomplete |= incomplete
+            for event in in_flight:
+                _track_tool(evidence.tools, event, _sdk_stamp(event))
             persisted = row["turn_state"]
             withheld = fold.withheld_idle and persisted is None
             selected = next(
@@ -202,6 +230,12 @@ class ProducerTurnEvidence:
                  and (p.state, p.activity) == ("idle" if withheld else persisted, row["last_activity_at"])),
                 None,
             )
+            if selected is not None and selected.signal == "idle" and (
+                any(history.projection is not None and history.projection.signal is None for history in histories)
+                or any(event["type"] != "tool.execution_start"
+                       and derive_turn_state([event])[1] for event in in_flight)
+            ):
+                selected = None
             evidence.projection = (
                 replace(selected, state=None) if withheld and selected is not None else selected
             )
@@ -283,7 +317,10 @@ class ProducerTurnEvidence:
             return
         with self._lock:
             previous = self._watermarks.get(pin.session_id)
-            if alias_only and (previous is None or previous[0] != pin):
+            if alias_only and (previous is None or previous[0] != pin) and not any(
+                event["type"] == "tool.execution_start" and derive_turn_state([event])[0] is not None
+                for event in accepted_events
+            ):
                 return
             if lost_history:
                 row = db.get_live_session_exact(pin.session_id)
@@ -323,39 +360,20 @@ class ProducerTurnEvidence:
                 signal, _ = derive_turn_state([event])
                 if signal is None:
                     continue
-                raw_stamp = event.get("timestamp")
-                stamp = (
-                    float(raw_stamp)
-                    if isinstance(raw_stamp, (int, float))
-                    and math.isfinite(raw_stamp)
-                    and raw_stamp > 0
-                    else None
-                )
+                stamp = _sdk_stamp(event)
                 kind = event["type"]
-                tool_id = event["data"].get("toolCallId")
-                if (
-                    kind == "tool.execution_complete"
-                    and isinstance(tool_id, str)
-                    and stamp is not None
-                ):
-                    evidence.tools.settle(tool_id, stamp, cap=_MAX_OPEN_TOOLS)
-                    tools_changed = True
+                tracked = _track_tool(evidence.tools, event, stamp)
+                if tracked is False:
+                    continue
+                tools_changed |= tracked is True
                 if alias_only:
                     continue
                 event_id = event.get("id")
                 matched = held_live is not None and isinstance(event_id, str) and held_live.get(event_id) == event
                 if stamp is None:
-                    if kind == "tool.execution_start":
-                        evidence.tools.incomplete = True
                     state, observed = None, True
                     live_confirmed = matched
                     continue
-                if kind == "tool.execution_start":
-                    if not isinstance(tool_id, str) or not tool_id:
-                        evidence.tools.incomplete = True
-                    elif not evidence.tools.start(tool_id, stamp, cap=_MAX_OPEN_TOOLS):
-                        continue
-                    tools_changed = True
                 if evidence.watermark is not None and stamp < evidence.watermark:
                     continue
                 state, evidence.watermark, activity, observed = signal, stamp, stamp, True
@@ -363,8 +381,15 @@ class ProducerTurnEvidence:
                 if kind == "assistant.turn_end":
                     completed = stamp
             if not observed:
-                if (tools_changed or lost_history) and pin.matches(db.get_live_session_exact(pin.session_id)):
-                    if not alias_only and not replay and not evidence.awaiting_drain:
+                if not (tools_changed or lost_history):
+                    return
+                row = db.get_live_session_exact(pin.session_id)
+                if row is not None and pin.matches(row):
+                    if alias_only and (evidence.tools.open or evidence.tools.incomplete):
+                        self._clear_idle(db, pin, row)
+                        if evidence.projection is not None and evidence.projection.state == "idle":
+                            evidence.projection = replace(evidence.projection, state=None)
+                    elif not alias_only and not replay and not evidence.awaiting_drain:
                         self._reproject(db, pin, evidence)
                     self._remember(pin, evidence)
                 return
