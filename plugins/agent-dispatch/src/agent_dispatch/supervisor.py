@@ -362,6 +362,7 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         #: reservation key -> body incarnation whose grace window is tracked.
         self._dormant_body: dict[str, tuple[Any, Any, Any]] = {}
         self._resume_retry_after: dict[str, float] = {}
+        self._conclusion_scan_after: tuple[float, str] | None = None
         #: Nudge sender used by :meth:`nudge_stalled`. Injectable for tests.
         self.nudge_fn = nudge_fn or _default_nudge
         #: Idle-confirm sender used by :meth:`nudge_idle_headless_tasks`.
@@ -2299,12 +2300,24 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         reservations = self._pool_reservations(
             state=(f"{SpawnState.RESERVING},{SpawnState.SPAWNED},{SpawnState.COLD}")
         )
-        reservations.extend(
-            self._pool_reservations(
-                state=SpawnState.SETTLED,
-                conclusion_state=_CONCLUSION_PENDING,
-            )[:_CONCLUSION_PER_CYCLE]
+        pending = self._pool_reservations(
+            state=SpawnState.SETTLED, conclusion_state=_CONCLUSION_PENDING,
         )
+        if pending:
+            from bisect import bisect_right
+
+            def order(row: dict[str, Any]) -> tuple[float, str]:
+                return -float(row["reserved_at"]), str(row["key"])
+
+            pending.sort(key=order)
+            cursor = self._conclusion_scan_after
+            start = (bisect_right(pending, cursor, key=order) if cursor is not None else 0)
+            start %= len(pending)
+            batch = (pending[start:] + pending[:start])[:_CONCLUSION_PER_CYCLE]
+            self._conclusion_scan_after = order(batch[-1])
+            reservations.extend(batch)
+        else:
+            self._conclusion_scan_after = None
         now = time.time()
         for res in reservations:
             if (

@@ -299,3 +299,49 @@ def test_scoped_receipt_survives_live_completion_or_release_until_native_exit(
     current = queue.get_reservation(reservation.key)
     assert current is not None and current.state == SpawnState.SETTLED
     assert current.conclusion_state == "complete" and not folder.exists()
+
+
+def test_scoped_cleanup_rotates_past_newer_unknown_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    monkeypatch.setattr(install_paths, "install_dir", lambda: tmp_path)
+    receipts: list[Path] = []
+    for index in range(12):
+        task = queue.create(f"controlled script worker {index}")
+        reservation, _ = queue.reserve_spawn(task.id, now=1000 + index)
+        directory = tmp_path / "run" / "script-worker-scopes" / f"{index:032x}"
+        directory.mkdir(mode=0o700, parents=True)
+        task_file = directory / "task.json"
+        task_file.write_text("{}", encoding="utf-8")
+        receipt = directory / "started.json"
+        receipt.write_text("{}", encoding="utf-8")
+        receipt.chmod(0o600)
+        receipts.append(receipt)
+        handle = spawn_script_body._encode_script_body_handle(
+            "script-1", 0, None, task_file=str(task_file), scope={
+                "worker": "script-1", "task": task.id, "reservation": reservation.key,
+                "revision": 1,
+            },
+        )
+        queue.record_spawn(
+            reservation.key, startup_complete=True, startup_revision=1, session_handle=handle,
+        )
+        queue.claim_one("script-1", repo=TEST_REPO, task_id=task.id)
+        queue.start(task.id, "script-1")
+        queue.complete(task.id, "script-1")
+    gone = False
+
+    def verdict(path: Path, _: object) -> str:
+        return "gone" if gone and path.parent == receipts[0].parent else "unknown"
+
+    monkeypatch.setattr(script_scope_worker, "verdict", verdict)
+    sup = Supervisor(
+        cast(DispatchClient, QueueBackedClient(queue)),
+        spawn_fn=lambda _: pytest.fail("unexpected launch"), repo=TEST_REPO,
+    )
+    assert sup.reconcile() == len(receipts)
+    gone = True
+    assert sup.reconcile() == 0 and all(path.exists() for path in receipts)
+    assert sup.reconcile() == 0 and not receipts[0].exists()
+    assert all(path.exists() for path in receipts[1:])
