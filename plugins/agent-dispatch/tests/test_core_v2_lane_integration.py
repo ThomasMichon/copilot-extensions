@@ -1886,3 +1886,184 @@ def test_mixed_v2_reconciler_owner_cleared_retained_resources_after_reject_label
     ) is False
     st_pre.close()
 
+
+def test_two_reject_only_lanes_without_explicit_supervisor_id_do_not_share_ownership(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Two reject-only lanes on the same repo without ``--supervisor-id`` must derive distinct identities."""
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    db_path = tmp_path / "two_lanes.db"
+    TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+
+    # Lane A rejects 'alpha' (so it owns 'beta' tasks); Lane B rejects 'beta' (so it rejects 'beta' tasks).
+    t_beta_cleanup = store.create_task(repo=repo, prompt="Beta cleanup", labels=["beta"], now=100.0).task
+    t_beta_uncertain = store.create_task(repo=repo, prompt="Beta uncertain", labels=["beta"], now=101.0).task
+
+    def _lane_args(reject: str) -> argparse.Namespace:
+        return argparse.Namespace(
+            url=None,
+            shared=False,
+            local=True,
+            label=None,
+            reject_label=[reject],
+            idle_nudge_exempt_label=None,
+            wake_filter_command=None,
+            idle_nudge_interval=None,
+            supervisor_id=None,
+            headless_agent="task-worker",
+            max_concurrent=2,
+            max_attempts=3,
+            no_heartbeat=False,
+            no_pair=False,
+            charter=None,
+            model=None,
+            reasoning_effort=None,
+            machine="host-1",
+        )
+
+    lane_a_id = lane_runner._default_supervisor_id(repo, [], ["alpha"])
+    lane_b_id = lane_runner._default_supervisor_id(repo, [], ["beta"])
+    assert lane_a_id != lane_b_id
+
+    # Lane A claims & yields t_beta_cleanup (creating workspace cleanup) and creates an uncertain launch on t_beta_uncertain.
+    c1 = store.claim_next(lane_a_id, repo=repo, reject_labels=["alpha"], now=102.0)
+    assert c1 is not None and c1.id == t_beta_cleanup.id
+    store.record_pending_workspace(t_beta_cleanup.id, lane_a_id, expected_attempt=c1.attempt, worktree_id="wt-a-1", now=103.0)
+    store.yield_task(t_beta_cleanup.id, lane_a_id, note="lane_a_yield", retry_after=10.0, now=104.0)
+
+    c2 = store.claim_next(lane_a_id, repo=repo, reject_labels=["alpha"], now=105.0)
+    assert c2 is not None and c2.id == t_beta_uncertain.id
+    store.record_pending_workspace(t_beta_uncertain.id, lane_a_id, expected_attempt=c2.attempt, worktree_id="wt-a-2", now=106.0)
+    store.record_pending_launch_attempted(t_beta_uncertain.id, lane_a_id, expected_attempt=c2.attempt, now=107.0)
+    store.yield_claimed_attempt(
+        t_beta_uncertain.id,
+        lane_a_id,
+        expected_attempt=c2.attempt,
+        note="uncertain",
+        retry_after=0.0,
+        preserve_pending=True,
+        launch_attempted=True,
+        now=108.0,
+    )
+
+    # Lane B (--reject-label beta, no --supervisor-id) MUST NOT see, count, retry, or drain Lane A's beta tasks!
+    br_b = _SharedDbFakeBridge()
+    ws_b = _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner,
+        "create_supervisor_v2",
+        lambda **kw: real_create(**{**kw, "bridge": br_b, "workspaces": ws_b}),
+    )
+    assert store.count_active_slots(
+        repo=repo, machine="host-1", reject_labels=["beta"], allow_owner=lane_b_id
+    ) == 0
+    with lane_runner.mixed_v2_reconciler(
+        _lane_args("beta"), repo=repo, db_path=db_path, override_file=tmp_path / "ov_b.json", machine="host-1"
+    ) as (reconcile_b, _gate_b):
+        assert reconcile_b() is None
+    assert ws_b.released == []
+    assert len(store.list_workspace_cleanups(repo=repo)) == 1
+    assert [t.id for t in store.list_pending_unattached_launches(
+        repo=repo, machine="host-1", reject_labels=["alpha"], allow_owner=lane_a_id, now=109.0
+    )] == [t_beta_uncertain.id]
+    store.close()
+
+
+def test_wake_after_park_resumes_previously_owned_task_after_reject_label_restart(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A task suspended, parked, and then woken after adding ``--reject-label`` must resume via capacity-gated claim without admitting fresh rejected work."""
+    import time
+
+    from agent_dispatch.core_v2 import lane_runner
+    from agent_dispatch.core_v2.runtime import create_supervisor_v2 as real_create
+
+    db_path = tmp_path / "wake_after_park.db"
+    TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    repo = "forge.example/org/app"
+    sup_id = "declared:worker-pools:general-task-worker"
+    now = time.time()
+
+    t_owned = store.create_task(repo=repo, dedup_key="pr:wake-park", prompt="Owned review", labels=["recipe:reviewer"], now=now - 10.0).task
+    t_fresh = store.create_task(repo=repo, prompt="Fresh review", labels=["recipe:reviewer"], now=now - 9.0).task
+
+    c = store.claim_next(sup_id, repo=repo, now=now - 8.0)
+    assert c is not None and c.id == t_owned.id
+    store.attach_session(t_owned.id, bridge_session_id="sid-wp-1", worktree_id="wt-wp-1", now=now - 7.0)
+    store.start_task(t_owned.id, sup_id, now=now - 6.0)
+    store.suspend_task(t_owned.id, sup_id, reason="waiting_ci", now=now - 5.0)
+
+    bridge = _SharedDbFakeBridge()
+    bridge.sessions["sid-wp-1"] = "idle"
+    workspaces = _FakeWorkspaces()
+    monkeypatch.setattr(
+        lane_runner,
+        "create_supervisor_v2",
+        lambda **kw: real_create(**{**kw, "bridge": bridge, "workspaces": workspaces}),
+    )
+
+    args = argparse.Namespace(
+        url=None,
+        shared=False,
+        local=True,
+        label=None,
+        reject_label=["recipe:reviewer"],
+        idle_nudge_exempt_label=None,
+        wake_filter_command=None,
+        idle_nudge_interval=None,
+        supervisor_id=sup_id,
+        headless_agent="task-worker",
+        max_concurrent=1,
+        max_attempts=3,
+        no_heartbeat=False,
+        no_pair=False,
+        charter=None,
+        model=None,
+        reasoning_effort=None,
+        machine="host-1",
+    )
+
+    # Restarted lane with --reject-label parks the suspended session first.
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db_path, override_file=tmp_path / "ov_wp.json", machine="host-1"
+    ) as (reconcile_park, _gate_park):
+        rep_park = reconcile_park()
+        assert rep_park is not None
+        assert rep_park.parked_sessions == [t_owned.id]
+    parked_row = store.get_task(t_owned.id)
+    assert parked_row is not None and parked_row.parked_at is not None
+
+    # External event wakes the parked suspended task (status='queued', parked_at preserved, pending_launch cleared).
+    woke = store.update_or_wake_task(
+        repo=repo,
+        dedup_key="pr:wake-park",
+        steer_body="New review comment arrived",
+        sender="pr-master",
+        now=time.time(),
+    )
+    assert woke is not None and woke.action == "woke_suspended"
+    woken_row = store.get_task(t_owned.id)
+    assert woken_row is not None and woken_row.status is TaskStatusV2.QUEUED and woken_row.parked_at is not None
+
+    # Capacity-gated claim resumes t_owned's retained attachment, while t_fresh stays strictly rejected!
+    with lane_runner.mixed_v2_reconciler(
+        args, repo=repo, db_path=db_path, override_file=tmp_path / "ov_wp.json", machine="host-1"
+    ) as (reconcile_wake, _gate_wake):
+        rep_wake = reconcile_wake()
+        assert rep_wake is not None
+        assert rep_wake.resumed_tasks == [t_owned.id]
+        assert rep_wake.dispatched == [t_owned.id]
+        assert t_fresh.id not in rep_wake.dispatched
+
+    resumed_row = store.get_task(t_owned.id)
+    fresh_row = store.get_task(t_fresh.id)
+    assert resumed_row is not None and resumed_row.status is TaskStatusV2.STARTED
+    assert fresh_row is not None and fresh_row.status is TaskStatusV2.QUEUED
+    assert bridge.resume_calls == ["sid-wp-1"]
+    store.close()
+

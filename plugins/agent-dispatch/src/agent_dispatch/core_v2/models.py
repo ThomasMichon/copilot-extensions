@@ -337,6 +337,7 @@ def build_label_filter_sql(
     *,
     reject_labels: Sequence[str] | None = None,
     allow_owner: str | None = None,
+    owner_requires_attachment: bool = False,
     table_alias: str = "tasks",
     require_task_row: bool = False,
     match_any: bool = False,
@@ -347,7 +348,8 @@ def build_label_filter_sql(
     ``allow_owner`` (or owner-cleared tasks whose latest ``claimed``/``started`` event belongs to
     ``allow_owner``) remain visible so retained attachments, uncertain pre-STARTED launches,
     suspended sessions, and deferred cleanups stay managed across restarts without admitting fresh
-    rejected work.
+    rejected work. Setting ``owner_requires_attachment=True`` further restricts that exception to
+    tasks that still hold an active attachment (for capacity-gated wake-after-park claims).
     """
     norm = normalize_labels(labels)
     norm_reject = normalize_labels(reject_labels)
@@ -378,16 +380,22 @@ def build_label_filter_sql(
             f"SELECT 1 FROM json_each({table_alias}.labels) WHERE json_each.value IN ({placeholders}))))"
         )
         if allow_owner:
-            clauses.append(
+            owner_clause = (
                 f"({table_alias}.owner = ? "
                 f"OR (({table_alias}.owner IS NULL OR {table_alias}.owner = '') "
                 f"AND (SELECT te.worker FROM task_events te "
                 f"WHERE te.task_id = {table_alias}.id "
                 f"AND te.to_status IN ('claimed', 'started') "
                 f"AND te.worker IS NOT NULL "
-                f"ORDER BY te.id DESC LIMIT 1) = ?) "
-                f"OR {reject_check})"
+                f"ORDER BY te.id DESC LIMIT 1) = ?))"
             )
+            if owner_requires_attachment:
+                owner_clause = (
+                    f"({owner_clause} "
+                    f"AND EXISTS (SELECT 1 FROM task_attachments a "
+                    f"WHERE a.task_id = {table_alias}.id AND a.detached_at IS NULL))"
+                )
+            clauses.append(f"({owner_clause} OR {reject_check})")
             params.extend((allow_owner, allow_owner))
         else:
             clauses.append(reject_check)

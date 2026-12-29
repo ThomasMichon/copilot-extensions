@@ -278,6 +278,7 @@ def _list_stalled_suspended_closeout_candidates(
     machine: str | None,
     labels: Sequence[str] | None,
     reject_labels: Sequence[str] | None = None,
+    allow_owner: str | None = None,
     only_v2_managed: bool,
     cooldown_seconds: float,
     max_redeliveries: int | None,
@@ -310,7 +311,7 @@ def _list_stalled_suspended_closeout_candidates(
         return [], raw_next_cursor
 
     label_sql, label_params = build_label_filter_sql(
-        labels, reject_labels=reject_labels, table_alias="tasks"
+        labels, reject_labels=reject_labels, allow_owner=allow_owner, table_alias="tasks"
     )
     v2_sql = "AND COALESCE(tasks.core_v2_managed, 0) = 1 " if only_v2_managed else ""
     legacy_sql = no_active_legacy_reservation_sql(conn, "tasks")
@@ -406,6 +407,7 @@ def rearm_stalled_suspended_closeouts(
             machine=machine,
             labels=labels,
             reject_labels=reject_labels,
+            allow_owner=supervisor_id,
             only_v2_managed=only_v2_managed,
             cooldown_seconds=float(cooldown_seconds),
             max_redeliveries=max_redeliveries,
@@ -422,6 +424,7 @@ def rearm_stalled_suspended_closeouts(
                 machine=machine,
                 labels=labels,
                 reject_labels=reject_labels,
+                allow_owner=supervisor_id,
                 only_v2_managed=only_v2_managed,
                 cooldown_seconds=float(cooldown_seconds),
                 max_redeliveries=max_redeliveries,

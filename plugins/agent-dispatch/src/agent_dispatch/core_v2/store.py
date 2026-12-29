@@ -592,7 +592,7 @@ class TaskStoreV2(
             if exclude_pending_cleanups
             else ""
         )
-        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=worker if pending_only else None, table_alias="tasks")
+        label_sql, label_params = build_label_filter_sql(labels, reject_labels=reject_labels, allow_owner=worker, owner_requires_attachment=not pending_only, table_alias="tasks")
         snap_fn = getattr(task_filter, "snapshot", None)
         effective_filter = snap_fn() if callable(snap_fn) else task_filter
         with self._lock:

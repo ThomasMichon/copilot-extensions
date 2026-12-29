@@ -315,6 +315,16 @@ class _ClassicStatusAdapter:
             _restore_stop_handlers(saved_handlers)
 
 
+def _default_supervisor_id(
+    canonical_repo: str | None,
+    raw_labels: list[str],
+    raw_reject_labels: list[str],
+) -> str:
+    base = f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
+    norm_reject = sorted(dict.fromkeys(raw_reject_labels))
+    return f"{base}:reject={','.join(norm_reject)}" if norm_reject else base
+
+
 def run_local_headless_lane_v2(
     args: argparse.Namespace,
     *,
@@ -351,9 +361,11 @@ def run_local_headless_lane_v2(
         return 2
 
     canonical_repo = canonicalize_remote(repo) if repo else None
-    supervisor_id = (
-        getattr(args, "supervisor_id", None)
-        or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
+    raw_reject_labels = [
+        label for label in (getattr(args, "reject_label", None) or []) if label
+    ]
+    supervisor_id = getattr(args, "supervisor_id", None) or _default_supervisor_id(
+        canonical_repo, raw_labels, raw_reject_labels
     )
     target_agent = getattr(args, "headless_agent", None) or "task-worker"
     max_concurrent = max(1, int(getattr(args, "max_concurrent", 1) or 1))
@@ -590,9 +602,8 @@ def mixed_v2_reconciler(
             else (getattr(args, "machine", None) or resolve_machine())
         )
     )
-    supervisor_id = (
-        getattr(args, "supervisor_id", None)
-        or f"core_v2:{canonical_repo or 'all'}:{','.join(raw_labels) or 'any'}"
+    supervisor_id = getattr(args, "supervisor_id", None) or _default_supervisor_id(
+        canonical_repo, raw_labels, raw_reject_labels
     )
     candidate_scopes: list[list[str] | None] = (
         [[lbl] for lbl in raw_labels] if raw_labels else [None]
