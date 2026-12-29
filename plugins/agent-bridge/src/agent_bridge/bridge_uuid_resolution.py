@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 import uuid
 
@@ -257,6 +258,7 @@ async def resolve_uuid_inventory(
     routes, unavailable, providers = declared_sources(request.app.state, [])
     remote_routes = [route for route in routes if not is_local_route(resolver, route)]
 
+    local_started = time.monotonic()
     local_task = asyncio.create_task(
         inventory(request, local_only=True, include_retained_managed=True)
     )
@@ -271,6 +273,12 @@ async def resolve_uuid_inventory(
     remote_observed = await remote_task if remote_task is not None else {}
 
     local_strict = bool(local_report.get("complete_strict", local_report.get("complete")))
+    if local_strict and local_report.get("source_freshness_version") == 1:
+        local_key = str(local_report.get("host") or "__local__")
+        round_.started[local_key] = local_started
+        round_.observe_answer(local_key)
+        local_fresh, local_strict_fresh = round_.refresh_host(local_key, local_report)
+        local_strict = bool(local_fresh and local_strict_fresh is not False)
     providers_complete = providers is None or providers.get("complete") is True
     remote_strict = not unavailable and providers_complete
     observations: list[tuple[str | None, bool, dict[str, Any]]] = [

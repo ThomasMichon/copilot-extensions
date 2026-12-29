@@ -120,8 +120,12 @@ def resolve_send_target(
         if callable(verify_custody):
             verify_custody()
         explicit_project = (
-            getattr(core, "_PROJECT_OVERRIDE", None)
-            or getattr(args, "project", None)
+            None
+            if getattr(args, "all_projects", False)
+            else (
+                getattr(core, "_PROJECT_OVERRIDE", None)
+                or getattr(args, "project", None)
+            )
         )
         resolver = getattr(client, "resolve_uuid_bridge", None)
         try:

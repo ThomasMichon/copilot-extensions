@@ -8,6 +8,7 @@ import json
 import shutil
 import socket
 import subprocess
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -451,7 +452,7 @@ def test_sender_label_timeout_and_sanitization_and_real_inbox_send(
 
     tmp_db.execute_write("DELETE FROM live_sessions")
     tmp_db.execute_write("DELETE FROM live_messages")
-    monkeypatch.undo()
+    monkeypatch.setattr(socket, "gethostname", lambda: "local-box")
     _isolate_unmanaged(monkeypatch)
     api.post(
         "/api/v1/live-sessions",
@@ -964,4 +965,237 @@ def test_local_host_alias_stays_on_local_admission_for_initial_and_keyed_sends(
     assert out["session_id"] == UUID_A
     rows = tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))
     assert len(rows) == 1 and rows[0]["body"] == "via local alias"
+
+
+def test_all_projects_overrides_explicit_project_for_bare_uuid_send(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    _isolate_unmanaged(monkeypatch)
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "proj-b"},
+    )
+    client = BridgeClient("http://fixture", token="fixture")
+    seen_projects: list[str | None] = []
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    def resolve_uuid(_sid: str, **kw: Any) -> dict[str, Any]:
+        seen_projects.append(kw.get("project"))
+        return {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="proj-b"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        }
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "resolve_uuid_bridge", resolve_uuid)
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+
+    cli.main(["--json", "--project", "proj-a", "send", UUID_A, "cross project", "--all-projects"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["accepted"] is True
+    assert seen_projects == [None]
+
+
+@pytest.mark.asyncio
+async def test_local_evidence_expiring_during_remote_collection_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import (
+        bridge_declared_fleet,
+        bridge_fleet_inventory,
+        bridge_inventory,
+    )
+
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fresh_snapshot(age: float = 1.0, budget: float = 10.0) -> dict[str, Any]:
+        return {
+            "availability": "available",
+            "state": "within_budget",
+            "health": "healthy",
+            "age_seconds": age,
+            "budget_s": budget,
+        }
+
+    async def fake_local(_request: Any, **_kw: Any) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "host": "local-box",
+            "complete": True,
+            "complete_strict": True,
+            "source_freshness_version": 1,
+            "freshness_sample_offset_s": 0.0,
+            "sources": {
+                "managed": fresh_snapshot(),
+                "session_host": fresh_snapshot(),
+                "standalone_session_host": fresh_snapshot(),
+                "extension": fresh_snapshot(),
+                "worktrees": {
+                    "completeness": "complete",
+                    "freshness": "fresh",
+                    "sources": {"demo": fresh_snapshot()},
+                },
+            },
+            "bridges": [],
+        }
+
+    async def fake_observe(_req: Any, hosts: list[str], **_kw: Any) -> dict[str, dict[str, Any]]:
+        assert hosts == ["host-b"]
+        # Advance clock past the local 10s freshness budget while remote collection runs.
+        clock[0] = 125.0
+        return {
+            "host-b": {
+                "version": 1,
+                "availability": "available",
+                "complete": True,
+                "complete_strict": True,
+                "identity_complete": True,
+                "source_freshness_version": 1,
+                "freshness_sample_offset_s": 0.0,
+                "sources": {
+                    "managed": fresh_snapshot(budget=60.0),
+                    "session_host": fresh_snapshot(budget=60.0),
+                    "standalone_session_host": fresh_snapshot(budget=60.0),
+                    "extension": fresh_snapshot(budget=60.0),
+                    "worktrees": {
+                        "completeness": "complete",
+                        "freshness": "fresh",
+                        "sources": {"demo": fresh_snapshot(budget=60.0)},
+                    },
+                },
+                "bridges": [_row(UUID_A, host="host-b", machine="host-b")],
+            }
+        }
+
+    resolver = SimpleNamespace(
+        _local_machine=SimpleNamespace(key="local-box", ssh_environments=()),
+        _local_platform="linux",
+        machines={"local-box": SimpleNamespace(), "host-b": SimpleNamespace()},
+        topology_errors=(),
+        namespace_resolvers={},
+    )
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(bridge_inventory, "inventory", fake_local)
+    monkeypatch.setattr(
+        bridge_declared_fleet,
+        "declared_sources",
+        lambda _state, _excluded: (["local-box", "host-b"], {}, {"complete": True}),
+    )
+    monkeypatch.setattr(bridge_fleet_inventory, "_observe_hosts", fake_observe)
+
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(resolver=resolver)))
+    with pytest.raises(BridgeSelectionError) as exc:
+        await resolve_uuid_inventory(req, UUID_A)
+    assert (exc.value.status, exc.value.reason) == (503, "bridge_inventory_incomplete")
+
+
+def test_keyed_workspace_retry_pins_sender_and_reply_to_after_lookup_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    from agent_bridge import provider_process
+
+    _isolate_unmanaged(monkeypatch)
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": "live-ws-1", "machine": "local-box", "worktree_id": "workspace-a", "repo": "demo"},
+    )
+    monkeypatch.delenv("USER", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: (_ for _ in ()).throw(OSError("no host")))
+
+    client = BridgeClient("http://fixture", token="fixture")
+    attempt = 0
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        nonlocal attempt
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        result = response.json()
+        if method == "POST":
+            attempt += 1
+            if attempt == 1:
+                raise BridgeClientError(500, "lost response after commit")
+        return result
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_bridge",
+        lambda *_a, **_kw: {
+            "bridge": {
+                "status": "running",
+                "session_id": "live-ws-1",
+                "registered_session_id": "live-ws-1",
+                "managed_session_id": None,
+            }
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-worktrees")
+    monkeypatch.setattr(
+        provider_process,
+        "run_captured",
+        lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=argv, timeout=8)),
+    )
+
+    with pytest.raises(SystemExit) as first_exc:
+        cli.main([
+            "--json", "--project", "demo", "send", "workspace-a", "retry workspace",
+            "--caller", "explicit-caller", "--key", "ws-retry-1",
+        ])
+    assert first_exc.value.code == 70
+    capsys.readouterr()
+
+    # Worktree lookup recovers on retry; pinned sender/reply-to keep duplicate match intact.
+    monkeypatch.setattr(
+        cli,
+        "_worktrees_get",
+        lambda k: "/work/wt-recovered" if k == "worktree-dir" else (
+            "host/demo/wt-recovered" if k == "owner-ref" else None
+        ),
+    )
+    cli.main([
+        "--json", "--project", "demo", "send", "workspace-a", "retry workspace",
+        "--caller", "explicit-caller", "--key", "ws-retry-1",
+    ])
+    second_out = json.loads(capsys.readouterr().out)
+    assert second_out["outcome"] == "duplicate"
+    assert len(tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id='live-ws-1'")) == 1
+
 

@@ -369,6 +369,26 @@ def _normalized_send_request(
     }
 
 
+def _pin_live_inbox_fields(
+    identity: dict[str, Any],
+    args: argparse.Namespace,
+    core: Any,
+    client: Any | None,
+    *,
+    include_reply_to: bool,
+) -> None:
+    sender_fn = getattr(core, "_live_sender_label", None)
+    if callable(sender_fn):
+        identity["effective_sender"] = sender_fn(args)
+    if include_reply_to and client is not None:
+        from .live_peer_address import caller_reply_address
+        from .session_targeting_cli import _cached_caller_worktree_handle
+
+        identity["effective_reply_to"] = caller_reply_address(
+            args, lambda: client, lambda: _cached_caller_worktree_handle(args),
+        )
+
+
 def _select_send_admission_identity(
     args: argparse.Namespace,
     core: Any,
@@ -424,16 +444,9 @@ def _select_send_admission_identity(
                     not bridge_info.get("managed_session_id")
                     and bridge_info.get("registered_session_id") == bridge_info["session_id"]
                 ):
-                    sender_fn = getattr(core, "_live_sender_label", None)
-                    if callable(sender_fn):
-                        identity["effective_sender"] = sender_fn(args)
-                    if not resolved_host:
-                        from .live_peer_address import caller_reply_address
-                        from .session_targeting_cli import _cached_caller_worktree_handle
-
-                        identity["effective_reply_to"] = caller_reply_address(
-                            args, lambda: client, lambda: _cached_caller_worktree_handle(args),
-                        )
+                    _pin_live_inbox_fields(
+                        identity, args, core, client, include_reply_to=not resolved_host,
+                    )
                 return identity
             return None
         with contextlib.suppress(Exception):
@@ -467,14 +480,26 @@ def _select_send_admission_identity(
                             )
                         )
                     ):
-                        return {"kind": "bridge", "bridge_row": dict(resolved_bridge)}
+                        ws_identity: dict[str, Any] = {
+                            "kind": "bridge",
+                            "bridge_row": dict(resolved_bridge),
+                        }
+                        if (
+                            not resolved_bridge.get("managed_session_id")
+                            and resolved_bridge.get("registered_session_id")
+                            == resolved_bridge["session_id"]
+                        ):
+                            _pin_live_inbox_fields(
+                                ws_identity, args, core, client, include_reply_to=not host,
+                            )
+                        return ws_identity
             else:
                 resolve_live = getattr(client, "resolve_live_session", None)
                 if callable(resolve_live):
                     live = resolve_live(target_str)
                     if isinstance(live, Mapping) and isinstance(live.get("session_id"), str):
                         caller_exp = getattr(args, "expected_session_id", None)
-                        return {
+                        live_identity: dict[str, Any] = {
                             "kind": "live_session",
                             "session_id": live["session_id"],
                             "expected_session_id": (
@@ -483,8 +508,14 @@ def _select_send_admission_identity(
                                 else None
                             ),
                         }
+                        _pin_live_inbox_fields(
+                            live_identity, args, core, client, include_reply_to=True,
+                        )
+                        return live_identity
     if target_str.startswith("live:"):
-        return {"kind": "live_peer", "target": target_str}
+        peer_identity: dict[str, Any] = {"kind": "live_peer", "target": target_str}
+        _pin_live_inbox_fields(peer_identity, args, core, None, include_reply_to=False)
+        return peer_identity
     return None
 
 
@@ -500,10 +531,6 @@ def _bind_args_to_admission_identity(
         bound._pinned_bridge_row = dict(identity["bridge_row"])
         if "resolved_host" in identity:
             bound._pinned_resolved_host = identity.get("resolved_host")
-        if isinstance(identity.get("effective_sender"), str) and identity["effective_sender"]:
-            bound._pinned_sender = identity["effective_sender"]
-        if "effective_reply_to" in identity:
-            bound._pinned_reply_to = identity.get("effective_reply_to")
     elif kind == "live_session" and isinstance(identity.get("session_id"), str):
         sid = identity["session_id"]
         caller_exp = identity.get("expected_session_id")
@@ -526,6 +553,11 @@ def _bind_args_to_admission_identity(
     elif kind == "native_bound" and isinstance(identity.get("expected_native_session_id"), str):
         bound.target = str(identity.get("target") or args.target)
         bound.expected_native_session_id = identity["expected_native_session_id"]
+    if kind in ("bridge", "live_session", "live_peer"):
+        if isinstance(identity.get("effective_sender"), str) and identity["effective_sender"]:
+            bound._pinned_sender = identity["effective_sender"]
+        if "effective_reply_to" in identity:
+            bound._pinned_reply_to = identity.get("effective_reply_to")
     return bound
 
 
