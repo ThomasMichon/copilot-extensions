@@ -149,7 +149,7 @@ def _make_facade(
     db: Database | None = None,
     acp_client: Any | None = None,
 ) -> CoreV2SessionFacade:
-    async def _attach(_h: str, _p: int, _reg: HostRegistration, _target: Any) -> _Attachment:
+    async def _attach(_h: Any, _p: int | None, _reg: HostRegistration, _target: Any) -> _Attachment:
         return _Attachment(client=host)
 
     engine = SessionEngine(
@@ -837,7 +837,7 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
 
     flaky_drivers: list[_FlakyConnectDriver] = []
 
-    async def _attach_conn(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+    async def _attach_conn(_h: Any, _p: int | None, _r: HostRegistration, _t: Any) -> _Attachment:
         return _Attachment(client=host)
 
     def _make_flaky(conn: ConnectedHost) -> _FlakyConnectDriver:
@@ -1081,7 +1081,7 @@ async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
             await release.wait()
             return await super().connect(adopt=adopt)
 
-    async def _att(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+    async def _att(_h: Any, _p: int | None, _r: HostRegistration, _t: Any) -> _Attachment:
         return _Attachment(client=host)
 
     eng_sw = SessionEngine(
@@ -1428,7 +1428,7 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
         async def close(self) -> None:
             await self._connected.close()
 
-    async def _att_fn(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+    async def _att_fn(_h: Any, _p: int | None, _r: HostRegistration, _t: Any) -> _Attachment:
         return _Attachment(client=host)
 
     eng_att = SessionEngine(
