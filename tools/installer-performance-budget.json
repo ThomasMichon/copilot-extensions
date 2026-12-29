@@ -15,10 +15,6 @@
     "deadline": {
       "wheel_deadline_clamps_child_timeout": 1
     },
-    "io": {
-      "closed_wheel_freeze_hash_passes": 3,
-      "closed_wheel_include_generated": 1
-    },
     "plugin_scripts": {
       "max_plugin_scripts_py_files": 408,
       "total_scripts_bytes": 27340100,

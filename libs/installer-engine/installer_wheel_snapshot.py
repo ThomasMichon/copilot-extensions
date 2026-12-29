@@ -666,3 +666,43 @@ def open_wheel_snapshot(
         snapshot.verify()
         yield snapshot
         snapshot.verify()
+
+
+_FileSig = tuple[int, int, int, int, int]
+
+
+def snapshot_regular_file_sigs(
+    files: tuple[Path, ...], *, native_path: Callable[[Path], str],
+) -> dict[Path, _FileSig]:
+    """Capture immutable-source regular-file stat signatures for single-pass closed-wheel freezes."""
+    sigs: dict[Path, _FileSig] = {}
+    for source in files:
+        info = Path(native_path(source)).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Runtime input file is not ordinary: {source}")
+        sigs[source] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
+    return sigs
+
+
+def verify_frozen_file_sigs(
+    files: tuple[Path, ...],
+    before_sigs: Mapping[Path, _FileSig],
+    offsets: Mapping[Path, tuple[int, int]],
+    *,
+    common: Path,
+    destination: Path,
+    native_path: Callable[[Path], str],
+    check_time: Callable[[], None],
+) -> None:
+    """Confirm closed-wheel source signatures and written destination sizes stayed unchanged."""
+    for source in files:
+        check_time()
+        info = Path(native_path(source)).lstat()
+        after_sig = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, info.st_dev)
+        if not stat.S_ISREG(info.st_mode) or after_sig != before_sigs[source] or offsets[source][1] != info.st_size:
+            raise RuntimeError("Runtime input content changed while freezing inputs")
+        target = destination / source.relative_to(common)
+        target_info = Path(native_path(target)).lstat()
+        if not stat.S_ISREG(target_info.st_mode) or target_info.st_size != offsets[source][1]:
+            raise RuntimeError("Runtime input content changed while freezing inputs")
+

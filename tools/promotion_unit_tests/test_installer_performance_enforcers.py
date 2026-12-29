@@ -191,6 +191,90 @@ def test_enforcer2_closed_wheel_freeze_hash_amplification_within_budget(
         assert generated_hashed <= 1
 
 
+def test_enforcer2_closed_wheel_freeze_retains_dist_and_build_and_detects_mid_freeze_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _load_installer_engine(monkeypatch)
+    plugin = tmp_path / "source" / "demo-plugin"
+    (plugin / "src" / "demo_plugin" / "__pycache__").mkdir(parents=True)
+    (plugin / ".pytest_cache").mkdir(parents=True)
+    (plugin / "dist").mkdir(parents=True)
+    (plugin / "build").mkdir(parents=True)
+    (plugin / "pyproject.toml").write_text(
+        '[project]\nname = "demo-plugin"\nversion = "1.0.0"\ndependencies = []\n',
+        encoding="utf-8",
+    )
+    (plugin / "src" / "demo_plugin" / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (plugin / "src" / "demo_plugin" / "__pycache__" / "mod.cpython-312.pyc").write_bytes(b"pyc")
+    (plugin / ".pytest_cache" / "state").write_text("cache\n", encoding="utf-8")
+    (plugin / "dist" / "legacy.whl").write_bytes(b"whl-bytes")
+    (plugin / "build" / "artifact.bin").write_bytes(b"build-bytes")
+
+    class _InlineExecutor:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _InlineExecutor:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+            fut: Future[Any] = Future()
+            try:
+                fut.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                fut.set_exception(exc)
+            return fut
+
+    def _serial_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        return results
+
+    fingerprint_mod = engine.runtime._runtime_component("versioned_runtime_fingerprint")
+    monkeypatch.setattr(fingerprint_mod, "ThreadPoolExecutor", _InlineExecutor)
+    monkeypatch.setattr(engine, "_bounded_content_map", _serial_map)
+
+    dest = tmp_path / "frozen-ok"
+    frozen = engine.freeze_inputs(plugin, dest, closed_wheel_source=True)
+    assert (frozen.plugin / "dist" / "legacy.whl").read_bytes() == b"whl-bytes"
+    assert (frozen.plugin / "build" / "artifact.bin").read_bytes() == b"build-bytes"
+    assert not (frozen.plugin / "src" / "demo_plugin" / "__pycache__").exists()
+    assert not (frozen.plugin / ".pytest_cache").exists()
+
+    # Mutating a source file mid-freeze must fail closed and remove the partial destination.
+    target_src = plugin / "src" / "demo_plugin" / "__init__.py"
+    mutated = {"done": False}
+
+    def _mutating_map(
+        fn: Any, items: Any, *, on_result: Any = None, **_kwargs: Any,
+    ) -> list[Any]:
+        results: list[Any] = []
+        for item in items:
+            if not mutated["done"]:
+                mutated["done"] = True
+                target_src.write_text("VALUE = 999999\n", encoding="utf-8")
+            result = fn(item)
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
+        return results
+
+    monkeypatch.setattr(engine, "_bounded_content_map", _mutating_map)
+    bad_dest = tmp_path / "frozen-mutated"
+    with pytest.raises(RuntimeError, match="Runtime input content changed while freezing inputs"):
+        engine.freeze_inputs(plugin, bad_dest, closed_wheel_source=True)
+    assert not bad_dest.exists()
+
+
 # ── Enforcer 3: Preflight subprocess-hop & -B cold-spawn accounting gate ────
 
 
