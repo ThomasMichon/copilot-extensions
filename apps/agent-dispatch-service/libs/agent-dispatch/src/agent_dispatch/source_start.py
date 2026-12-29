@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import importlib.util
 import inspect
@@ -200,6 +200,7 @@ def run_coordinator(
     start_if_missing: bool = True,
     confirm_inactive: Callable[[dict[str, Any]], bool] | None = None,
     expected_table: dict[str, Any] | None = None,
+    allow_legacy_loopback_incumbent: bool = False,
 ) -> dict[str, Any]:
     from types import SimpleNamespace
     from zdd import breadcrumb, routing
@@ -318,17 +319,24 @@ def run_coordinator(
             return _route_owner_state(old) == "matching"
         return process_start_time(old.pid) == old.process_start_time
 
+    incumbent_identity = identity
+
+    def predecessor_probe(host: str, port: int) -> bool:
+        if old is None or old.version is None or (host, port) != (old.client_host, old.port) or not old_is_live():
+            return False
+        handle = SimpleNamespace(pid=old.pid, poll=lambda: None if old_is_live() else 0)
+        return accept_readiness(
+            read_health(host, port), handle=handle, version=old.version, config_identity=incumbent_identity,
+        )
+
     def probe(host: str, port: int, *, active: bool = False) -> bool:
-        payload = read_health(host, port)
+        if old is not None and (host, port) == (old.client_host, old.port):
+            return not active and predecessor_probe(host, port)
         handle = handles.get(port)
         if handle is None:
-            if old is None or not old.process_start_time:
-                return False
-            handle = SimpleNamespace(
-                pid=old.pid, poll=lambda: None if old_is_live() else 0,
-            )
+            return False
         return accept_readiness(
-            payload, handle=handle, version=__version__, config_identity=identity, active=active,
+            read_health(host, port), handle=handle, version=__version__, config_identity=identity, active=active,
             expected_behavior=behavior,
             expected_data_auth=None if start_if_missing else token is not None,
         )
@@ -340,11 +348,17 @@ def run_coordinator(
         )
         if old.version is None:
             raise RuntimeError("incumbent coordinator version is unconfirmed")
+        if start_if_missing and allow_legacy_loopback_incumbent:
+            from .config import DEFAULT_HOST
+
+            # Older Windows source installs used loopback instead of automatic WSL binding.
+            if old.bind == DEFAULT_HOST and cfg.host != DEFAULT_HOST:
+                incumbent_identity = config_identity(replace(cfg, host=DEFAULT_HOST), base_dir=install_dir())
         if not accept_readiness(
-            payload, handle=handle, version=old.version, config_identity=identity, active=True,
+            payload, handle=handle, version=old.version, config_identity=incumbent_identity, active=True,
         ):
             raise RuntimeError("incumbent effective configuration or native ownership is unconfirmed")
-        if old.version == __version__ and (
+        if incumbent_identity == identity and old.version == __version__ and (
             start_if_missing or (
                 payload.get("runtime_behavior_identity_v1") == behavior
                 and data_auth_matches(payload, token is not None)
@@ -438,11 +452,7 @@ def run_coordinator(
                 return {"exit_confirmed": True, "reason": "already-exited"}
             if state != "matching":
                 raise RuntimeError("coordinator predecessor identity is unconfirmed")
-            previous = read_health(endpoint.client_host, endpoint.port)
-            handle = SimpleNamespace(pid=endpoint.pid, poll=lambda: None if old_is_live() else 0)
-            if not accept_readiness(
-                previous, handle=handle, version=endpoint.version, config_identity=identity,
-            ):
+            if not predecessor_probe(endpoint.client_host, endpoint.port):
                 raise RuntimeError("coordinator predecessor health is unconfirmed")
             successor(active)
             with selected_client(endpoint_url(endpoint.client_host, endpoint.port), remaining()) as client:
@@ -481,6 +491,7 @@ def run_coordinator(
     orchestrator = CutoverOrchestrator(
         routing_root, bind="::" if cfg.host == "[::]" else cfg.host,
         version=__version__, spawn_passive=spawn, health_check=probe,
+        predecessor_health_check=predecessor_probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
         preserve_raw_active=old is None,
@@ -894,12 +905,15 @@ def ensure_supervisor(
 
 
 def command(args: argparse.Namespace) -> int:
-    from .config import load_config, routing_dir
+    from .config import DEFAULT_HOST, load_config, routing_dir
+    from .coordinator_cli import _cmd_cutover
     from .install_paths import (
         capture_service_environment, capture_supervisor_environment,
-        coordinator_config_identity, resolve_plan_supervisor_environment, temporary_environment,
+        coordinator_config_identity, coordinator_host_pin, resolve_plan_supervisor_environment,
+        temporary_environment,
     )
     from .installation_policy import windows_policy
+    from .netinfo import resolve_coordinator_bind_host
     from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
 
     # A footprint switch defers supervisors until it commits: they start autonomous
@@ -922,14 +936,10 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
-    coord_id = coordinator_config_identity(
-        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
-    )
-    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
     plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
-    supervisor_env = base_supervisor_env
     if supervise:
-        with temporary_environment(base_supervisor_env):
+        planning_env = capture_supervisor_environment(root, base=previous, service_env=captured)
+        with temporary_environment(planning_env):
             shared_activation = None
             try:
                 from ._registrar_plugin_cache import reconcile_stale_dropins_with_activation
@@ -938,16 +948,30 @@ def command(args: argparse.Namespace) -> int:
                 pass
             plan_kwargs: dict[str, Any] = {"activation_report": shared_activation} if shared_activation is not None else {}
             plan = supervisor_plan(root, **plan_kwargs) if policy["primary_start_supervisor"] else supervisor_plan(root, profiles_only=True, **plan_kwargs)
+    if not policy["start_coordinator"] and (plan is None or isinstance(plan, ClassicStartupPlan) and not plan.profiles):
+        return 0
+    bind_host = resolve_coordinator_bind_host(
+        DEFAULT_HOST, coordinator_host_pin(captured), env=captured, retry=False,
+    )
+    coord_id = coordinator_config_identity(
+        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
+        bind_host=bind_host,
+    )
+    supervisor_env: dict[str, str] | None = None
+    if supervise:
+        base_supervisor_env = capture_supervisor_environment(
+            root, base=previous, service_env=captured, coordinator_identity=coord_id,
+        )
+        with temporary_environment(base_supervisor_env):
             supervisor_env = resolve_plan_supervisor_environment(
                 root, plan, base=previous, service_env=captured, coordinator_identity=coord_id, default_env=base_supervisor_env,
             )
     result = 0
     if policy["start_coordinator"]:
-        from .coordinator_cli import _cmd_cutover
         with temporary_environment(captured):
             result = _cmd_cutover(
                 argparse.Namespace(json=True, health_timeout=60.0, drain_timeout=60.0, force=False, recover=False),
-                source_replacement=True, source_environment=captured,
+                source_replacement=True, source_environment=captured, source_bind_host=bind_host,
             )
     if result != 0:
         return result

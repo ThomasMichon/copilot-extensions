@@ -880,9 +880,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             daemon._self_update_last_spawn = daemon.clock()
             try:
                 from .config import load_config
-                from .install_paths import (
-                    SUPERVISOR_PROFILE_SOURCE_ENV, _get_env_key, successor_supervisor_environment,
-                )
+                from .install_paths import SUPERVISOR_PROFILE_SOURCE_ENV, _get_env_key, successor_supervisor_environment
                 from .registrar_discovery import _parse_env_file
                 from .source_start import config_identity
 
@@ -901,6 +899,10 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
                     root, load_config_fn=load_config, config_identity_fn=config_identity,
                     profile_values=profile_values, profile_name=profile_name,
                 )
+            except (OSError, RuntimeError, ValueError):
+                log.warning("source supervisor launch preparation failed; retry deferred to cooldown", exc_info=True)
+                return False
+            try:
                 child = spawn_candidate(
                     target, list(daemon._self_update_argv), root=root, version=version,
                     profile_binding=binding_env, env=child_env,
