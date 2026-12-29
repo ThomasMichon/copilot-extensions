@@ -585,6 +585,77 @@ def test_cancellable_subprocess_preserves_cleanup_error_and_live_job_on_failure(
     assert fake_job.closed is False
 
 
+def test_parallel_workers_serialize_shared_borrowed_custody_ipc_round_trips(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import importlib
+    import os
+    import time
+    from agent_worktrees import _update_parallel, installer_run
+
+    participant_mod: Any = importlib.import_module("update_driver.participant")
+
+    # Simulate a shared BorrowedCustody IPC pipe where an interleaved _send/_receive
+    # would pop another worker's nonce and fail with ParticipantError.
+    in_flight = 0
+    overlap_detected = False
+    pending_nonces: list[str] = []
+
+    def _fake_send(_conn: Any, frame: dict[str, Any]) -> None:
+        nonlocal in_flight, overlap_detected
+        in_flight += 1
+        if in_flight > 1:
+            overlap_detected = True
+        pending_nonces.append(str(frame["nonce"]))
+        time.sleep(0.03)
+
+    def _fake_receive(_conn: Any) -> dict[str, Any]:
+        nonlocal in_flight
+        nonce = pending_nonces.pop(0)
+        in_flight -= 1
+        return {"valid": True, "nonce": nonce}
+
+    monkeypatch.setattr(participant_mod, "_send", _fake_send)
+    monkeypatch.setattr(participant_mod, "_receive", _fake_receive)
+
+    custody = object.__new__(participant_mod.BorrowedCustody)
+    custody._connection = object()
+    custody._process_id = os.getpid()
+    custody._transport = "fixture-transport"
+    custody._source_environ = None
+    custody._scope_token = None
+    custody._execution_failed = False
+    custody.root = tmp_path
+    custody.request_id = "req-1"
+
+    token = participant_mod._current_custody.set((custody, "fixture-transport"))
+    barrier = threading.Barrier(3, timeout=5.0)
+    observed: list[dict[str, str]] = []
+
+    def _worker_step(_step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        barrier.wait()
+        env = installer_run._participant_environment()
+        observed.append(env)
+        return "OK"
+
+    monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLELISM", "3")
+    plan = (
+        update_runtime_plan.RuntimeUpdateStep("agent-a", "runtime_reconcile", tmp_path / "a", runtime_root=tmp_path / "rt-a"),
+        update_runtime_plan.RuntimeUpdateStep("agent-b", "runtime_reconcile", tmp_path / "b", runtime_root=tmp_path / "rt-b"),
+        update_runtime_plan.RuntimeUpdateStep("agent-c", "runtime_reconcile", tmp_path / "c", runtime_root=tmp_path / "rt-c"),
+    )
+    try:
+        outcomes, error = _update_parallel.execute_planned_steps(plan, _worker_step, parallel=True)
+    finally:
+        participant_mod._current_custody.reset(token)
+
+    assert error is None
+    assert len(outcomes) == 3
+    assert len(observed) == 3
+    assert all("fixture-transport" in env.values() for env in observed)
+    assert overlap_detected is False
+
+
 def test_update_events_record_and_diagnostics_are_thread_safe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

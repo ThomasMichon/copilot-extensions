@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -427,6 +428,17 @@ def _run_with_resources(
         )
 
 
+_CUSTODY_LOCK = threading.Lock()
+
+
+def _participant_environment() -> dict[str, str]:
+    """Serialize shared ``BorrowedCustody`` IPC round trips across parallel workers."""
+    from update_driver import participant_environment
+
+    with _CUSTODY_LOCK:
+        return dict(participant_environment())
+
+
 def _run_posix_owned(
     argv: Sequence[str], *, cwd: Path | None, env: Mapping[str, str], deadline_s: float,
     target_version: str | None, receipt: Callable[[], str | None] | None,
@@ -435,11 +447,10 @@ def _run_posix_owned(
 ) -> InstallerRun:
     from agent_procutil import SyncProcessLaunchError
     from agent_procutil.owned_process import OwnedCleanupError, _PreparationTimeout, run_owned
-    from update_driver import participant_environment
 
     started = time.monotonic()
     try:
-        env = {**env, **participant_environment()}
+        env = {**env, **_participant_environment()}
         fds = (
             {name: spool.fileno() for name, spool in spools.items()} if spools is not None
             else {name: output_fd for name in ("stdout", "stderr")} if output_fd is not None
@@ -512,9 +523,14 @@ def _run_installer(
         raise ValueError("installer output_fd and log are mutually exclusive")
     if require_tree_exit and os.name != "nt":
         raise ValueError("confirmed process-tree exit requires a Windows Job")
-    from update_driver import participant_environment
+    helper = globals().get("_participant_environment")
+    if callable(helper):
+        participant_env = helper()
+    else:
+        from update_driver import participant_environment
 
-    env = {**env, **participant_environment()}
+        participant_env = dict(participant_environment())
+    env = {**env, **participant_env}
     decoders = {name: codecs.getincrementaldecoder("utf-8")(errors="replace")
                 for name in ("stdout", "stderr")}
     pending = {"stdout": "", "stderr": ""}
