@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from .control_authority import ControlAuthority, as_control_authority
 from .control_authority import ControlTokenLike as ControlTokenLike
 from .control_token import scoped_control_token as scoped_control_token
+from .local_control_ipc import LOCAL_OS_PEER_SCOPE_KEY, LocalOSPeer
 from .task_scope import TASK_SCOPE_HEADER, TaskScopeTokenError, verify_task_scope_token
 from .task_closeout_authority import CLOSEOUT_ROUTES
 
@@ -107,6 +108,11 @@ def _make_auth(token: str | None, control_token: str | ControlAuthority | None) 
                     request.path_params["task_id"], None,
                 )
             return
+        peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
+        if isinstance(peer, LocalOSPeer) and peer.authenticated and creds is None:
+            request.state.local_os_peer = peer
+            request.state.data_token_match_v1 = False
+            return
         data_token_match = bool(
             token and creds is not None and secrets.compare_digest(creds.credentials, token)
         )
@@ -136,7 +142,25 @@ def _make_control_auth(
     bearer = HTTPBearer(auto_error=False)
     authority = as_control_authority(control_token)
 
-    def check(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:  # noqa: B008
+    def check(
+        request: Request,
+        creds: HTTPAuthorizationCredentials | None = Depends(bearer),  # noqa: B008
+    ) -> None:
+        if TASK_SCOPE_HEADER in request.headers:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": f"{code_prefix}_forbidden",
+                    "operation": operation,
+                    "reason": "task_scope_not_allowed",
+                    "message": "route does not accept task authority",
+                    "retryable": False,
+                },
+            )
+        peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
+        if isinstance(peer, LocalOSPeer) and peer.authenticated and creds is None:
+            request.state.local_os_peer = peer
+            return
         control = authority.current() if authority.configured else None
         if control is None:
             configured = authority.configured

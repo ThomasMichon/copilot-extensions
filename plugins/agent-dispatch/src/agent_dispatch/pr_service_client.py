@@ -494,6 +494,8 @@ class PRServiceClient:
             if self._credential_runner is not None:
                 proc = self._credential_runner(self.config.credential_command, timeout)
             else:
+                from .local_control_ipc import strip_control_credential_env
+
                 proc = subprocess.run(
                     list(self.config.credential_command),
                     stdin=subprocess.DEVNULL,
@@ -503,6 +505,7 @@ class PRServiceClient:
                     errors="replace",
                     check=False,
                     timeout=timeout,
+                    env=strip_control_credential_env(os.environ),
                     **no_window_kwargs(),
                 )
         except (subprocess.TimeoutExpired, OSError):

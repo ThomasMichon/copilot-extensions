@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 
@@ -61,10 +61,12 @@ def load_grant(
             spec.get("cwd"),
             bind_relative_executable=True,
         )
+        from ..local_control_ipc import strip_control_credential_env
+
         completed = runner(
             command,
             cwd=cwd,
-            env={**os.environ, **(spec.get("env") or {})},
+            env=strip_control_credential_env({**os.environ, **(spec.get("env") or {})}),
             timeout=config.get("timeout_seconds", 30),
             check=False,
             capture_output=True,
@@ -143,5 +145,5 @@ def create_or_observe(
             raise ValueError("managed emission cannot adopt the existing dedup occupant")
         # Discovery can advance while the same goal is still owned. Observe its
         # original request, rather than replaying that request with changed bytes.
-        return task
-    return client.create(title, **fields, **grant)
+        return cast(dict[str, Any], task)
+    return cast(dict[str, Any], client.create(title, **fields, **grant))

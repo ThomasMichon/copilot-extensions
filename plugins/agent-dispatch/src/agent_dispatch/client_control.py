@@ -25,15 +25,104 @@ from .client_errors import DispatchError
 ControlTokenSource = str | Callable[[], str | None] | None
 
 
+def register_control_token_flags(parser: argparse.ArgumentParser) -> None:
+    """Register remote/TCP control-bearer CLI flags (non-env surfaces preferred)."""
+    parser.add_argument(
+        "--control-token",
+        help=(
+            "separate control bearer for remote/TCP endpoints (prefer "
+            "--control-token-file, --control-token-stdin, or --control-token-vault-ref; "
+            "local same-user control uses OS-authenticated local IPC automatically)"
+        ),
+    )
+    parser.add_argument(
+        "--control-token-file",
+        help="path to a protected file (0600 on POSIX) holding a remote/TCP control bearer",
+    )
+    parser.add_argument(
+        "--control-token-stdin",
+        action="store_true",
+        help="read a remote/TCP control bearer line from stdin (STDIO pipe, never argv/env)",
+    )
+    parser.add_argument(
+        "--control-token-vault-ref",
+        help="agent-vault entry reference resolved directly on demand for remote/TCP control",
+    )
+
+
+def has_explicit_control_flag(args: object) -> bool:
+    return bool(
+        getattr(args, "control_token", None)
+        or getattr(args, "control_token_file", None)
+        or getattr(args, "control_token_stdin", False)
+        or getattr(args, "control_token_vault_ref", None)
+    )
+
+
+def local_control_transport_for_args(
+    args: object, *, use_shared_control: bool,
+) -> Any | None:
+    """Return an OS-authenticated local control transport when targeting the local coordinator."""
+    if (
+        use_shared_control
+        or getattr(args, "url", None)
+        or getattr(args, "shared", False)
+        or has_explicit_control_flag(args)
+    ):
+        return None
+    if os.environ.get("AGENT_DISPATCH_URL") or os.environ.get("AGENT_DISPATCH_ENDPOINT"):
+        return None
+    from . import config as cfg_mod
+    from .local_control_ipc import LocalControlIPCTransport, discover_local_control_endpoint
+
+    if cfg_mod.wsl_windows_client():
+        return None
+    ep = discover_local_control_endpoint(
+        cfg_mod.run_dir(), routing_directory=cfg_mod.routing_dir(),
+    )
+    if ep is None:
+        return None
+    return LocalControlIPCTransport(ep)
+
+
 def control_token_source(
     args: object, resolve: Callable[[], str | None], *, shared: bool = False,
 ) -> ControlTokenSource:
-    """An explicit ``--control-token``, else ``resolve``, deferred only for a fetch command.
+    """Resolve control authority from non-env CLI surfaces first, then debug/test-hook env.
 
-    A direct value (or no configured source) costs nothing, so it is resolved
-    now; only ``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN_COMMAND`` is postponed
-    until the first control call.
+    Precedence:
+    1. ``--control-token-file`` (protected file, never argv/env)
+    2. ``--control-token-stdin`` (STDIO pipe, never argv/env)
+    3. ``--control-token-vault-ref`` (deferred direct ``agent-vault`` lookup)
+    4. ``--control-token`` (legacy explicit CLI argument)
+    5. ``resolve`` (legacy debug/test-hook env override; deferred for fetch commands)
     """
+    from .local_control_ipc import (
+        read_control_token_file,
+        read_control_token_stdin,
+        resolve_control_token_vault_ref,
+    )
+
+    token_file = getattr(args, "control_token_file", None)
+    if token_file:
+        token, err = read_control_token_file(token_file)
+        if token is None:
+            raise DispatchError(400, err or "invalid --control-token-file")
+        return token
+    if getattr(args, "control_token_stdin", False):
+        token, err = read_control_token_stdin()
+        if token is None:
+            raise DispatchError(400, err or "invalid --control-token-stdin")
+        return token
+    vault_ref = getattr(args, "control_token_vault_ref", None)
+    if vault_ref:
+        ref = str(vault_ref)
+
+        def _fetch_vault_ref() -> str | None:
+            tok, _err = resolve_control_token_vault_ref(ref)
+            return tok
+
+        return _fetch_vault_ref
     explicit: str | None = getattr(args, "control_token", None)
     if explicit:
         return explicit

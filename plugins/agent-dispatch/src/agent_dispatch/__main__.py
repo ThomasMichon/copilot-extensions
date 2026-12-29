@@ -360,11 +360,17 @@ def _client(
         _resolve_client_target(args, read_only=True) if read_only else _resolve_client_target(args)
     )
     from .client_authority import client_authority
+    from .client_control import local_control_transport_for_args
 
     authority = client_authority(args)
     use_shared_control = bool(getattr(args, "shared", False)) or authority == "central" or (
         authority == "legacy" and shared_url() is not None and url == shared_url()
     )
+    local_transport = (
+        None if read_only else local_control_transport_for_args(args, use_shared_control=use_shared_control)
+    )
+    if local_transport is not None:
+        return DispatchClient("http://localhost", token=None, control_token=None, transport=local_transport)
     control = None if read_only else control_token_source(
         args, shared_control_token if use_shared_control else client_control_token,
         shared=use_shared_control,
@@ -669,14 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--url", help="coordinator base URL (default: AGENT_DISPATCH_URL or config)"
     )
     parser.add_argument("--token", help="bearer token (default: AGENT_DISPATCH_TOKEN)")
-    parser.add_argument(
-        "--control-token",
-        help=(
-            "separate managed-producer control bearer (default: "
-            "AGENT_DISPATCH_CONTROL_TOKEN, or AGENT_DISPATCH_CONTROL_TOKEN_COMMAND "
-            "to fetch it on demand)"
-        ),
-    )
+    from .client_control import register_control_token_flags
+    register_control_token_flags(parser)
     parser.add_argument(
         "--shared",
         action="store_true",

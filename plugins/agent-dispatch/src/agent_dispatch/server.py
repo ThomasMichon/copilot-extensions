@@ -53,6 +53,7 @@ _lifecycle_started = False
 # make a passive/demoted process seize them.
 _wake_route_owned = False
 _pending_discovery: Config | None = None
+_local_control_server: Any | None = None
 # Throttle for the missing-active self-heal probe below: this check runs on
 # every wake-drain poll (as often as every 0.25s while idle), but the probe it
 # triggers does a real socket connect, so it is rate-limited independently of
@@ -107,7 +108,10 @@ def _default_config() -> Config:
 
 
 def build_app(
-    cfg: Config | None = None, *, replay_consumer_factory: Callable[..., Any] | None = None,
+    cfg: Config | None = None,
+    *,
+    replay_consumer_factory: Callable[..., Any] | None = None,
+    local_control_ipc: bool = False,
 ) -> FastAPI:
     """Construct the coordinator; only a trusted embedding selects replay."""
     cfg = cfg or _default_config()
@@ -160,9 +164,10 @@ def build_app(
         cohort_sources=RegistrarSources(),
         pool_publication_enabled=cfg.pool_publication_enabled,
         periodic_relevance_interval=(
-            60.0 if as_control_authority(cfg.control_token).configured else 0.0
+            60.0 if (as_control_authority(cfg.control_token).configured or local_control_ipc) else 0.0
         ),
         consumer_telemetry=telemetry_policy,
+        local_control_ipc=local_control_ipc,
     )
     from .source_start import behavior_identity, config_identity
 
@@ -257,6 +262,11 @@ def advertise_endpoint(cfg: Config) -> Path | None:
     Best-effort -- a write failure only degrades discovery, never the server.
     Returns the file path or ``None``.
     """
+    if _local_control_server is not None:
+        try:
+            _local_control_server.advertise()
+        except Exception as exc:
+            log.warning("could not advertise local control endpoint (%s)", exc)
     try:
         return write_endpoint(run_dir(), "tcp", f"{cfg.host}:{cfg.port}")
     except OSError as exc:
@@ -497,7 +507,19 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                 "Docker bridge subnets only)",
                 cfg.host,
             )
-        app = build_app(cfg)
+        from .local_control_ipc import LocalControlServer, local_control_ipc_supported
+
+        local_ipc_enabled = local_control_ipc_supported()
+        app = build_app(cfg, local_control_ipc=local_ipc_enabled)
+        global _local_control_server
+        if local_ipc_enabled:
+            try:
+                _local_control_server = LocalControlServer(
+                    app, run_directory=run_dir(), version=__version__,
+                )
+            except Exception as exc:
+                log.warning("could not start OS-authenticated local control IPC (%s)", exc)
+                _local_control_server = None
         # Stage C: pre-bind the listening socket ourselves so we can capture the
         # OS-assigned port and advertise the *actual* endpoint before serving. Passing
         # the already-bound socket to uvicorn avoids a fixed-port reservation entirely.
@@ -616,6 +638,11 @@ def serve(cfg: Config | None = None, *, passive: bool = False, force: bool = Fal
                     _settle_federation(fed_runner, interrupted=sys.exc_info()[1])
             finally:
                 _pending_discovery = None
+                if _local_control_server is not None:
+                    try:
+                        _local_control_server.close()
+                    finally:
+                        _local_control_server = None
                 if route_published or _wake_route_owned or passive:
                     _clear_routing()
                     clear_endpoint(run_dir(), owner_pid=os.getpid())

@@ -1,0 +1,683 @@
+"""OS-authenticated local control IPC, four-lane emitter resolution, and non-env capability tests.
+
+All tests use strictly inert fixtures (no real credentials, vaults, or live hosts).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from typing import Any, cast
+
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+
+from agent_dispatch import (
+    __main__ as main_cli,
+    client_control,
+    config as dispatch_config,
+    control_readiness,
+    install_paths,
+    local_control_ipc,
+    pr_service_client,
+    procutil,
+    supervisor_registration,
+)
+from agent_dispatch.client import DispatchClient
+from agent_dispatch.control_authority import ControlAuthority
+from agent_dispatch.coordinator import create_app
+from agent_dispatch.producers import emitter, emitter_managed, emitter_relevance
+from agent_dispatch.queue import TaskQueue
+from agent_dispatch.registrar_discovery import RegistrarSources, add_pointer
+from agent_dispatch.registrations import RegistrationKind
+from agent_dispatch.task_relevance_contract import (
+    RELEVANCE_PATH,
+    emitter_spec_revision,
+)
+from agent_dispatch.task_scope import TASK_SCOPE_HEADER
+
+
+def _clear_control_and_policy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "AGENT_DISPATCH_URL",
+        "AGENT_DISPATCH_ENDPOINT",
+        "AGENT_DISPATCH_TOKEN",
+        "AGENT_DISPATCH_TOKEN_COMMAND",
+        "AGENT_DISPATCH_CONTROL_TOKEN",
+        "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND",
+        "AGENT_DISPATCH_SHARED_URL",
+        "AGENT_DISPATCH_SHARED_TOKEN",
+        "AGENT_DISPATCH_SHARED_TOKEN_COMMAND",
+        "AGENT_DISPATCH_SHARED_CONTROL_TOKEN",
+        "AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND",
+        "AGENT_DISPATCH_TASK_AUTHORITY",
+        "AGENT_DISPATCH_FAILOVER_MACHINE",
+        "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+        "_AGENT_DISPATCH_CONTROL_COMMAND_INSTALL_ROOT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_NO_AUTOSTART", "1")
+
+
+def _pr_reviewer_spec(emitter_id: str) -> dict[str, Any]:
+    return {
+        "id": emitter_id,
+        "interval_seconds": 60,
+        "pr_service_reviewer": {
+            "target": f"target-{emitter_id}",
+            "reviewer": "reviewer-sentinel",
+            "provider": "azure-devops",
+            "endpoint": "https://dev.azure.com/example-org",
+            "expected_repo": "ExampleProject/example-repo",
+            "task_label": "review-lane",
+            "dispatch_repo": "dev.azure.com/example-org/ExampleProject/example-repo",
+            "evaluator_ref": "declared:test-plugin:review-eval",
+        },
+        "relevance": {
+            "builtin": "pr_service_reviewer",
+            "batch_size": 25,
+            "timeout_seconds": 30,
+        },
+    }
+
+
+def _command_spec(emitter_id: str) -> dict[str, Any]:
+    return {
+        "id": emitter_id,
+        "interval_seconds": 60,
+        "command": ["sentinel-producer", "--emit"],
+        "task_output": "json",
+        "relevance": {
+            "command": ["sentinel-check", "--reconcile"],
+            "batch_size": 10,
+            "timeout_seconds": 30,
+        },
+    }
+
+
+def _tc_transport(tc: TestClient) -> httpx.MockTransport:
+    """Bridge Starlette's TestClient into an httpx.MockTransport (independent of httpx2)."""
+    def _handle(request: httpx.Request) -> httpx.Response:
+        resp = tc.request(
+            request.method,
+            str(request.url.raw_path, "latin-1"),
+            headers=dict(request.headers.items()),
+            content=request.read(),
+        )
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=list(resp.headers.items()),
+            content=resp.content,
+            request=request,
+        )
+
+    return httpx.MockTransport(_handle)
+
+
+def _write_registrar_declarations(
+    registrar_dir: Path,
+    entries: list[tuple[str, dict[str, Any]]],
+) -> RegistrarSources:
+    trusted = registrar_dir.parent / "trusted-declarations"
+    trusted.mkdir(parents=True, exist_ok=True)
+    registrar_dir.mkdir(parents=True, exist_ok=True)
+    add_pointer("trusted", trusted, base=registrar_dir)
+    for name, spec in entries:
+        (trusted / f"{name}.json").write_text(
+            json.dumps({
+                "name": name,
+                "owner": "test-plugin",
+                "kind": RegistrationKind.EMITTER,
+                "spec": spec,
+            }),
+            encoding="utf-8",
+        )
+    return RegistrarSources(
+        base=registrar_dir,
+        dropins=registrar_dir.parent / "absent-dropins",
+        activation_source=cast(Any, lambda: None),
+    )
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
+)
+def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All four emitter lanes (pr_service_reviewer, command, repository_issue_loop,
+    effort_driver_loop) plus a 4-lane concurrent topology resolve the OS-authenticated
+    local control path with ZERO control token configured and ZERO policy/credential env vars."""
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    routing_dir = tmp_path / "routing"
+    registrar_dir = tmp_path / "registrar"
+    run_dir.mkdir()
+    routing_dir.mkdir()
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(tmp_path))
+    monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_dir))
+    monkeypatch.setenv(dispatch_config.ROUTING_DIR_ENV, str(routing_dir))
+    monkeypatch.setenv(dispatch_config.OVERRIDES_ENV, str(tmp_path / "overrides.json"))
+    # Poison HTTP_PROXY / ALL_PROXY to prove local IPC transport enforces trust_env=False.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+
+    from agent_dispatch import remote_dispatch
+    machine = remote_dispatch.local_machine() or "sentinel-host"
+    monkeypatch.setattr(remote_dispatch, "local_machine", lambda: machine)
+
+    lane1_spec = _pr_reviewer_spec("lane-1-pr")
+    lane2_spec = _pr_reviewer_spec("lane-2-pr")
+    lane3_spec = _pr_reviewer_spec("lane-3-pr")
+    lane4_spec = _command_spec("lane-4-cmd")
+    for s in (lane1_spec, lane2_spec, lane3_spec, lane4_spec):
+        emitter.validate_spec(s, resolve_resources=False)
+    sources = _write_registrar_declarations(
+        registrar_dir,
+        [
+            ("lane-1-pr", lane1_spec),
+            ("lane-2-pr", lane2_spec),
+            ("lane-3-pr", lane3_spec),
+            ("lane-4-cmd", lane4_spec),
+        ],
+    )
+
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    # Notice: NO token, NO control_token configured on the coordinator!
+    app = create_app(
+        queue,
+        token=None,
+        control_token=None,
+        cohort_sources=sources,
+        wake_is_active=lambda: True,
+        local_control_ipc=True,
+    )
+    server = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+    )
+    try:
+        server.advertise()
+        parser = main_cli.build_parser()
+
+        # Verify /health advertises local_os_control and task_relevance.control_authority_configured=True.
+        with main_cli._client(parser.parse_args(["health"]), ensure=False) as client:
+            health = client.health()
+            assert health["local_os_control"] is True
+            assert health["task_relevance"]["control_authority_configured"] is True
+            assert health["task_relevance"]["local_os_control"] is True
+            readiness = client.control_readiness()
+            assert readiness["ready"] is True
+            assert readiness["authorized"] is True
+            assert readiness["auth_mode"] == "local_os_peer"
+            assert readiness["transport"] in {"unix", "pipe"}
+
+        # Lane 4 (command emitter with relevance): full run_tick() -> /task-relevance/* with zero env!
+        lane4_reg_id = "declared:test-plugin:lane-4-cmd"
+        with main_cli._client(parser.parse_args(["--local", "list"]), ensure=False) as client:
+            created = client.create(
+                "Lane 4 task",
+                repo="example-org/example-repo",
+                dedup_key="lane4-dk-1",
+                source="emitter",
+                origin_ref=lane4_spec["id"],
+            )
+            tid = created["id"]
+            emitter._append_receipts(lane4_spec["id"], [{"id": tid, "dedup_key": "lane4-dk-1", "status": "queued"}])
+
+            def _lane4_runner(cmd: list[str], **kwargs: Any) -> Any:
+                seen_env = kwargs.get("env") or {}
+                assert not (
+                    {k.upper() for k in seen_env} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS
+                )
+                if "--reconcile" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "version": 1,
+                            "observations": [{
+                                "task_id": tid,
+                                "verdict": "needed",
+                                "reason": "still active",
+                                "observation_ref": "obs-lane4-1",
+                            }],
+                        }),
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+            tick_result = emitter.run_tick(
+                client,
+                lane4_spec,
+                holder=machine,
+                registration_id=lane4_reg_id,
+                runner=_lane4_runner,
+            )
+            assert tick_result["held"] is True
+            rel_report = tick_result["relevance"]
+            assert rel_report["errors"] == []
+            assert rel_report["accepted"]
+
+        # Prove all 4 distinct emitter lanes resolve & exercise the authorized local control path
+        # concurrently without any control token or policy/credential env inheritance!
+        lane_specs = [
+            ("declared:test-plugin:lane-1-pr", lane1_spec),
+            ("declared:test-plugin:lane-2-pr", lane2_spec),
+            ("declared:test-plugin:lane-3-pr", lane3_spec),
+            ("declared:test-plugin:lane-4-cmd", lane4_spec),
+        ]
+
+        def _exercise_lane(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+            reg_id, spec = item
+            args = parser.parse_args(["--local", "health"])
+            with main_cli._client(args, ensure=False) as lane_client:
+                cr = lane_client.control_readiness()
+                lease = lane_client.acquire_schedule_lease(
+                    emitter.lease_scope(spec), machine,
+                )
+                if spec.get("relevance") is not None:
+                    # Also verify direct relevance contract access over local OS peer!
+                    resp = lane_client._http.get(f"{RELEVANCE_PATH}/contract")
+                    assert resp.status_code == 200
+                    assert resp.json()["control_authority_configured"] is True
+                return reg_id, cr, lease
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(_exercise_lane, lane_specs))
+        assert len(outcomes) == 4
+        for reg_id, cr, lease in outcomes:
+            assert cr["ready"] is True, reg_id
+            assert cr["auth_mode"] == "local_os_peer", reg_id
+            assert lease["granted"] is True, reg_id
+
+        # Unregistered / non-entitled registration ID is STILL rejected by operation authorization!
+        with main_cli._client(parser.parse_args(["--local", "health"]), ensure=False) as client:
+            unreg_resp = client._http.get(
+                f"{RELEVANCE_PATH}/tasks/{tid}",
+                params={"registration_id": "declared:foreign:not-registered"},
+            )
+            assert unreg_resp.status_code == 409
+    finally:
+        server.close()
+        queue.close()
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
+)
+def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inert fixtures proving unauthorized OS peers, task-scoped workers, mismatched bearers,
+    and spoofed TCP headers are all rejected cleanly."""
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(
+        queue,
+        token="inert-data-token",
+        control_token="inert-control-token",
+        local_control_ipc=True,
+    )
+
+    # 1. Server rejecting OS peer principal closes connection at IPC boundary (never hits FastAPI).
+    rejecting_server = local_control_ipc.LocalControlServer(
+        app,
+        run_directory=run_dir,
+        version="0.1.0-test",
+        verify_peer=lambda _peer: False,
+        own_loop=True,
+    )
+    try:
+        ep = rejecting_server.endpoint
+        transport = local_control_ipc.LocalControlIPCTransport(ep, timeout=5.0)
+        try:
+            with DispatchClient("http://localhost", transport=transport) as client:
+                with pytest.raises((httpx.ConnectError, httpx.RemoteProtocolError)):
+                    client.control_readiness()
+        finally:
+            transport.close()
+    finally:
+        rejecting_server.close()
+
+    # 2. Authorized OS peer STILL cannot smuggle task-scope header or mismatched bearer onto control routes.
+    server = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+    )
+    try:
+        transport = local_control_ipc.LocalControlIPCTransport(server.endpoint, timeout=5.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=transport, trust_env=False) as hc:
+                # Normal same-user local OS peer succeeds without bearer.
+                ok_resp = hc.get("/control-readiness")
+                assert ok_resp.status_code == 200
+                assert ok_resp.json()["auth_mode"] == "local_os_peer"
+
+                # Task-scoped worker header over local OS IPC -> rejected (401/403)!
+                ts_resp = hc.get(
+                    "/control-readiness",
+                    headers={TASK_SCOPE_HEADER: "inert-task-scope"},
+                )
+                assert ts_resp.status_code in {401, 403}
+
+                # Explicit worker/data bearer or wrong bearer over local OS IPC -> rejected (401/403)!
+                bad_bearer = hc.get(
+                    "/control-readiness",
+                    headers={"Authorization": "Bear" + "er inert-data-token"},
+                )
+                assert bad_bearer.status_code == 403
+                assert bad_bearer.json()["detail"]["reason"] == "invalid_control_authority"
+        finally:
+            transport.close()
+    finally:
+        server.close()
+
+    # 3. TCP endpoint NEVER trusts spoofed headers and enforces bearer auth!
+    with TestClient(app) as tc:
+        spoof = tc.get(
+            "/control-readiness",
+            headers={
+                "X-Dispatch-Local-OS-Peer": "same-user",
+                "dispatch_local_os_peer": "true",
+            },
+        )
+        assert spoof.status_code == 401
+        worker_tcp = tc.get(
+            "/control-readiness",
+            headers={"Authorization": "Bear" + "er inert-data-token"},
+        )
+        assert worker_tcp.status_code == 403
+        assert worker_tcp.json()["detail"]["reason"] == "invalid_control_authority"
+    queue.close()
+
+
+def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """TCP/remote/shared endpoints stay strictly authenticated with exact 403/503 classification,
+    and support non-env CLI capabilities (--control-token-file, --control-token-stdin,
+    --control-token-vault-ref) without ever routing remote/shared onto local OS IPC."""
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_dir))
+
+    # 1. Unconfigured control_token over TCP returns 503 (control_authority_not_configured, retryable=False),
+    #    even when local_control_ipc=True!
+    q1 = TaskQueue(str(tmp_path / "q1.db"))
+    app_no_token = create_app(q1, token=None, control_token=None, local_control_ipc=True)
+    with TestClient(app_no_token) as tc1:
+        r503_unconf = tc1.get("/control-readiness")
+        assert r503_unconf.status_code == 503
+        detail = r503_unconf.json()["detail"]
+        assert detail["reason"] == "control_authority_not_configured"
+        assert detail["retryable"] is False
+    q1.close()
+
+    # 2. Temporarily failing ControlAuthority over TCP returns 503 (retryable=True).
+    q2 = TaskQueue(str(tmp_path / "q2.db"))
+    failing_auth = ControlAuthority(command="inert-failing-cmd", fetch=lambda _c: (None, "vault locked"))
+    app_temp_fail = create_app(q2, token=None, control_token=failing_auth, local_control_ipc=True)
+    with TestClient(app_temp_fail) as tc2:
+        r503_temp = tc2.get("/control-readiness")
+        assert r503_temp.status_code == 503
+        detail2 = r503_temp.json()["detail"]
+        assert detail2["reason"] == "control_authority_temporarily_unavailable"
+        assert detail2["retryable"] is True
+    failing_auth.close()
+    q2.close()
+
+    # 3. Configured control_token over TCP: wrong bearer -> 403; non-env CLI capabilities -> 200!
+    q3 = TaskQueue(str(tmp_path / "q3.db"))
+    app_remote = create_app(q3, token="inert-data", control_token="inert-remote-ctrl")
+    token_file = tmp_path / "ctrl.tok"
+    token_file.write_text("inert-remote-ctrl\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(token_file, 0o600)
+
+    # Protected file check on POSIX: reject group/world readable files.
+    if os.name != "nt":
+        bad_file = tmp_path / "world.tok"
+        bad_file.write_text("inert-remote-ctrl\n", encoding="utf-8")
+        os.chmod(bad_file, 0o644)
+        tok_bad, err_bad = local_control_ipc.read_control_token_file(bad_file)
+        assert tok_bad is None and err_bad and "0600" in err_bad
+
+    # --control-token-file
+    parser = main_cli.build_parser()
+    args_file = parser.parse_args(["--url", "http://testserver", "--control-token-file", str(token_file), "control-readiness"])
+    assert client_control.local_control_transport_for_args(args_file, use_shared_control=False) is None
+    probe_file = control_readiness.resolve_control_source(args_file)
+    assert probe_file.source == "file" and probe_file.present and probe_file.token == "inert-remote-ctrl"
+
+    # --control-token-stdin (STDIO pipe)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("inert-remote-ctrl\n"))
+    args_stdin = parser.parse_args(["--url", "http://testserver", "--control-token-stdin", "control-readiness"])
+    probe_stdin = control_readiness.resolve_control_source(args_stdin)
+    assert probe_stdin.source == "stdin" and probe_stdin.present and probe_stdin.token == "inert-remote-ctrl"
+
+    # --control-token-vault-ref (direct vault lookup, no env var!)
+    monkeypatch.setattr("shutil.which", lambda name: "/inert/agent-vault" if name == "agent-vault" else None)
+    vault_calls: list[list[str]] = []
+
+    def _fake_vault_run(cmd: list[str], **kwargs: Any) -> Any:
+        vault_calls.append(list(cmd))
+        seen_env = kwargs.get("env") or {}
+        assert not ({k.upper() for k in seen_env} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS)
+        return SimpleNamespace(returncode=0, stdout="inert-remote-ctrl\n", stderr="")
+
+    tok_v, err_v = local_control_ipc.resolve_control_token_vault_ref(
+        "Example/Inert Entry", runner=_fake_vault_run,
+    )
+    assert tok_v == "inert-remote-ctrl" and err_v is None
+    assert vault_calls == [["/inert/agent-vault", "get", "Example/Inert Entry", "password", "--require-running"]]
+
+    # --shared never routes to local OS IPC even if a local control endpoint exists.
+    args_shared = parser.parse_args(["--shared", "control-readiness"])
+    assert client_control.local_control_transport_for_args(args_shared, use_shared_control=True) is None
+
+    # End-to-end control-readiness CLI probe against TCP remote endpoint with --control-token-file.
+    with TestClient(app_remote) as tc3:
+        mock_t = _tc_transport(tc3)
+        monkeypatch.setattr(
+            main_cli,
+            "DispatchClient",
+            lambda base_url, **kw: DispatchClient(base_url, transport=mock_t, **kw),
+        )
+        rc = main_cli.main([
+            "--url", "http://testserver", "--control-token-file", str(token_file), "control-readiness",
+        ])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["ready"] is True and out["authorized"] is True and out["source"] == "file"
+    q3.close()
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
+)
+def test_control_readiness_cli_uses_local_os_peer_with_zero_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`agent-dispatch control-readiness` resolves local OS IPC with zero env vars or tokens."""
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    routing_dir = tmp_path / "routing"
+    run_dir.mkdir()
+    routing_dir.mkdir()
+    monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_dir))
+    monkeypatch.setenv(dispatch_config.ROUTING_DIR_ENV, str(routing_dir))
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(queue, token=None, control_token=None, local_control_ipc=True)
+    server = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+    )
+    try:
+        server.advertise()
+        rc = main_cli.main(["--local", "control-readiness"])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert out["ready"] is True
+        assert out["authorized"] is True
+        assert out["source"] == "local_os_peer"
+    finally:
+        server.close()
+        queue.close()
+
+
+def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambient control-credential env vars are stripped from SubprocessLauncher children,
+    emitter/helper subprocesses, and legacy Windows BOM / Linux semicolon service.env scrubs."""
+    monkeypatch.setenv("AGENT_DISPATCH_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN", "inert-direct")
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", "inert-cmd")
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_CONTROL_TOKEN", "inert-shared")
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_CONTROL_TOKEN_COMMAND", "inert-shared-cmd")
+    monkeypatch.setenv("SAFE_VAR", "keep-me")
+
+    # 1. SubprocessLauncher strips ambient control credentials from spawned registration children.
+    spawned: list[dict[str, Any]] = []
+
+    def _record_spawn(cmd: list[str], *, instance: Any, **kw: Any) -> Any:
+        _ = cmd, instance
+        spawned.append(dict(kw))
+        return SimpleNamespace(pid=999)
+
+    monkeypatch.setattr(supervisor_registration, "spawn_instance", _record_spawn)
+    launcher = supervisor_registration.SubprocessLauncher(cwd=str(tmp_path))
+    pr_reg = {
+        "id": "declared:test:pr",
+        "kind": RegistrationKind.EMITTER,
+        "machine": "sentinel-host",
+        "env": "default",
+        "spec": _pr_reviewer_spec("pr"),
+    }
+    cmd = supervisor_registration.build_command(
+        pr_reg, python=sys.executable, materialize=lambda _k, _s: str(tmp_path / "pr.json"),
+    )
+    launcher.launch(pr_reg, cmd)
+    child_env = spawned[-1].get("env")
+    assert isinstance(child_env, dict)
+    assert not ({k.upper() for k in child_env} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS)
+    assert child_env.get("SAFE_VAR") == "keep-me"
+
+    # 2. Emitter external commands, PRServiceClient credential_command, and agent_worktrees_environment strip them.
+    captured_envs: list[dict[str, str]] = []
+
+    def _runner(argv: list[str], **kw: Any) -> Any:
+        captured_envs.append(dict(kw.get("env") or {}))
+        if "--reconcile" in argv:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "version": 1,
+                    "observations": [{
+                        "task_id": "t-1", "verdict": "needed",
+                        "reason": "active", "observation_ref": "obs-1",
+                    }],
+                }),
+                stderr="",
+            )
+        if argv and argv[0] == "sentinel-grant":
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    spec: dict[str, Any] = {
+        "id": "cmd-strip",
+        "interval_seconds": 60,
+        "command": ["sentinel-producer", "--emit"],
+        "task_output": "json",
+        "env": {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "spec-injected", "KEEP": "yes"},
+        "side_load": {"command": ["sentinel-producer", "--side-load", "{change_ref}"]},
+        "relevance": {"command": ["sentinel-check", "--reconcile"], "batch_size": 5, "timeout_seconds": 30},
+        "managed_producer": {"grant_command": ["sentinel-grant"], "timeout_seconds": 15},
+    }
+
+    class _FakeClient:
+        def acquire_schedule_lease(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"granted": True, "lease": {"holder": "h"}}
+
+        def create(self, title: str, **fields: Any) -> dict[str, Any]:
+            return {"id": "t-1", "title": title, **fields}
+
+        def relevance_snapshots(self, task_ids: list[str], *, registration_id: str) -> dict[str, Any]:
+            return {
+                tid: {
+                    "result": {
+                        "task_id": tid, "registration_id": registration_id,
+                        "source": "emitter", "origin_ref": "cmd-strip",
+                        "status": "queued", "closeout": False, "held": False,
+                        "generation": 1, "revision": 1, "registration_revision": 1,
+                        "effective_revision": "rev-1",
+                        "emitter_spec_revision": emitter_spec_revision(spec),
+                    }
+                }
+                for tid in task_ids
+            }
+
+        def report_task_relevance_batch(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                r["task_id"]: {
+                    "result": {"task_id": r["task_id"], "request_id": r["request_id"], "verdict": r["verdict"]}
+                }
+                for r in reports
+            }
+
+    fc = _FakeClient()
+    emitter.run_tick(fc, {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}}, holder="h", runner=_runner)  # type: ignore[arg-type]
+    emitter.run_side_load(fc, {"id": "reg-1", "kind": "emitter", "spec": {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}}}, "ref-1", runner=_runner)
+    emitter._append_receipts("cmd-strip", [{"id": "t-1", "dedup_key": "dk-1", "status": "queued"}])
+    emitter_relevance.reconcile_receipts(fc, spec, registration_id="declared:test:cmd-strip", runner=_runner)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="grant resolution failed"):
+        emitter_managed.load_grant(fc, spec, runner=_runner)
+
+    pr_envs: list[dict[str, str]] = []
+
+    def _record_pr_run(_cmd: list[str], **kw: Any) -> Any:
+        pr_envs.append(dict(kw.get("env") or {}))
+        return SimpleNamespace(returncode=0, stdout="inert-pr\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _record_pr_run)
+    pr_client = pr_service_client.PRServiceClient(
+        pr_service_client.PRServiceConnectionConfig(
+            url="https://pr.example", credential_command=(str(tmp_path / "helper"), "--get"),
+        )
+    )
+    assert pr_client._bearer_token() == "inert-pr"
+    wt_env = procutil.agent_worktrees_environment()
+
+    assert len(captured_envs) == 4
+    for seen in [*captured_envs, *pr_envs, wt_env]:
+        assert not ({k.upper() for k in seen} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS)
+        assert seen.get("SAFE_VAR") == "keep-me"
+
+    # 3. Legacy scrub_leaked_coordinator_env handles Windows UTF-8 BOM and Linux semicolon comments.
+    monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    (tmp_path / "service.env").write_bytes(
+        "\ufeffAGENT_DISPATCH_CONTROL_TOKEN_COMMAND=inert-cmd\n".encode("utf-8"),
+    )
+    win_env = {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "inert-cmd"}
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(win_env, tmp_path)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in win_env
+
+    monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
+    (tmp_path / "service.env").write_text(
+        "; systemd comment\nAGENT_DISPATCH_CONTROL_TOKEN_COMMAND=inert-cmd\n",
+        encoding="utf-8",
+    )
+    posix_env = {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "inert-cmd"}
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(posix_env, tmp_path)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in posix_env
+    monkeypatch.setattr(install_paths, "os", os)

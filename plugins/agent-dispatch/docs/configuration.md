@@ -46,8 +46,8 @@ Its absence preserves the existing `telemetry.json` factory/spool configuration.
 |---|---|
 | `HOST`, `PORT` | String/integer; Windows bind as described above, otherwise `127.0.0.1` / 9847 |
 | `DB` | Path; installation-owned `tasks.db` |
-| `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; never source portable YAML |
-| `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | On-demand credential command; never fetched by unrelated configuration reads. The coordinator never fetches `CONTROL_TOKEN_COMMAND` at startup: it resolves on first use in a background fetch that no request waits on, caches only success, retries failures after a bounded backoff, and answers control requests with a retryable `503` while unavailable |
+| `TOKEN`, `CONTROL_TOKEN` | Secret string; absent; debug/test-hook override only (never propagated across processes or sourced from portable YAML). Local same-user control authenticates automatically over OS-authenticated local IPC (Linux `AF_UNIX` + `SO_PEERCRED`; Windows owner-DACL Named Pipe + SID check). Remote/TCP boundaries use `--control-token-file`, `--control-token-stdin`, or `--control-token-vault-ref` |
+| `CONTROL_TOKEN_COMMAND`, `SHARED_TOKEN_COMMAND`, `SHARED_CONTROL_TOKEN_COMMAND` | Legacy debug/test-hook credential command override only (never propagated from supervisor to emitters or child processes; prefer OS-authenticated local IPC for local control and `--control-token-file` / `--control-token-stdin` / `--control-token-vault-ref` for remote/TCP boundaries). When explicitly configured on a coordinator, resolves on first use in a background fetch with bounded backoff and retryable `503` while unavailable |
 | `TOKEN_CACHE_TTL` | Number; 300 seconds; `0` re-runs the command on every use. Client-side reuse of a successful `*_TOKEN_COMMAND` / `PRODUCER_CAPABILITY_COMMAND` result, in process memory only; failures are never cached, and a coordinator `401`/`403` evicts the credentials the rejected request carried |
 | `GC_INTERVAL` | Number; 60 seconds; 0 disables; canonical name |
 | `SWEEP_INTERVAL` | Deprecated alias; used only when `GC_INTERVAL` absent/empty |

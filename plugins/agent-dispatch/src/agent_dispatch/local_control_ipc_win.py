@@ -1,0 +1,313 @@
+"""Windows Named Pipe transport helpers for OS-authenticated local control IPC."""
+
+from __future__ import annotations
+
+import ctypes as c
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import time
+from typing import Any
+
+import httpx
+
+_WIN_PIPE_ACCESS_DUPLEX = 0x00000003
+_WIN_FILE_FLAG_OVERLAPPED = 0x40000000
+_WIN_FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
+_WIN_PIPE_TYPE_BYTE = 0x00000000
+_WIN_PIPE_READMODE_BYTE = 0x00000000
+_WIN_PIPE_WAIT = 0x00000000
+_WIN_PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
+_WIN_GENERIC_READ = 0x80000000
+_WIN_GENERIC_WRITE = 0x40000000
+_WIN_OPEN_EXISTING = 3
+_WIN_SECURITY_SQOS_PRESENT = 0x00100000
+_WIN_SECURITY_IDENTIFICATION = 0x00010000
+_WIN_ERROR_IO_PENDING = 997
+_WIN_ERROR_PIPE_CONNECTED = 535
+_WIN_ERROR_PIPE_BUSY = 231
+_WIN_ERROR_BROKEN_PIPE = 109
+_WIN_ERROR_NO_DATA = 232
+_WIN_WAIT_OBJECT_0 = 0
+_WIN_INVALID_HANDLE = c.c_void_p(-1).value
+_MAX_PIPE_INSTANCES = 32
+
+
+def win_pipe_name(run_directory: Path) -> str:
+    digest = hashlib.sha256(
+        os.path.abspath(str(run_directory)).lower().encode("utf-8")
+    ).hexdigest()[:12]
+    return f"\\\\.\\pipe\\agent-dispatch-ctrl-{digest}-{os.getpid()}-{secrets.token_hex(4)}"
+
+
+class WinPipeAPI:
+    """Minimal typed Win32 named-pipe bindings with owner-only SDDL and SID verification."""
+
+    def __init__(self) -> None:
+        from zdd.private_windows_native import Native, OVERLAPPED, SECURITY_ATTRIBUTES
+
+        self.native = Native()
+        self.OVERLAPPED = OVERLAPPED
+        self.SECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES
+        k = self.native.k
+        k.DisconnectNamedPipe.argtypes = [c.c_void_p]
+        k.DisconnectNamedPipe.restype = c.c_int32
+        k.WaitNamedPipeW.argtypes = [c.c_wchar_p, c.c_uint32]
+        k.WaitNamedPipeW.restype = c.c_int32
+        k.SetEvent.argtypes = [c.c_void_p]
+        k.SetEvent.restype = c.c_int32
+        k.WaitForMultipleObjects.argtypes = [
+            c.c_uint32, c.POINTER(c.c_void_p), c.c_int32, c.c_uint32,
+        ]
+        k.WaitForMultipleObjects.restype = c.c_uint32
+        self.current_sid = self.native.current_sid()
+
+    def create_event(self, *, manual_reset: bool = True) -> int:
+        ev = self.native.k.CreateEventW(None, manual_reset, False, None)
+        if not ev:
+            raise OSError(f"CreateEventW failed ({self.native.error()})")
+        return int(ev)
+
+    def create_server_pipe(self, name: str, *, first_instance: bool) -> int:
+        descriptor = c.c_void_p()
+        sddl = f"O:{self.current_sid}D:P(A;;GA;;;{self.current_sid})"
+        if not self.native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, c.byref(descriptor), None,
+        ):
+            raise PermissionError("failed to construct owner-only pipe security descriptor")
+        try:
+            sa = self.SECURITY_ATTRIBUTES(c.sizeof(self.SECURITY_ATTRIBUTES), descriptor, False)
+            open_mode = _WIN_PIPE_ACCESS_DUPLEX | _WIN_FILE_FLAG_OVERLAPPED
+            if first_instance:
+                open_mode |= _WIN_FILE_FLAG_FIRST_PIPE_INSTANCE
+            pipe_mode = (
+                _WIN_PIPE_TYPE_BYTE | _WIN_PIPE_READMODE_BYTE
+                | _WIN_PIPE_WAIT | _WIN_PIPE_REJECT_REMOTE_CLIENTS
+            )
+            handle = self.native.k.CreateNamedPipeW(
+                name, open_mode, pipe_mode, _MAX_PIPE_INSTANCES,
+                65536, 65536, 0, c.byref(sa),
+            )
+            if not handle or handle == _WIN_INVALID_HANDLE:
+                raise OSError(f"CreateNamedPipeW failed ({self.native.error()})")
+            return int(handle)
+        finally:
+            self.native.free(descriptor)
+
+    def wait_connect(self, pipe: int, stop_event: int) -> bool:
+        io_event = self.create_event(manual_reset=True)
+        try:
+            ov = self.OVERLAPPED()
+            ov.hEvent = io_event
+            ok = self.native.k.ConnectNamedPipe(pipe, c.byref(ov))
+            if ok:
+                return True
+            err = self.native.error()
+            if err == _WIN_ERROR_PIPE_CONNECTED:
+                return True
+            if err != _WIN_ERROR_IO_PENDING:
+                return False
+            handles = (c.c_void_p * 2)(stop_event, io_event)
+            wait = self.native.k.WaitForMultipleObjects(2, handles, False, 0xFFFFFFFF)
+            if wait == _WIN_WAIT_OBJECT_0:
+                self.native.k.CancelIoEx(pipe, c.byref(ov))
+                transferred = c.c_uint32()
+                self.native.k.GetOverlappedResult(pipe, c.byref(ov), c.byref(transferred), True)
+                return False
+            if wait == _WIN_WAIT_OBJECT_0 + 1:
+                transferred = c.c_uint32()
+                return bool(
+                    self.native.k.GetOverlappedResult(pipe, c.byref(ov), c.byref(transferred), False)
+                )
+            return False
+        finally:
+            self.native.k.CloseHandle(io_event)
+
+    def verify_client_peer(self, pipe: int) -> tuple[int, str] | None:
+        try:
+            impersonated_sid = self.native.connected_sid(pipe)
+            if impersonated_sid != self.current_sid:
+                return None
+            pid = self.native.peer_pid(pipe, server=False)
+            proc = self.native.k.OpenProcess(0x1000, False, pid)
+            if not proc:
+                return None
+            try:
+                proc_sid = self.native.process_sid(int(proc))
+            finally:
+                self.native.k.CloseHandle(proc)
+            if proc_sid != self.current_sid:
+                return None
+            return int(pid), proc_sid
+        except Exception:
+            return None
+
+    def connect_client_pipe(
+        self,
+        *,
+        pipe_name: str,
+        expected_pid: int,
+        expected_birth: str,
+        birth_fn: Any,
+        timeout: float,
+    ) -> WinPipeStream:
+        deadline = time.monotonic() + max(0.2, timeout)
+        flags = (
+            _WIN_FILE_FLAG_OVERLAPPED
+            | _WIN_SECURITY_SQOS_PRESENT
+            | _WIN_SECURITY_IDENTIFICATION
+        )
+        handle: int | None = None
+        while True:
+            h = self.native.k.CreateFileW(
+                pipe_name,
+                _WIN_GENERIC_READ | _WIN_GENERIC_WRITE,
+                0,
+                None,
+                _WIN_OPEN_EXISTING,
+                flags,
+                None,
+            )
+            if h and h != _WIN_INVALID_HANDLE:
+                handle = int(h)
+                break
+            err = self.native.error()
+            rem = deadline - time.monotonic()
+            if err == _WIN_ERROR_PIPE_BUSY and rem > 0:
+                self.native.k.WaitNamedPipeW(pipe_name, max(10, min(200, int(rem * 1000))))
+                continue
+            raise httpx.ConnectError(f"cannot connect to local control pipe (win32 error {err})")
+        try:
+            server_pid = self.native.peer_pid(handle, server=True)
+            if server_pid != expected_pid:
+                raise httpx.ConnectError("local control pipe server PID mismatch")
+            proc = self.native.k.OpenProcess(0x1000, False, server_pid)
+            if not proc:
+                raise httpx.ConnectError("cannot inspect local control pipe server process")
+            try:
+                server_sid = self.native.process_sid(int(proc))
+            finally:
+                self.native.k.CloseHandle(proc)
+            if server_sid != self.current_sid:
+                raise httpx.ConnectError("local control pipe server principal mismatch")
+            live_birth = birth_fn(server_pid)
+            if live_birth is not None and live_birth != expected_birth:
+                raise httpx.ConnectError("local control pipe server generation mismatch")
+            return WinPipeStream(self, handle, server_side=False)
+        except BaseException:
+            self.native.k.CloseHandle(handle)
+            raise
+
+
+class WinPipeStream:
+    def __init__(
+        self, api: WinPipeAPI, handle: int, *, server_side: bool, stop_event: int | None = None,
+    ) -> None:
+        self._api = api
+        self._handle: int | None = handle
+        self._server_side = server_side
+        self._stop_event = stop_event
+
+    def _wait_io(self, ov: Any, io_event: int, timeout: float) -> int:
+        ms = max(1, int(timeout * 1000))
+        if self._stop_event is not None:
+            handles = (c.c_void_p * 2)(self._stop_event, io_event)
+            wait = self._api.native.k.WaitForMultipleObjects(2, handles, False, ms)
+            if wait == _WIN_WAIT_OBJECT_0 + 1:
+                transferred = c.c_uint32()
+                if not self._api.native.k.GetOverlappedResult(
+                    self._handle, c.byref(ov), c.byref(transferred), False,
+                ):
+                    err = self._api.native.error()
+                    if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+                        return 0
+                    raise OSError(f"pipe overlapped I/O failed ({err})")
+                return int(transferred.value)
+            self._api.native.k.CancelIoEx(self._handle, c.byref(ov))
+            transferred = c.c_uint32()
+            self._api.native.k.GetOverlappedResult(self._handle, c.byref(ov), c.byref(transferred), True)
+            if wait == _WIN_WAIT_OBJECT_0:
+                return 0
+            raise TimeoutError("local control pipe I/O timed out")
+        wait = self._api.native.k.WaitForSingleObject(io_event, ms)
+        if wait == _WIN_WAIT_OBJECT_0:
+            transferred = c.c_uint32()
+            if not self._api.native.k.GetOverlappedResult(
+                self._handle, c.byref(ov), c.byref(transferred), False,
+            ):
+                err = self._api.native.error()
+                if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+                    return 0
+                raise OSError(f"pipe overlapped I/O failed ({err})")
+            return int(transferred.value)
+        self._api.native.k.CancelIoEx(self._handle, c.byref(ov))
+        transferred = c.c_uint32()
+        self._api.native.k.GetOverlappedResult(self._handle, c.byref(ov), c.byref(transferred), True)
+        raise TimeoutError("local control pipe I/O timed out")
+
+    def read(self, size: int, timeout: float) -> bytes:
+        if self._handle is None:
+            return b""
+        buf = c.create_string_buffer(size)
+        read_n = c.c_uint32()
+        io_event = self._api.create_event(manual_reset=True)
+        try:
+            ov = self._api.OVERLAPPED()
+            ov.hEvent = io_event
+            ok = self._api.native.k.ReadFile(self._handle, buf, size, c.byref(read_n), c.byref(ov))
+            if ok:
+                return buf.raw[: read_n.value]
+            err = self._api.native.error()
+            if err in (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA):
+                return b""
+            if err != _WIN_ERROR_IO_PENDING:
+                raise OSError(f"ReadFile failed ({err})")
+            n = self._wait_io(ov, io_event, timeout)
+            return buf.raw[:n]
+        finally:
+            self._api.native.k.CloseHandle(io_event)
+
+    def write_all(self, data: bytes, timeout: float) -> None:
+        if self._handle is None:
+            raise OSError("pipe closed")
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            chunk = bytes(view[offset:])
+            buf = c.create_string_buffer(chunk, len(chunk))
+            written = c.c_uint32()
+            io_event = self._api.create_event(manual_reset=True)
+            try:
+                ov = self._api.OVERLAPPED()
+                ov.hEvent = io_event
+                ok = self._api.native.k.WriteFile(
+                    self._handle, buf, len(chunk), c.byref(written), c.byref(ov),
+                )
+                if ok:
+                    n = int(written.value)
+                else:
+                    err = self._api.native.error()
+                    if err != _WIN_ERROR_IO_PENDING:
+                        raise OSError(f"WriteFile failed ({err})")
+                    n = self._wait_io(ov, io_event, timeout)
+                if n <= 0:
+                    raise OSError("pipe closed during write")
+                offset += n
+            finally:
+                self._api.native.k.CloseHandle(io_event)
+
+    def close(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is None:
+            return
+        if self._server_side:
+            try:
+                self._api.native.k.DisconnectNamedPipe(handle)
+            except Exception:
+                pass
+        try:
+            self._api.native.k.CloseHandle(handle)
+        except Exception:
+            pass

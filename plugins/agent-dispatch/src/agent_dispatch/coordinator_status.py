@@ -75,6 +75,7 @@ def register_status_routes(
     control_token: ControlTokenLike = None,
     data_auth_required: bool = False,
     cohort_source_owned: bool = False,
+    local_control_ipc: bool = False,
 ) -> None:
     @app.get("/health")
     def health(request: Request, repo: str | None = None) -> dict[str, Any]:
@@ -159,10 +160,11 @@ def register_status_routes(
             CLAIM_HELD_REARM_CAPABILITY: 1,
             "pool_cohort": {"version": 1, "revision": queue.pool_configured_cohort().revision},
             "task_recovery": RECOVERY_CONTRACT,
-            "task_relevance": relevance_contract(control_token),
+            "task_relevance": relevance_contract(control_token, local_os_control=local_control_ipc),
             "pool_starvation": 1,
             "pool_starvation_exact_task": 1,
             "control_readiness": 1,
+            "local_os_control": local_control_ipc,
             "delegated_run_waiters": {
                 "protocol": "delegated_run_waiters/v1",
                 "coordinator_id": queue.run_waiter_coordinator_id(),
@@ -181,14 +183,19 @@ def register_status_routes(
     )
 
     @app.get("/control-readiness", dependencies=[Depends(control_readiness_auth)])
-    def control_readiness() -> dict[str, Any]:
-        return {
+    def control_readiness(request: Request) -> dict[str, Any]:
+        peer = getattr(request.state, "local_os_peer", None)
+        body: dict[str, Any] = {
             "schema": "agent-dispatch.control-readiness/v1",
             "ready": True,
             "authorized": True,
             "read_only": True,
             "operation": "control-readiness",
+            "auth_mode": "local_os_peer" if peer is not None else "bearer",
         }
+        if peer is not None:
+            body["transport"] = peer.transport
+        return body
 
     @app.get("/pool-starvation")
     def pool_starvation(

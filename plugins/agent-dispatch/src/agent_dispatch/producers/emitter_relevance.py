@@ -256,12 +256,14 @@ def reconcile_receipts(
                         emitter._render_command(config["command"]), spec.get("cwd"),
                         bind_relative_executable=True,
                     )
+                    from ..local_control_ipc import strip_control_credential_env
+
                     completed = runner(
                         command, cwd=cwd,
-                        env={
+                        env=strip_control_credential_env({
                             **os.environ, **(spec.get("env") or {}),
                             emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
-                        },
+                        }),
                         input=json.dumps({"version": 2 if task_snapshots else 1, "tasks": tasks}),
                         capture_output=True, text=True, check=False,
                         timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
