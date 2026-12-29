@@ -127,19 +127,14 @@ class _SupervisorRefreshMixin:
         if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
-            sup._store.cancel_refresh_request(
+            reason_state = "missing" if status is None else status.state.lower()
+            sup._store.hold_refresh_session_lost(
                 task.id,
-                reason="bridge_session_gone",
-                expected_request_id=req.request_id,
+                request_id=req.request_id,
                 expected_attachment_id=att_id,
                 expected_bridge_session_id=bridge_session_id,
                 expected_attempt=task.attempt,
-                now=ts,
-            )
-            sup._store.reconcile_lost_suspended_attachment(
-                task.id,
-                expected_attachment_id=att_id,
-                expected_bridge_session_id=bridge_session_id,
+                detail=f"bridge session {bridge_session_id!r} unavailable ({reason_state})",
                 now=ts,
             )
             return True

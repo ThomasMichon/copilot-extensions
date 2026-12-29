@@ -681,7 +681,88 @@ async def test_legacy_session_conditional_stop_succeeds_when_quiescent(tmp_path:
 
     await mgr.stop_session(sid, force=False, reap_host=True, if_quiescent=True)
     assert sess.status == SessionStatus.STOPPED
+    # Crash-boundary retry: repeating conditional reaping stop after reap is idempotent!
+    await mgr.stop_session(sid, force=False, reap_host=True, if_quiescent=True)
+    assert sess.status == SessionStatus.STOPPED
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_conditional_reaping_stop_idempotent_after_reap_and_rejects_detached_host(
+    tmp_path: Path,
+) -> None:
+    """Crash-boundary idempotency: retrying quiescent reaping stop succeeds once Host is reaped,
+    while rejecting a non-reaping detach whose live Host still exists (V2 HTTP + V1 parity)."""
+    from types import SimpleNamespace
+
+    from agent_bridge.session_activity import assert_not_busy_for_stop
+    from agent_bridge.session_manager import SessionBusyError
+
+    sid_reaped = "v2-stop-reaped"
+    sid_detached = "v2-stop-detached"
+    reg = SessionRegistryStore(tmp_path / "reg_stop.db")
+    _seed_record(reg, tmp_path, sid_reaped, state=SessionState.STOPPED, bg_recovery=False)
+    _seed_record(reg, tmp_path, sid_detached, state=SessionState.STOPPED, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[
+        HostRegistration(sid_detached, _LAUNCH_A, 52010, 4343, 10, _BOOT_ID),
+    ])
+    facade = _make_facade(tmp_path, reg, host, transport)
+
+    app = FastAPI()
+    app.include_router(sessions_route.router)
+    app.state.session_manager = facade
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.local"
+    ) as client:
+        # Already-reaped STOPPED session (no live Host registration): retrying conditional
+        # reaping stop after a supervisor crash MUST return 204 idempotently!
+        r_reaped_1 = await client.post(
+            f"/api/v1/sessions/{sid_reaped}/stop?force=false&reap_host=true&if_quiescent=true"
+        )
+        assert r_reaped_1.status_code == 204
+        r_reaped_2 = await client.post(
+            f"/api/v1/sessions/{sid_reaped}/stop?force=false&reap_host=true&if_quiescent=true"
+        )
+        assert r_reaped_2.status_code == 204
+
+        # Non-reaping detach (STOPPED with live Host registration still present): conditional
+        # reaping stop MUST return 409 without force-stopping the retained Host!
+        r_detached = await client.post(
+            f"/api/v1/sessions/{sid_detached}/stop?force=false&reap_host=true&if_quiescent=true"
+        )
+        assert r_detached.status_code == 409
+        assert len(transport.live_regs) == 1
+
+    # V1 parity: assert_not_busy_for_stop accepts STOPPED with no live Host, rejects live Host.
+    stopped_session = SimpleNamespace(
+        session_id="v1-stop",
+        acp_session_id=None,
+        status=SessionStatus.STOPPED,
+        client=None,
+        pending_queue=[],
+        _stop_requested=False,
+        public_state=lambda: (SessionStatus.STOPPED, True, "stopped"),
+    )
+    mgr_reaped = SimpleNamespace(
+        _live_host_records=lambda: [],
+        _reattach_pending=set(),
+        _adopted_turns=set(),
+        _foreground_prompts=set(),
+        _db=None,
+    )
+    assert_not_busy_for_stop(stopped_session, mgr_reaped, if_quiescent=True, reap_host=True)
+
+    mgr_detached = SimpleNamespace(
+        _live_host_records=lambda: [SimpleNamespace(session_id="v1-stop")],
+        _reattach_pending=set(),
+        _adopted_turns=set(),
+        _foreground_prompts=set(),
+        _db=None,
+    )
+    with pytest.raises(SessionBusyError):
+        assert_not_busy_for_stop(stopped_session, mgr_detached, if_quiescent=True, reap_host=True)
 
 
 @pytest.mark.asyncio

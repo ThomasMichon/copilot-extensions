@@ -1048,3 +1048,26 @@ def test_unpaired_sync_fetches_default_branch_despite_narrow_refspec(
         assert res.get("fetch_verified") is True
         assert res["updated"] is True and res["reason"] == "updated"
         assert _rev_parse_head(wt_dir) == target_sha
+
+        # Calling with --require-verified-sync WITHOUT --paired MUST still run plugin
+        # preparation and fail closed when preparation fails.
+        captured.clear()
+        monkeypatch.setattr(
+            local_cache_refresh,
+            "prepare_for_launch",
+            lambda *_a, **_kw: SimpleNamespace(status="failed", detail="plugin prep refused"),
+        )
+        rc_unprep = worktree_sync.cmd_sync(
+            argparse.Namespace(
+                worktree_id="wt-narrow",
+                paired=False,
+                require_verified_sync=True,
+                json=True,
+                stream=False,
+            )
+        )
+        assert rc_unprep == 1
+        assert len(captured) == 1
+        assert captured[0]["ok"] is False
+        assert captured[0]["reason"] == "plugin-preparation-failed"
+        assert captured[0]["plugins"] == "failed"

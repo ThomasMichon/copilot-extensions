@@ -24,8 +24,11 @@ from .store_refresh_helpers import (
     _row_to_refresh,
     active_attachment_matches,
     cancel_refresh_request_locked,
+    expire_refresh_grace_locked,
     format_cooperative_refresh_nudge as format_cooperative_refresh_nudge,
     has_update_refresh_barrier as has_update_refresh_barrier,
+    hold_refresh_session_lost_locked,
+    mark_refresh_resumed_locked,
     require_supervisor_refresh_support,
     settle_refresh_on_resume_locked as settle_refresh_on_resume_locked,
     verify_task_incarnation_locked,
@@ -798,36 +801,9 @@ class _StoreRefreshMixin:
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
-                row = store._conn.execute(
-                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
-                    (task_id, request_id),
-                ).fetchone()
-                if row is None:
-                    store._conn.execute("COMMIT")
-                    return None
-                req = _row_to_refresh(row)
-                if req.phase != "resuming":
-                    store._conn.execute("COMMIT")
-                    return req
-                store._conn.execute(
-                    "UPDATE v2_task_refresh_requests SET phase = 'completed', updated_at = ? "
-                    "WHERE task_id = ? AND request_id = ?",
-                    (ts, task_id, request_id),
-                )
-                store._audit(
-                    task_id,
-                    ts=ts,
-                    from_status=TaskStatusV2.STARTED.value,
-                    to_status=TaskStatusV2.STARTED.value,
-                    worker="agent-dispatch-refresh",
-                    note=f"refresh_completed:{request_id}",
-                )
-                updated = store._conn.execute(
-                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
-                    (task_id,),
-                ).fetchone()
+                res = mark_refresh_resumed_locked(store, task_id, request_id=request_id, ts=ts)
                 store._conn.execute("COMMIT")
-                return _row_to_refresh(updated) if updated is not None else None
+                return res
             except BaseException:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")
@@ -847,36 +823,45 @@ class _StoreRefreshMixin:
         with store._lock:
             store._conn.execute("BEGIN IMMEDIATE")
             try:
-                row = store._conn.execute(
-                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
-                    (task_id, request_id),
-                ).fetchone()
-                if row is None:
-                    store._conn.execute("COMMIT")
-                    return None
-                req = _row_to_refresh(row)
-                if req.phase != "nudge_sent":
-                    store._conn.execute("COMMIT")
-                    return req
-                store._conn.execute(
-                    "UPDATE v2_task_refresh_requests SET phase = 'expired', "
-                    "hold_detail = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
-                    (detail, ts, task_id, request_id),
+                res = expire_refresh_grace_locked(
+                    store, task_id, request_id=request_id, detail=detail, ts=ts
                 )
-                store._audit(
-                    task_id,
-                    ts=ts,
-                    from_status=TaskStatusV2.STARTED.value,
-                    to_status=TaskStatusV2.STARTED.value,
-                    worker="agent-dispatch-refresh",
-                    note=f"refresh_expired:{request_id}:{detail}",
-                )
-                updated = store._conn.execute(
-                    "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
-                    (task_id,),
-                ).fetchone()
                 store._conn.execute("COMMIT")
-                return _row_to_refresh(updated) if updated is not None else None
+                return res
+            except BaseException:
+                if store._conn.in_transaction:
+                    store._conn.execute("ROLLBACK")
+                raise
+
+    def hold_refresh_session_lost(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        expected_attachment_id: int,
+        expected_bridge_session_id: str,
+        expected_attempt: int,
+        detail: str,
+        now: float | None = None,
+    ) -> bool:
+        """Hold a refresh task whose Bridge session disappeared without scheduling workspace cleanup."""
+        store = cast("TaskStoreV2", self)
+        ts = time.time() if now is None else float(now)
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                held = hold_refresh_session_lost_locked(
+                    store,
+                    task_id,
+                    request_id=request_id,
+                    expected_attachment_id=expected_attachment_id,
+                    expected_bridge_session_id=expected_bridge_session_id,
+                    expected_attempt=expected_attempt,
+                    detail=detail,
+                    ts=ts,
+                )
+                store._conn.execute("COMMIT")
+                return held
             except BaseException:
                 if store._conn.in_transaction:
                     store._conn.execute("ROLLBACK")

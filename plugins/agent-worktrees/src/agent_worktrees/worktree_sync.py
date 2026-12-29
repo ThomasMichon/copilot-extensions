@@ -312,7 +312,10 @@ def _cmd_sync(args: argparse.Namespace, *, progress: _SyncProgress | None=None) 
                     )
                     if fetch_verified and not result.get("fetch_error"):
                         result["fetch_verified"] = True
-                        if getattr(args, "paired", False) and result.get("reason") in {"updated", "up-to-date"}:
+                        if (
+                            getattr(args, "paired", False)
+                            or getattr(args, "require_verified_sync", False)
+                        ) and result.get("reason") in {"updated", "up-to-date"}:
                             from . import local_cache_refresh
 
                             if progress is not None:

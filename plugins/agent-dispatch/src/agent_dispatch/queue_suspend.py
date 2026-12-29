@@ -243,17 +243,17 @@ class QueueSuspendMixin:
                     wake_suspended=True,
                 )
                 if v2_inbox_id is not None:
+                    resumed_v2 = self._fetch(conn, task_id)
+                    assert resumed_v2 is not None
                     self._audit(
                         conn,
                         task_id,
                         ts=ts,
                         from_status=Status.SUSPENDED,
-                        to_status=Status.QUEUED,
+                        to_status=resumed_v2.status,
                         worker=worker_id,
                         note="resume",
                     )
-                    resumed_v2 = self._fetch(conn, task_id)
-                    assert resumed_v2 is not None
                     conn.commit()
                     self._notify_owned_transition()
                     return resumed_v2

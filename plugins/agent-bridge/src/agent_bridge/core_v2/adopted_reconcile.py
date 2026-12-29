@@ -530,6 +530,20 @@ async def stop_session_if_quiescent(
             raise SessionBusyError(sid, [reason])
         actor = await facade._ensure_actor_for_record(fresh)
         snap_now = actor.snapshot()
+        has_pending_queue = (
+            facade._registry.count_pending_prompts(sid) > 0
+            or facade._oldest_legacy_managed_created_at(sid) is not None
+            or facade._registry.peek_next_admitted_turn(sid) is not None
+            or bool(facade._registry.list_pending_receipt_turns(sid))
+        )
+        if reap_host and snap_now.state is SessionState.STOPPED and not has_pending_queue:
+            if actor._confirmed_stopped:
+                return facade._view_from_record(fresh, snapshot=snap_now)
+            regs = await actor._transport.list_registrations(sid)
+            if not regs:
+                actor._confirmed_stopped = True
+                return facade._view_from_record(fresh, snapshot=snap_now)
+            raise SessionBusyError(sid, ["detached_host_alive"])
         if snap_now.state is SessionState.DISCONNECTED or actor.driver is None:
             raise SessionBusyError(sid, ["disconnected"])
         if (
@@ -537,12 +551,7 @@ async def stop_session_if_quiescent(
             or await facade._is_adopted_turn_live(sid, actor)
         ):
             raise SessionBusyError(sid, ["running_turn"])
-        if (
-            facade._registry.count_pending_prompts(sid) > 0
-            or facade._oldest_legacy_managed_created_at(sid) is not None
-            or facade._registry.peek_next_admitted_turn(sid) is not None
-            or bool(facade._registry.list_pending_receipt_turns(sid))
-        ):
+        if has_pending_queue:
             raise SessionBusyError(sid, ["pending_queue"])
         view = facade._view_from_record(fresh, snapshot=actor.snapshot())
         q = evaluate_session_quiescence(view, facade)

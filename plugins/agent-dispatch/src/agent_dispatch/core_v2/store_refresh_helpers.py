@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .models import (
+    CONCLUDED_STATUSES,
     LeaseOwnershipError,
     RefreshRequestV2,
     TaskRecordV2,
@@ -226,7 +227,7 @@ def cancel_refresh_request_locked(
         return False
     task = store._select_task(task_id)
     if only_if_task_concluded and (
-        task is not None and task.status.value not in {"completed", "failed", "abandoned", "submitted"}
+        task is not None and task.status not in CONCLUDED_STATUSES
     ):
         return False
     if only_if_binding_mismatched and task is not None:
@@ -246,6 +247,167 @@ def cancel_refresh_request_locked(
         (reason, ts, task_id, req.request_id),
     )
     return cur.rowcount > 0
+
+
+def assert_not_held_or_refresh_barrier(conn: sqlite3.Connection, task: Any) -> None:
+    """Reject non-terminal transitions when ``task`` is held or behind an active update-refresh barrier."""
+    from ..queue_records import Status, TaskError
+
+    if getattr(task, "hold_reason", None) is not None:
+        raise TaskError(
+            f"task {task.id!r} is held ({task.hold_reason!r}); "
+            "clear_hold() before resuming/releasing it"
+        )
+    if (
+        getattr(task, "status", None) == Status.SUSPENDED
+        and getattr(task, "monitor_kind", None) == "update"
+    ):
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v2_task_refresh_requests' LIMIT 1"
+        ).fetchone()
+        if has_tbl is not None:
+            row = conn.execute(
+                "SELECT phase FROM v2_task_refresh_requests WHERE task_id = ? LIMIT 1",
+                (task.id,),
+            ).fetchone()
+            if row is not None and str(row["phase"] or "") in {"awaiting_park", "syncing_worktree"}:
+                raise TaskError(
+                    f"task {task.id!r} is suspended for an active update refresh "
+                    f"(phase={row['phase']!r}); wait for refresh sync before resuming/releasing it"
+                )
+
+
+def hold_refresh_session_lost_locked(
+    store: TaskStoreV2,
+    task_id: str,
+    *,
+    request_id: str,
+    expected_attachment_id: int,
+    expected_bridge_session_id: str,
+    expected_attempt: int,
+    detail: str,
+    ts: float,
+) -> bool:
+    """Hold a suspended refresh task cleanly when its Bridge session vanishes, preserving workspace."""
+    task = store._select_task(task_id)
+    row = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+        (task_id, request_id),
+    ).fetchone()
+    if task is None or row is None:
+        return False
+    req = _row_to_refresh(row)
+    if (
+        req.phase not in {"awaiting_park", "syncing_worktree"}
+        or task.status is not TaskStatusV2.SUSPENDED
+        or task.monitor_kind != "update"
+        or task.attempt != req.attempt
+        or task.attempt != expected_attempt
+        or not active_attachment_matches(
+            store._conn,
+            task_id,
+            req,
+            expected_attachment_id=expected_attachment_id,
+            expected_bridge_session_id=expected_bridge_session_id,
+        )
+    ):
+        return False
+    # Detach the dead Bridge session WITHOUT scheduling v2_workspace_cleanups so the
+    # worktree remains intact while the task is held for operator recovery.
+    store._conn.execute(
+        "UPDATE task_attachments SET detached_at = ?, detach_reason = 'refresh_session_lost' "
+        "WHERE id = ? AND detached_at IS NULL",
+        (ts, expected_attachment_id),
+    )
+    store._conn.execute(
+        "UPDATE tasks SET hold_reason = COALESCE(hold_reason, 'refresh-session-lost'), "
+        "updated_at = ? WHERE id = ?",
+        (ts, task_id),
+    )
+    store._conn.execute(
+        "UPDATE v2_task_refresh_requests SET phase = 'cancelled', hold_detail = ?, "
+        "sync_claim_owner = NULL, sync_claim_token = NULL, sync_claim_expires_at = NULL, "
+        "updated_at = ? WHERE task_id = ? AND request_id = ?",
+        (detail, ts, task_id, request_id),
+    )
+    store._audit(
+        task_id,
+        ts=ts,
+        from_status=TaskStatusV2.SUSPENDED.value,
+        to_status=TaskStatusV2.SUSPENDED.value,
+        worker="agent-dispatch-refresh",
+        note=f"refresh_session_lost:{request_id}:{detail}",
+    )
+    return True
+
+
+def mark_refresh_resumed_locked(
+    store: TaskStoreV2, task_id: str, *, request_id: str, ts: float,
+) -> RefreshRequestV2 | None:
+    row = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+        (task_id, request_id),
+    ).fetchone()
+    if row is None:
+        return None
+    req = _row_to_refresh(row)
+    if req.phase != "resuming":
+        return req
+    store._conn.execute(
+        "UPDATE v2_task_refresh_requests SET phase = 'completed', updated_at = ? "
+        "WHERE task_id = ? AND request_id = ?",
+        (ts, task_id, request_id),
+    )
+    store._audit(
+        task_id,
+        ts=ts,
+        from_status=TaskStatusV2.STARTED.value,
+        to_status=TaskStatusV2.STARTED.value,
+        worker="agent-dispatch-refresh",
+        note=f"refresh_completed:{request_id}",
+    )
+    updated = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    return _row_to_refresh(updated) if updated is not None else None
+
+
+def expire_refresh_grace_locked(
+    store: TaskStoreV2,
+    task_id: str,
+    *,
+    request_id: str,
+    detail: str,
+    ts: float,
+) -> RefreshRequestV2 | None:
+    row = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ? AND request_id = ?",
+        (task_id, request_id),
+    ).fetchone()
+    if row is None:
+        return None
+    req = _row_to_refresh(row)
+    if req.phase != "nudge_sent":
+        return req
+    store._conn.execute(
+        "UPDATE v2_task_refresh_requests SET phase = 'expired', "
+        "hold_detail = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+        (detail, ts, task_id, request_id),
+    )
+    store._audit(
+        task_id,
+        ts=ts,
+        from_status=TaskStatusV2.STARTED.value,
+        to_status=TaskStatusV2.STARTED.value,
+        worker="agent-dispatch-refresh",
+        note=f"refresh_expired:{request_id}:{detail}",
+    )
+    updated = store._conn.execute(
+        "SELECT * FROM v2_task_refresh_requests WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    return _row_to_refresh(updated) if updated is not None else None
 
 
 def format_cooperative_refresh_nudge(

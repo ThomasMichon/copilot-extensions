@@ -384,13 +384,26 @@ def test_bridge_409_busy_defers_and_404_lost_cancels_without_git_mutation(tmp_pa
     assert len(bridge.park_calls) == 1
 
     # After backoff elapses (1012 + 15 = 1027), simulate Bridge 404 (session gone) ->
-    # must NOT sync workspace, must cancel refresh.
+    # must NOT sync workspace, must hold task with refresh-session-lost, and must NOT
+    # schedule workspace cleanup even across subsequent supervisor cycles.
     bridge.park_raise_busy = False
     bridge.session_missing = True
     sup.run_cycle(now=1030.0)
     assert workspaces.sync_calls == []
     cur2 = store.get_refresh_request(task_id)
     assert cur2 is not None and cur2.phase == "cancelled"
+    held_task = store.get_task(task_id)
+    assert held_task is not None and held_task.hold_reason == "refresh-session-lost"
+    assert store.active_attachment(task_id) is None
+
+    # Another supervisor cycle MUST NOT schedule or run workspace cleanup for the held task.
+    sup.run_cycle(now=1040.0)
+    with store._lock:
+        cleanups = store._conn.execute(
+            "SELECT worktree_id FROM v2_workspace_cleanups WHERE task_id = ?", (task_id,)
+        ).fetchall()
+    assert cleanups == []
+    assert workspaces.sync_calls == []
     store.close()
 
 
@@ -1454,5 +1467,56 @@ def test_mixed_version_worktree_provider_refused_before_mutating_git_head(tmp_pa
         ["git", "rev-parse", "HEAD"], cwd=wt_dir, check=True, capture_output=True, text=True
     ).stdout.strip()
     assert after_head == initial_head
+
+
+def test_release_suspended_and_adopting_resume_respect_refresh_barrier(tmp_path: Path) -> None:
+    from agent_dispatch.queue_records import TaskError
+
+    db_path = tmp_path / "barrier_pub.db"
+    queue = TaskQueue(db_path)
+    store = TaskStoreV2(db_path)
+    bridge = _FakeRefreshBridge()
+    sup = SupervisorV2(
+        store=store, bridge=bridge, workspaces=_FakeRefreshWorkspaces(),
+        supervisor_id="sup-barrier", repo="owner/repo",
+    )
+    tid = store.create_task(repo="owner/repo", prompt="work", now=1000.0).task.id
+    sup.run_cycle(now=1001.0)
+    req = store.request_cooperative_refresh(tid, request_id="req-bar", now=1002.0)
+    store.acknowledge_refresh_update(tid, "sup-barrier", refresh_id=req.request_id, now=1003.0)
+    store.mark_refresh_parked(tid, request_id=req.request_id, now=1004.0)
+
+    # TaskQueue.release_suspended() MUST NOT bypass the active update refresh barrier.
+    with pytest.raises(TaskError, match="active update refresh"):
+        queue.release_suspended(tid, "sup-barrier", reason="premature release", now=1005.0)
+    cur = store.get_task(tid)
+    assert cur is not None and cur.status is TaskStatusV2.SUSPENDED and cur.monitor_kind == "update"
+
+    # Adopting resume MUST NOT bypass the active update refresh barrier either.
+    with pytest.raises(TaskError, match="active update refresh"):
+        queue.resume(
+            tid,
+            "sup-barrier",
+            adopt_owner_session_id="adopted-sess",
+            now=1006.0,
+        )
+    cur2 = store.get_task(tid)
+    assert cur2 is not None and cur2.status is TaskStatusV2.SUSPENDED and cur2.monitor_kind == "update"
+    store.close()
+
+
+def test_dead_letter_task_cancels_active_refresh_on_terminal_cleanup(tmp_path: Path) -> None:
+    store, _sup, _bridge, _ws, tid = _setup_started_task(tmp_path)
+    store.request_cooperative_refresh(tid, request_id="req-dl", now=1010.0)
+    with store._lock:
+        store._conn.execute("UPDATE tasks SET status = 'dead_letter' WHERE id = ?", (tid,))
+        store._conn.commit()
+    cancelled = store.cancel_refresh_request(
+        tid, reason="task_dead_letter", only_if_task_concluded=True, now=1015.0
+    )
+    assert cancelled is True
+    assert store.get_refresh_request(tid).phase == "cancelled"  # type: ignore[union-attr]
+    store.close()
+
 
 
