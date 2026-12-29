@@ -594,10 +594,20 @@ def test_vault_convergence_attests_the_stable_boot_entry(
     marker.write_text(json.dumps({"version": version, "completed_at": "fixture", "pid": 1}))
     assert state() == "launcher-unverified"
     shutil.copyfile(repo / "libs/versioned-runtime/versioned_runtime.py", helper)
+    companions = [helper.with_name(f"versioned_runtime_{kind}.py") for kind in ("leases", "construction")]
     python.chmod(0o600)
     assert state() == "launcher-unverified"
     python.chmod(0o700)
+    assert state() == "launcher-unverified"
+    for companion in companions:
+        shutil.copyfile(repo / "libs/versioned-runtime" / companion.name, companion)
+        companion.chmod(0o600)
     assert state() == "verified"
+    for companion in companions:
+        absent = companion.with_suffix(".absent")
+        companion.rename(absent)
+        assert state() == "launcher-unverified"
+        absent.rename(companion)
     helper.rename(helper.with_suffix(".absent"))
     assert state() == "launcher-unverified"
     helper.with_suffix(".absent").rename(helper)

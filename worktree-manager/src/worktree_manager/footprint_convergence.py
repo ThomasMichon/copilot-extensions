@@ -297,20 +297,28 @@ def _owned_publication_file(path: Path, *, executable: bool = False) -> bool:
 
 def _vault_slot_complete(slot: Path, version: str) -> bool:
     marker = slot / ".install-complete.json"
-    helper = slot / ".runtime-bootstrap/versioned_runtime.py"
     if (
         not _owned_publication_file(slot / "agent-vault.sh", executable=True)
         or not _owned_publication_file(slot / ".venv/bin/python", executable=True)
-        or not _owned_publication_file(marker) or not _owned_publication_file(helper)
+        or not _owned_publication_file(marker) or marker.lstat().st_nlink != 1
     ):
-        return False
-    script = _read_file(helper, 1 << 20)
-    if not script:
         return False
     required = "_complete_at" if _short_runtime_slot.is_short_runtime_name(slot.name) else "is_complete"
     try:
-        if not any(isinstance(node, ast.FunctionDef) and node.name == required for node in ast.parse(script).body):
-            return False
+        prerequisites = {
+            "versioned_runtime": {required},
+            "versioned_runtime_leases": {"construction_lease", "normalize_version"},
+            "versioned_runtime_construction": {"native_path", "read_completion"},
+        }
+        for module, functions in prerequisites.items():
+            helper = slot / ".runtime-bootstrap" / f"{module}.py"
+            if not _owned_publication_file(helper):
+                return False
+            script = _read_file(helper, 1 << 20)
+            if not script or not functions <= {
+                node.name for node in ast.parse(script).body if isinstance(node, ast.FunctionDef)
+            }:
+                return False
     except (SyntaxError, RecursionError):
         return False
     payload = _read_file(marker, 65536)
