@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import subprocess
 import time
 from typing import TypedDict, cast
+
+_READ_ONLY_PROBES: ContextVar[bool] = ContextVar("git_read_only_probes", default=False)
+
+
+@contextmanager
+def read_only_git_probes() -> Iterator[None]:
+    """Disable optional Git index locks, fsmonitor spawns, auto-gc, and lazy fetches."""
+    token = _READ_ONLY_PROBES.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_PROBES.reset(token)
 
 ProcessResult = subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]
 ProcessRunner = Callable[..., ProcessResult]
@@ -62,6 +76,15 @@ def execute(
     window_options: Callable[[], Mapping[str, object]],
     soft_timeout: float | None = None,
 ) -> ProcessResult:
+    if _READ_ONLY_PROBES.get() and command:
+        command = [
+            command[0],
+            "--no-optional-locks",
+            "-c", "core.fsmonitor=false",
+            "-c", "gc.auto=0",
+            *command[1:],
+        ]
+        env = {**env, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
     if (
         timeout is None and soft_timeout is None and kill_tree
         and capture and input_data is None and observation_deadline is None

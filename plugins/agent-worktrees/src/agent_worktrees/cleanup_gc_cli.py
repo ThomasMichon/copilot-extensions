@@ -59,7 +59,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument("--worktree-id", action="append", default=None, help="Clean worktree(s) by ID (repeatable with --paired; non-interactive, re-checks prune-safety; pair with --json for per-item progress)")
     p.add_argument("--force", action="store_true", help="With --worktree-id: override content checks (never active sessions, open PRs, or held resource obligations)")
     p.add_argument("--automatic", action="store_true", help="With --worktree-id and without --force: preserve dispatch allocations for their owner conclusion")
-    p.add_argument("--json", action="store_true", help="With --worktree-id: emit a single JSON result object")
+    p.add_argument("--json", action="store_true", help="With --worktree-id or --paired: emit structured JSON result; otherwise emit a read-only preview report")
     p.add_argument("--include-unused", action="store_true", help="Also clean truly-empty worktrees (no commits, zero conversation turns)")
     p.add_argument("--include-conversations", action="store_true", help="Also clean conversation-only worktrees (no commits but the session held turns); implies --include-unused")
     p.add_argument("--reconcile-prs", action="store_true", help="Refresh tracked PR state from the provider before deciding (heals stale 'open' PRs merged externally); requires network + provider credentials")
@@ -418,6 +418,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return output._json_error("multiple --worktree-id selectors require --paired", 2)
     if worktree_ids:
         return cast(int, _core_helper("_cleanup_one", _cleanup_one)(args))
+    if getattr(args, "json", False):
+        from . import cleanup_preview_report
+        return cleanup_preview_report.run_cleanup_preview_json(args)
 
     config = cfg.load_config()
     repo = config.default_repo

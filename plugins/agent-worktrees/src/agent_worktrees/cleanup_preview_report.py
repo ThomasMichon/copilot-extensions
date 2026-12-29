@@ -1,0 +1,464 @@
+"""Strictly read-only JSON preview report for ``agent-worktrees cleanup --json``.
+
+Reuses the native ``cleanup`` disposition, blocker enrichment, and liveness
+evidence without scheduling work, persisting sidecars, running ``git fetch``,
+or deleting checkouts. Separates preview eligibility, held/unknown reasons,
+preserved non-eligible content, and worktree-root free-space reporting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from . import claimant as claimant_mod
+from . import (
+    cleanup_liveness,
+    git_ops,
+    git_process,
+    output,
+    paired_cleanup_bulk,
+    prune,
+    sessions,
+    sessions_messages,
+    worktree_git_facts,
+)
+from . import config as cfg
+from .checkout_hydration_catalog import is_dehydrated
+from .cleanup_blockers import _closure_blockers, _enrich_reason_with_blockers
+from .retirement_safety import retirement_blocker
+
+SCHEMA = "agent-worktrees.cleanup-preview/v1"
+VERSION = 1
+
+_PRESERVED_BUCKETS = frozenset({"unused", "conversation", "dirty", "wip"})
+
+
+def _age_str(started_at: str) -> str:
+    from . import __main__ as core
+
+    return str(core._age_str(started_at))
+
+
+def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
+    from . import __main__ as core
+
+    return set(core._build_active_paths(*args, **kwargs))
+
+
+def _probe_disk_space(worktree_root: str) -> dict[str, Any]:
+    """Read free/total disk space for ``worktree_root`` without creating directories.
+
+    Walks to the nearest existing ancestor ONLY when ``worktree_root`` itself
+    is missing (``FileNotFoundError``) and flags ``ancestor_fallback=True``.
+    Never masks permission or volume-unavailable errors with an ancestor path.
+    """
+    configured = Path(worktree_root)
+    probed = configured
+    ancestor_fallback = False
+
+    while True:
+        try:
+            usage = shutil.disk_usage(probed)
+            total = int(usage.total)
+            used = int(usage.used)
+            free = int(usage.free)
+            used_pct = round((used / total) * 100.0, 2) if total > 0 else None
+            return {
+                "status": "available",
+                "configured_path": str(configured),
+                "probed_path": str(probed),
+                "ancestor_fallback": ancestor_fallback,
+                "total_bytes": total,
+                "used_bytes": used,
+                "free_bytes": free,
+                "free_gib": round(free / (1024**3), 2),
+                "used_percent": used_pct,
+            }
+        except FileNotFoundError:
+            parent = probed.parent
+            if parent == probed:
+                return {
+                    "status": "unavailable",
+                    "configured_path": str(configured),
+                    "probed_path": str(probed),
+                    "ancestor_fallback": ancestor_fallback,
+                    "error": "worktree root path does not exist",
+                }
+            probed = parent
+            ancestor_fallback = True
+        except OSError as exc:
+            return {
+                "status": "unavailable",
+                "configured_path": str(configured),
+                "probed_path": str(probed),
+                "ancestor_fallback": ancestor_fallback,
+                "error": f"{type(exc).__name__}: {exc.strerror or exc}",
+            }
+
+
+def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
+    """Inspect tracking directory readability and count unreadable YAML records."""
+    if not tracking_path.exists():
+        return "complete", 0, ""
+    try:
+        entries = list(os.scandir(tracking_path))
+    except OSError as exc:
+        return "unavailable", 0, f"{type(exc).__name__}: {exc.strerror or exc}"
+    unreadable = 0
+    for entry in entries:
+        if not entry.name.lower().endswith(".yaml"):
+            continue
+        try:
+            raw = yaml.safe_load(Path(entry.path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                unreadable += 1
+        except (OSError, yaml.YAMLError, UnicodeError):
+            unreadable += 1
+    status = "partial" if unreadable > 0 else "complete"
+    return status, unreadable, ""
+
+
+def _gone_branch_merge_status(
+    branch: str, upstream: str, *, anchor: str,
+) -> tuple[str, str]:
+    """Verify whether a missing worktree's branch is merged without conflating probe errors."""
+    if not branch:
+        return "merged", "gone; no branch recorded"
+    rev = git_ops.git(
+        "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=anchor, check=False,
+    )
+    if rev.returncode != 0:
+        # Distinguish "branch ref truly absent" from an unreadable/broken anchor repo.
+        head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
+        if head_ok.returncode != 0:
+            return "unknown", "anchor git repository unavailable to verify branch merge state"
+        return "merged", "gone; branch ref already removed"
+    anc = git_ops.git(
+        "merge-base", "--is-ancestor", f"refs/heads/{branch}", upstream, cwd=anchor, check=False,
+    )
+    if anc.returncode == 0:
+        return "merged", "gone; branch merged"
+    if anc.returncode == 1:
+        return "unmerged", "branch has unmerged commits (worktree dir missing)"
+    return "unknown", "unable to verify whether missing worktree branch is merged"
+
+
+def build_cleanup_preview_report(
+    config: cfg.Config,
+    *,
+    tracking_path: Path,
+    include_unused: bool = False,
+    include_conversations: bool = False,
+) -> dict[str, Any]:
+    """Build a strictly read-only cleanup preview report reusing native classification."""
+    repo = config.default_repo
+    include_unused_eff = bool(include_unused or include_conversations)
+    include_conv_eff = bool(include_conversations)
+
+    scan_status, unreadable_records, scan_error = _scan_inventory_health(tracking_path)
+    disk_space = _probe_disk_space(repo.worktree_root)
+
+    if scan_status == "unavailable":
+        return {
+            "schema": SCHEMA,
+            "version": VERSION,
+            "ok": False,
+            "read_only": True,
+            "fetch": "skipped",
+            "project": config.repo_name,
+            "worktree_root": repo.worktree_root,
+            "scan_status": scan_status,
+            "scan_error": scan_error,
+            "unreadable_records": unreadable_records,
+            "options": {
+                "include_unused": include_unused_eff,
+                "include_conversations": include_conv_eff,
+            },
+            "summary": {
+                "total": 0,
+                "eligible_count": 0,
+                "held_count": 0,
+                "unknown_count": 0,
+                "preserved_count": 0,
+            },
+            "eligible": [],
+            "held_or_unknown": [],
+            "preserved": [],
+            "disk_space": disk_space,
+        }
+
+    records = paired_cleanup_bulk.list_unpaired_cleanup_records(tracking_path)
+    upstream = f"{repo.remote}/{repo.default_branch}"
+
+    eligible: list[dict[str, Any]] = []
+    held_or_unknown: list[dict[str, Any]] = []
+    preserved: list[dict[str, Any]] = []
+
+    with sessions_messages.no_persist_sidecar(), git_process.read_only_git_probes():
+        session_ctx = sessions.scan_sessions_fast(records) if records else None
+        if records and session_ctx is not None:
+            active_paths, batch_liveness = cleanup_liveness.capture_batch_active_paths(
+                records, session_ctx, _build_active_paths,
+            )
+        else:
+            active_paths, batch_liveness = set(), None
+
+        for rec in records:
+            wt_path = Path(rec.worktree_path) if rec.worktree_path else None
+            path_present = bool(wt_path is not None and wt_path.exists())
+            git_dir_present = bool(wt_path is not None and (wt_path / ".git").exists())
+
+            if path_present and git_dir_present and rec.worktree_path:
+                raw_info = git_ops.classify_worktree(
+                    rec.worktree_path,
+                    rec.branch,
+                    fetch=False,
+                    remote=repo.remote,
+                    default_branch=repo.default_branch,
+                    active_paths=active_paths,
+                )
+                if raw_info.state == git_ops.WorktreeState.UNKNOWN:
+                    info = raw_info
+                else:
+                    info = worktree_git_facts.apply_tracking_override(rec, raw_info)
+            elif is_dehydrated(rec):
+                info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DEHYDRATED)
+            elif not path_present and rec.status == "finalized":
+                info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
+            else:
+                info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.GONE)
+
+            age = _age_str(rec.started_at)
+            norm = sessions._normalize_path(rec.worktree_path) if rec.worktree_path else ""
+            turns = session_ctx.turn_count.get(norm, 0) if session_ctx is not None else 0
+            unconfirmed_liveness = (
+                batch_liveness.unconfirmed_reason(rec, session_ctx)
+                if batch_liveness is not None and session_ctx is not None
+                else ""
+            )
+
+            base_entry: dict[str, Any] = {
+                "worktree_id": rec.worktree_id,
+                "state": info.state.value,
+                "age": age,
+                "path": rec.worktree_path,
+                "path_present": path_present,
+            }
+
+            if info.state == git_ops.WorktreeState.UNKNOWN:
+                held_or_unknown.append({
+                    **base_entry,
+                    "disposition": "unknown",
+                    "bucket": "unknown-git-state",
+                    "reason": "git classification failed or returned unknown state",
+                    "blockers": ["unknown-git-state"],
+                })
+                continue
+
+            if info.state == git_ops.WorktreeState.GONE:
+                if unconfirmed_liveness:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "unknown",
+                        "bucket": "unconfirmed-liveness",
+                        "reason": unconfirmed_liveness,
+                        "blockers": ["unconfirmed-liveness"],
+                    })
+                    continue
+                if norm and norm in active_paths:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": "active",
+                        "reason": "active Copilot session in use",
+                        "blockers": ["active"],
+                    })
+                    continue
+                blocker = retirement_blocker(rec)
+                if blocker is not None:
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": blocker.bucket,
+                        "reason": blocker.reason,
+                        "blockers": [blocker.bucket],
+                    })
+                    continue
+                merge_state, merge_reason = _gone_branch_merge_status(
+                    rec.branch, upstream, anchor=repo.anchor,
+                )
+                if merge_state == "unknown":
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "unknown",
+                        "bucket": "unverified-branch",
+                        "reason": merge_reason,
+                        "blockers": ["unverified-branch"],
+                    })
+                    continue
+                if merge_state == "unmerged":
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": "unmerged",
+                        "reason": merge_reason,
+                        "blockers": ["unmerged"],
+                    })
+                    continue
+                if pair_skip := paired_cleanup_bulk.unpaired_pair_skip_reason(rec):
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": "paired-pending",
+                        "reason": pair_skip,
+                        "blockers": ["paired-pending"],
+                    })
+                    continue
+                eligible.append({
+                    **base_entry,
+                    "bucket": "gone-merged",
+                    "reason": merge_reason,
+                    "subject_to_revalidation": True,
+                    "reclaims_checkout_bytes": path_present,
+                })
+                continue
+
+            claimant_probe_result: list[bool | None] = []
+
+            def _probe_claimant(
+                owner_ref: str, *, _results: list[bool | None] = claimant_probe_result,
+            ) -> bool | None:
+                res = claimant_mod.resolve_claimant_alive(owner_ref)
+                _results.append(res)
+                return res
+
+            disp = prune.cleanup_disposition(
+                rec,
+                info,
+                turn_count=turns,
+                include_unused=include_unused_eff,
+                include_conversations=include_conv_eff,
+                claimant_alive=_probe_claimant,
+                paired_sibling_final=prune.default_paired_sibling_final,
+            )
+            raw_blockers = _closure_blockers(rec, info, disp, turn_count=turns)
+            blocker_codes = [
+                str(b.get("kind") or b.get("bucket") or b.get("reason") or disp.bucket)
+                for b in raw_blockers
+            ]
+            reason = disp.reason
+            if disp.bucket == "active" and unconfirmed_liveness:
+                reason = unconfirmed_liveness
+            enriched_reason = (
+                _enrich_reason_with_blockers(reason, raw_blockers) if reason else reason
+            )
+
+            if disp.cleanable:
+                if pair_skip := paired_cleanup_bulk.unpaired_pair_skip_reason(rec):
+                    held_or_unknown.append({
+                        **base_entry,
+                        "disposition": "held",
+                        "bucket": "paired-pending",
+                        "reason": pair_skip,
+                        "blockers": ["paired-pending"],
+                    })
+                else:
+                    eligible.append({
+                        **base_entry,
+                        "bucket": disp.bucket,
+                        "reason": disp.reason,
+                        "subject_to_revalidation": True,
+                        "reclaims_checkout_bytes": path_present,
+                    })
+            elif disp.bucket in _PRESERVED_BUCKETS:
+                preserved.append({
+                    **base_entry,
+                    "bucket": disp.bucket,
+                    "reason": enriched_reason or disp.bucket,
+                })
+            else:
+                is_unknown = bool(
+                    (disp.bucket == "active" and unconfirmed_liveness)
+                    or (disp.bucket == "claimed" and any(v is None for v in claimant_probe_result))
+                )
+                held_or_unknown.append({
+                    **base_entry,
+                    "disposition": "unknown" if is_unknown else "held",
+                    "bucket": disp.bucket,
+                    "reason": enriched_reason or disp.bucket,
+                    "blockers": blocker_codes if blocker_codes else [disp.bucket],
+                })
+
+    held_count = sum(1 for item in held_or_unknown if item["disposition"] == "held")
+    unknown_count = sum(1 for item in held_or_unknown if item["disposition"] == "unknown")
+    return {
+        "schema": SCHEMA,
+        "version": VERSION,
+        "ok": True,
+        "read_only": True,
+        "fetch": "skipped",
+        "project": config.repo_name,
+        "worktree_root": repo.worktree_root,
+        "scan_status": scan_status,
+        "unreadable_records": unreadable_records,
+        "options": {
+            "include_unused": include_unused_eff,
+            "include_conversations": include_conv_eff,
+        },
+        "summary": {
+            "total": len(records),
+            "eligible_count": len(eligible),
+            "held_count": held_count,
+            "unknown_count": unknown_count,
+            "preserved_count": len(preserved),
+        },
+        "eligible": eligible,
+        "held_or_unknown": held_or_unknown,
+        "preserved": preserved,
+        "disk_space": disk_space,
+    }
+
+
+def run_cleanup_preview_json(args: argparse.Namespace) -> int:
+    """CLI handler for unpaired, no-ID ``agent-worktrees cleanup --json`` preview."""
+    if getattr(args, "clean", False):
+        return output._json_error(
+            "--json without --worktree-id or --paired is preview-only; "
+            "omit --clean or pass --worktree-id / --paired",
+            2,
+        )
+    if getattr(args, "reconcile_prs", False):
+        return output._json_error(
+            "--reconcile-prs persists tracked PR state and is refused in read-only "
+            "cleanup --json preview",
+            2,
+        )
+    if getattr(args, "force", False):
+        return output._json_error(
+            "--force requires --worktree-id and is refused in read-only cleanup --json preview",
+            2,
+        )
+    config = cfg.load_config()
+    tracking_path = cfg.tracking_dir()
+    report = build_cleanup_preview_report(
+        config,
+        tracking_path=tracking_path,
+        include_unused=bool(getattr(args, "include_unused", False)),
+        include_conversations=bool(getattr(args, "include_conversations", False)),
+    )
+    output._json_output(report)
+    return 0 if report.get("ok") else 1
+
+
+__all__ = [
+    "SCHEMA",
+    "VERSION",
+    "build_cleanup_preview_report",
+    "run_cleanup_preview_json",
+]

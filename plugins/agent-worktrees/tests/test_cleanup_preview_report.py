@@ -1,0 +1,397 @@
+"""Fixture tests for read-only ``agent-worktrees cleanup --json`` preview reports."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+from collections import namedtuple
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+
+from agent_worktrees import claimant as claimant_mod
+from agent_worktrees import (
+    cleanup_gc_cli,
+    cleanup_preview_report,
+    git_ops,
+    output,
+    paired_cleanup_bulk,
+    sessions,
+    sessions_messages,
+    tracking,
+)
+from agent_worktrees import config as cfg
+
+_DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
+
+
+def _make_config(tmp_path: Path, *, worktree_root: Path | None = None) -> cfg.Config:
+    anchor = tmp_path / "anchor"
+    anchor.mkdir(exist_ok=True)
+    wt_root = worktree_root if worktree_root is not None else (tmp_path / "worktrees")
+    return cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test-box",
+        platform="linux",
+        repo_name="demo",
+        repos={
+            "demo": cfg.RepoConfig(
+                anchor=str(anchor),
+                worktree_root=str(wt_root),
+                default_branch="main",
+                remote="origin",
+            ),
+        },
+    )
+
+
+def _save_rec(
+    tracking_dir: Path,
+    *,
+    worktree_id: str,
+    branch: str,
+    worktree_path: str,
+    status: Literal["active", "finalized"] = "active",
+    prs: list[tracking.PRRecord] | None = None,
+    owner_ref: str = "",
+) -> None:
+    tracking_dir.mkdir(parents=True, exist_ok=True)
+    rec = tracking.WorktreeRecord(
+        worktree_id=worktree_id,
+        branch=branch,
+        worktree_path=worktree_path,
+        repo="demo",
+        machine="test-box",
+        platform="linux",
+        status=status,
+        started_at="2026-12-01T00:00:00",
+        last_resumed_at="",
+        resume_count=0,
+        title="",
+        completed_at="",
+        prs=prs or [],
+        owner_ref=owner_ref,
+    )
+    tracking.save_record(rec, tracking_dir / f"{worktree_id}.yaml")
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.test"],
+        cwd=repo_dir, check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=repo_dir, check=True, capture_output=True,
+    )
+    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"],
+        cwd=repo_dir, check=True, capture_output=True,
+    )
+
+
+def test_cleanup_preview_separates_eligible_held_unknown_preserved_and_disk_space(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    wt_root = tmp_path / "worktrees"
+    wt_root.mkdir()
+    tracking_dir = tmp_path / "tracking"
+    config = _make_config(tmp_path, worktree_root=wt_root)
+
+    def _wt(name: str, *, create_dir: bool = True, git_dir: bool = True) -> Path:
+        p = wt_root / name
+        if create_dir:
+            p.mkdir(parents=True, exist_ok=True)
+            if git_dir:
+                (p / ".git").write_text("gitdir: ../anchor/.git\n", encoding="utf-8")
+        return p
+
+    # 1. Eligible finalized checkout (on disk -> reclaims_checkout_bytes=True)
+    p_clean = _wt("wt-clean")
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-clean", branch="worktree/wt-clean", worktree_path=str(p_clean),
+        status="finalized",
+    )
+
+    # 2. Eligible finalized checkout with absent path (reclaims_checkout_bytes=False)
+    p_absent = _wt("wt-absent", create_dir=False)
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-absent", branch="worktree/wt-absent", worktree_path=str(p_absent),
+        status="finalized",
+    )
+
+    # 3. Held by open PR
+    p_pr = _wt("wt-open-pr")
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-open-pr", branch="worktree/wt-open-pr", worktree_path=str(p_pr),
+        prs=[tracking.PRRecord(number=42, url="https://example.test/pr/42", state="open")],
+    )
+
+    # 4. Unknown: finalized worktree whose Git classification returned UNKNOWN (never eligible!)
+    p_unk_git = _wt("wt-unknown-git")
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-unknown-git", branch="worktree/wt-unknown-git",
+        worktree_path=str(p_unk_git), status="finalized",
+    )
+
+    # 5. Unknown: claimant probe returns None (unconfirmed claimant liveness)
+    p_unk_claim = _wt("wt-unknown-claimant")
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-unknown-claimant", branch="worktree/wt-unknown-claimant",
+        worktree_path=str(p_unk_claim), owner_ref="other-box/demo/parent-wt",
+    )
+
+    # 6. Preserved: unused worktree when include_unused=False
+    p_unused = _wt("wt-unused")
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-unused", branch="worktree/wt-unused", worktree_path=str(p_unused),
+    )
+
+    state_by_name = {
+        "wt-clean": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
+        "wt-open-pr": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
+        "wt-unknown-git": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN),
+        "wt-unknown-claimant": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+        "wt-unused": git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+    }
+
+    def _fake_classify(path: str, branch: str, **kw: Any) -> git_ops.WorktreeStateInfo:
+        assert kw.get("fetch") is False
+        return state_by_name[Path(path).name]
+
+    monkeypatch.setattr(git_ops, "classify_worktree", _fake_classify)
+    monkeypatch.setattr(
+        sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext(),
+    )
+    monkeypatch.setattr(
+        cleanup_preview_report, "_build_active_paths", lambda *a, **k: set(),
+    )
+    monkeypatch.setattr(
+        claimant_mod, "resolve_claimant_alive",
+        lambda ref: None if ref == "other-box/demo/parent-wt" else False,
+    )
+    monkeypatch.setattr(
+        shutil, "disk_usage",
+        lambda path: _DiskUsage(total=100 * 1024**3, used=80 * 1024**3, free=20 * 1024**3),
+    )
+
+    report = cleanup_preview_report.build_cleanup_preview_report(
+        config, tracking_path=tracking_dir,
+    )
+    assert report["schema"] == cleanup_preview_report.SCHEMA
+    assert report["ok"] is True
+    assert report["read_only"] is True
+    assert report["fetch"] == "skipped"
+    assert report["scan_status"] == "complete"
+    assert report["summary"] == {
+        "total": 6,
+        "eligible_count": 2,
+        "held_count": 1,
+        "unknown_count": 2,
+        "preserved_count": 1,
+    }
+
+    elig_by_id = {item["worktree_id"]: item for item in report["eligible"]}
+    assert set(elig_by_id) == {"wt-clean", "wt-absent"}
+    assert elig_by_id["wt-clean"]["subject_to_revalidation"] is True
+    assert elig_by_id["wt-clean"]["reclaims_checkout_bytes"] is True
+    assert elig_by_id["wt-absent"]["reclaims_checkout_bytes"] is False
+
+    hu_by_id = {item["worktree_id"]: item for item in report["held_or_unknown"]}
+    assert hu_by_id["wt-open-pr"]["disposition"] == "held"
+    assert hu_by_id["wt-open-pr"]["bucket"] == "open-pr"
+    assert hu_by_id["wt-unknown-git"]["disposition"] == "unknown"
+    assert hu_by_id["wt-unknown-git"]["bucket"] == "unknown-git-state"
+    assert hu_by_id["wt-unknown-claimant"]["disposition"] == "unknown"
+    assert hu_by_id["wt-unknown-claimant"]["bucket"] == "claimed"
+
+    assert [item["worktree_id"] for item in report["preserved"]] == ["wt-unused"]
+    assert report["preserved"][0]["bucket"] == "unused"
+
+    disk = report["disk_space"]
+    assert disk["status"] == "available"
+    assert disk["ancestor_fallback"] is False
+    assert disk["free_gib"] == 20.0
+    assert disk["used_percent"] == 80.0
+
+
+def test_cleanup_preview_is_strictly_read_only_for_sessions_and_real_git(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "anchor"
+    _init_git_repo(anchor)
+    wt_root = tmp_path / "worktrees"
+    wt_root.mkdir()
+    wt_dir = wt_root / "wt-real"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "worktree/wt-real", str(wt_dir), "main"],
+        cwd=anchor, check=True, capture_output=True,
+    )
+
+    # Create a Copilot session directory with events.jsonl but NO .aw-turns.json sidecar.
+    sess_dir = tmp_path / "session-state" / "sess-1"
+    sess_dir.mkdir(parents=True)
+    (sess_dir / "events.jsonl").write_text(
+        json.dumps({"type": "user.message", "timestamp": "2026-12-29T00:00:00Z"}) + "\n",
+        encoding="utf-8",
+    )
+    sidecar = sess_dir / ".aw-turns.json"
+    assert not sidecar.exists()
+
+    with sessions_messages.no_persist_sidecar():
+        turns, _last, ok = sessions_messages.read_checked(sess_dir)
+    assert turns == 1 and ok is True
+    assert not sidecar.exists()
+
+    # Run build_cleanup_preview_report against the real Git worktree; verify no fetch & read-only.
+    tracking_dir = tmp_path / "tracking"
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-real", branch="worktree/wt-real", worktree_path=str(wt_dir),
+    )
+    config = _make_config(tmp_path, worktree_root=wt_root)
+    monkeypatch.setattr(
+        git_ops, "fetch",
+        lambda *a, **k: pytest.fail("read-only preview must never call git fetch"),
+    )
+    monkeypatch.setattr(
+        sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext(),
+    )
+    monkeypatch.setattr(
+        cleanup_preview_report, "_build_active_paths", lambda *a, **k: set(),
+    )
+
+    git_index = anchor / ".git" / "worktrees" / "wt-real" / "index"
+    index_before = git_index.stat().st_mtime_ns
+    report = cleanup_preview_report.build_cleanup_preview_report(
+        config, tracking_path=tracking_dir,
+    )
+    assert report["ok"] is True
+    assert report["summary"]["total"] == 1
+    assert git_index.stat().st_mtime_ns == index_before
+
+
+def test_disk_space_fallback_permission_and_zero_total_handling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    missing_root = tmp_path / "does-not-exist" / "nested"
+    disk = cleanup_preview_report._probe_disk_space(str(missing_root))
+    assert disk["status"] == "available"
+    assert disk["ancestor_fallback"] is True
+    assert disk["probed_path"] == str(tmp_path)
+    assert not missing_root.exists()
+
+    # PermissionError must NOT fall back to ancestor!
+    def _deny(path: Path) -> Any:
+        raise PermissionError(13, "Access denied")
+
+    monkeypatch.setattr(shutil, "disk_usage", _deny)
+    denied = cleanup_preview_report._probe_disk_space(str(missing_root))
+    assert denied["status"] == "unavailable"
+    assert denied["ancestor_fallback"] is False
+    assert denied["probed_path"] == str(missing_root)
+
+    # Zero-byte total must not trigger ZeroDivisionError.
+    monkeypatch.setattr(
+        shutil, "disk_usage",
+        lambda path: _DiskUsage(total=0, used=0, free=0),
+    )
+    zero = cleanup_preview_report._probe_disk_space(str(tmp_path))
+    assert zero["status"] == "available"
+    assert zero["used_percent"] is None
+
+
+def test_unreadable_records_and_gone_unverified_branch_reported_honestly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    tracking_dir = tmp_path / "tracking"
+    tracking_dir.mkdir()
+    (tracking_dir / "corrupt.yaml").write_text(":::bad: [yaml\n", encoding="utf-8")
+
+    # Missing worktree dir with broken anchor -> branch merge state is unknown, not eligible!
+    missing_wt = tmp_path / "worktrees" / "wt-gone"
+    _save_rec(
+        tracking_dir,
+        worktree_id="wt-gone", branch="worktree/wt-gone", worktree_path=str(missing_wt),
+    )
+    config = _make_config(tmp_path)
+    monkeypatch.setattr(
+        sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext(),
+    )
+    monkeypatch.setattr(
+        cleanup_preview_report, "_build_active_paths", lambda *a, **k: set(),
+    )
+
+    report = cleanup_preview_report.build_cleanup_preview_report(
+        config, tracking_path=tracking_dir,
+    )
+    assert report["scan_status"] == "partial"
+    assert report["unreadable_records"] == 1
+    assert report["summary"]["eligible_count"] == 0
+    assert report["summary"]["unknown_count"] == 1
+    assert report["held_or_unknown"][0]["bucket"] == "unverified-branch"
+
+
+def test_cli_guardrails_refuse_mutating_unpaired_json_and_preserve_paired_dispatch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # Unpaired no-ID --json refuses --clean, --reconcile-prs, and --force with exit 2.
+    for extra in ({"clean": True}, {"reconcile_prs": True}, {"force": True}):
+        base_kw: dict[str, Any] = {
+            "clean": False, "paired": False, "worktree_id": None, "force": False,
+            "automatic": False, "json": True, "include_unused": False,
+            "include_conversations": False, "reconcile_prs": False, "max_age_days": 7,
+        }
+        base_kw.update(extra)
+        ns = argparse.Namespace(**base_kw)
+        with output.capture_json_output() as buf:
+            rc = cleanup_gc_cli.cmd_cleanup(ns)
+        assert rc == 2
+        payload = json.loads(buf.getvalue())
+        assert "error" in payload
+
+    # Paired bulk --clean --paired --json still routes to paired_cleanup_bulk!
+    paired_called: list[bool] = []
+
+    def _fake_paired(args: argparse.Namespace, ids: list[str]) -> int:
+        paired_called.append(True)
+        return 0
+
+    monkeypatch.setattr(paired_cleanup_bulk, "handle_paired_cleanup", _fake_paired)
+    ns_paired = argparse.Namespace(
+        clean=True, paired=True, worktree_id=None, force=False, automatic=False,
+        json=True, include_unused=False, include_conversations=False,
+        reconcile_prs=False, max_age_days=7,
+    )
+    assert cleanup_gc_cli.cmd_cleanup(ns_paired) == 0
+    assert paired_called == [True]
+
+    # Empty tracking dir in unpaired no-ID --json still emits valid JSON (no text).
+    config = _make_config(tmp_path)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tmp_path / "empty-tracking")
+    ns_preview = argparse.Namespace(
+        clean=False, paired=False, worktree_id=None, force=False, automatic=False,
+        json=True, include_unused=False, include_conversations=False,
+        reconcile_prs=False, max_age_days=7,
+    )
+    with output.capture_json_output() as buf:
+        rc = cleanup_gc_cli.cmd_cleanup(ns_preview)
+    assert rc == 0
+    out = json.loads(buf.getvalue())
+    assert out["schema"] == cleanup_preview_report.SCHEMA
+    assert out["summary"]["total"] == 0
+    assert out["disk_space"]["status"] == "available"
