@@ -846,6 +846,37 @@ test("failed health results back off sequential flush attempts without discardin
   assert.equal(f.calls.filter((call) => call.route.endsWith("/events"))[0].body.events[0].id, "queued-backoff");
 });
 
+for (const loss of ["failed POST", "queue overflow"]) {
+  test(`the qualified flusher reports a sticky tool history gap after ${loss}`, async () => {
+    const f = await load(undefined, 50, { eventFailure: loss === "failed POST" ? "throw" : undefined });
+    const flush = f.timers.find((timer) => timer.ms === 1_000);
+    const emit = (id, type, data) => f.handlers[0]({
+      id, type, data, sessionId: f.nativeSession.sessionId, timestamp: "2026-01-01T00:00:00Z",
+    });
+    emit("dropped-root-tool", "tool.execution_start", { toolCallId: "fixture" });
+    if (loss === "failed POST") {
+      flush.fn();
+      await settle();
+      flush.fn(); // Report the gap even if no ordinary events are waiting.
+      await settle();
+      const gap = f.calls.filter((call) => call.route.endsWith("/events")).at(-1).body;
+      assert.equal(gap.events.length, 0);
+      assert.equal(gap.history_gap, true);
+    } else {
+      for (let i = 0; i < 1_000; i++) emit(`message-${i}`, "assistant.message", { content: "fixture" });
+      flush.fn();
+      await settle();
+    }
+    emit("later-idle", "assistant.idle", {});
+    flush.fn();
+    await settle();
+    const posts = f.calls.filter((call) => call.route.endsWith("/events"));
+    assert.equal(posts.at(-1).body.history_gap, true);
+    assert.equal(posts.flatMap(({ body }) => body.events).filter(({ id }) => id === "dropped-root-tool").length,
+      loss === "failed POST" ? 1 : 0);
+  });
+}
+
 test("accepted empty or deduplicated replay still completes with zero ingested events", async () => {
   const f = await load("1", 50, {
     historyReplay: true, historyResponse: { replay_accepted: true, ingested: 0 },

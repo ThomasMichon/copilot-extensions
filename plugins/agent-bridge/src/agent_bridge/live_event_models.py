@@ -39,6 +39,7 @@ class IngestLiveEventsRequest(BaseModel):
     events: list[SdkEventIn] = Field(default_factory=list)
     producer: SdkEventProducer | None = None
     replay_complete: StrictBool | None = None
+    history_gap: StrictBool = False
 
 
 class IngestLiveEventsResult(BaseModel):

@@ -525,6 +525,9 @@ selection and registration, not a retry of an attempted POST on another daemon.
 Failed reads use a short per-address cooldown. Replay may repeat a failed
 health read on the original address before sending;
 once a replay POST has been attempted, the extension does not resend it.
+If a live POST fails or the bounded queue drops a root tool event, the
+extension reports a sticky history gap for that producer. This can invalidate
+idle without advancing the SDK clock; it does not resend the lost SDK event.
 Only root events with explicit
 SDK timestamps provide positive turn evidence for that exact registration.
 Untimed signals cannot establish a current state or prove a tool finished.

@@ -79,6 +79,7 @@ class _Batch:
 @dataclass
 class IngestAdmission:
     alias_only: bool
+    history_gap: bool = False
     accepted: list[dict[str, Any]] | None = None
     held: bool = False
     capturing: bool = True
@@ -159,9 +160,9 @@ class HistoryBackfill:
         if destination is None or not self._stage_ingest(
             original, destination, accepted, lifecycle=lifecycle,
             alias_only=admission.alias_only,
-            lost_activity=not admitted and derive_turn_state(
+            lost_activity=admission.history_gap or (not admitted and derive_turn_state(
                 [event for event in raw if event.get("id") not in already_seen],
-            )[1],
+            )[1]),
         ):
             return None
         row = await self.registration_row(db, destination.session_id)

@@ -1208,6 +1208,28 @@ def test_expired_history_does_not_follow_a_reused_registration_id(tmp_db: Databa
     assert client.get(ROOT).json()["turn_state"] == "idle"
 
 
+@pytest.mark.parametrize("held", [False, True])
+def test_a_qualified_live_history_gap_disqualifies_idle_even_without_events(
+    tmp_db: Database, held: bool,
+) -> None:
+    client, _store, producer = _setup(tmp_db, backfill=held)
+    tmp_db.update_live_turn_state(SID, turn_state="idle", last_activity_at=100)
+    gap = client.post(f"{ROOT}/events", json={
+        "producer": producer, "events": [], "history_gap": True,
+    })
+    assert gap.is_success and gap.json()["ingested"] == 0
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (None, 100)
+    _send(client, SID, producer, _event("assistant.idle", "later-idle", 200))
+    if held:
+        replay = client.post(f"{ROOT}/events?replay=true", json={
+            "producer": producer, "replay_complete": True, "events": [],
+        })
+        assert replay.is_success
+    row = client.get(ROOT).json()
+    assert (row["turn_state"], row["last_activity_at"]) == (None, 200)
+
+
 @pytest.mark.parametrize("replayed_start", [True, False])
 def test_a_reconstructed_open_tool_invalidates_unanchored_retained_idle(
     tmp_db: Database, replayed_start: bool,

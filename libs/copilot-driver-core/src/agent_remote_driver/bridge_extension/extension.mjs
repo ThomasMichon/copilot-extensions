@@ -448,6 +448,15 @@ export async function activateBridgeExtension({
 
   const inputReceipt = (event) => event?.data?.source === "agent-bridge"
     && consumedMessageId(event) !== null;
+  let toolHistoryGap = false;
+  let gapReported = null;
+
+  function noteDroppedEvent(event) {
+    if ((event.type === "tool.execution_start" || event.type === "tool.execution_complete")
+      && !event.agentId && !event.data?.agentId && !event.data?.parentToolCallId) {
+      toolHistoryGap = true;
+    }
+  }
 
   function enqueueEvents(events) {
     for (const event of events) {
@@ -457,7 +466,8 @@ export async function activateBridgeExtension({
     while (state.pendingEvents.length > MAX_QUEUE) {
       const ordinary = state.pendingEvents.findIndex((event) => !inputReceipt(event));
       if (ordinary === -1) state.receiptOverflow = true;
-      state.pendingEvents.splice(ordinary === -1 ? 0 : ordinary, 1);
+      const [dropped] = state.pendingEvents.splice(ordinary === -1 ? 0 : ordinary, 1);
+      noteDroppedEvent(dropped);
     }
   }
 
@@ -471,7 +481,10 @@ export async function activateBridgeExtension({
   async function flushEvents() {
     if (state.flushing) return;
     if (!state.sessionId || !state.registered) return;
-    if (state.pendingEvents.length === 0) return;
+    const unreportedGap = toolHistoryGap && (
+      gapReported?.base !== state.base || gapReported?.sid !== state.sessionId
+    );
+    if (state.pendingEvents.length === 0 && !unreportedGap) return;
     state.flushing = true;
     try {
       const wire = await producerWire();
@@ -485,19 +498,25 @@ export async function activateBridgeExtension({
         extLog("root-input receipt buffer overflow; original delivery receipts may remain unknown");
         state.receiptOverflow = false;
       }
-      const sid = state.eventSessions.get(state.pendingEvents[0]);
+      const sid = state.eventSessions.get(state.pendingEvents[0]) ?? state.sessionId;
       let count = 0;
       while (count < Math.min(state.pendingEvents.length, FLUSH_BATCH)
           && state.eventSessions.get(state.pendingEvents[count]) === sid) count++;
       const batch = state.pendingEvents.splice(0, count);
-      if (batch.length === 0) return;
+      const historyGap = fenced && toolHistoryGap;
+      if (batch.length === 0 && !historyGap) return;
       const ok = await bridgeFetch(
         "POST",
         `/api/v1/live-sessions/${encodeURIComponent(sid)}/events`,
-        { events: batch, ...(fenced ? { producer: processIdentity() } : {}) },
+        { events: batch, ...(fenced ? { producer: processIdentity() } : {}),
+          ...(historyGap ? { history_gap: true } : {}) },
         { expectedBase },
       );
-      if (!ok) enqueueEvents(batch.filter(inputReceipt));
+      if (ok && historyGap) gapReported = { base: expectedBase, sid };
+      if (!ok) {
+        for (const event of batch) noteDroppedEvent(event);
+        enqueueEvents(batch.filter(inputReceipt));
+      }
     } finally {
       state.flushing = false;
     }

@@ -556,7 +556,9 @@ async def ingest_live_events(
         selected = original.renamed(db, release_id)
         return selected is not None and selected.matches(db.get_live_session_exact(release_id))
 
-    admission = _backfill.IngestAdmission(alias_only=ingress_session_id != session_id)
+    admission = _backfill.IngestAdmission(ingress_session_id != session_id, body.history_gap and not replay)
+    if pin is not None and admission.history_gap:
+        store.producer_turn_evidence.apply(db, pin, [], replay=False, folding=bf.folding, lost_history=True)
     def observe(original: ProducerPin, release_id: str, accepted_events: list[dict[str, Any]],
                 held_live: dict[str, dict[str, Any]] | None, history_missing: bool) -> None:
         if admission.capturing and original == pin and release_id == session_id:
