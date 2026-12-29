@@ -134,6 +134,10 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
   }
 
   async function call(method, path, body, options = {}) {
+    const expectedBase = options?.expectedBase;
+    if (expectedBase !== undefined && ep.base !== expectedBase) {
+      throw new Error("bridge endpoint changed before negotiated request");
+    }
     const callTimeout = options?.timeoutMs ?? timeoutMs;
     const extSignal = options?.signal;
     const makeSignal = () => {
@@ -159,6 +163,9 @@ export function makeBridgeEndpoint({ resolveBase, resolveToken, fetchImpl, log, 
       if (!refresh()) return res;
     } catch (e) {
       if (extSignal?.aborted || !refresh()) throw e;
+    }
+    if (expectedBase !== undefined && ep.base !== expectedBase) {
+      throw new Error("bridge endpoint changed during negotiated request");
     }
     return attempt();
   }

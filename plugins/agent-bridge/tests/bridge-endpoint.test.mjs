@@ -53,6 +53,17 @@ test("an unchanged endpoint is not retried: the failure surfaces as before", asy
   assert.equal(seen.length, 1);
 });
 
+test("a negotiated event request is never replayed on a moved Bridge", async () => {
+  const older = "http://127.0.0.1:1";
+  const newer = "http://127.0.0.1:2";
+  const { ep, seen } = setup({ bases: [older, newer], responses: [503, 200] });
+  await assert.rejects(ep.call("POST", "/events", {}, { expectedBase: older }), /endpoint changed/);
+  assert.deepEqual(seen.map((entry) => entry.url), [`${older}/events`]);
+  const health = await ep.call("GET", "/health");
+  assert.equal(health.status, 200);
+  assert.equal(seen.at(-1).url, `${newer}/health`);
+});
+
 test("a rotated token (401) is re-read and the call retried with it", async () => {
   const { ep, seen } = setup({
     bases: ["http://127.0.0.1:1"],

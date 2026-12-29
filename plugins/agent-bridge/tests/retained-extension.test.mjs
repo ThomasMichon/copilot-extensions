@@ -32,6 +32,7 @@ async function load(selected, version = 50, {
   exact = false, nativeId = "native-a", driver = false, headed = false, headedRefused = false,
   snapshot, send, muted = false, eventFailure, compatible = selected === "1" || driver || headed,
   historyReplay = false,
+  fencedEvents = true,
   historyResponse = { replay_accepted: true, ingested: 1 },
   historyText, historySkippedBytes = 0, historyShortRead = false,
   autoPoll = true, initialSessionId = "native-a", inboxMessages,
@@ -99,9 +100,11 @@ async function load(selected, version = 50, {
     }
     let result = {};
     if (route === "/health") result = {
-      protocol_version: version, capabilities: compatibleReady
-        ? { compatible_native_inbox: 1, native_consumption_inbox: 1,
-          ...(liveConnector ? { portable_inbox: 1, readonly_plugin_controls: 1 } : {}) } : {},
+      protocol_version: version, capabilities: {
+        ...(compatibleReady ? { compatible_native_inbox: 1, native_consumption_inbox: 1,
+          ...(liveConnector ? { portable_inbox: 1, readonly_plugin_controls: 1 } : {}) } : {}),
+        ...(fencedEvents === false ? {} : { live_event_producer: fencedEvents === true ? 1 : fencedEvents }),
+      },
     };
     else if (route.endsWith("/events?replay=true")) result = { session_id: nativeId, ...historyResponse };
     else if (route.includes("/recovery?")) result = {
@@ -745,6 +748,28 @@ test("the real flusher sends the registration's producer and only SDK event time
   assert.equal(events.events[0].timestamp, 1767225600.125);
   assert.equal("timestamp" in events.events[1], false);
 });
+
+for (const capability of [false, 2, "1"]) {
+  test(`flush and replay use the legacy wire without the exact producer capability: ${typeof capability} ${capability}`, async () => {
+    const f = await load("1", 50, { historyReplay: true, fencedEvents: capability });
+    const registration = f.calls.find((call) => call.route === "/api/v1/live-sessions");
+    assert.equal("qualified_events" in registration.body, false);
+    assert.equal(registration.body.pid, 102);
+    assert.equal(registration.body.process_started_at, 1);
+    const replay = f.calls.find((call) => call.route.endsWith("/events?replay=true"));
+    assert.deepEqual(Object.keys(replay.body), ["events"]);
+    assert.equal(replay.body.events[0].id, "history-one");
+    f.handlers[0]({
+      id: "legacy-live", type: "assistant.turn_start", sessionId: f.nativeSession.sessionId,
+      timestamp: "2026-01-01T00:00:00.125Z",
+    });
+    f.timers.find((timer) => timer.ms === 1_000).fn();
+    await settle();
+    const flush = f.calls.find((call) => call.route.endsWith("/events"));
+    assert.deepEqual(Object.keys(flush.body), ["events"]);
+    assert.equal(flush.body.events[0].id, "legacy-live");
+  });
+}
 
 test("accepted empty or deduplicated replay still completes with zero ingested events", async () => {
   const f = await load("1", 50, {

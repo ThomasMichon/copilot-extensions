@@ -221,7 +221,7 @@ export async function activateBridgeExtension({
       if (data && state.base === base) {
         healthCache = { base, fetchedAt: Date.now(), data };
       }
-      return data;
+      return state.base === base ? data : null;
     })().finally(() => {
       if (healthInFlight?.promise === promise) healthInFlight = null;
     });
@@ -232,6 +232,13 @@ export async function activateBridgeExtension({
   function bridgeGetJsonCachedHealth(path) {
     if (path === "/health") return getCachedHealth();
     return bridgeGetJson(path);
+  }
+
+  async function producerWire() {
+    ensureBridgeEndpoint();
+    const base = state.base;
+    const health = await getCachedHealth();
+    return { fenced: health?.capabilities?.live_event_producer === 1, expectedBase: base };
   }
 
   function ensureBridgeEndpoint() {
@@ -258,10 +265,10 @@ export async function activateBridgeExtension({
     return res;
   }
 
-  async function bridgeFetch(method, path, body) {
+  async function bridgeFetch(method, path, body, options) {
     if (!state.base || !state.token) return false;
     try {
-      const res = await fetchBridge(method, path, body);
+      const res = await fetchBridge(method, path, body, options);
       return res.ok;
     } catch {
       return false; // bridge down/unreachable -> degrade silently
@@ -362,8 +369,10 @@ export async function activateBridgeExtension({
     async (id, metadata) => {
       if (!state.base || !state.token) return false;
       try {
-        const body = { session_id: id, ...processIdentity(), ...metadata, qualified_events: true };
-        const res = await fetchBridge("POST", "/api/v1/live-sessions", body);
+        const { fenced, expectedBase } = await producerWire();
+        const body = { session_id: id, ...processIdentity(), ...metadata,
+          ...(fenced ? { qualified_events: true } : {}) };
+        const res = await fetchBridge("POST", "/api/v1/live-sessions", body, { expectedBase });
         if (res.ok) {
           lastRegisterRefusal = null;
           return true;
@@ -461,10 +470,12 @@ export async function activateBridgeExtension({
           && state.eventSessions.get(state.pendingEvents[count]) === sid) count++;
       const batch = state.pendingEvents.splice(0, count);
       if (batch.length === 0) return;
+      const { fenced, expectedBase } = await producerWire();
       const ok = await bridgeFetch(
         "POST",
         `/api/v1/live-sessions/${encodeURIComponent(sid)}/events`,
-        { events: batch, producer: processIdentity() },
+        { events: batch, ...(fenced ? { producer: processIdentity() } : {}) },
+        { expectedBase },
       );
       if (!ok) enqueueEvents(batch.filter(inputReceipt));
     } finally {
@@ -612,14 +623,15 @@ export async function activateBridgeExtension({
       await fh.close();
     }
     const { events, complete } = representedTranscript(text, REPRESENT_TYPES);
-    const body = { events, producer, replay_complete: fullRead && complete };
+    const { fenced, expectedBase } = await producerWire();
+    const body = { events, ...(fenced ? { producer, replay_complete: fullRead && complete } : {}) };
     const route = `/api/v1/live-sessions/${encodeURIComponent(sid)}/events?replay=true`;
     let ok;
     if (RETAINED_INBOX) {
-      const result = await retainedBridgeRequest("POST", route, body);
+      const result = await retainedBridgeRequest("POST", route, body, { expectedBase });
       ok = result?.session_id === sid && result?.replay_accepted === true;
     } else {
-      ok = await bridgeFetch("POST", route, body);
+      ok = await bridgeFetch("POST", route, body, { expectedBase });
     }
     extLog(`replayed ${events.length} transcript events of ${sid} to the bridge (${ok ? "ok" : "failed"})`);
     return ok;
