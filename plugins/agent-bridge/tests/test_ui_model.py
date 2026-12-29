@@ -78,22 +78,6 @@ def test_a_blocker_counts_until_the_session_works_past_it(tmp_path) -> None:
     assert out == ["needs", "working", True]
 
 
-def test_board_handles_registry_and_mux_activity_without_inferring_unknown(tmp_path) -> None:
-    row = _live("session", latest_progress={"ts": NOW - 300, "phase": "blocked"})
-    out = _run(tmp_path, f"""
-      const base = {json.dumps(row)};
-      const numeric = {NOW - 15};
-      const iso = new Date(numeric * 1000).toISOString();
-      const registry = {{...base, turn_state: "running", last_activity_at: numeric}};
-      const mux = {{...base, turn_state: "busy", last_activity_at: iso, liveness: null}};
-      const muxNoRecentTime = {{...mux, last_activity_at: null, latest_progress: null}};
-      const unknown = {{...mux, turn_state: null, last_activity_at: "unavailable", latest_progress: null}};
-      return [registry, mux, muxNoRecentTime, unknown].map(
-        (s) => [m.sessionBucket(s, {NOW}), m.milestoneStale(s, {NOW})]);
-    """)
-    assert out == [["working", True], ["working", True], ["working", False], ["idle", False]]
-
-
 def test_waiting_on_running_builds_is_monitoring_not_needs_you(tmp_path) -> None:
     prog = {"ts": NOW - 60, "phase": "blocked", "pr": "1",
             "blocker": "six blocking builds are still running", "markers": {"pr-build": "running"}}

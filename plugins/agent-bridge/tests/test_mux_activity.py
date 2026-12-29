@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import time
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-import time
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -27,6 +29,7 @@ from agent_bridge.routes import live_sessions
 from agent_bridge.session_activity import SessionActivityTracker, SessionQuiescence
 from agent_bridge.session_status import SessionStatus
 from test_bridge_inventory import sources, workspace
+from test_ui_model import _run as run_board_model
 
 
 def _event(kind: str, stamp: int | float | str, **data: Any) -> dict[str, Any]:
@@ -327,7 +330,7 @@ def test_dotted_task_wait_clears_only_on_exact_structured_completion() -> None:
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_attached_shell_wait_accepts_final_receipt_and_exact_structured_completion(wrapped) -> None:
+def test_attached_shell_wait_accepts_final_receipt_and_exact_structured_completion(wrapped: bool) -> None:
     events = []
     tracker = SessionActivityTracker(lambda kind, data: events.append((kind, data)))
     tracker.complete_waiter_history = True
@@ -465,3 +468,20 @@ def test_fleet_uses_instants_and_does_not_borrow_a_replaced_identity() -> None:
     assert not conflict and merged["turn_state"] == "busy" and merged["waiting"] is False
     merged, conflict = merge_rows([first, second | {"session_id": "replacement"}])
     assert conflict and merged["turn_state"] is None and merged["waiting"] is None
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_board_handles_registry_and_mux_activity_without_inferring_unknown(tmp_path: Path) -> None:
+    now = 1_790_400_000
+    out = run_board_model(tmp_path, f"""
+      const base = {{ status: "live", latest_progress: {{ts: {now - 300}, phase: "blocked"}} }};
+      const numeric = {now - 15};
+      const iso = new Date(numeric * 1000).toISOString();
+      const registry = {{...base, turn_state: "running", last_activity_at: numeric}};
+      const mux = {{...base, turn_state: "busy", last_activity_at: iso, liveness: null}};
+      const muxNoRecentTime = {{...mux, last_activity_at: null, latest_progress: null}};
+      const unknown = {{...mux, turn_state: null, last_activity_at: "unavailable", latest_progress: null}};
+      return [registry, mux, muxNoRecentTime, unknown].map(
+        (s) => [m.sessionBucket(s, {now}), m.milestoneStale(s, {now})]);
+    """)
+    assert out == [["working", True], ["working", True], ["working", False], ["idle", False]]
