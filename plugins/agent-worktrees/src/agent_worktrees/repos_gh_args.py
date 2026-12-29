@@ -25,6 +25,7 @@ _GH_ARG_ERROR_RE = re.compile(
 )
 
 _FLAG_SCOPED_GROUPS = frozenset({"pr", "issue", "run", "release", "workflow"})
+_URL_SELECTOR_GROUPS = frozenset({"pr", "issue"})
 _REPO_NESTED_FLAG_SUBCMDS = frozenset({"autolink", "deploy-key"})
 _REPO_DIRECT_FLAG_SUBCMDS = frozenset({"read-dir", "read-file", "rename"})
 
@@ -208,6 +209,10 @@ def _scan_tail(
     while i < len(args):
         tok = args[i]
         if tok == "--":
+            for post in args[i + 1 :]:
+                saw_positional = True
+                if _URL_PREFIX_RE.match(post):
+                    saw_url = True
             break
         if tok in {"-h", "--help"}:
             saw_help = True
@@ -294,7 +299,7 @@ def default_repo_args(target: str, gh_args: Sequence[str]) -> list[str]:
     )
     if tail_help or tail_repo:
         return args
-    if mode == "flag" and tail_url:
+    if mode == "flag" and group in _URL_SELECTOR_GROUPS and tail_url:
         return args
     if mode == "positional" and tail_positional:
         return args

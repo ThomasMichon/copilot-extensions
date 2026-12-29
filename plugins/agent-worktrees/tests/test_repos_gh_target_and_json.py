@@ -47,6 +47,16 @@ from agent_worktrees.github_credentials import AccountSelection
             ["workflow", "run", "-R", "example/demo", "ci.yml", "-f", "env=staging"],
         ),
         (["repo", "autolink", "list"], ["repo", "autolink", "list", "-R", "example/demo"]),
+        (
+            [
+                "repo", "autolink", "create", "TICKET-",
+                "https://example.com/TICKET?query=<num>",
+            ],
+            [
+                "repo", "autolink", "create", "-R", "example/demo", "TICKET-",
+                "https://example.com/TICKET?query=<num>",
+            ],
+        ),
         (["repo", "deploy-key", "list"], ["repo", "deploy-key", "list", "-R", "example/demo"]),
         (["repo", "read-dir", "docs"], ["repo", "read-dir", "-R", "example/demo", "docs"]),
         (
@@ -110,6 +120,8 @@ def test_default_repo_args_injects_selected_repo_for_supported_forms(
         ["repo", "read-file", "README.md", "--repo", "other/repo"],
         ["repo", "view", "other/repo", "--json", "name"],
         ["repo", "view", "https://github.com/other/repo"],
+        ["repo", "view", "--", "other/repo"],
+        ["pr", "view", "--", "https://github.com/other/repo/pull/123"],
     ],
 )
 def test_default_repo_args_preserves_explicit_repository_selectors(gh_args: list[str]) -> None:
