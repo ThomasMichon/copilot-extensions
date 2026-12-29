@@ -25,6 +25,10 @@ class WslAdapterError(RuntimeError):
     """The native lookup could not establish whether the adapter is usable."""
 
 
+class WslAdapterPending(WslAdapterError):
+    """The handoff can poll the same observation on its next iteration."""
+
+
 class _SocketAddress(ctypes.Structure):
     _fields_ = [("Address", ctypes.c_void_p), ("Length", ctypes.c_int)]
 
@@ -110,18 +114,20 @@ def _read_adapters() -> tuple[bool, str | None]:
 
 def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | None]:
     seen = False
-    unrecognized = False
+    unrecognized: str | None = None
     while adapters:
         adapter = adapters.contents
         adapters = adapter.Next
-        alias = (adapter.FriendlyName or "").casefold()
+        name = adapter.FriendlyName or ""
+        alias = name.casefold()
         base, _, suffix = alias.rpartition(" ")
         verified_suffix = (
             base in _WSL_ALIASES and re.fullmatch(r"[1-9][0-9]*", suffix) is not None
             and _HYPER_V_DESCRIPTION.fullmatch((adapter.Description or "").casefold()) is not None
         )
         if alias not in _WSL_ALIASES and not verified_suffix:
-            unrecognized |= alias.startswith("vethernet (wsl")
+            if unrecognized is None and alias.startswith("vethernet (wsl"):
+                unrecognized = name
             continue
         seen = True
         addresses = adapter.FirstUnicastAddress
@@ -139,16 +145,38 @@ def _find_wsl_ipv4(adapters: ctypes._Pointer[_Adapter]) -> tuple[bool, str | Non
             ip = ipaddress.IPv4Address(bytes(sockaddr.IPv4))
             if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved):
                 return True, str(ip)
-    if not seen and unrecognized:
-        raise WslAdapterError("unrecognized WSL virtual Ethernet adapter alias")
+    if not seen and unrecognized is not None:
+        raise WslAdapterError(
+            f"unrecognized WSL virtual Ethernet adapter alias {unrecognized[:120]!r}; "
+            "set AGENT_DISPATCH_HOST to the verified WSL adapter IPv4 address"
+        )
     return seen, None
 
 
 @dataclass
 class _Observation:
+    owner: object | None
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[bool, str | None] | None = None
     error: Exception | None = None
+    completed_at: float = 0.0
+
+
+@dataclass
+class WslAdapterPoller:
+    """One handoff's observation, retained only until it is consumed or expires."""
+
+    max_age: float
+    _owner: object = field(default_factory=object, init=False)
+    _context: tuple[object, ...] | None = field(default=None, init=False)
+    _pending: _Observation | None = field(default=None, init=False)
+
+    def select(self, *context: object) -> None:
+        with _lock:
+            if context != self._context:
+                self._context = context
+                self._owner = object()
+                self._pending = None
 
 
 _lock = threading.Lock()
@@ -161,22 +189,42 @@ def _observe(pending: _Observation) -> None:
     except Exception as error:
         pending.error = error
     finally:
+        pending.completed_at = time.monotonic()
         pending.done.set()
 
 
-def query_wsl_adapter(timeout: float) -> tuple[bool, str | None]:
+def query_wsl_adapter(timeout: float, *, poller: WslAdapterPoller | None = None) -> tuple[bool, str | None]:
     """Return adapter presence and preferred IPv4, or report a bounded lookup failure."""
     global _pending
     deadline = time.monotonic() + timeout
+    pending: _Observation | None
     with _lock:
-        pending = _pending
-        if pending is None or pending.done.is_set():
-            pending = _Observation()
-            # IP Helper is synchronous; share any stalled observation instead of spawning more.
-            threading.Thread(target=_observe, args=(pending,), daemon=True, name="dispatch-wsl-adapter").start()
-            _pending = pending
-    if not pending.done.wait(max(0.0, deadline - time.monotonic())):
+        owner = poller._owner if poller is not None else None
+        retained = poller._pending if poller is not None else None
+        if poller is not None and retained is not None and retained.done.is_set() and time.monotonic() - retained.completed_at > poller.max_age:
+            retained = None
+        if retained is not None:
+            pending = retained
+        else:
+            pending = _pending
+            if pending is None or pending.done.is_set():
+                pending = _Observation(owner)
+                # IP Helper is synchronous; share any stalled observation instead of spawning more.
+                threading.Thread(target=_observe, args=(pending,), daemon=True, name="dispatch-wsl-adapter").start()
+                _pending = pending
+            elif pending.owner is not owner:
+                raise WslAdapterPending("another Windows WSL adapter observation is still running")
+        if poller is not None:
+            poller._pending = pending
+    wait = 0.0 if retained is not None else max(0.0, deadline - time.monotonic())
+    if not pending.done.wait(wait):
+        if poller is not None:
+            raise WslAdapterPending(f"GetAdaptersAddresses still pending after the {timeout:g}s probe allowance")
         raise WslAdapterError(f"GetAdaptersAddresses timed out after {timeout:g}s")
+    if poller is not None:
+        with _lock:
+            if poller._pending is pending:
+                poller._pending = None
     if pending.error is not None:
         raise WslAdapterError(str(pending.error)) from pending.error
     if pending.result is None:

@@ -311,7 +311,7 @@ def test_supervisor_handoff_retries_bind_preparation_after_cooldown(
         _recheck_governance=lambda _phase: None, clock=lambda: now[0], self_update_cooldown=10,
     )
 
-    def probe(timeout: float) -> tuple[bool, str]:
+    def probe(timeout: float, **_kw: object) -> tuple[bool, str]:
         assert timeout == 2.0
         attempt_times.append(now[0])
         if len(attempt_times) == 1:

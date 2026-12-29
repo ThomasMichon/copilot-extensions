@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import socket
 import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -80,10 +83,16 @@ def test_native_failure_is_not_treated_as_an_absent_adapter(
         netinfo.resolve_bind_host(tmp_path / ".wslconfig", probe_timeout=2.0)
 
 
-def test_unrecognized_wsl_alias_is_not_treated_as_absent() -> None:
-    adapter = native._Adapter(FriendlyName="vEthernet (WSL) 2", Description="Ethernet device")
-    with pytest.raises(native.WslAdapterError, match="unrecognized WSL virtual Ethernet adapter alias"):
+@pytest.mark.parametrize(("alias", "description"), [
+    ("vEthernet (WSL) 2", "Ethernet device"),
+    ("vEthernet (WSL-NAT)", "Hyper-V Virtual Ethernet Adapter"),
+])
+def test_unrecognized_wsl_alias_is_not_treated_as_absent(alias: str, description: str) -> None:
+    adapter = native._Adapter(FriendlyName=alias, Description=description)
+    with pytest.raises(native.WslAdapterError) as error:
         native._find_wsl_ipv4(ctypes.pointer(adapter))
+    assert alias in str(error.value)
+    assert "AGENT_DISPATCH_HOST" in str(error.value)
 
 
 def test_lan_only_scan_does_not_supply_a_nat_bind(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -134,8 +143,21 @@ def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pyte
         with pytest.raises(native.WslAdapterError, match="GetAdaptersAddresses timed out"):
             native.query_wsl_adapter(0.02)
         assert entered.wait(1)
-        with pytest.raises(native.WslAdapterError, match="GetAdaptersAddresses timed out"):
-            native.query_wsl_adapter(0.02)
+        pending = native._pending
+        assert pending is not None
+        joined = threading.Event()
+        wait = pending.done.wait
+
+        def wait_after_join(timeout: float | None = None) -> bool:
+            joined.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(pending.done, "wait", wait_after_join)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            retry = pool.submit(native.query_wsl_adapter, 1)
+            assert joined.wait(1)
+            release.set()
+            assert retry.result(timeout=1) == (True, "192.0.2.17")
         assert len(attempts) == 1
     finally:
         release.set()
@@ -144,3 +166,89 @@ def test_native_timeout_does_not_launch_duplicate_observations(monkeypatch: pyte
             assert pending.done.wait(1)
     assert native.query_wsl_adapter(1) == (True, "192.0.2.17")
     assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("retarget", [False, True])
+def test_late_observation_is_used_only_by_its_original_selection(
+    monkeypatch: pytest.MonkeyPatch, retarget: bool,
+) -> None:
+    monkeypatch.setattr(native, "_pending", None)
+    release = threading.Event()
+    attempts: list[str] = []
+
+    def observe() -> tuple[bool, str]:
+        if not attempts:
+            attempts.append("192.0.2.17")
+            release.wait(5)
+            return True, "192.0.2.17"
+        attempts.append("192.0.2.18")
+        return True, "192.0.2.18"
+
+    monkeypatch.setattr(native, "_read_adapters", observe)
+    poller = native.WslAdapterPoller(max_age=5)
+    poller.select("initial selection")
+    try:
+        with pytest.raises(native.WslAdapterPending):
+            native.query_wsl_adapter(0.02, poller=poller)
+    finally:
+        release.set()
+        pending = native._pending
+        assert pending is not None and pending.done.wait(1)
+
+    poller.select("replacement" if retarget else "initial selection")
+    expected = "192.0.2.18" if retarget else "192.0.2.17"
+    assert native.query_wsl_adapter(1, poller=poller) == (True, expected)
+    assert attempts == (["192.0.2.17", "192.0.2.18"] if retarget else ["192.0.2.17"])
+
+
+@pytest.mark.parametrize("retarget", [False, True])
+def test_handoff_environment_reuses_a_late_observation_only_for_its_target(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, retarget: bool,
+) -> None:
+    from agent_dispatch import install_paths, supervisor_handoff_environment
+
+    monkeypatch.setattr(netinfo, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(native, "_pending", None)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    release = threading.Event()
+    attempts: list[str] = []
+
+    def observe() -> tuple[bool, str]:
+        if not attempts:
+            attempts.append("192.0.2.17")
+            release.wait(5)
+        else:
+            attempts.append("192.0.2.18")
+        return True, attempts[-1]
+
+    def fast_wait(_timeout: float, *, poller: native.WslAdapterPoller | None = None) -> tuple[bool, str | None]:
+        return native.query_wsl_adapter(0.02, poller=poller)
+
+    monkeypatch.setattr(native, "_read_adapters", observe)
+    monkeypatch.setattr(netinfo, "query_wsl_adapter", fast_wait)
+    daemon = SimpleNamespace(_self_update_argv=[])
+    prepare = supervisor_handoff_environment.prepare_handoff_environment
+    try:
+        with pytest.raises(native.WslAdapterPending):
+            prepare(daemon, tmp_path, "generation", tmp_path / "first")
+    finally:
+        release.set()
+        pending = native._pending
+        assert pending is not None and pending.done.wait(1)
+    env, _ = prepare(daemon, tmp_path, "generation", tmp_path / ("second" if retarget else "first"))
+    assert env[install_paths.COORDINATOR_CONFIG_IDENTITY_ENV]
+    assert attempts == (["192.0.2.17", "192.0.2.18"] if retarget else ["192.0.2.17"])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows IP Helper ABI")
+def test_windows_native_wsl_smoke_without_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    if os.environ.get("AGENT_DISPATCH_RUN_WINDOWS_WSL_SMOKE") != "1":
+        pytest.skip("requires an independently verified Windows WSL NAT fixture")
+    expected = os.environ.get("AGENT_DISPATCH_WINDOWS_WSL_SMOKE_IPV4")
+    assert expected, "set AGENT_DISPATCH_WINDOWS_WSL_SMOKE_IPV4 from an independent adapter query"
+    monkeypatch.delenv("PATH", raising=False)
+    start = time.monotonic()
+    assert native.query_wsl_adapter(2.0) == (True, expected)
+    assert time.monotonic() - start < 2.0

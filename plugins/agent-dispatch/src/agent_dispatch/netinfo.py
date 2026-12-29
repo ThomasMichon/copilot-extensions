@@ -37,7 +37,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .install_paths import _get_env_key, install_dir
-from .windows_wsl_adapter import WslAdapterError, query_wsl_adapter
+from .windows_wsl_adapter import WslAdapterError, WslAdapterPoller, query_wsl_adapter
 
 # Where a WSL guest caches the last-resolved Windows coordinator base URL. A
 # per-boot NAT IP change invalidates it; a failed cached probe triggers re-probe.
@@ -181,7 +181,9 @@ def _read_wslconfig_mode(path: str | os.PathLike[str]) -> str | None:
     return None
 
 
-def _query_vethernet_wsl(*, timeout: float = 20.0) -> tuple[str, str | None]:
+def _query_vethernet_wsl(
+    *, timeout: float = 20.0, poller: WslAdapterPoller | None = None,
+) -> tuple[str, str | None]:
     """Probe the Windows ``vEthernet (WSL)`` adapter's IPv4.
 
     Returns ``(status, ip)`` where ``status`` is:
@@ -195,7 +197,7 @@ def _query_vethernet_wsl(*, timeout: float = 20.0) -> tuple[str, str | None]:
     """
     if sys.platform != "win32":
         return ("unknown", None)
-    seen, ip = query_wsl_adapter(timeout)
+    seen, ip = query_wsl_adapter(timeout) if poller is None else query_wsl_adapter(timeout, poller=poller)
     return ("present", ip) if ip else ("no-ipv4" if seen else "absent", None)
 
 
@@ -231,7 +233,7 @@ def get_wsl_networking_mode(
 
 def resolve_bind_host(
     wslconfig_path: str | os.PathLike[str] | None = None, *, env: Mapping[str, str] | None = None,
-    probe_timeout: float | None = None,
+    probe_timeout: float | None = None, poller: WslAdapterPoller | None = None,
 ) -> str:
     """The host the Windows coordinator binds -- evaluated **at startup**.
 
@@ -247,7 +249,11 @@ def resolve_bind_host(
     configured_mode = _read_wslconfig_mode(path) if path is not None else None
     if configured_mode == "mirrored":
         return "127.0.0.1"
-    status, ip = _query_vethernet_wsl() if probe_timeout is None else _query_vethernet_wsl(timeout=probe_timeout)
+    if poller is not None:
+        poller.select(path, configured_mode)
+        status, ip = _query_vethernet_wsl(timeout=probe_timeout or 20.0, poller=poller)
+    else:
+        status, ip = _query_vethernet_wsl() if probe_timeout is None else _query_vethernet_wsl(timeout=probe_timeout)
     if configured_mode != "nat" and status == "absent":
         return "127.0.0.1"
     return _nat_bind_host(status, ip)
@@ -266,13 +272,13 @@ def _nat_bind_host(status: str, ip: str | None) -> str:
 
 def resolve_coordinator_bind_host(
     default_host: str, pinned_host: str | None, *, env: Mapping[str, str] | None = None,
-    retry: bool = True,
+    retry: bool = True, poller: WslAdapterPoller | None = None,
 ) -> str:
     if pinned_host is not None:
         return pinned_host
     if sys.platform == "win32":
         if not retry:
-            return resolve_bind_host(env=env, probe_timeout=2.0)
+            return resolve_bind_host(env=env, probe_timeout=2.0, poller=poller) if poller is not None else resolve_bind_host(env=env, probe_timeout=2.0)
 
         def resolver() -> str:
             return resolve_bind_host() if env is None else resolve_bind_host(env=env)

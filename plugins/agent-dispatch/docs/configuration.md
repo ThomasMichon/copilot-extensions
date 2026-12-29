@@ -27,6 +27,11 @@ configuration match; it verifies the new coordinator at the resolved address.
 Adapter discovery uses Windows IP Helper, not a PowerShell command. If the
 lookup fails or times out, startup reports that failure rather than selecting
 an unrelated interface.
+Automatic detection recognizes the standard `vEthernet (WSL)` and
+`vEthernet (WSL (Hyper-V firewall))` aliases. A numeric suffix is allowed when
+the native adapter description confirms a Hyper-V virtual Ethernet adapter.
+For another custom WSL alias, verify its IPv4 address independently and set
+`AGENT_DISPATCH_HOST` explicitly.
 
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command
