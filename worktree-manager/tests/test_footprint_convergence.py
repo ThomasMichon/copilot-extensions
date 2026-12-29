@@ -361,9 +361,16 @@ def test_convergence_requires_the_published_bridge_launcher(
         _write(slot / ".runtime-bootstrap/_short_runtime_slot.py", reader)
         python = slot / ".venv/bin/python"
         python.parent.mkdir(parents=True)
-        bootstrap = Path(sys.executable).resolve(strict=True)
+        bootstrap = tmp_path / "python base/bin/python3.12"
+        bootstrap.parent.mkdir(parents=True)
+        shutil.copyfile(Path(sys.executable).resolve(strict=True), bootstrap)
+        bootstrap.chmod(0o700)
         shutil.copyfile(bootstrap, python)
         python.chmod(0o700)
+        _write(
+            python.parent.parent / "pyvenv.cfg",
+            f"home = {bootstrap.parent}\nimplementation = CPython\nversion_info = 3.12.11\n",
+        ).chmod(0o600)
         options["short_selector"] = (bootstrap, reader)
     trusted = runpy.run_path(str(repo / "libs/installer-engine/runtime_application_binstubs.py"))
     monkeypatch.setattr(convergence, "_launcher_renderer", lambda: trusted["global_binstubs"])
@@ -420,6 +427,15 @@ def test_convergence_requires_the_published_bridge_launcher(
         entry.chmod(0o700)
     assert state() == "verified"
     if short:
+        wrong = _write(tmp_path / "another program", "#!/bin/sh\nexit 1\n")
+        wrong.chmod(0o700)
+        wrong_publication = trusted["global_binstubs"](
+            "agent-bridge", "AGENT_BRIDGE_INSTALL_DIR", ".agent-bridge", root=root,
+            short_selector=(wrong, options["short_selector"][1]),
+        )
+        assert wrong_publication[companion.name] == published[companion.name]
+        _write(launcher, wrong_publication[launcher.name]).chmod(0o700)
+        assert state() == "launcher-unverified"
         _write(launcher, published[launcher.name] + "bootstrap=/bin/false\n").chmod(0o700)
         assert state() == "launcher-unverified"
         _write(launcher, published[launcher.name]).chmod(0o700)

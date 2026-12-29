@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import re
 import runpy
-import shlex
 import shutil
 import stat
 import subprocess
@@ -250,28 +249,38 @@ def _short_frontdoor_selector(slot: Path) -> str | None:
     return reader.decode("utf-8")
 
 
-def _published_short_bootstrap(path: Path, app: Path) -> Path | None:
-    data = _read_file(path, _MAX_FRONTDOOR_BYTES)
+def _short_bootstrap(slot: Path, app: Path) -> Path | None:
+    path = slot / ".venv/pyvenv.cfg"
+    if not _owned_publication_file(path):
+        return None
+    data = _read_file(path, 4096)
     if data is None:
         return None
-    # Treat the recorded bootstrap as a candidate only; the caller compares
-    # the complete launcher with the trusted renderer before qualifying it.
-    values = [
-        line.removeprefix("bootstrap=")
-        for line in data.decode("utf-8").splitlines() if line.startswith("bootstrap=")
-    ]
-    if len(values) != 1:
+    fields: dict[str, str] = {}
+    for line in data.decode("utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        key = key.strip().lower()
+        if key in {"home", "version_info", "version", "executable"}:
+            if not separator or key in fields:
+                return None
+            fields[key] = value.strip()
+    version = re.fullmatch(r"(3\.[0-9]+)\.[0-9]+", fields.get("version_info", fields.get("version", "")))
+    home = Path(fields.get("home", ""))
+    if version is None or not home.is_absolute() or ".." in home.parts:
         return None
-    argv = shlex.split(values[0])
-    if len(argv) != 1:
-        return None
-    bootstrap = Path(argv[0])
+    home = home.resolve(strict=True)
+    # The slot interpreter may be a copy. Its environment records the base
+    # Python independently of the global launcher under inspection.
+    bootstrap = (home / f"python{version[1]}").resolve(strict=True)
     if (
-        not bootstrap.is_absolute() or ".." in bootstrap.parts or bootstrap.is_relative_to(app)
-        or bootstrap != bootstrap.resolve(strict=True) or not bootstrap.is_file()
+        bootstrap.parent != home or bootstrap.is_relative_to(app) or not bootstrap.is_file()
         or not os.access(bootstrap, os.X_OK)
     ):
         return None
+    if "executable" in fields:
+        recorded = Path(fields["executable"])
+        if not recorded.is_absolute() or ".." in recorded.parts or recorded.resolve(strict=True) != bootstrap:
+            return None
     return bootstrap
 
 
@@ -317,19 +326,17 @@ def _expected_frontdoors(
         if renderer is None or not isinstance(environment, str) or not isinstance(default, str):
             return commands, {}
         reader = _short_frontdoor_selector(short) if short is not None else None
-        if short is not None and (reader is None or global_bin is None):
+        bootstrap = _short_bootstrap(short, app) if short is not None else None
+        if short is not None and (reader is None or bootstrap is None or global_bin is None):
             return commands, {}
         rendered: dict[str, bytes] = {}
         for command in declared:
             if reader is None:
                 publication = renderer(command, environment, default, root=app)
             else:
-                assert global_bin is not None
+                assert global_bin is not None and bootstrap is not None
                 helper = f"{command}-select-slot.py"
                 try:
-                    bootstrap = _published_short_bootstrap(global_bin / command, app)
-                    if bootstrap is None:
-                        continue
                     publication = renderer(
                         command, environment, default, root=app, short_selector=(bootstrap, reader),
                     )
