@@ -16,56 +16,66 @@ from agent_procutil import no_window_kwargs
 _READ_ONLY_PROBES: ContextVar[bool] = ContextVar("git_read_only_probes", default=False)
 _GIT_VERSION_CACHE: dict[str, tuple[int, int] | None] = {}
 _GIT_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)")
-_PARTIAL_CLONE_RE = re.compile(r"(?im)^\s*(?:promisor\s*=\s*true|partialclone\s*=)")
+_PROMISOR_TRUTHY = frozenset({"true", "yes", "on", "1"})
 
 
 class ReadOnlyGitUnsupportedError(RuntimeError):
     """Raised when a read-only Git probe cannot prevent partial-clone lazy fetch."""
 
 
-def _resolve_git_config_path(cwd: str | Path | None) -> Path | None:
-    if cwd is None:
-        return None
-    base = Path(cwd)
-    dot_git = base / ".git"
+def _run_promisor_config_query(
+    git_exe: str, cwd: str | Path, *, config_file: Path | None = None,
+) -> bool:
+    cmd = [git_exe, "--no-optional-locks", "config", "--includes"]
+    if config_file is not None:
+        cmd.extend(["--file", str(config_file)])
+    cmd.extend(["--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"])
     try:
-        if dot_git.is_dir():
-            cfg_path = dot_git / "config"
-            return cfg_path if cfg_path.is_file() else None
-        if dot_git.is_file():
-            first = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            if first.lower().startswith("gitdir:"):
-                raw_dir = first.split(":", 1)[1].strip()
-                git_dir = Path(raw_dir)
-                if not git_dir.is_absolute():
-                    git_dir = (base / git_dir).resolve()
-                common_file = git_dir / "commondir"
-                if common_file.is_file():
-                    raw_common = common_file.read_text(encoding="utf-8", errors="replace").strip()
-                    common_dir = Path(raw_common)
-                    if not common_dir.is_absolute():
-                        common_dir = (git_dir / common_dir).resolve()
-                    cfg_path = common_dir / "config"
-                    if cfg_path.is_file():
-                        return cfg_path
-                cfg_path = git_dir / "config"
-                return cfg_path if cfg_path.is_file() else None
-        if (base / "HEAD").is_file() and (base / "config").is_file():
-            return base / "config"
-    except OSError:
-        return None
-    return None
-
-
-def _is_partial_clone(cwd: str | Path | None) -> bool:
-    cfg_path = _resolve_git_config_path(cwd)
-    if cfg_path is None:
-        return False
-    try:
-        text = cfg_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
         return True
-    return _PARTIAL_CLONE_RE.search(text) is not None
+    if proc.returncode == 1 and not (proc.stdout or "").strip():
+        return False
+    if proc.returncode != 0:
+        return True
+    for line in (proc.stdout or "").splitlines():
+        key, _, raw_val = line.strip().partition(" ")
+        val = raw_val.strip().lower()
+        if key.lower() == "extensions.partialclone" and val:
+            return True
+        if key.lower().endswith(".promisor") and val in _PROMISOR_TRUTHY:
+            return True
+    return False
+
+
+def _is_partial_clone(git_exe: str, cwd: str | Path | None) -> bool:
+    """Resolve effective promisor/partial-clone config (including [include]/[includeIf]).
+
+    Uses pure config-only ``git config --includes`` queries (never accesses the
+    Git object store). Fails closed (returns True) on unexpected config-read
+    errors so older Git cannot silently lazy-fetch.
+    """
+    if cwd is None:
+        return False
+    if _run_promisor_config_query(git_exe, cwd):
+        return True
+    base = Path(cwd)
+    for candidate in (base / ".git" / "config", base / "config"):
+        if candidate.is_file() and _run_promisor_config_query(
+            git_exe, cwd, config_file=candidate,
+        ):
+            return True
+    return False
 
 
 def _git_version(git_exe: str) -> tuple[int, int] | None:
@@ -149,12 +159,11 @@ def execute(
     soft_timeout: float | None = None,
 ) -> ProcessResult:
     if _READ_ONLY_PROBES.get() and command:
-        if _is_partial_clone(cwd):
-            version = _git_version(command[0])
-            if version is None or version < (2, 45):
-                raise ReadOnlyGitUnsupportedError(
-                    "read-only Git probe cannot prevent partial-clone lazy fetch on Git < 2.45"
-                )
+        version = _git_version(command[0])
+        if (version is None or version < (2, 45)) and _is_partial_clone(command[0], cwd):
+            raise ReadOnlyGitUnsupportedError(
+                "read-only Git probe cannot prevent partial-clone lazy fetch on Git < 2.45"
+            )
         command = [
             command[0],
             "--no-optional-locks",

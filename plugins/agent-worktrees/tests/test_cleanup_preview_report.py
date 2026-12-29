@@ -186,7 +186,7 @@ def test_cleanup_preview_separates_eligible_held_unknown_preserved_and_disk_spac
     )
     monkeypatch.setattr(
         claimant_mod, "resolve_claimant_alive",
-        lambda ref: None if ref == "other-box/demo/parent-wt" else False,
+        lambda ref, **kw: None if ref == "other-box/demo/parent-wt" else False,
     )
     monkeypatch.setattr(
         shutil, "disk_usage",
@@ -512,16 +512,17 @@ def test_review_round2_mux_failure_opaque_hosted_bare_promisor_squash_gone_and_w
 
     from agent_worktrees import cleanup_liveness
 
-    # 1. Bare Git anchor with promisor config must refuse read-only probe on Git < 2.45.
+    # 1. Bare Git anchor with promisor=yes via [include] must be detected as partial clone.
     bare_anchor = tmp_path / "bare.git"
     bare_anchor.mkdir()
+    inc_cfg = tmp_path / "included.gitconfig"
+    inc_cfg.write_text("[remote \"origin\"]\n\tpromisor = yes\n", encoding="utf-8")
     (bare_anchor / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     (bare_anchor / "config").write_text(
-        "[core]\n\tbare = true\n[remote \"origin\"]\n\tpromisor = true\n",
+        f"[core]\n\tbare = true\n[include]\n\tpath = {inc_cfg.as_posix()}\n",
         encoding="utf-8",
     )
-    assert git_process._resolve_git_config_path(bare_anchor) == bare_anchor / "config"
-    assert git_process._is_partial_clone(bare_anchor) is True
+    assert git_process._is_partial_clone("git", bare_anchor) is True
 
     # 2. _git_version must pass no_window_kwargs() to subprocess.run.
     seen_kwargs: list[dict[str, Any]] = []
@@ -606,3 +607,67 @@ def test_review_round2_mux_failure_opaque_hosted_bare_promisor_squash_gone_and_w
         "worktree/wt-squash", "main", anchor=str(anchor),
     )
     assert merge_state == "merged"
+
+    # 6. Failed show-ref and failed diff probes (missing tree/object) report unknown, not merged.
+    def _fail_show_ref(*args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(list(args), 0, ".git\n", "")
+        if args[0] == "show-ref":
+            return subprocess.CompletedProcess(list(args), 128, "", "fatal: corrupt ref")
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    monkeypatch.setattr(git_ops, "git", _fail_show_ref)
+    st_ref, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-squash", "main", anchor=str(anchor),
+    )
+    assert st_ref == "unknown"
+
+    def _fail_diff(*args: str, **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(list(args), 0, ".git\n", "")
+        if args[0] == "show-ref":
+            return subprocess.CompletedProcess(
+                list(args), 0, "abc refs/heads/worktree/wt-squash\n", "",
+            )
+        if args[0] == "merge-base" and "--is-ancestor" in args:
+            return subprocess.CompletedProcess(list(args), 1, "", "")
+        if args[0] == "merge-base":
+            return subprocess.CompletedProcess(list(args), 0, "abc123\n", "")
+        if args[0] == "diff" and "--name-only" in args:
+            return subprocess.CompletedProcess(list(args), 128, "", "fatal: missing tree")
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    monkeypatch.setattr(git_ops, "git", _fail_diff)
+    st_diff, _ = cleanup_preview_report._gone_branch_merge_status(
+        "worktree/wt-squash", "main", anchor=str(anchor),
+    )
+    assert st_diff == "unknown"
+
+    # 7. Preview claimant check passes allow_remote=False so remote peers are never probed.
+    seen_allow_remote: list[bool] = []
+
+    def _spy_claimant(ref: str, *, allow_remote: bool = True) -> bool | None:
+        seen_allow_remote.append(allow_remote)
+        return None
+
+    monkeypatch.undo()
+    remote_wt = wt_root / "wt-remote-claim"
+    remote_wt.mkdir(exist_ok=True)
+    (remote_wt / ".git").write_text("gitdir: ../anchor/.git\n", encoding="utf-8")
+    t_remote = tmp_path / "tracking-remote"
+    _save_rec(
+        t_remote, worktree_id="wt-remote-claim", branch="worktree/wt-remote-claim",
+        worktree_path=str(remote_wt), owner_ref="other-box/demo/parent-wt",
+    )
+    monkeypatch.setattr(
+        git_ops, "classify_worktree",
+        lambda *a, **k: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
+    )
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: set())
+    monkeypatch.setattr(claimant_mod, "resolve_claimant_alive", _spy_claimant)
+    rep_rem = cleanup_preview_report.build_cleanup_preview_report(
+        _make_config(tmp_path, worktree_root=wt_root), tracking_path=t_remote,
+    )
+    assert seen_allow_remote == [False]
+    assert rep_rem["held_or_unknown"][0]["disposition"] == "unknown"

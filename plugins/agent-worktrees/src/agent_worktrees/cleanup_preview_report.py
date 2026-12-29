@@ -131,7 +131,7 @@ def _scan_inventory_health(tracking_path: Path) -> tuple[str, int, str]:
 def _gone_branch_merge_status(
     branch: str, upstream: str, *, anchor: str,
 ) -> tuple[str, str]:
-    """Verify whether a missing worktree's branch is merged using native content checks."""
+    """Verify whether a missing worktree's branch is merged with error-aware content checks."""
     if not branch:
         return "merged", "gone; no branch recorded"
     try:
@@ -140,21 +140,64 @@ def _gone_branch_merge_status(
         head_ok = git_ops.git("rev-parse", "--git-dir", cwd=anchor, check=False)
         if head_ok.returncode != 0:
             return "unknown", "anchor git repository unavailable to verify branch merge state"
-        rev = git_ops.git(
-            "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=anchor, check=False,
-        )
-        if rev.returncode != 0:
+        refs = git_ops.git("show-ref", "--heads", cwd=anchor, check=False)
+        if refs.returncode == 0:
+            local_heads = {
+                line.split(None, 1)[1].strip()
+                for line in refs.stdout.splitlines()
+                if len(line.split(None, 1)) == 2
+            }
+            if f"refs/heads/{branch}" not in local_heads:
+                return "merged", "gone; branch ref already removed"
+        elif refs.returncode == 1 and not refs.stdout.strip() and not refs.stderr.strip():
             return "merged", "gone; branch ref already removed"
+        else:
+            return "unknown", "unable to enumerate local branch refs in anchor repository"
+
         up_ok = git_ops.git("rev-parse", "--verify", "--quiet", upstream, cwd=anchor, check=False)
         if up_ok.returncode != 0:
             return "unknown", f"upstream ref '{upstream}' unavailable to verify branch merge state"
-        merged = git_ops.is_branch_merged(branch, upstream, cwd=anchor)
+
+        branch_ref = f"refs/heads/{branch}"
+        anc = git_ops.git(
+            "merge-base", "--is-ancestor", branch_ref, upstream, cwd=anchor, check=False,
+        )
+        if anc.returncode == 0:
+            return "merged", "gone; branch merged"
+        if anc.returncode != 1:
+            return "unknown", "unable to verify ancestry for missing worktree branch"
+
+        mb = git_ops.git("merge-base", upstream, branch_ref, cwd=anchor, check=False)
+        mb_sha = mb.stdout.strip()
+        if mb.returncode != 0 or not mb_sha:
+            return "unknown", "unable to resolve merge base for missing worktree branch"
+
+        changed = git_ops.git("diff", "--name-only", mb_sha, branch_ref, cwd=anchor, check=False)
+        if changed.returncode != 0:
+            return "unknown", "unable to inspect changed files for missing worktree branch"
+        touched = [line for line in changed.stdout.splitlines() if line]
+        if not touched:
+            return "merged", "gone; branch has no content diff"
+
+        # Content equivalence (squash-merge): exit 0 = identical, 1 = differs, >1 = error.
+        eq = git_ops.git(
+            "diff", "--quiet", upstream, branch_ref, "--", *touched, cwd=anchor, check=False,
+        )
+        if eq.returncode == 0:
+            return "merged", "gone; branch content merged"
+        if eq.returncode != 1:
+            return "unknown", "unable to compare branch content against upstream"
+
+        cherry = git_ops.git("cherry", upstream, branch_ref, cwd=anchor, check=False)
+        if cherry.returncode != 0:
+            return "unknown", "unable to compare patch-ids for missing worktree branch"
+        cherry_lines = [line for line in cherry.stdout.splitlines() if line.strip()]
+        if cherry_lines and all(line.startswith("- ") for line in cherry_lines):
+            return "merged", "gone; branch patches merged"
     except git_process.ReadOnlyGitUnsupportedError as exc:
         return "unknown", str(exc)
     except (OSError, subprocess.SubprocessError):
         return "unknown", "anchor git repository unavailable to verify branch merge state"
-    if merged:
-        return "merged", "gone; branch merged"
     return "unmerged", "branch has unmerged commits (worktree dir missing)"
 
 
@@ -386,7 +429,7 @@ def build_cleanup_preview_report(
             def _probe_claimant(
                 owner_ref: str, *, _results: list[bool | None] = claimant_probe_result,
             ) -> bool | None:
-                res = claimant_mod.resolve_claimant_alive(owner_ref)
+                res = claimant_mod.resolve_claimant_alive(owner_ref, allow_remote=False)
                 _results.append(res)
                 return res
 
