@@ -868,12 +868,12 @@ class QueueLifecycleMixin(QueueProgressMixin, QueueLifecycleHost):
                     raise TaskError(
                         f"cannot suspend task {task_id!r}: pending steer; take it and continue"
                     )
-            if reject_if_held and task.hold_reason is not None:
-                conn.execute("COMMIT")
-                raise TaskError(
-                    f"task {task_id!r} is held ({task.hold_reason!r}); "
-                    "clear_hold() before resuming/releasing it"
-                )
+            if reject_if_held:
+                from .core_v2.store_refresh_helpers import assert_not_held_or_refresh_barrier
+                try:
+                    assert_not_held_or_refresh_barrier(conn, task)
+                except TaskError:
+                    conn.execute("COMMIT"); raise
             if expected_generation is not None and (
                 task.generation != expected_generation
                 or task.owner_session_id != expected_owner_session_id

@@ -33,11 +33,15 @@ def deliver_to_live_session(
     sender = core._live_sender_label(args)
     if getattr(args, "plugin_context_stdin", False):
         reply_to = getattr(args, "reply_to", None)
+    elif hasattr(args, "_pinned_reply_to"):
+        reply_to = getattr(args, "_pinned_reply_to")
     elif getattr(args, "exact_session", False):
         from .live_peer_address import caller_reply_address
-        from .session_targeting_cli import _caller_worktree_handle
+        from .session_targeting_cli import _cached_caller_worktree_handle
 
-        reply_to = caller_reply_address(args, lambda: client, _caller_worktree_handle)
+        reply_to = caller_reply_address(
+            args, lambda: client, lambda: _cached_caller_worktree_handle(args),
+        )
     else:
         reply_to = core._live_reply_to(args)
     kind = core._live_message_kind(args)

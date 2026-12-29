@@ -195,6 +195,7 @@ from .task_lifecycle_cli import (  # noqa: F401 -- re-exported for existing call
     _cmd_pause,
     _cmd_progress,
     _cmd_reattach,
+    _cmd_refresh,
     _cmd_release,
     _cmd_reopen,
     _cmd_resume,

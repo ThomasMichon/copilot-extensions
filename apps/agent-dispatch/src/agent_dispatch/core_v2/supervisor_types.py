@@ -102,6 +102,7 @@ class CycleReport:
     superseded_dead_letters: list[str] = field(default_factory=list)
     recovered_dead_letters: list[str] = field(default_factory=list)
     rearmed_closeouts: list[str] = field(default_factory=list)
+    refreshed_tasks: list[str] = field(default_factory=list)
     paused: bool = False
 
 

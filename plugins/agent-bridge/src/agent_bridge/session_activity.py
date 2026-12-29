@@ -935,6 +935,23 @@ def assert_not_busy_for_stop(
     fg_prompt = bool(getattr(client, "_prompt_in_flight", False))
     include_in_flight = if_quiescent or (reap_host and not fg_prompt)
     busy_items = q.async_busy_items(include_in_flight=include_in_flight)
+    if (
+        if_quiescent
+        and reap_host
+        and not exact
+        and session.status == SessionStatus.STOPPED
+        and client is None
+        and not busy_items
+        and q.busy_reasons == [f"state:{SessionStatus.STOPPED.value}"]
+    ):
+        live_hosts_fn = getattr(manager, "_live_host_records", None)
+        has_live_host = (
+            any(getattr(r, "session_id", None) == session.session_id for r in live_hosts_fn())
+            if callable(live_hosts_fn)
+            else True
+        )
+        if not has_live_host:
+            return
     if busy_items or (if_quiescent and not q.quiescent):
         if not exact:
             session._stop_requested = False

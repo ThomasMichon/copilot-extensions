@@ -121,8 +121,14 @@ def resolve_task_authority(
         }
         and task.status == Status.SUSPENDED and task.resume_requested
     )
+    update_replay_access = (
+        (request.method, getattr(route, "path", None))
+        == ("POST", "/tasks/{task_id}/suspend-for-update")
+        and task.status == Status.SUSPENDED
+        and getattr(task, "monitor_kind", None) == "update"
+    )
     if (
-        task.status not in Status.HELD and not recovery_access
+        task.status not in Status.HELD and not recovery_access and not update_replay_access
         or task.owner != scope.worker_id
         or task.owner_session_id != scope.owner_session_id
         or task.generation != scope.generation

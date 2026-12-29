@@ -313,6 +313,112 @@ class WorktreesWorkspaceAuthority:
                     found = cleaned_path
         return found
 
+    def sync_workspace(
+        self,
+        worktree_id: str,
+        *,
+        repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Fast-forward a parked worktree (and paired sibling if paired) via ``agent-worktrees sync``.
+
+        Never trusts exit code 0 alone and never retries without ``--paired`` on
+        ``pair-unavailable`` (which can mean a missing sibling or broken pair).
+        ``agent-worktrees sync --paired --worktree-id <id> --json`` already
+        handles genuinely unpaired worktrees on the initial invocation, returning
+        a single-worktree result without ``ok``/``pair_results``.
+        """
+        project = self.resolve_project(repo)
+        paired_argv = [
+            *self._prefix(),
+            "-p",
+            project,
+            "sync",
+            "--paired",
+            "--require-verified-sync",
+            "--worktree-id",
+            worktree_id,
+            "--json",
+        ]
+        res = self._runner(paired_argv, self._timeout_s)
+        payload = _extract_last_json_object(res.stdout or "")
+        if not isinstance(payload, dict):
+            detail = (res.stderr or res.stdout or "").strip()[:300]
+            if res.returncode == 2 and (
+                "--require-verified-sync" in detail or "unrecognized arguments" in detail
+            ):
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "sync-provider-unsupported",
+                    "detail": detail or "agent-worktrees does not support --require-verified-sync",
+                    "paired": False,
+                    "raw": None,
+                }
+            return {
+                "ok": False,
+                "updated": False,
+                "reason": "sync-invalid-output",
+                "detail": detail,
+                "paired": True,
+                "raw": None,
+            }
+        reason = str(payload.get("reason") or "")
+        detail = str(payload.get("detail") or payload.get("fetch_error") or "")
+        # Paired sync response carries explicit ``ok: bool`` (and ``pair_results``).
+        if payload.get("ok") is True and reason in {"updated", "up-to-date"}:
+            return {
+                "ok": True,
+                "updated": bool(payload.get("updated")),
+                "reason": reason,
+                "detail": detail,
+                "paired": True,
+                "raw": payload,
+            }
+        # Genuinely unpaired worktree: ``worktree_sync._cmd_sync()`` already ran
+        # single-worktree sync on the initial ``--paired`` invocation, emitting a
+        # record without ``ok`` or ``pair_results``. Require ``fetch_verified is True``
+        # so an older worktrees binary that swallowed fetch errors fails closed.
+        if (
+            "ok" not in payload
+            and "pair_results" not in payload
+            and reason in {"updated", "up-to-date"}
+            and not payload.get("fetch_error")
+        ):
+            if payload.get("fetch_verified") is not True:
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "sync-fetch-unverified",
+                    "detail": "unpaired sync output lacked fetch_verified confirmation",
+                    "paired": False,
+                    "raw": payload,
+                }
+            if payload.get("plugins") != "ready":
+                return {
+                    "ok": False,
+                    "updated": False,
+                    "reason": "plugin-preparation-unverified",
+                    "detail": "unpaired sync output lacked plugins=ready confirmation",
+                    "paired": False,
+                    "raw": payload,
+                }
+            return {
+                "ok": True,
+                "updated": bool(payload.get("updated")),
+                "reason": reason,
+                "detail": detail,
+                "paired": False,
+                "raw": payload,
+            }
+        return {
+            "ok": False,
+            "updated": False,
+            "reason": reason or "sync-refused",
+            "detail": detail,
+            "paired": "ok" in payload or "pair_results" in payload,
+            "raw": payload,
+        }
+
     def release_workspace(
         self,
         worktree_id: str,

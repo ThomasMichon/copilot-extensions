@@ -42,6 +42,7 @@ from .dead_letter_recovery import (
     reconcile_superseded_dead_letters,
     run_dead_letter_recovery_pass,
 )
+from .supervisor_refresh import _SupervisorRefreshMixin
 from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_submitted import _SupervisorSubmittedMixin
 from .supervisor_types import (
@@ -63,7 +64,7 @@ _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
 
-class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
+class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _SupervisorRoundsMixin):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
@@ -220,6 +221,12 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
         """Execute one idempotent reconcile + dispatch cycle."""
         ts = time.time() if now is None else float(now)
         report = CycleReport()
+        self._store.record_supervisor_capability(
+            self._supervisor_id,
+            supports_cooperative_refresh=True,
+            lease_horizon=ts + self._lease_seconds,
+            now=ts,
+        )
 
         # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
         self._drain_deferred_cleanups(ts=ts, report=report)
@@ -246,6 +253,12 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 continue
 
             if task.status in CONCLUDED_STATUSES:
+                self._store.cancel_refresh_request(
+                    task.id,
+                    reason=f"task_{task.status.value}",
+                    only_if_task_concluded=True,
+                    now=ts,
+                )
                 awaiting_verification = (
                     task.status is TaskStatusV2.SUBMITTED and task.require_verification
                 )
@@ -284,6 +297,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                 continue
 
             if task.status is TaskStatusV2.SUSPENDED:
+                if self._reconcile_refresh_suspended(
+                    task, att.id, att.bridge_session_id, att.worktree_id, ts=ts, report=report
+                ):
+                    continue
                 self._reconcile_suspended_attachment(
                     task, att.id, att.bridge_session_id, ts=ts, report=report
                 )
@@ -663,6 +680,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     report.errors.append(f"steer:{task.id}:{exc}")
                     elif (
                         self._auto_suspend_on_idle
+                        and not self._store.has_active_refresh(task.id)
                         and status.is_quiescent_for_suspend
                         and (
                             task.round_started_at is None
@@ -676,10 +694,15 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                         self._try_auto_suspend_quiescent(
                             task, att.id, att.bridge_session_id, ts=ts, report=report
                         )
-                    elif not self._auto_suspend_on_idle and status.is_quiescent_for_suspend:
+                    elif (
+                        not self._auto_suspend_on_idle
+                        and not self._store.has_active_refresh(task.id)
+                        and status.is_quiescent_for_suspend
+                    ):
                         self._maybe_nudge_idle_worker(
                             task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
                         )
+                    self._reconcile_refresh_started(task, att.id, ts=ts)
 
         # 2a/2b. Reconcile unattached obsolete submissions and timed-out/exhausted launches.
         self._reconcile_unattached_submitted_and_launches(ts=ts, report=report)

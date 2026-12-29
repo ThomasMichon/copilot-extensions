@@ -366,22 +366,29 @@ def peer_target_after_lookup(target: str, prompt: str, *, live: bool) -> LivePee
 def caller_reply_address(args: Namespace, client_factory: Callable[[], BridgeClient],
                          worktree_handle: Callable[[], str | None]) -> str | None:
     import os
+    import subprocess
     import sys
     from .protocol import QUALIFIED_LIVE_PEER_PROTOCOL_VERSION
 
     explicit = getattr(args, "reply_to", None)
     if isinstance(explicit, str) and explicit:
         return explicit
-    handle = worktree_handle()
+    try:
+        handle = worktree_handle()
+    except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError, RuntimeError):
+        handle = None
     session = (os.environ.get("AGENT_BRIDGE_SESSION_ID") or os.environ.get("SESSION_ID")
                or os.environ.get("COPILOT_AGENT_SESSION_ID"))
     candidate = os.environ.get("COPILOT_AGENT_SESSION_ID") or session or handle
     if candidate:
-        client = client_factory()
-        if client.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
-            address = LivePeerAddress.from_registration(client.resolve_live_session(candidate))
-            if address is not None:
-                return str(address)
+        try:
+            client = client_factory()
+            if client.daemon_supports(QUALIFIED_LIVE_PEER_PROTOCOL_VERSION):
+                address = LivePeerAddress.from_registration(client.resolve_live_session(candidate))
+                if address is not None:
+                    return str(address)
+        except Exception:
+            return None
     if candidate or handle:
         print("[!] Caller daemon or registration lacks qualified reply support; reply-to is local-only.",
               file=sys.stderr)
