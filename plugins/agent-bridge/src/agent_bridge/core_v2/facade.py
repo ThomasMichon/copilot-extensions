@@ -576,15 +576,17 @@ class CoreV2SessionFacade(
                         await self.end_session(ex_sid, force=True)
                         conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
                 if conflict is not None and (
-                    conflict[3] or (conflict[0] != sid and conflict[0] != replace_session_id)
+                    (conflict[3] and (effective_key is None or conflict[0] != sid))
+                    or (conflict[0] != sid and conflict[0] != replace_session_id)
                 ):
                     raise SessionConflictError(
                         agent_name=agent_name or "",
                         existing_session_id=conflict[0],
                     )
-                self._reserved_ws_keys[ws_key] = sid
-                reserved_ws_key = ws_key
-                reserved_sid = sid
+                if conflict is None or not conflict[3]:
+                    self._reserved_ws_keys[ws_key] = sid
+                    reserved_ws_key = ws_key
+                    reserved_sid = sid
 
             from agent_bridge.placement_locality import (
                 ensure_v2_local_placement_admitted,

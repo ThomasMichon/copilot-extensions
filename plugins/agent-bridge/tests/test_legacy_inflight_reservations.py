@@ -36,19 +36,25 @@ class _DummyTransport:
     venue_id = "local:dummy"
     capabilities = VenueCapabilities()
 
+    def __init__(self) -> None:
+        self._regs: dict[str, list[HostRegistration]] = {}
+
     async def is_target_awake(self) -> bool | None:
         return True
 
-    async def list_registrations(self, _sid: str) -> list[HostRegistration]:
-        return []
+    async def list_registrations(self, sid: str) -> list[HostRegistration]:
+        return list(self._regs.get(sid, ()))
 
     async def open_tunnel(self, reg: HostRegistration) -> DirectTunnel:
         return DirectTunnel("127.0.0.1", reg.remote_port)
 
     async def launch(self, *, session_id: str, launch_id: str, **_kw: Any) -> HostRegistration:
-        return HostRegistration(session_id, launch_id, 55000, 1234, 1, "boot")
+        reg = HostRegistration(session_id, launch_id, 55000, 1234, 1, "boot")
+        self._regs[session_id] = [reg]
+        return reg
 
-    async def stop_host(self, _reg: HostRegistration) -> bool:
+    async def stop_host(self, reg: HostRegistration) -> bool:
+        self._regs.pop(reg.session_id, None)
         return True
 
 
@@ -721,4 +727,328 @@ async def test_container_start_cancellation_pre_and_post_connect_ownership_and_t
         await mgr.end_session(sid)
         assert mgr.get_session(sid) is None
         assert sid not in mgr._container_lock_sessions
+
+
+@pytest.mark.asyncio
+async def test_unguarded_legacy_start_rejects_inflight_explicit_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_hosting(_target: SpawnTarget, **_kw: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _gated_hosting)
+
+    start_task = asyncio.create_task(
+        facade.start_session(_driver_exec_target(), agent_name="container:box-id", session_id="dup-id-1")
+    )
+    await entered.wait()
+
+    local_target = SpawnTarget(type="local", cwd=str(tmp_path), explicit_cwd=True)
+    with pytest.raises(ValueError, match="already exists or is starting"):
+        await facade.start_session(
+            local_target, creation_session_id="dup-id-1", use_core_v2=False,
+        )
+
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+
+@pytest.mark.asyncio
+async def test_external_cancellation_retains_fence_and_delete_does_not_double_cancel(
+    tmp_path: Path,
+) -> None:
+    started_ev = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    cancel_count = 0
+
+    class _RetainingLegacy:
+        def __init__(self) -> None:
+            self.is_draining = False
+            self._sessions: dict[str, Any] = {}
+            self._container_lock_sessions: dict[str, str] = {}
+
+        def set_draining(self, value: bool, **_kw: Any) -> None:
+            self.is_draining = bool(value)
+
+        def get_session(self, sid: str, **_kw: Any) -> Any:
+            return self._sessions.get(sid)
+
+        def list_sessions(self) -> list[Any]:
+            return list(self._sessions.values())
+
+        def busy_sessions(self) -> list[str]:
+            return []
+
+        @property
+        def live_host_count(self) -> int:
+            return 0
+
+        async def start_session(
+            self, target: SpawnTarget, *, creation_session_id: str | None = None, **kw: Any
+        ) -> Any:
+            nonlocal cancel_count
+            sid = creation_session_id or "unexpected"
+            sess = Session(sid, "calm-cedar", target, kw.get("agent_name"), preserve_target=True)
+            sess.status = SessionStatus.STARTING
+            self._sessions[sid] = sess
+            self._container_lock_sessions[sid] = "box-ext"
+            started_ev.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancel_count += 1
+                sess.status = SessionStatus.FAILED
+                cleanup_entered.set()
+                await cleanup_release.wait()
+                raise
+
+        async def end_session(self, sid: str, **_kw: Any) -> None:
+            self._container_lock_sessions.pop(sid, None)
+            self._sessions.pop(sid, None)
+
+        async def drain(self, **_kw: Any) -> dict[str, Any]:
+            return {"drained": True, "clean": True}
+
+    legacy = _RetainingLegacy()
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+    target = SpawnTarget(
+        type="command",
+        cwd="/workspace",
+        container={"name": "box-ext", "workspace_folder": "/workspace"},
+        subdir="apps/sample",
+        plugin_policy="isolated",
+    )
+
+    # Case 1: external cancellation during cleanup followed by DELETE must NOT double-cancel.
+    start_task = asyncio.create_task(facade.start_session(target, agent_name="container:box-ext"))
+    await started_ev.wait()
+    sid = legacy.list_sessions()[0].session_id
+
+    start_task.cancel()
+    await cleanup_entered.wait()
+    assert cancel_count == 1
+
+    end_task = asyncio.create_task(facade.end_session(sid))
+    await asyncio.sleep(0.02)
+    assert cancel_count == 1
+
+    cleanup_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+    await end_task
+    assert not facade._reserved_ws_keys
+
+    # Case 2: external cancellation finishes with retained container fence -> reservation stays held!
+    started_ev.clear()
+    cleanup_entered.clear()
+    cleanup_release.set()
+    start_task2 = asyncio.create_task(facade.start_session(target, agent_name="container:box-ext"))
+    await started_ev.wait()
+    sid2 = legacy.list_sessions()[0].session_id
+    start_task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task2
+
+    with pytest.raises(SessionConflictError) as exc_info:
+        await facade.start_session(target, agent_name="container:box-ext")
+    assert exc_info.value.existing_session_id == sid2
+
+    await facade.end_session(sid2)
+    assert not facade._reserved_ws_keys
+
+
+@pytest.mark.asyncio
+async def test_live_resume_reconciliation_enforces_post_startup_hosting_denial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from repository_policy import AgentHostingDenied
+
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    allow = True
+
+    async def _policy(_target: SpawnTarget, **_kw: Any) -> None:
+        if not allow:
+            raise AgentHostingDenied("expose_agent: false")
+
+    fake_acp = _RunningClient()
+    fake_acp.new_session = AsyncMock(return_value="acp-deny-1")  # type: ignore[attr-defined]
+    fake_acp.stderr_tail = lambda: ""  # type: ignore[attr-defined]
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _policy)
+    monkeypatch.setattr("agent_bridge.session_start.hostable_locally", lambda _t: False)
+    monkeypatch.setattr(
+        "agent_bridge.session_manager.spawn",
+        AsyncMock(return_value=MagicMock(proc=MagicMock(pid=6161), pid=6161, alive=True)),
+    )
+    monkeypatch.setattr("agent_bridge.session_manager.AcpClient", lambda **_kw: fake_acp)
+    monkeypatch.setattr("agent_bridge.session_start.start_client", AsyncMock())
+
+    session = await facade.start_session(_driver_exec_target(), agent_name="container:box-deny")
+    assert session.status == SessionStatus.IDLE
+
+    allow = False
+    with pytest.raises(AgentHostingDenied, match="expose_agent: false"):
+        await facade.resume_session(session.session_id)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_matching_key_v2_create_converges_while_distinct_conflicts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    reg_store = SessionRegistryStore(tmp_path / "v2.db")
+    class _FakeAttachment:
+        client = MagicMock(close=AsyncMock())
+        hello = MagicMock(child_pid=7777, max_seq=0)
+
+    reconciler = RegistrationReconciler(attach_fn=AsyncMock(return_value=_FakeAttachment()))
+
+    class _FakeDriver:
+        def __init__(self, _connected: Any, **_kw: Any) -> None:
+            self.acp_client = None
+            self.last_acked = 0
+
+        async def connect(self, **_kw: Any) -> str:
+            return "acp-v2-keyed"
+
+        async def close(self) -> None:
+            return None
+
+    tr = _DummyTransport()
+    engine = SessionEngine(
+        db_path=tmp_path / "ops.db",
+        reconciler=reconciler,
+        driver_factory=lambda connected: _FakeDriver(connected),  # type: ignore[arg-type,return-value]
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=reg_store,
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def _gated_hosting(_target: SpawnTarget, **_kw: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _gated_hosting)
+    monkeypatch.setattr("agent_bridge.core_v2.facade.supports_core_v2_target", lambda *_a, **_kw: True)
+
+    target = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command=["echo", "acp"])
+    t1 = asyncio.create_task(
+        facade.start_session(target, agent_name="singleton-v2", dedup_key="same-key")
+    )
+    await entered.wait()
+
+    # Distinct unkeyed create still conflicts with live reservation.
+    with pytest.raises(SessionConflictError):
+        await facade.start_session(target, agent_name="singleton-v2")
+
+    # Concurrent matching-key create converges to the exact same session ID without conflict.
+    t2 = asyncio.create_task(
+        facade.start_session(target, agent_name="singleton-v2", dedup_key="same-key")
+    )
+    await asyncio.sleep(0.02)
+    release.set()
+    s1, s2 = await asyncio.gather(t1, t2)
+    assert s1.session_id == s2.session_id
+
+
+@pytest.mark.asyncio
+async def test_managed_message_replays_accepted_receipt_during_delete_while_rejecting_new(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    spawn_entered = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    cleanup_release = asyncio.Event()
+
+    async def _gated_spawn(_target: Any, **_kw: Any) -> Any:
+        spawn_entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleanup_entered.set()
+            await cleanup_release.wait()
+            raise
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+    monkeypatch.setattr("agent_bridge.session_start.hostable_locally", lambda _t: False)
+    monkeypatch.setattr("agent_bridge.session_manager.spawn", _gated_spawn)
+
+    start_task = asyncio.create_task(
+        facade.start_session(_driver_exec_target(), agent_name="container:box-msg")
+    )
+    await asyncio.wait_for(spawn_entered.wait(), timeout=5.0)
+    sid = legacy.list_sessions()[0].session_id
+
+    app = FastAPI()
+    app.state.session_manager = facade
+    app.state.ready = True
+    app.include_router(sessions_router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        # Phase B (registered STARTING): first message is durably accepted (202).
+        r1 = await http.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"idempotency_key": "k-replay", "prompt": "first"},
+        )
+        assert r1.status_code == 202
+        assert r1.json()["duplicate"] is False
+
+        # Start DELETE (sets cancel_requested=True while cleanup is in flight).
+        end_task = asyncio.create_task(facade.end_session(sid))
+        await asyncio.wait_for(cleanup_entered.wait(), timeout=5.0)
+
+        # Retry of the ALREADY-accepted key replays its receipt (202 duplicate=True)!
+        r_dup = await http.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"idempotency_key": "k-replay", "prompt": "first"},
+        )
+        assert r_dup.status_code == 202
+        assert r_dup.json()["duplicate"] is True
+
+        # Brand-new message during teardown is rejected with 409 session_teardown_active!
+        r_new = await http.post(
+            f"/api/v1/sessions/{sid}/messages",
+            json={"idempotency_key": "k-new", "prompt": "second"},
+        )
+        assert r_new.status_code == 409
+        assert r_new.json()["detail"]["code"] == "session_teardown_active"
+
+    cleanup_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+    await end_task
+
 

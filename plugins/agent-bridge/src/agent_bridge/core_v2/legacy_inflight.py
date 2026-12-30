@@ -38,6 +38,7 @@ class InFlightLegacyStart:
     done: asyncio.Event
     cancel_requested: bool = False
     cancel_sent: bool = False
+    cancel_observed: bool = False
     end_force: bool = False
     end_task: asyncio.Task[None] | None = None
     outcome: str = "in_flight"
@@ -145,6 +146,18 @@ def _session_id_occupied(facade: CoreV2SessionFacade, sid: str) -> bool:
     )
 
 
+def _has_retained_remote_fence(facade: CoreV2SessionFacade, sid: str) -> bool:
+    sess = facade._legacy.get_session(sid)
+    if sess is None:
+        return False
+    container = getattr(getattr(sess, "target", None), "container", None)
+    return bool(
+        sid in getattr(facade._legacy, "_container_lock_sessions", ())
+        or sid in getattr(facade._legacy, "_remote_recovery_inconclusive", ())
+        or (isinstance(container, dict) and container.get("launch_pending_session_id") == sid)
+    )
+
+
 async def start_legacy_session(
     facade: CoreV2SessionFacade,
     target: SpawnTarget | None,
@@ -195,6 +208,17 @@ async def start_legacy_session(
     if cwd is not None:
         legacy_kwargs["cwd"] = cwd
 
+    raw_creation_sid = extra_kwargs.get("creation_session_id")
+    explicit_sid = (
+        raw_creation_sid
+        if isinstance(raw_creation_sid, str) and raw_creation_sid
+        else (session_id if isinstance(session_id, str) and session_id else None)
+    )
+    if explicit_sid is not None and explicit_sid in _in_flight_map(facade):
+        raise ValueError(
+            f"Session {explicit_sid!r} already exists or is starting; reconcile its original start"
+        )
+
     replace_session_id = extra_kwargs.get("replace_session_id")
     ws_key_leg = (
         _workspace_key(agent_name, target, caller_id) if target is not None else None
@@ -210,12 +234,6 @@ async def start_legacy_session(
             return await facade._legacy.start_session(target, **legacy_kwargs)
         return await facade._legacy.start_session(**legacy_kwargs)
 
-    raw_creation_sid = extra_kwargs.get("creation_session_id")
-    explicit_sid = (
-        raw_creation_sid
-        if isinstance(raw_creation_sid, str) and raw_creation_sid
-        else (session_id if isinstance(session_id, str) and session_id else None)
-    )
     if explicit_sid is not None and _session_id_occupied(facade, explicit_sid):
         raise ValueError(
             f"Session {explicit_sid!r} already exists or is starting; reconcile its original start"
@@ -283,6 +301,7 @@ async def start_legacy_session(
             entry.outcome = "succeeded"
         return result
     except asyncio.CancelledError:
+        entry.cancel_observed = True
         entry.outcome = "cancelled"
         entry.error_detail = "session start was cancelled"
         raise
@@ -293,7 +312,7 @@ async def start_legacy_session(
     finally:
         had_legacy = facade._legacy.get_session(reserved_sid) is not None
         _record_recent_outcome(facade, entry, had_legacy_session=had_legacy)
-        if not entry.cancel_requested:
+        if not entry.cancel_requested and not _has_retained_remote_fence(facade, reserved_sid):
             _release_reservation(facade, entry)
         entry.done.set()
 
@@ -379,7 +398,12 @@ async def end_in_flight_legacy_session(
             try:
                 if not entry.cancel_sent and entry.task is not None and not entry.task.done():
                     entry.cancel_sent = True
-                    entry.task.cancel()
+                    cancelling_fn = getattr(entry.task, "cancelling", None)
+                    already_cancelling = entry.cancel_observed or (
+                        callable(cancelling_fn) and int(cancelling_fn()) > 0
+                    )
+                    if not already_cancelling:
+                        entry.task.cancel()
                 await entry.done.wait()
                 if facade._legacy.get_session(session_id) is not None:
                     await facade._legacy.end_session(session_id, force=entry.end_force)
@@ -449,9 +473,11 @@ async def _reconcile_live_legacy_session(
         return DELEGATE_TO_LEGACY
 
     db = facade._legacy_db()
+    hosting_fence: Any | None = None
     if db is not None:
         from agent_bridge.acquisition_gates import assert_resume_allowed
         from agent_bridge.acquisition_launch_owner import require_resume_owner
+        from agent_bridge.hosting_policy import require_session_hosting
         from agent_bridge.retained_session_recovery import require_resume
 
         require_resume(facade._legacy, sess)
@@ -459,6 +485,9 @@ async def _reconcile_live_legacy_session(
             facade._legacy, sess, None, drain=drain, allow_recreate=allow_recreate,
         )
         assert_resume_allowed(db, sess)
+        hosting_fence = await require_session_hosting(
+            facade._legacy, sess, operation="resume", activate=True,
+        )
 
     lifecycle_lock = getattr(sess, "_lifecycle_lock", None)
 
@@ -485,12 +514,24 @@ async def _reconcile_live_legacy_session(
         async with lifecycle_lock:
             if not _verify_live():
                 return DELEGATE_TO_LEGACY
+            if hosting_fence is not None:
+                from agent_bridge.hosting_policy import require_session_hosting
+
+                await require_session_hosting(
+                    facade._legacy, sess, operation="resume", fence=hosting_fence,
+                )
             if permission_callback is not None and sess.client is not None:
                 sess.client._on_permission = permission_callback
                 sess.client.auto_approve = False
     else:
         if not _verify_live():
             return DELEGATE_TO_LEGACY
+        if hosting_fence is not None:
+            from agent_bridge.hosting_policy import require_session_hosting
+
+            await require_session_hosting(
+                facade._legacy, sess, operation="resume", fence=hosting_fence,
+            )
         if permission_callback is not None and sess.client is not None:
             sess.client._on_permission = permission_callback
             sess.client.auto_approve = False
