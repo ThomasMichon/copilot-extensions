@@ -356,6 +356,9 @@ def run_parallel_tasks(
                 index = futures[future]
                 try:
                     results[index] = future.result()
+                except _ParallelUpdateCancelled:
+                    if not errors:
+                        raise
                 except BaseException as exc:
                     cancel_event.set()
                     for pending in futures:

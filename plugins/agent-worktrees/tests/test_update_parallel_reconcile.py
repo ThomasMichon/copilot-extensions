@@ -1023,4 +1023,25 @@ def test_phase_heartbeat_teardown_is_immediate_when_sink_blocks() -> None:
     assert len(delivered) == 1
 
 
+def test_run_parallel_tasks_ignores_induced_cancellation_after_primary_error() -> None:
+    from agent_worktrees import _update_parallel
+
+    sibling_waiting = threading.Event()
+
+    def _primary_fail() -> str:
+        assert sibling_waiting.wait(timeout=5.0)
+        raise ValueError("primary-boom")
+
+    def _cooperative_sibling() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        sibling_waiting.set()
+        assert ev.wait(timeout=5.0)
+        raise _update_parallel._ParallelUpdateCancelled("sibling cancelled")
+
+    with pytest.raises(ValueError, match="primary-boom"):
+        _update_parallel.run_parallel_tasks([_primary_fail, _cooperative_sibling], max_workers=2)
+
+
+
 
