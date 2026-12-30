@@ -416,11 +416,12 @@ def test_profile_assignment_maintain_bounds_lock_wait_and_stops_on_deadline(
 
     monkeypatch.setattr(tracking, "_RecordLock", _RecordingLock)
     monkeypatch.setattr(profile_assignment, "_sync_record_best_effort", _sync_first)
-    profile_assignment.maintain(deadline=_FakeDeadline())
+    # Even with history_limit=1, unsynced expired entries must survive compaction until synced.
+    assert profile_assignment.maintain(history_limit=1, deadline=_FakeDeadline()) == 2
     assert lock_timeouts and all(t is not None and t <= 0.4 for t in lock_timeouts)
     assert synced == ["wt-1"]
 
-    # A subsequent maintenance call with budget retries the skipped wt-2 reflection.
+    # A subsequent maintenance call with budget retries the skipped wt-2 reflection and compacts.
     expired_flag[0] = False
 
     def _sync_next(wid: str, _a: Any, *, deadline: Any = None) -> bool:
@@ -429,8 +430,10 @@ def test_profile_assignment_maintain_bounds_lock_wait_and_stops_on_deadline(
         return True
 
     monkeypatch.setattr(profile_assignment, "_sync_record_best_effort", _sync_next)
-    profile_assignment.maintain(deadline=None)
+    profile_assignment.maintain(history_limit=1, deadline=None)
     assert "wt-2" in synced
+    import json as _json
+    assert len(_json.loads(state_file.read_text(encoding="utf-8"))["assignments"]) == 1
 
 
 def test_scan_sessions_fast_and_event_reads_stop_cooperatively_on_deadline(

@@ -300,10 +300,12 @@ def _compact_history(state: dict[str, Any], limit: int) -> bool:
         state["assignments"] = assignments
     else:
         pending = [
-            raw for raw in assignments if raw.get("disposition") == "pending"
+            raw for raw in assignments
+            if raw.get("disposition") == "pending" or raw.get("record_sync_pending") is True
         ]
         terminal = [
-            raw for raw in assignments if raw.get("disposition") != "pending"
+            raw for raw in assignments
+            if raw.get("disposition") != "pending" and raw.get("record_sync_pending") is not True
         ]
         terminal_limit = max(0, limit - len(pending))
         kept_terminal = terminal[-terminal_limit:] if terminal_limit else []
@@ -357,6 +359,7 @@ def _clear_record_sync_pending(
     path: Path,
     synced: list[tuple[str, tracking.ProfileAssignment]],
     *,
+    history_limit: int = DEFAULT_HISTORY_LIMIT,
     deadline: Any = None,
 ) -> None:
     if not synced or (deadline is not None and deadline.expired()):
@@ -373,7 +376,8 @@ def _clear_record_sync_pending(
                 if (wid, _assignment_identity(_record_from_state(raw))) in synced_keys:
                     raw.pop("record_sync_pending", None)
                     updated = True
-            if updated:
+            compacted = _compact_history(state, max(1, history_limit))
+            if updated or compacted:
                 _write_state(path, state)
     except (OSError, OverflowError, TimeoutError, ProfileAssignmentStateError, TypeError, ValueError):
         pass
@@ -480,7 +484,7 @@ def expire_pending(
             break
         if _sync_record_best_effort(worktree_id, assignment, deadline=deadline) is not False:
             synced.append((worktree_id, assignment))
-    _clear_record_sync_pending(path, synced, deadline=deadline)
+    _clear_record_sync_pending(path, synced, history_limit=history_limit, deadline=deadline)
     return len(changed)
 
 
