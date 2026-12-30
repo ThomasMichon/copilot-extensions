@@ -36,6 +36,19 @@ def admitted(record: tracking.WorktreeRecord) -> bool:
     return _key(record) in _admitted.get()
 
 
+@contextmanager
+def admit_joint_dehydration(
+    harness: tracking.WorktreeRecord,
+    sibling: tracking.WorktreeRecord,
+) -> Iterator[None]:
+    """Public joint-admission scope for pair-aware harness+knowledge dehydration."""
+    token = _admitted.set(frozenset({_key(harness), _key(sibling)}))
+    try:
+        yield
+    finally:
+        _admitted.reset(token)
+
+
 def _branch_head(record: tracking.WorktreeRecord, config: cfg.Config) -> str | None:
     observed = git_ops.git(
         "rev-parse", "--verify", "--quiet", f"refs/heads/{record.branch}^{{commit}}",

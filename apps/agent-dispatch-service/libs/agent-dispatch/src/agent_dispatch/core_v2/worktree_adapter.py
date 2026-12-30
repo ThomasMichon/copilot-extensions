@@ -22,6 +22,11 @@ from agent_dispatch.procutil import (
     agent_worktrees_launch_prefix,
     run_background_capture,
 )
+from .worktree_adapter_lifecycle import (
+    _WorktreesLifecycleMixin,
+    _extract_record_machine,
+    _parse_qualified_pair_ref,
+)
 
 _DEFAULT_TIMEOUT_S = 60.0
 _RECONCILE_TIMEOUT_S = 15.0
@@ -84,7 +89,7 @@ def _default_runner(argv: Sequence[str], timeout_s: float) -> subprocess.Complet
 
 
 def _extract_last_json_object(text: str) -> dict[str, Any] | None:
-    """Parse the trailing JSON object emitted by ``agent-worktrees --json``."""
+    """Parse the last top-level JSON object emitted by ``agent-worktrees --json``."""
     stripped = text.strip()
     if not stripped:
         return None
@@ -95,16 +100,37 @@ def _extract_last_json_object(text: str) -> dict[str, Any] | None:
     except ValueError:
         pass
     decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch != "{":
+    fallback: dict[str, Any] | None = None
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] != "{":
+            idx += 1
             continue
         try:
             val, end = decoder.raw_decode(text[idx:])
         except ValueError:
+            idx += 1
             continue
-        if isinstance(val, dict) and not text[idx + end :].strip():
+        if isinstance(val, dict):
+            if not text[idx + end :].strip():
+                return val
+            fallback = val
+        # Advance past the entire decoded top-level object so nested dicts never overwrite it.
+        idx += max(1, end)
+    return fallback
+
+
+_DEDUP_ATTEMPT_RE = re.compile(r":attempt:(\d+)$")
+
+
+def _attempt_from_dedup_key(dedup_key: str) -> int:
+    match = _DEDUP_ATTEMPT_RE.search(dedup_key.strip())
+    if match is not None:
+        val = int(match.group(1))
+        if val >= 1:
             return val
-    return None
+    return 1
 
 
 KeyedLookup = Callable[[str, str], str | None]
@@ -182,7 +208,7 @@ def _normalize_remote_slug(remote: str) -> str | None:
     return _normalize_remote_authority_and_slug(remote)[2]
 
 
-class WorktreesWorkspaceAuthority:
+class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
     """Concrete ``WorkspaceAuthority`` shelling out to ``agent-worktrees``."""
 
     def __init__(
@@ -198,6 +224,9 @@ class WorktreesWorkspaceAuthority:
         project_map: dict[str, str] | None = None,
         keyed_lookup: KeyedLookup | None = None,
         owner_ref: str | None = None,
+        supervisor_id: str | None = None,
+        driver: str = "core-v2",
+        interface: str = "acp",
         capability_cache_ttl_s: float = _CAPABILITY_CACHE_TTL_S,
         capability_failure_cooldown_s: float = _CAPABILITY_FAILURE_COOLDOWN_S,
         clock: Callable[[], float] | None = None,
@@ -219,12 +248,20 @@ class WorktreesWorkspaceAuthority:
         self._default_project = default_project
         self._project_map: dict[str, str] = dict(project_map or {})
         self._path_map: dict[tuple[str, str], str | None] = {}
+        self._pair_map: dict[tuple[str, str], tuple[str, str, str, str | None, str | None] | None] = {}
+        self._pair_map_runtime_key: tuple[Any, ...] | None = None
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
+        self._supervisor_id = (
+            supervisor_id.strip() if isinstance(supervisor_id, str) and supervisor_id.strip() else None
+        )
+        self._driver = driver.strip() if isinstance(driver, str) and driver.strip() else "core-v2"
+        self._interface = interface.strip() if isinstance(interface, str) and interface.strip() else "acp"
         self._capability_cache_ttl_s = max(0.0, float(capability_cache_ttl_s))
         self._capability_failure_cooldown_s = max(0.0, float(capability_failure_cooldown_s))
         self._clock: Callable[[], float] = clock or time.monotonic
         self._reconcile_cap_cache: tuple[tuple[Any, ...], bool, float] | None = None
+        self._hydration_caps_cache: tuple[tuple[Any, ...], dict[str, bool], float] | None = None
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:
@@ -298,7 +335,14 @@ class WorktreesWorkspaceAuthority:
         return unique[0]
 
     def _create_argv(
-        self, project: str, dedup_key: str, *, reconcile_pending: bool = False,
+        self,
+        project: str,
+        dedup_key: str,
+        *,
+        task_id: str | None = None,
+        attempt: int | None = None,
+        reconcile_pending: bool = False,
+        legacy_reconcile: bool = False,
     ) -> list[str]:
         argv = [
             *self._prefix(),
@@ -308,8 +352,24 @@ class WorktreesWorkspaceAuthority:
             "--creation-key",
             dedup_key,
             *(["--owner-ref", self._owner_ref] if self._owner_ref else ["--no-owner"]),
-            "--json",
         ]
+        if not legacy_reconcile:
+            argv += ["--origin", "delegate", "--interface", self._interface]
+            if task_id and self._supervisor_id:
+                eff_attempt = attempt if (attempt is not None and attempt >= 1) else _attempt_from_dedup_key(dedup_key)
+                argv += [
+                    "--dispatch-task-id",
+                    task_id,
+                    "--dispatch-reservation-key",
+                    dedup_key,
+                    "--dispatch-attempt",
+                    str(eff_attempt),
+                    "--dispatch-driver",
+                    self._driver,
+                    "--dispatch-supervisor",
+                    self._supervisor_id,
+                ]
+        argv.append("--json")
         if self._no_pair:
             argv.append("--no-pair")
         if reconcile_pending:
@@ -328,6 +388,15 @@ class WorktreesWorkspaceAuthority:
         self._path_map[(project, wt_id)] = (
             raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
         )
+        if isinstance(wt_obj, dict) and wt_obj.get("pair_kind") == "worktree" and wt_obj.get("pair_role") == "harness":
+            parsed_pair = _parse_qualified_pair_ref(wt_obj.get("pair_ref"))
+            if parsed_pair is not None:
+                pair_id = wt_obj.get("pair_id") if isinstance(wt_obj.get("pair_id"), str) else None
+                self._pair_map[(project, wt_id)] = (
+                    *parsed_pair,
+                    pair_id,
+                    _extract_record_machine(wt_obj),
+                )
 
     def _supports_reconcile_pending(
         self, project: str, *, timeout_budget_s: float | None = None,
@@ -371,7 +440,7 @@ class WorktreesWorkspaceAuthority:
         if not repo or not repo.strip():
             raise ValueError("repo must be a non-empty string")
         project = self.resolve_project(repo)
-        argv = self._create_argv(project, dedup_key)
+        argv = self._create_argv(project, dedup_key, task_id=task_id)
         res = self._runner(argv, self._create_timeout_s)
         payload = _extract_last_json_object(res.stdout or "")
         if res.returncode != 0:
@@ -384,6 +453,41 @@ class WorktreesWorkspaceAuthority:
                     f"task={task_id!r} (rc={res.returncode}): {detail}",
                     worktree_id=reserved_wt_id,
                 )
+            # Recover pre-upgrade retained creation keys that were journaled without
+            # --origin/--dispatch-* facts before failing on conflict. Only replay/reconcile
+            # an existing allocation (never allocate fresh under legacy facts).
+            if c_status == "conflict" and self._supports_reconcile_pending(project):
+                legacy_res = self._runner(
+                    self._create_argv(
+                        project, dedup_key, reconcile_pending=True, legacy_reconcile=True,
+                    ),
+                    self._reconcile_timeout_s,
+                )
+                legacy_payload = _extract_last_json_object(legacy_res.stdout or "")
+                legacy_wt_id = _extract_worktree_id(legacy_payload)
+                legacy_status = _extract_creation_status(legacy_payload)
+                legacy_creation = legacy_payload.get("creation") if isinstance(legacy_payload, dict) else None
+                if (
+                    legacy_res.returncode == 0
+                    and legacy_wt_id
+                    and legacy_status == "complete"
+                    and isinstance(legacy_creation, dict)
+                    and legacy_creation.get("replayed") is True
+                ):
+                    self._cache_worktree_path(project, legacy_wt_id, legacy_payload)
+                    return legacy_wt_id
+                if _is_verified_terminal(legacy_payload):
+                    raise WorkspaceCreationTerminalError(
+                        f"agent-worktrees legacy creation reconciled as terminal for project={project!r} "
+                        f"task={task_id!r} (rc={legacy_res.returncode}): {detail}",
+                        worktree_id=legacy_wt_id,
+                    )
+                if legacy_status == "pending":
+                    raise WorkspaceCreationPendingError(
+                        f"agent-worktrees legacy creation remains pending for project={project!r} "
+                        f"task={task_id!r} (rc={legacy_res.returncode}): {detail}",
+                        worktree_id=legacy_wt_id,
+                    )
             if c_status == "pending" or (res.returncode == 3 and c_status is None):
                 if not self._supports_reconcile_pending(project):
                     raise WorkspaceCreationPendingError(
@@ -393,7 +497,7 @@ class WorktreesWorkspaceAuthority:
                         worktree_id=reserved_wt_id,
                     )
                 rec_res = self._runner(
-                    self._create_argv(project, dedup_key, reconcile_pending=True),
+                    self._create_argv(project, dedup_key, task_id=task_id, reconcile_pending=True),
                     self._reconcile_timeout_s,
                 )
                 rec_payload = _extract_last_json_object(rec_res.stdout or "")
@@ -580,63 +684,6 @@ class WorktreesWorkspaceAuthority:
             "raw": payload,
         }
 
-    def release_workspace(
-        self,
-        worktree_id: str,
-        *,
-        task_id: str,
-        repo: str | None = None,
-        timeout_budget_s: float | None = None,
-    ) -> bool:
-        """Request ordinary safe finalization through ``agent-worktrees -p <project> finalize``.
-
-        Never passes ``--abandon`` or Dispatch-closeout ``--dispatch-task-id``
-        flags (which forbid ``--worktree-id``): if ``agent-worktrees`` refuses
-        due to unmerged work, open PRs, or active obligations, returns ``False``
-        so the cleanup record is retained.
-        """
-        _ = task_id
-        started = self._clock()
-        project = self.resolve_project(repo, timeout_budget_s=timeout_budget_s)
-        argv = [
-            *self._prefix(),
-            "-p",
-            project,
-            "finalize",
-            "--worktree-id",
-            worktree_id,
-            "--json",
-        ]
-        if timeout_budget_s is not None:
-            rem_fin = float(timeout_budget_s) - max(0.0, self._clock() - started)
-            if rem_fin <= 0.0:
-                return False
-            eff_timeout = min(self._timeout_s, max(1.0, rem_fin))
-        else:
-            eff_timeout = self._timeout_s
-        res = self._runner(argv, eff_timeout)
-        payload = _extract_last_json_object(res.stdout or "")
-        if res.returncode == 0:
-            if payload is None:
-                self._path_map.pop((project, worktree_id), None)
-                return True
-            if payload.get("success") is True or payload.get("status") in {
-                "finalized",
-                "cleaned",
-                "removed",
-            }:
-                self._path_map.pop((project, worktree_id), None)
-                return True
-        # Accept absence ONLY through an authoritative structured result, never
-        # arbitrary output substring matching (dirty filenames can contain 'not found').
-        if isinstance(payload, dict) and payload.get("error") in {
-            "not_found",
-            "worktree_not_found",
-            "already_finalized",
-        }:
-            return True
-        return False
-
     def release_workspace_by_dedup_key(
         self,
         dedup_key: str,
@@ -681,10 +728,29 @@ class WorktreesWorkspaceAuthority:
             else self._reconcile_timeout_s
         )
         res = self._runner(
-            self._create_argv(project, dedup_key, reconcile_pending=True),
+            self._create_argv(project, dedup_key, task_id=task_id, reconcile_pending=True),
             rec_timeout,
         )
         payload = _extract_last_json_object(res.stdout or "")
+        # Fallback for pre-fix pending creation keys recorded without --origin/--dispatch-* facts.
+        if res.returncode != 0 and not _is_verified_terminal(payload):
+            rem_legacy = _remaining()
+            if rem_legacy is None or rem_legacy > 0.0:
+                legacy_timeout = (
+                    min(self._reconcile_timeout_s, max(1.0, rem_legacy))
+                    if rem_legacy is not None
+                    else self._reconcile_timeout_s
+                )
+                legacy_res = self._runner(
+                    self._create_argv(
+                        project, dedup_key, reconcile_pending=True, legacy_reconcile=True,
+                    ),
+                    legacy_timeout,
+                )
+                legacy_payload = _extract_last_json_object(legacy_res.stdout or "")
+                if legacy_res.returncode == 0 or _is_verified_terminal(legacy_payload):
+                    res = legacy_res
+                    payload = legacy_payload
         creation = payload.get("creation") if isinstance(payload, dict) else None
         c_status = _extract_creation_status(payload)
         wt_id = _extract_worktree_id(payload)

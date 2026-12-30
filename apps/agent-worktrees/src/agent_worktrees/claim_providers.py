@@ -804,28 +804,35 @@ def resolve_claim_status(
     plugins_root: str | os.PathLike[str] | None = None,
     timeout: float = _CALLBACK_TIMEOUT_SECONDS,
     native_restart_policy: bool = False,
+    waiter_generation: int | None = None,
     providers: dict[str, ClaimProviderManifest] | None = None,
 ) -> dict[str, Any]:
     """Best-effort claim status via the registered claim provider for ``ref``'s
     namespace. Never raises -- degrades to ``{"available": False, "reason":
     "..."}"`` on any absence, malformed manifest, or callback failure.
 
-    ``native_restart_policy`` requires a guarded payload and appends the opt-in
-    literal to both invocation routes. Unsupported callbacks never retry with
-    ordinary status; callers must validate the owner's versioned policy.
+    ``native_restart_policy`` and ``waiter_generation`` require a guarded
+    payload and append their opt-in literals to both invocation routes.
+    Unsupported callbacks never retry with ordinary status; callers must
+    validate the owner's versioned policy/status envelope.
     """
+    if waiter_generation is not None:
+        if native_restart_policy:
+            return {"available": False, "reason": "waiter_generation cannot combine with native_restart_policy"}
+        if type(waiter_generation) is not int or not 1 <= waiter_generation < 2**63:
+            return {"available": False, "reason": "waiter_generation must be a positive integer"}
     split = split_namespaced_ref(ref)
     if split is None:
         return {"available": False, "reason": "ref has no namespace prefix, or contains unsafe characters"}
     namespace, identifier = split
     if namespace == "worktree-scratch":
-        if native_restart_policy:
-            return {"available": False, "reason": "scratch does not implement native restart policy"}
+        if native_restart_policy or waiter_generation is not None:
+            return {"available": False, "reason": "scratch does not implement task policy callbacks"}
         from .artifact_scratch import callback_status
         return callback_status(ref)
     if namespace == "worktree-output":
-        if native_restart_policy:
-            return {"available": False, "reason": "user output does not implement native restart policy"}
+        if native_restart_policy or waiter_generation is not None:
+            return {"available": False, "reason": "user output does not implement task policy callbacks"}
         from .artifact_output import callback_status
         return callback_status(ref)
     discovered = providers if providers is not None else discover_claim_providers(plugins_root)[0]
@@ -840,16 +847,20 @@ def resolve_claim_status(
             "available": False,
             "reason": f"{provider.plugin} is a claim provider for '{namespace}:' but declares no status_command",
         }
-    if native_restart_policy and provider.no_self_provision_env is None:
-        return {"available": False, "reason": "restart policy requires a no-self-provision callback"}
+    if (native_restart_policy or waiter_generation is not None) and provider.no_self_provision_env is None:
+        return {"available": False, "reason": "guarded status callback requires a no-self-provision provider"}
     callback_args: tuple[str, ...] = ("claim-status", identifier)
+    extra_legacy: list[tuple[str, bool]] = [("claim-status", True), (identifier, False)]
     if native_restart_policy:
         callback_args += ("--native-restart-policy",)
+        extra_legacy.append(("--native-restart-policy", True))
+    if waiter_generation is not None:
+        gen_token = str(waiter_generation)
+        callback_args += ("--waiter-generation", gen_token)
+        extra_legacy.extend([("--waiter-generation", True), (gen_token, False)])
     legacy_command = build_provider_argv_for_manifest(
         provider,
-        ("claim-status", True),
-        (identifier, False),
-        *((("--native-restart-policy", True),) if native_restart_policy else ()),
+        *extra_legacy,
         kind="status",
     )
     if legacy_command is None:

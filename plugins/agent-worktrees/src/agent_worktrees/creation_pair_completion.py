@@ -27,11 +27,20 @@ def complete_created_pair(
         return True
     try:
         with step("Creating paired worktree", worktree_id=record.worktree_id):
+            carve_kwargs: dict[str, Any] = {}
+            if getattr(record, "machine_identity", None) is not None:
+                carve_kwargs["machine_identity"] = record.machine_identity
+            if getattr(record, "origin", None) is not None:
+                carve_kwargs["origin"] = record.origin
+            if getattr(record, "interface", None) is not None:
+                carve_kwargs["interface"] = record.interface
+            if getattr(record, "dispatch_attempt", None) is not None:
+                carve_kwargs["dispatch_attempt"] = record.dispatch_attempt
             pair_stamp = carve(
                 config, harness_id=record.worktree_id, timestamp=timestamp,
                 suffix=suffix, plat=record.platform,
                 plat_short="win" if record.platform == "windows" else record.platform,
-                **({"machine_identity": record.machine_identity} if record.machine_identity is not None else {}),
+                **carve_kwargs,
             )
             if isinstance(pair_stamp, dict) and pair_stamp.get("pair_kind") == "worktree":
                 from . import job_orchestration_cli

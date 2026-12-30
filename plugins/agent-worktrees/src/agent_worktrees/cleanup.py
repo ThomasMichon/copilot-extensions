@@ -42,6 +42,7 @@ from urllib.parse import ParseResult, urlparse
 
 from agent_procutil import no_window_flags
 
+from . import cleanup_task
 from . import config as cfg
 from . import repos as repos_mod
 from . import sweep as sweep_mod
@@ -508,6 +509,12 @@ def reclaim_pr(
     return ReclaimResult("reclaimed", f"{action} confirmed merged PR {ref}")
 
 
+def _default_task_reclaimer(
+    ref: str, apply: bool, config: cfg.Config,
+) -> ReclaimResult:
+    return cleanup_task.reclaim_task(ref, config, apply=apply)
+
+
 #: Kinds this consumer knows how to dispose of. Others are surfaced as
 #: ``unsupported`` (entry retained) until a reclaimer is wired.
 _RECLAIMERS = {
@@ -516,6 +523,7 @@ _RECLAIMERS = {
         ref, config, apply=apply),
     "pr": lambda ref, apply, config: reclaim_pr(
         ref, config, apply=apply),
+    "task": _default_task_reclaimer,
 }
 
 
@@ -542,7 +550,16 @@ def reclaim_orphan(
                 "skipped", "receiving source custody is unproven or busy; original obligation retained",
             )
         try:
-            result = reclaimer(entry.get("ref") or "", apply, config)
+            if kind == "task" and reclaimer is _default_task_reclaimer:
+                result = cleanup_task.reclaim_task(
+                    entry.get("ref"),
+                    config,
+                    apply=apply,
+                    source_worktree=entry.get("source_worktree"),
+                    project=entry.get("project"),
+                )
+            else:
+                result = reclaimer(entry.get("ref") or "", apply, config)
             if apply and result.reclaimed and settle is not None and not settle():
                 return ReclaimResult(
                     "failed", "resource reclaimed but orphan settlement is unconfirmed; reconcile before retrying",

@@ -496,11 +496,13 @@ class _SupervisorRoundsMixin:
         att_id: int,
         bridge_session_id: str,
         *,
+        worktree_id: str | None = None,
         ts: float,
         report: CycleReport,
     ) -> None:
         sup = cast("SupervisorV2", self)
         if task.parked_at is not None:
+            sup._maybe_dehydrate_parked_workspace(task, att_id, worktree_id, ts=ts)
             next_probe = sup._suspended_next_probe.get(
                 att_id, task.parked_at + sup._suspended_probe_interval_seconds
             )
@@ -525,11 +527,9 @@ class _SupervisorRoundsMixin:
         if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
+            sup._clear_dehydration_state(att_id)
             sup._store.reconcile_lost_suspended_attachment(
-                task.id,
-                expected_attachment_id=att_id,
-                expected_bridge_session_id=bridge_session_id,
-                now=ts,
+                task.id, expected_attachment_id=att_id, expected_bridge_session_id=bridge_session_id, now=ts,
             )
             return
         if status.state.lower() == "stopping":
@@ -539,9 +539,8 @@ class _SupervisorRoundsMixin:
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
             if task.parked_at is None:
-                sup._store.mark_suspended_parked(
-                    task.id, expected_attempt=task.attempt, now=ts
-                )
+                sup._store.mark_suspended_parked(task.id, expected_attempt=task.attempt, now=ts)
+            sup._maybe_dehydrate_parked_workspace(task, att_id, worktree_id, ts=ts)
             return
         if status.state.lower() in _LIVE_SESSION_STATES:
             # Probe receiver queue BEFORE rechecking local suspension state so a
@@ -571,6 +570,7 @@ class _SupervisorRoundsMixin:
                 ):
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe.pop(att_id, None)
+                    sup._dehydrated_attachments.discard(att_id)
                 return
             if task.parked_at is not None:
                 if not sup._store.clear_suspended_parked(
@@ -585,6 +585,7 @@ class _SupervisorRoundsMixin:
                     return
                 sup._park_failures.pop(att_id, None)
                 sup._suspended_next_probe.pop(att_id, None)
+                sup._dehydrated_attachments.discard(att_id)
             if queue_state is None:
                 fails = sup._park_failures.get(att_id, 0) + 1
                 sup._park_failures[att_id] = fails
@@ -681,10 +682,14 @@ class _SupervisorRoundsMixin:
                     now=ts,
                 )
                 return False, False
-            # Verify receiver-side deduplication and recovery support BEFORE marking the
-            # attempt or resuming the parked child so unsupported peers never launch a child.
+            # Verify dedup, recovery, and workspace hydration before resuming a parked child.
             self._require_idempotent_delivery_support()
             self._require_resume_support(cur_status.state)
+            rehydrate_yield = sup._ensure_workspace_hydrated_for_resume(
+                claimed, att_id, cur_status.state, delivery_attempted=delivery_attempted, ts=ts,
+            )
+            if rehydrate_yield is not None:
+                return rehydrate_yield
             if claimed.pending_delivery_key is not None and claimed.pending_delivery_prompt is not None:
                 delivery_key = claimed.pending_delivery_key
                 wake_prompt = claimed.pending_delivery_prompt
@@ -746,6 +751,7 @@ class _SupervisorRoundsMixin:
                 )
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
+            sup._clear_dehydration_state(att_id)
             report.dispatched.append(claimed.id)
             report.resumed_tasks.append(claimed.id)
             return True, True
@@ -986,12 +992,6 @@ class _SupervisorRoundsMixin:
             sup._steer_failures[eff_key] = fails
             backoff = min(300.0, sup._steer_retry_base_seconds * (2 ** min(fails - 1, 5)))
             sup._steer_next_retry[eff_key] = ts + backoff
-            log.warning(
-                "Closeout-only delivery failed for %s (attempt %d, backoff %.1fs): %s",
-                task.id,
-                fails,
-                backoff,
-                exc,
-            )
+            log.warning("Closeout delivery failed for %s (attempt %d, backoff %.1fs): %s", task.id, fails, backoff, exc)
             report.errors.append(f"closeout:{task.id}:{exc}")
             return False

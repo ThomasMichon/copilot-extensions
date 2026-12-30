@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from threading import Lock
+from threading import Condition, Lock
 
 from .pool_source_snapshot import DeclarationRead, read_supervisor_declarations
 from .pool_source_snapshot import local_input_revision
@@ -19,25 +19,53 @@ class RelevanceSource:
     def __init__(self, sources: RegistrarSources | None = None) -> None:
         self.sources = sources if sources is not None else RegistrarSources()
         self._lock = Lock()
+        self._cond = Condition(self._lock)
+        self._inflight_gen = 0
+        self._completed_gen = 0
+        self._last_observation: DeclarationRead | None = None
+        self._last_failure: str | None = None
 
     def resolve(
         self, conn: sqlite3.Connection, selector: RelevanceRegistration,
     ) -> EffectiveRelevanceSources:
         return self.prepare()(conn, selector)
 
-    def prepare(self) -> RelevanceAdmission:
-        """Discover once per HTTP request, before taking any queue write lock."""
+    def _observe(self) -> tuple[DeclarationRead | None, str | None]:
+        """Coalesce concurrent discovery refreshes (single-flight) to prevent lock convoys."""
+        with self._cond:
+            if self._inflight_gen > self._completed_gen:
+                target_gen = self._inflight_gen
+                while self._completed_gen < target_gen:
+                    self._cond.wait()
+                return self._last_observation, self._last_failure
+            self._inflight_gen += 1
+            my_gen = self._inflight_gen
+        observation: DeclarationRead | None = None
+        failure: str | None = None
         try:
-            with self._lock:
-                observation = read_supervisor_declarations(self.sources, legacy=True)
+            observation = read_supervisor_declarations(self.sources, legacy=True)
         except (OSError, ValueError, RuntimeError) as exc:
             failure = f"relevance effective registrar source is unavailable: {exc}"
+        except BaseException as exc:
+            failure = f"relevance effective registrar source failed unexpectedly: {exc}"
+            raise
         else:
             failure = None if observation.complete else "relevance effective registrar source is incomplete"
+        finally:
+            with self._cond:
+                self._last_observation = observation
+                self._last_failure = failure
+                self._completed_gen = my_gen
+                self._cond.notify_all()
+        return observation, failure
+
+    def prepare(self) -> RelevanceAdmission:
+        """Discover once per HTTP request (coalesced across concurrent callers), before any queue write lock."""
+        observation, failure = self._observe()
 
         def admit(conn: sqlite3.Connection, selector: RelevanceRegistration) -> EffectiveRelevanceSources:
-            if failure is not None:
-                raise TaskError(failure)
+            if failure is not None or observation is None:
+                raise TaskError(failure or "relevance effective registrar source is unavailable")
             return self._resolve(conn, selector, observation)
 
         return admit
