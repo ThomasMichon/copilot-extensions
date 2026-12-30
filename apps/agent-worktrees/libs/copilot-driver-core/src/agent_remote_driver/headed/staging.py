@@ -7,12 +7,43 @@ from importlib.resources import files
 import json
 import os
 from pathlib import Path
+import stat
+import sys
+import time
 
 from agent_procutil._daemon_instance_owner import mkdir_private, private_temp_dir
 
 CONNECTOR_ENV = "COPILOT_DRIVER_NATIVE_CONNECTOR"
 CONNECTOR_CONTRACT = "driver-native-v1"
 GLOBAL_CONNECTOR_CONTRACT = "driver-global-v1"
+
+# Windows AV/indexer scanners can briefly hold a handle on newly written .mjs
+# files inside the staging directory, causing directory os.replace() to fail
+# with ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), or
+# ERROR_LOCK_VIOLATION (33).
+_WINDOWS_RENAME_RETRY_WINERRORS: frozenset[int] = frozenset({5, 32, 33})
+_WINDOWS_RENAME_RETRY_DELAYS: tuple[float, ...] = (0.02, 0.05, 0.1, 0.2, 0.3, 0.5)
+
+
+def _is_retryable_windows_rename_error(error: OSError) -> bool:
+    if sys.platform != "win32":
+        return False
+    winerror = getattr(error, "winerror", None)
+    if winerror is not None:
+        return winerror in _WINDOWS_RENAME_RETRY_WINERRORS
+    return isinstance(error, PermissionError)
+
+
+def _is_ordinary_dir(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+    )
 
 
 def connector_selection(
@@ -144,12 +175,27 @@ def stage_extension(attempt_directory: Path, *, native_connector: bool = False) 
     destination = attempt_directory / ("headed-extension-" + digest.hexdigest()[:16])
 
     def verify() -> None:
+        if not _is_ordinary_dir(destination):
+            raise ValueError("Retained headed extension assets changed")
         for name, content in assets.items():
             path = destination / name
-            if path.is_symlink() or path.read_bytes() != content:
-                raise ValueError("Retained headed extension assets changed")
+            current = destination
+            for part in Path(name).parts[:-1]:
+                current = current / part
+                if not _is_ordinary_dir(current):
+                    raise ValueError("Retained headed extension assets changed")
+            try:
+                info = path.lstat()
+                if (
+                    path.is_symlink()
+                    or (getattr(info, "st_file_attributes", 0) & 0x400)
+                    or path.read_bytes() != content
+                ):
+                    raise ValueError("Retained headed extension assets changed")
+            except OSError as error:
+                raise ValueError("Retained headed extension assets changed") from error
 
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         verify()
         return destination
     with private_temp_dir(attempt_directory, prefix=".headed-stage-") as temporary:
@@ -158,10 +204,15 @@ def stage_extension(attempt_directory: Path, *, native_connector: bool = False) 
             target = staged / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        try:
-            os.replace(staged, destination)
-        except OSError:
-            if not destination.is_dir():
-                raise
-            verify()
+        for delay in (*_WINDOWS_RENAME_RETRY_DELAYS, None):
+            try:
+                os.replace(staged, destination)
+                break
+            except OSError as error:
+                if _is_ordinary_dir(destination):
+                    verify()
+                    break
+                if delay is None or not _is_retryable_windows_rename_error(error):
+                    raise
+                time.sleep(delay)
     return destination
