@@ -14,6 +14,7 @@ import contextvars
 import dataclasses
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -266,6 +267,48 @@ def _inherited_has_include(inherited: tuple[tuple[str, str], ...]) -> bool:
     return False
 
 
+def _config_files_for_fetch(git_dir: Path, common: Path) -> tuple[Path, ...] | None:
+    """Return every Git config file that can select remotes, including system config."""
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
+    files: list[Path] = [
+        common / "config",
+        git_dir / "config.worktree",
+        xdg / "config",
+        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
+    ]
+    nosystem = _env_value("GIT_CONFIG_NOSYSTEM").strip().lower()
+    if nosystem not in ("1", "true", "yes", "on"):
+        sys_cfg = _env_value("GIT_CONFIG_SYSTEM").strip()
+        if sys_cfg:
+            files.append(Path(sys_cfg))
+        elif os.name != "nt":
+            files.append(Path("/etc/gitconfig"))
+        else:
+            program_data = _env_value("PROGRAMDATA").strip()
+            if program_data:
+                files.append(Path(program_data) / "Git" / "config")
+            git_exe = shutil.which("git")
+            if git_exe:
+                try:
+                    exe_dir = Path(os.path.realpath(git_exe)).parent
+                except OSError:
+                    exe_dir = Path(git_exe).parent
+                for candidate in (
+                    exe_dir.parent / "etc" / "gitconfig",
+                    exe_dir.parent.parent / "etc" / "gitconfig",
+                ):
+                    if candidate not in files:
+                        files.append(candidate)
+    explicit_cfg = _env_value("GIT_CONFIG").strip()
+    if explicit_cfg:
+        files.append(Path(explicit_cfg))
+    return tuple(files)
+
+
 def _fetch_config_snapshot(worktree_path: str | None) -> tuple[Key, bool] | None:
     """Return ``(config_snapshot, has_untracked_include)`` independent of ``upstream_ref``."""
     if not worktree_path:
@@ -278,17 +321,9 @@ def _fetch_config_snapshot(worktree_path: str | None) -> tuple[Key, bool] | None
     if dirs is None:
         return None
     git_dir, common = dirs
-    try:
-        home = Path.home()
-    except RuntimeError:
+    config_files = _config_files_for_fetch(git_dir, common)
+    if config_files is None:
         return None
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
-    config_files = (
-        common / "config",
-        git_dir / "config.worktree",
-        xdg / "config",
-        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
-    )
     stamps = tuple(memo._stamp(target) for target in config_files)
     has_include = _inherited_has_include(inherited) or any(
         _config_has_untracked_include(target, stamp)
@@ -313,17 +348,9 @@ def _fetch_context(
     git_dir, common = dirs
     if (common / "reftable").exists():
         return None
-    try:
-        home = Path.home()
-    except RuntimeError:
+    config_files = _config_files_for_fetch(git_dir, common)
+    if config_files is None:
         return None
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "git"
-    config_files = (
-        common / "config",
-        git_dir / "config.worktree",
-        xdg / "config",
-        Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
-    )
     config_stamps = tuple(memo._stamp(target) for target in config_files)
     if any(
         _config_has_untracked_include(target, stamp)
