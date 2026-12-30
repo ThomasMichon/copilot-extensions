@@ -134,8 +134,10 @@ def _probe_posix_chain(root: Path) -> str:
                             if parent_fd is None
                             else os.stat(step, dir_fd=parent_fd, follow_symlinks=False)
                         )
-                    except OSError:
+                    except (FileNotFoundError, NotADirectoryError):
                         return "absent"
+                    except OSError:
+                        return "inaccessible"
                     return "linked" if stat.S_ISLNK(st.st_mode) else "absent"
                 return "inaccessible"
             if parent_fd is not None:
