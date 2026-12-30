@@ -240,8 +240,11 @@ def native_namespace_allowed(
     targets = {".".join((base, *reversed(members))) for base in (
         {origins.get(root.id, ""), *imports.get(root.id, ())}
     )}
+    owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
+    if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
+        return False
     if not isinstance(node.ctx, ast.Load):
-        return isinstance(node, ast.Name) or not any(target.partition(".")[0] in _PATH_NAMESPACES for target in targets)
+        return isinstance(node, ast.Name) or not owned
     if not targets & _PATH_NAMESPACES:
         return True
     parent = parents.get(node)
