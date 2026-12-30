@@ -687,6 +687,17 @@ def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> di
     }
 
 
+_ISOLATED_PROVIDER = (
+    "import runpy,sys;sys.path.append(sys.argv[1]);"
+    "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')"
+)
+_RECOVERY_PROVIDER = (
+    "import json,runpy,sys;prefix=json.loads(sys.argv[1]);sys.path.append(prefix[-1]);"
+    "sys.argv=sys.argv[2:];"
+    "runpy.run_path(sys.argv[0],run_name='__main__',init_globals={'_PROFILE_PYTHON':prefix})"
+)
+
+
 def _application_provider_command(
     native: Callable[[Path], str], provider: Path, tool_dependencies: Path | None,
 ) -> list[str]:
@@ -699,12 +710,9 @@ def _application_provider_command(
     _ordinary(tool_dependencies)
     if not tool_dependencies.is_absolute() or not tool_dependencies.is_dir():
         raise ValueError("Application producer requires an ordinary recovery tool dependency directory")
-    return [
-        python, "-I", "-S", "-B", "-X", "utf8", "-c",
-        "import runpy,sys;root=sys.argv[1];sys.path.append(root);sys.argv=sys.argv[2:];"
-        "runpy.run_path(sys.argv[0],run_name='__main__',init_globals={'_recovery_tool_dependencies':root})",
-        native(tool_dependencies), script,
-    ]
+    prefix = [python, "-I", "-S", "-B", "-X", "utf8", "-c"]
+    worker = [*prefix, _ISOLATED_PROVIDER, native(tool_dependencies)]
+    return [*prefix, _RECOVERY_PROVIDER, json.dumps(worker), script]
 
 
 def prepare_applications(

@@ -71,6 +71,12 @@ def test_recovery_profile_worker_uses_admitted_tools_without_site_hooks(
     output = tmp_path / "prepared"
     reuse_source = tmp_path / "reused" if reuse else None
     expected = {"demo": str((reuse_source or output) / "profiles/demo/snapshot")}
+    monkeypatch.setattr(local, "_PROFILE_PYTHON", [
+        sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c",
+        "import runpy,sys;sys.path.append(sys.argv[1]);"
+        "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')",
+        str(tools),
+    ])
 
     def start_worker(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         assert argv[1:4] == ["-I", "-S", "-B"]
@@ -88,7 +94,7 @@ def test_recovery_profile_worker_uses_admitted_tools_without_site_hooks(
     monkeypatch.setattr(preparation_process, "run", start_worker)
     assert local._prepare_profiles(
         tmp_path, {}, output, ("demo",), {}, cast(Any, SimpleNamespace(record={})),
-        uv="unused", deadline=time.monotonic() + 30, tool_dependencies=tools,
+        uv="unused", deadline=time.monotonic() + 30,
         reuse_source=reuse_source,
     ) == expected
     assert not marker.exists()

@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from standalone_python_artifacts import ArtifactBuilder as _Builder
     from versioned_runtime_source import SourceIdentity
 preparation, materialization, preparation_process = prepare_runtime_source, materialize_main, source_preparation_process
+_PROFILE_PYTHON: list[str] = globals().get("_PROFILE_PYTHON", [sys.executable])
 
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
@@ -637,7 +638,6 @@ def _prepare_profiles(
     built: Path, record: dict[str, Any], output: Path, components: tuple[str, ...], extras: dict[str, tuple[str, ...]],
     toolchain: ToolchainLock | None, *, uv: str, deadline: float,
     reuse_source: Path | None = None,
-    tool_dependencies: Path | None = None,
 ) -> dict[str, str] | None:
     from build_toolchain_lock import _query_marker_environment, sanitize_subprocess_env
 
@@ -645,9 +645,7 @@ def _prepare_profiles(
     preparation._remaining(deadline)
     result = preparation_process.run(
         [
-            *preparation_process.profile_worker_command(
-                Path(__file__).with_name("local_install_profile.py"), tool_dependencies,
-            ),
+            *_PROFILE_PYTHON, str(Path(__file__).with_name("local_install_profile.py")),
             "--install-source", str(built), "--output", str(output / "profiles"),
             "--uv", uv, "--deadline", str(deadline),
             "--application-components", json.dumps(components),
@@ -693,7 +691,7 @@ def _application_completion(snapshots: dict[str, str], *, deadline: float) -> di
 
 def _reused_applications(
     built: Path, record: dict[str, Any], output: Path, components: tuple[str, ...], extras: dict[str, tuple[str, ...]],
-    *, uv: str, deadline: float, tool_dependencies: Path | None = None,
+    *, uv: str, deadline: float,
 ) -> dict[str, str] | None:
     from build_toolchain_lock import ArtifactBuildError, resolve_toolchain_lock
     from install_source import _member, _read
@@ -764,7 +762,6 @@ def _reused_applications(
         snapshots = _prepare_profiles(
             built, record, output, components, extras, toolchain,
             uv=uv, deadline=deadline, reuse_source=previous,
-            **({"tool_dependencies": tool_dependencies} if tool_dependencies is not None else {}),
         )
         if snapshots is not None:
             return snapshots
@@ -779,15 +776,9 @@ def prepare_applications(
     published_applications: bool = False,
     adopter_ref: str | None = None,
     reuse_root: Path | None = None,
-    tool_dependencies: Path | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners.
-
-    Suite mode admits a commit of this suite's fetched dev/main branch and composes it with
-    the selected Main head. Adopter mode (``adopter_ref``) admits an exact commit merged into
-    another repository's fetched remote-tracking ref and archives that commit alone: no Main
-    seed, no finalized-Main ancestry, and only declared ordinary (non-component) projects.
-    """
+    """Prepare applications from a fetched suite commit and Main seed, or declared adopter projects
+    from an exact commit merged into the adopter's fetched ref (no suite Main seed)."""
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)
@@ -868,7 +859,6 @@ def prepare_applications(
             record["project_inventory"] = DECLARED_INVENTORY
         reused = _reused_applications(
             built, record, output, components, extras, uv=uv, deadline=deadline,
-            **({"tool_dependencies": tool_dependencies} if tool_dependencies is not None else {}),
         )
         if reused is not None:
             if admit() != admitted:
@@ -883,7 +873,6 @@ def prepare_applications(
         ) as (_record, toolchain):
             snapshots = _prepare_profiles(
                 built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
-                **({"tool_dependencies": tool_dependencies} if tool_dependencies is not None else {}),
             )
         if admit() != admitted:
             raise ValueError("source checkout changed during application preparation")
@@ -963,14 +952,12 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("--application-extras requires an object of component extra lists")
             extras = {name: tuple(values) for name, values in extras.items()}
         with redirect_stdout(sys.stderr):
-            recovery_tools = globals().get("_recovery_tool_dependencies")
             snapshots = prepare_applications(
                 args.source_checkout, args.source_commit, args.main_head, args.output,
                 components=components, branch=args.branch, uv=args.uv,
                 deadline=time.monotonic() + 600 if deadline is None else deadline,
                 extras=extras, source_descriptor=args.source_descriptor,
                 adopter_ref=args.adopter_ref, reuse_root=args.reuse_root,
-                tool_dependencies=Path(recovery_tools) if recovery_tools is not None else None,
             )
         print(json.dumps(snapshots, sort_keys=True))
         return 0
