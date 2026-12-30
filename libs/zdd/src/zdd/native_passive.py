@@ -354,7 +354,7 @@ def prepare_native_unit(
     ):
         raise NativePreparationError("selected native service is not independently inactive")
     runtime = probe_runtime(
-        verify_definition(initial), selected.unit, selected.generation, deadline.remaining(),
+        verify_definition(initial), selected.unit, selected.generation, selected.root, deadline.remaining(),
     )
     try:
         lease.require_owned()
@@ -364,7 +364,7 @@ def prepare_native_unit(
         if inspect(selected.unit, deadline.remaining()) != initial:
             raise NativePreparationError("selected native service changed before preparation start")
         if probe_runtime(
-            verify_definition(initial), selected.unit, selected.generation, deadline.remaining(),
+            verify_definition(initial), selected.unit, selected.generation, selected.root, deadline.remaining(),
         ) != runtime:
             raise NativePreparationError("selected native runtime changed before preparation start")
         runtime.verify_unchanged(verify_definition(initial))

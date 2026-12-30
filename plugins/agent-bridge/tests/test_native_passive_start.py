@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from argparse import Namespace
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from zdd.native_passive import SelectedService
-from zdd.native_passive_runtime import probe_runtime
+from zdd.native_passive_runtime import emit_contract, probe_runtime
 from zdd.native_passive_unit import NativePreparationError
 
 from agent_bridge import __version__, native_passive_start, service_start_cli
@@ -58,11 +59,34 @@ def test_no_staging_does_not_read_selected_native_definition(
     read.assert_not_called()
 
 
-def test_selected_executable_advertises_the_preparation_contract(tmp_path: Path) -> None:
+def test_capability_report_is_bound_to_the_same_selected_bridge_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["preparation", "--contract"])
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        native_passive_start, "_selected_launcher", lambda _home: (tmp_path, tmp_path / "bridge"),
+    )
+    emit_contract("agent-bridge", __version__, native_passive_start._selected_target)
+    report = json.loads(capsys.readouterr().out)
+    assert report["root"] == str(tmp_path) and report["unit"] == systemd_unit_name(tmp_path)
+    monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path / "other")
+    with pytest.raises(SystemExit) as result:
+        emit_contract("agent-bridge", __version__, native_passive_start._selected_target)
+    assert result.value.code == 2 and capsys.readouterr().out == ""
+
+
+def test_unselected_executable_does_not_advertise_the_preparation_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
     executable = tmp_path / "bin/python"
     executable.parent.mkdir()
     shutil.copyfile(sys.executable, executable)
     executable.chmod(0o700)
     shutil.copyfile(Path(sys.prefix) / "pyvenv.cfg", tmp_path / "pyvenv.cfg")
     (tmp_path / "lib").symlink_to(Path(sys.prefix) / "lib", target_is_directory=True)
-    assert probe_runtime(executable, "agent-bridge.service", __version__, 3).executable == executable
+    with pytest.raises(NativePreparationError, match="preparation support"):
+        probe_runtime(executable, "agent-bridge.service", __version__, tmp_path, 3)

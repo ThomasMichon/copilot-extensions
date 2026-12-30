@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,15 +16,24 @@ from .native_passive_unit import NativePreparationError, linux_uid
 _SCHEMA = "zdd.native-passive-preparation"
 
 
-def _payload(service: str, generation: str) -> dict[str, object]:
-    return {"schema": _SCHEMA, "version": 1, "service": service, "generation": generation}
+def _payload(service: str, generation: str, root: Path, unit: str) -> dict[str, object]:
+    return {
+        "schema": _SCHEMA, "version": 1, "service": service, "generation": generation,
+        "root": str(root), "unit": unit,
+    }
 
 
-def emit_contract(service: str, generation: str) -> None:
+def emit_contract(
+    service: str, generation: str, select: Callable[[], tuple[Path, str]],
+) -> None:
     """Single read-only probe; a runtime with no preparation module cannot reply."""
     if sys.argv[1:] != ["--contract"] or sys.platform != "linux":
         raise SystemExit(2)
-    print(json.dumps(_payload(service, generation)), flush=True)
+    try:
+        root, unit = select()
+    except (OSError, ValueError, RuntimeError):
+        raise SystemExit(2) from None
+    print(json.dumps(_payload(service, generation, root, unit)), flush=True)
 
 
 def _signature(executable: Path) -> tuple[int, ...]:
@@ -52,7 +62,9 @@ class RuntimeSupport:
             raise NativePreparationError("selected preparation interpreter changed")
 
 
-def probe_runtime(executable: Path, unit: str, generation: str, timeout: float) -> RuntimeSupport:
+def probe_runtime(
+    executable: Path, unit: str, generation: str, root: Path, timeout: float,
+) -> RuntimeSupport:
     """Require the selected runtime's exact standalone preparation capability."""
     if not isinstance(executable, Path):
         raise NativePreparationError("selected definition did not identify its interpreter")
@@ -73,7 +85,7 @@ def probe_runtime(executable: Path, unit: str, generation: str, timeout: float) 
         payload = json.loads(result.stdout)
         if (
             not isinstance(payload, dict) or type(payload.get("version")) is not int
-            or payload != _payload(service, generation)
+            or payload != _payload(service, generation, root, unit)
         ):
             raise ValueError
         witness.verify_unchanged(executable)

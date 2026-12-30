@@ -14,16 +14,21 @@ from .boot_enrollment import _selected_launcher
 from .install_paths import effective_config_dir, install_dir, systemd_unit_name
 
 
+def _selected_target() -> tuple[Path, str]:
+    selected, _launcher = _selected_launcher(Path.home().resolve())
+    if install_dir().resolve(strict=True) != selected or effective_config_dir().resolve(strict=True) != selected:
+        raise NativePreparationError("native preparation does not match the selected Bridge root")
+    return selected, systemd_unit_name(selected)
+
+
 def run_if_pending() -> bool:
     root = install_dir()
     try:
         if not preparation_pending(root):
             return False
-        selected, _launcher = _selected_launcher(Path.home().resolve())
-        if root.resolve(strict=True) != selected or effective_config_dir().resolve(strict=True) != selected:
-            raise NativePreparationError("native preparation does not match the selected Bridge root")
+        selected, name = _selected_target()
         serve_requested_preparation(
-            SelectedService(selected, selected, systemd_unit_name(selected), __version__),
+            SelectedService(selected, selected, name, __version__),
         )
         return True
     except (OSError, ValueError, NativePreparationError):
@@ -32,4 +37,4 @@ def run_if_pending() -> bool:
 
 
 if __name__ == "__main__":
-    emit_contract("agent-bridge", __version__)
+    emit_contract("agent-bridge", __version__, _selected_target)
