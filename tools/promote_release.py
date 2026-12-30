@@ -529,6 +529,8 @@ def promote(
     check (alongside the pipeline state file), so a baseline update alone
     -- with no real `dev` content change -- never forces a vacuous
     promotion."""
+    if not Path(__file__).with_name("promotion_frozen_candidate.py").is_file():
+        raise PromotionError("Release publication requires the reviewed release toolkit")
     dev_head = _rev_parse(dev_ref, cwd=repo)
     if expected_candidate_sha is not None and frozen_candidate_dir is None:
         raise PromotionError("an expected candidate SHA requires the frozen-candidate path")

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
+from release_native_paths import CONTEXT, ORIGINS, REGIONS, RUNTIME
 from retained_actor_presentation import (
     legacy_guardian_projection,
     snapshot_guardian_projection,
@@ -91,10 +92,6 @@ _INSTALLED_ACTORS = {
         ("importlib", "stat", "Path"),
     ),
 }
-_RUNTIME_SOURCE = "libs/versioned-runtime/versioned_runtime_source.py"
-_RUNTIME_PRIMITIVE = "libs/versioned-runtime/versioned_runtime.py"
-_RUNTIME_SOURCE_LOADER = "810e0a9f6cfada670e23bbc1c999fa3eabd71b9f0ce29cafe2cc53e523642767"
-_RUNTIME_CACHE = ast.parse("lru_cache(maxsize=1)", mode="eval").body
 
 
 def _without_empty_type_parameters(node: ast.AST) -> ast.AST:
@@ -390,6 +387,79 @@ class _Discovery:
             self.fail(call, "loader binding is reassigned or unsupported")
         return target.id, parent
 
+    def native_region(self, scope: ast.AST, source: str) -> set[ast.AST]:
+        """Match consecutive origin and execution statements in one lexical block."""
+        expected = [ast.dump(node) for node in ast.parse(source).body]
+        size = len(expected)
+        matches = []
+        for parent in _scope_nodes(scope):
+            if parent is not scope and isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for _, body in ast.iter_fields(parent):
+                if not isinstance(body, list) or len(body) < size:
+                    continue
+                for index, node in enumerate(body[:len(body) - size + 1]):
+                    if not isinstance(node, ast.stmt) or ast.dump(node) != expected[0]:
+                        continue
+                    region = body[index:index + size]
+                    if [ast.dump(statement) for statement in region] == expected:
+                        matches.append(region)
+        if len(matches) != 1:
+            self.fail(scope, "native read origin or loader sequence changed")
+        return {node for statement in matches[0] for node in ast.walk(statement)}
+
+    def native_loads(self, scope: ast.AST, writes: Counter[str], aliases: dict[str, str]) -> set[ast.AST]:
+        if not isinstance(scope, ast.FunctionDef) or self.parents.get(scope) is not self.tree:
+            return set()
+        key = (self.relative, scope.name)
+        templates = REGIONS.get(key)
+        if templates is None:
+            return set()
+        region = {node for template in templates for node in self.native_region(scope, template)}
+        files = ORIGINS.get(key, ())
+        if scope.name == "_load_fragments":
+            declarations = [
+                node.value for node in self.tree.body if isinstance(node, ast.Assign)
+                and len(node.targets) == 1 and _spelling(node.targets[0]) == "_FRAGMENT_FILES"
+            ]
+            if len(declarations) != 1 or not isinstance(declarations[0], ast.Tuple):
+                self.fail(scope, "native fragment origins are not a static tuple")
+            fragments = [self.literal_path(node) for node in declarations[0].elts]
+            if not fragments or any(
+                not file.startswith("_installation_context_") or "/" in file or not file.endswith(".py")
+                for file in fragments
+            ):
+                self.fail(scope, "unsupported native fragment origin")
+            files = tuple(CONTEXT + file for file in fragments)
+        if scope.name in {"native_path", "_native_fragment", "_fragment_directory"}:
+            body = scope.body[1:] if ast.get_docstring(scope) is not None else scope.body
+            if any(node not in region for node in body):
+                self.fail(scope, "native path transformation changed")
+        decorators = scope.decorator_list
+        if scope.name == "_runtime":
+            if (
+                [ast.unparse(node) for node in decorators] != ["lru_cache(maxsize=1)"]
+                or aliases.get("lru_cache") != "functools.lru_cache"
+            ):
+                self.fail(scope, "native runtime cache binding changed")
+        elif decorators:
+            self.fail(scope, "native loader decorator is unsupported")
+        imports = {"Path": "pathlib.Path", **{name: name for name in ("importlib", "os", "sys", "stat")}}
+        for node in region:
+            if isinstance(node, ast.Name) and node.id in imports and aliases.get(node.id) != imports[node.id]:
+                self.fail(node, "native loader import is rebound")
+        stores = Counter(node.id for node in region if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
+        inputs = {node.id for node in region if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+        arguments = {node.arg for node in ast.walk(scope.args) if isinstance(node, ast.arg)}
+        if scope.name == "_runtime_component" and "name" not in arguments:
+            self.fail(scope, "native component name must be a parameter")
+        stores.update(arguments & inputs)
+        if any(writes[name] != count for name, count in stores.items()):
+            self.fail(scope, "native read origin is rebound")
+        self.result.update(files)
+        self.handled.update(node for node in region if isinstance(node, ast.Call))
+        return region
+
     def path(self, node: ast.AST, aliases: dict[str, str], tool_root: bool) -> PurePosixPath:
         if isinstance(node, ast.Name) and node.id == "tool_root" and tool_root:
             return PurePosixPath("tools")
@@ -585,22 +655,59 @@ class _Discovery:
                     self.fail(scope, "installed runtime actor imports are rebound")
             self.handled.update(node for node in nodes if isinstance(node, ast.Call))
             return
-        if self.relative == _RUNTIME_SOURCE and isinstance(scope, ast.FunctionDef) and scope.name == "_runtime":
-            if (
-                self.parents[scope] is not self.tree
-                or _actor_digest(scope) != _RUNTIME_SOURCE_LOADER
-                or len(scope.decorator_list) != 1
-                or ast.dump(scope.decorator_list[0]) != ast.dump(_RUNTIME_CACHE)
-                or any(aliases.get(name) != expected for name, expected in (
-                    ("importlib", "importlib"), ("sys", "sys"), ("os", "os"), ("stat", "stat"),
-                    ("Path", "pathlib.Path"), ("lru_cache", "functools.lru_cache"),
-                ))
-            ):
-                self.fail(scope, "co-located runtime primitive loader or bindings changed")
-            # The packaged spelling is copied from the same canonical primitive.
-            self.result.add(_RUNTIME_PRIMITIVE)
-            self.handled.update(node for node in nodes if isinstance(node, ast.Call))
-            return
+        native = self.native_loads(scope, writes, aliases)
+        is_context = self.relative == CONTEXT + "installation_context.py"
+        if self.relative.startswith(RUNTIME) or is_context:
+            if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
+                self.fail(scope, "native loader builtin is rebound")
+            if scope is self.tree:
+                owners = {name for path, name in REGIONS if path == self.relative}
+                definitions = {node.name for node in self.tree.body if isinstance(node, ast.FunctionDef)}
+                if not owners <= definitions or any(writes[name] != 1 for name in owners):
+                    self.fail(scope, "native loader owner is missing or rebound")
+                if is_context and writes["_FRAGMENT_FILES"] != 1:
+                    self.fail(scope, "native fragment origins are rebound")
+            for node in nodes:
+                if (
+                    isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+                    and node.id in {"compile", "exec"} and node not in native
+                ):
+                    self.fail(node, "native executable read has no qualified file origin")
+                if (
+                    isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
+                    and _spelling(node).split(".")[0] in {"os", "sys", "stat"}
+                ):
+                    self.fail(node, "native loader namespace is mutated")
+        if self.relative.startswith(RUNTIME):
+            for node in nodes:
+                if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+                    continue
+                identifier = getattr(node, "id", getattr(node, "attr", ""))
+                short_reader = (
+                    self.relative == RUNTIME + "versioned_runtime_construction.py"
+                    and isinstance(scope, ast.FunctionDef) and scope.name == "read_version_dir"
+                    and identifier == "component"
+                )
+                if not short_reader and identifier != "_runtime_component":
+                    continue
+                parent = self.parents.get(node)
+                if (
+                    self.relative == RUNTIME + "versioned_runtime.py"
+                    and isinstance(parent, ast.keyword) and parent.arg == "component"
+                    and isinstance(receiver := self.parents[parent], ast.Call)
+                    and _spelling(receiver.func) == "read_version_dir"
+                    and isinstance(receiver.func, ast.Attribute) and isinstance(receiver.func.value, ast.Call)
+                    and ast.unparse(receiver.func.value) == "_runtime_component('versioned_runtime_construction')"
+                ):
+                    continue
+                if not isinstance(parent, ast.Call) or parent.func is not node or len(parent.args) != 1 or parent.keywords:
+                    self.fail(node, "native runtime component requires a literal name")
+                name = self.literal_path(parent.args[0])
+                if name != "_short_runtime_slot" and not (
+                    name.startswith("versioned_runtime_") and name.removeprefix("versioned_runtime_").isidentifier()
+                ):
+                    self.fail(node, "native runtime component has an unsupported name")
+                self.result.add(RUNTIME + name + ".py")
         if scope is self.actor_supervisor:
             if writes["args"] != 1 or any(
                 isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
@@ -642,7 +749,7 @@ class _Discovery:
             and writes["tool_root"] == 1
         ):
             tool_root = any(ast.dump(node) == ast.dump(_TOOL_ROOT) for node in nodes)
-        calls = [node for node in nodes if isinstance(node, ast.Call)]
+        calls = [node for node in nodes if isinstance(node, ast.Call) and node not in native]
         specs: dict[str, ast.AST] = {}
         modules: dict[str, tuple[str, ast.AST]] = {}
         for call in calls:
@@ -712,6 +819,8 @@ class _Discovery:
                 self.fail(call, "exec_module spec/module bindings differ or do not dominate")
             self.handled.add(call)
         for node in nodes:
+            if node in native:
+                continue
             if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
                 resolved = self.resolve(node, aliases)
                 parent = self.parents.get(node)
