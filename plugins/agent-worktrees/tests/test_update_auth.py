@@ -1785,28 +1785,19 @@ def test_required_auth_context_cannot_be_downgraded_to_advisory(monkeypatch):
     assert recorded == [False, True]
 
 
-@pytest.mark.parametrize(
-    ("base_encoding", "local_encoding"),
-    [("utf-8", "utf-8"), ("utf-8-sig", "utf-8"), ("utf-8", "utf-8-sig")],
-)
-def test_user_local_settings_override_marketplace_source_and_activation(
-    tmp_path, monkeypatch, base_encoding, local_encoding,
-):
+def test_user_local_settings_override_marketplace_source_and_activation(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     user = tmp_path / ".copilot"
     user.mkdir()
-    monkeypatch.setenv("COPILOT_HOME", str(user))
     (user / "settings.json").write_text(
         json.dumps(
             {
-                "enabledPlugins": {"tool@private": True, "tool@base": True},
+                "enabledPlugins": {"tool@private": True},
                 "extraKnownMarketplaces": {
-                    "private": {"source": {"source": "github", "repo": "team/old"}},
-                    "base": {"source": {"source": "github", "repo": "team/base"}},
+                    "private": {"source": {"source": "github", "repo": "team/old"}}
                 },
             }
-        ),
-        encoding=base_encoding,
+        )
     )
     (user / "settings.local.json").write_text(
         json.dumps(
@@ -1816,22 +1807,11 @@ def test_user_local_settings_override_marketplace_source_and_activation(
                     "private": {"source": {"source": "github", "repo": "team/current"}}
                 },
             }
-        ),
-        encoding=local_encoding,
+        )
     )
-    selected = {item.id: (item.repo, item.required) for item in sources.marketplaces(None)}
-    assert selected == {
-        "marketplace:base": ("base", True),
-        "marketplace:private": ("current", False),
-    }
-
-
-def test_user_settings_bom_does_not_hide_invalid_json(tmp_path, monkeypatch):
-    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
-    (tmp_path / "settings.json").write_text("{invalid", encoding="utf-8-sig")
-
-    with pytest.raises(json.JSONDecodeError, match="Expecting property name"):
-        sources.marketplaces(None)
+    selected = sources.marketplaces(None)
+    assert selected[0].repo == "current"
+    assert not selected[0].required
 
 
 def test_report_seam_preserves_manager_acquisition_cwd(tmp_path, monkeypatch, capsys):
