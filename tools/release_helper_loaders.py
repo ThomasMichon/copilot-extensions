@@ -588,7 +588,7 @@ class _Discovery:
             if native is not None:
                 if node in native and targets in ({"runpy"}, {"runpy.run_path"}):
                     continue
-                if targets == {"builtins.type"} and plain_type_reference(node, parent):
+                if targets == {"builtins.type"} and plain_type_reference(node, self.parents):
                     continue
                 if (
                     self.relative == RUNTIME + "versioned_runtime_source.py"

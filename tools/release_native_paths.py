@@ -240,7 +240,7 @@ def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
     return isinstance(node, ast.Constant) and node.value == "_runtime_component" and node not in region
 
 
-_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib"}
+_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib", "argparse"}
 _PLATFORM_PATHS = {"posixpath", "ntpath"}
 _PATH_CLASSES = {
     f"pathlib.{prefix}{suffix}"
@@ -275,6 +275,19 @@ _PARSER_CONSTRUCTORS = {
 
 def _parser_bindings(scope: ast.FunctionDef, expected: dict[str, str]) -> bool:
     nodes = list(ast.walk(scope))
+    parser_nodes = {*expected, "subparsers"}
+    members = {"add_argument", "add_parser", "add_subparsers", "choices"}
+    for node in nodes:
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id in parser_nodes and node.attr in members and not isinstance(node.ctx, ast.Load):
+                return False
+        if (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in {"setattr", "delattr"} and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name) and node.args[0].id in parser_nodes
+            and isinstance(node.args[1], ast.Constant) and node.args[1].value in members
+        ):
+            return False
     for name, constructor in expected.items():
         writes = [
             node for node in nodes if isinstance(node, ast.Name) and node.id == name
@@ -308,10 +321,20 @@ def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: st
     )
 
 
-def plain_type_reference(node: ast.Name | ast.Attribute, parent: ast.AST | None) -> bool:
-    return isinstance(node, ast.Name) and node.id == "type" and (
-        isinstance(parent, ast.Compare) or isinstance(parent, ast.Subscript) and parent.value is node
-    )
+def plain_type_reference(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST]) -> bool:
+    if not isinstance(node, ast.Name) or node.id != "type":
+        return False
+    parent = parents.get(node)
+    if isinstance(parent, ast.Compare):
+        return True
+    if not isinstance(parent, ast.Subscript) or parent.value is not node:
+        return False
+    child: ast.AST = node
+    while isinstance(parent, (ast.Tuple, ast.List, ast.Subscript, ast.BinOp)):
+        child, parent = parent, parents.get(parent)
+    if isinstance(parent, (ast.arg, ast.AnnAssign)):
+        return parent.annotation is child
+    return isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child
 
 
 def ordinary_type_query(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:

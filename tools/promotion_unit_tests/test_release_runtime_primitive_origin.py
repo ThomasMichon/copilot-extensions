@@ -67,6 +67,10 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
     (RUNTIME + "versioned_runtime.py", "def _runtime_component", "compile = None\n\n\ndef _runtime_component"),
     (RUNTIME + "versioned_runtime.py", 'p = argparse.ArgumentParser(prog="versioned_runtime", description=__doc__)',
      "p = FixtureParser()"),
+    (RUNTIME + "versioned_runtime.py", '    p.add_argument("--root"', '    p.add_argument = replacement\n'
+     '    p.add_argument("--root"'),
+    (RUNTIME + "versioned_runtime.py", '    p.add_argument("--root"', '    setattr(p, "add_argument", replacement)\n'
+     '    p.add_argument("--root"'),
     (RUNTIME + "versioned_runtime.py", '\n_leases = _runtime_component("versioned_runtime_leases")',
      '\nsetattr(sys.modules[__name__], "os", replacement)\n_leases = _runtime_component("versioned_runtime_leases")'),
     (RUNTIME + "versioned_runtime_construction.py", "source = Path(__file__).resolve().parent.parent /",
@@ -197,6 +201,7 @@ def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> Non
     "native_instance = Path()\npath_class = native_instance.__class__",
     "native_instance = Path()\npath_class = type(native_instance)",
     "from builtins import type as reflection\nnative_instance = Path()\npath_class = reflection(native_instance)",
+    "factory = type[int]\npath_class = factory(Path())",
 ])
 def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
