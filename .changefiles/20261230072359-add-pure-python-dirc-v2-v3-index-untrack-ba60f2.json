@@ -1,0 +1,9 @@
+{
+  "comment": "Add pure-Python DIRC v2/v3 index untracked fast path and parallelize overlay discovery and paired refresh (#17736)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
