@@ -657,41 +657,6 @@ function Test-AwNativeOwnershipConfirmed {
     return $false
 }
 
-function Start-AwAsyncNativeSeedPhase {
-    param(
-        [string]$Root, [string[]]$Arguments, [hashtable]$Runtime,
-        [string]$StateDir, [string]$WorktreeId, [string]$PhaseName
-    )
-    $runtime = if ($Runtime) { $Runtime } else { Get-AwNativeSeedRuntime $Root }
-    if (-not $runtime) { return $false }
-    try {
-        $info = [Diagnostics.ProcessStartInfo]::new($runtime.Python)
-        $info.UseShellExecute = $false
-        $info.WorkingDirectory = $PWD.ProviderPath
-        $info.CreateNoWindow = $true
-        foreach ($argument in (@(
-            '-I', '-S', '-B', '-X', 'utf8', $runtime.Bootstrap,
-            '-m', 'agent_worktrees.launch_seed_native',
-            '--contract-version', '1', '--root', $Root
-        ) + $Arguments)) { $info.ArgumentList.Add([string]$argument) }
-        $proc = [Diagnostics.Process]::Start($info)
-        if ($proc) { $proc.Dispose(); return $true }
-    } catch {
-        if ($StateDir) {
-            try {
-                $errLine = ConvertTo-Json -Compress -InputObject @{
-                    at = [DateTime]::UtcNow.ToString('o')
-                    phase = $PhaseName
-                    worktree_id = $WorktreeId
-                    error = $_.Exception.GetType().Name
-                }
-                [IO.File]::AppendAllText((Join-Path $StateDir 'launch-notifier-errors.jsonl'), $errLine + "`n")
-            } catch {}
-        }
-    }
-    return $false
-}
-
 function Open-AwNativeHeadFence {
     param([string]$Record)
     if (-not $IsWindows) { throw 'Native PowerShell head fencing requires Windows.' }
