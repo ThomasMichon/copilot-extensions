@@ -201,7 +201,7 @@ class RestartObserver:
 
     def __init__(
         self, root: Path, *, epoch: HostEpoch | None = None,
-        owner_probe: Callable[[str, str, str | None], dict[str, Any]] = _owner_probe,
+        owner_probe: Callable[[str, str, str | None], dict[str, Any]] | None = None,
     ) -> None:
         self.journal = RecoveryJournal(root)
         self.epoch = epoch
@@ -328,6 +328,14 @@ class RestartObserver:
             if not self._startup_complete or self.epoch is None:
                 self.last_result = {"applied": False, "reason": "startup-blocked"}
                 return
+            owner_probe = self.owner_probe
+            if owner_probe is None:
+                # The Worktrees v1 owner contract does not qualify Windows hosting
+                # proof, even though Manager can identify a Windows host epoch.
+                if self.epoch.platform == "windows":
+                    self.last_result = {"applied": False, "reason": "native-hosting-unqualified"}
+                    return
+                owner_probe = _owner_probe
             mappings = registry.snapshot()
             entries = {
                 key: entry for key, entry in mappings.items()
@@ -352,7 +360,7 @@ class RestartObserver:
             entry = entries.get(key)
             previous_row = rows.get(key)
             previous = previous_row["last_positive"] if previous_row is not None else None
-            owner = self.owner_probe(
+            owner = owner_probe(
                 key[0], key[1], previous["native_session_id"] if previous else None,
             )
             if not isinstance(owner, dict):
