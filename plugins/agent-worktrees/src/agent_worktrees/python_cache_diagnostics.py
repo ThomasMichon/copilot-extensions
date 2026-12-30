@@ -1,41 +1,126 @@
 """Cheap legacy-cache observations shared by status, update and doctor."""
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 from typing import Any, TextIO
 
-from agent_procutil import python_cache_status
+from agent_procutil import python_cache_status, python_cache_store
 
 from . import config as cfg
 
 _REPARSE_POINT = 0x400
+_DIRECTORY_ATTR = 0x10
+_FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
+_OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_WIN_ABSENT_ERRORS = frozenset({2, 3, 267})
+
+
+def _inspect_argv(root: Path) -> list[str]:
+    return [
+        "agent-worktrees", "python-cache", "collect", "--root", str(root), "--drain", "--json",
+    ]
+
+
+def _format_command(argv: list[str]) -> str:
+    if os.name == "nt":
+        return "& " + " ".join("'" + str(arg).replace("'", "''") + "'" for arg in argv)
+    return shlex.join(argv)
 
 
 def _describe_root(root: Path) -> dict[str, Any]:
-    return python_cache_status.describe(root, argv=[
-        "agent-worktrees", "python-cache", "collect", "--root", str(root), "--drain", "--json",
-    ])
+    argv = _inspect_argv(root)
+    try:
+        return python_cache_status.describe(root, argv=argv)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return {"observation": "unavailable", "inspect_command": _format_command(argv)}
+
+
+def _probe_windows_entry(path: Path) -> str:
+    """Inspect *path* metadata on Windows without following any reparse point."""
+    from ctypes import wintypes
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    native: Any = ctypes
+    kernel32 = native.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_info = kernel32.GetFileInformationByHandle
+    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInformation)]
+    get_info.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    flags = _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT
+    handle = create_file(str(path), 0, _FILE_SHARE_ALL, None, _OPEN_EXISTING, flags, None)
+    invalid_handle = wintypes.HANDLE(-1).value
+    if handle in (None, invalid_handle):
+        error = native.get_last_error()
+        return "absent" if error in _WIN_ABSENT_ERRORS else "inaccessible"
+    try:
+        info = _ByHandleFileInformation()
+        if not get_info(handle, ctypes.byref(info)):
+            error = native.get_last_error()
+            return "absent" if error in _WIN_ABSENT_ERRORS else "inaccessible"
+        attrs = int(info.dwFileAttributes)
+        if attrs & _REPARSE_POINT:
+            return "linked"
+        return "present" if attrs & _DIRECTORY_ATTR else "absent"
+    finally:
+        close_handle(handle)
+
+
+def _probe_posix_entry(path: Path) -> str:
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except OSError:
+        return "inaccessible"
+    if stat.S_ISLNK(info.st_mode):
+        return "linked"
+    return "present" if stat.S_ISDIR(info.st_mode) else "absent"
+
+
+def _probe_entry(path: Path) -> str:
+    if sys.platform == "win32":
+        return _probe_windows_entry(path)
+    return _probe_posix_entry(path)
 
 
 def _legacy_cache_state(root: Path) -> str:
     """Non-traversing O(1) presence check for ``<root>/cache/python`` without following links."""
-    current = root
+    current = python_cache_store.native(root)
     for part in (None, "cache", "python"):
         if part is not None:
             current = current / part
-        try:
-            info = os.lstat(current)
-        except (FileNotFoundError, NotADirectoryError):
-            return "absent"
-        except OSError:
-            return "inaccessible"
-        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
-            return "linked"
-        if not stat.S_ISDIR(info.st_mode):
-            return "absent"
+        state = _probe_entry(current)
+        if state != "present":
+            return state
     return "present"
 
 
