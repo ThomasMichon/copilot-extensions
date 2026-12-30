@@ -237,11 +237,15 @@ def _waiter_matches_source(
         return False
     expected_hosts_cf = {h.casefold() for h in expected_hosts}
     snapshot_host = snapshot.get("host")
-    if isinstance(snapshot_host, str) and snapshot_host.strip():
-        if snapshot_host.strip().casefold() not in expected_hosts_cf:
-            return False
+    has_matching_host = (
+        isinstance(snapshot_host, str)
+        and bool(snapshot_host.strip())
+        and snapshot_host.strip().casefold() in expected_hosts_cf
+    )
+    if isinstance(snapshot_host, str) and snapshot_host.strip() and not has_matching_host:
+        return False
     if resume_worktree == source_worktree:
-        return True
+        return has_matching_host
     parts = resume_worktree.split("/")
     proj = project or getattr(config, "repo_name", None)
     if len(parts) == 2:
@@ -413,14 +417,12 @@ def _reconcile_plain_task(
         namespaces = [namespace]
     else:
         explicit_present = [ns for ns in _EXPLICIT_TASK_NAMESPACES if ns in providers]
-        if explicit_present:
-            if len(explicit_present) != len(_EXPLICIT_TASK_NAMESPACES):
-                return _result("failed", "incomplete explicit agent-dispatch authority providers; entry retained")
-            namespaces = list(_EXPLICIT_TASK_NAMESPACES)
-        elif "dispatch-task" in providers:
-            namespaces = ["dispatch-task"]
-        else:
-            return _result("failed", "agent-dispatch claim provider is unavailable")
+        if len(explicit_present) != len(_EXPLICIT_TASK_NAMESPACES):
+            return _result(
+                "failed",
+                "unqualified task reconciliation requires explicit agent-dispatch authority providers; entry retained",
+            )
+        namespaces = list(_EXPLICIT_TASK_NAMESPACES)
 
     verdicts = [_probe_plain_task(ns, task_id, providers) for ns in namespaces]
     for status, detail in verdicts:

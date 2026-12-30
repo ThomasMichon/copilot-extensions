@@ -277,6 +277,7 @@ def test_canonical_task_waiter_ref_unwraps_and_removes_original_journal_key(
     ("cross-host-qualified", {"released": True, "host": "host-b", "resume_worktree": "host-b/sample/wt-src"}, "skipped"),
     ("cross-host-bare", {"released": True, "host": "host-b", "resume_worktree": "wt-src"}, "skipped"),
     ("cross-host-path-only", {"released": True, "host": "host-a", "resume_worktree": "host-b/sample/wt-src"}, "skipped"),
+    ("hostless-bare", {"released": True, "host": None, "resume_worktree": "wt-src"}, "skipped"),
 ])
 def test_live_unknown_unsettled_and_mismatched_waiter_entries_preserved(
     tmp_path: Path,
@@ -337,6 +338,16 @@ def test_waiter_generation_refuses_legacy_only_dispatch_task_provider(
         f"{TASK_A}:1", _config(), apply=True, source_worktree="wt-src", project="sample",
     )
     assert res.status == "failed"
+
+    res_plain = cleanup_task.reclaim_task(
+        f"dispatch-task:{TASK_A}", _config(), apply=True, source_worktree="wt-src", project="sample",
+    )
+    assert res_plain.status == "failed"
+
+    res_bare = cleanup_task.reclaim_task(
+        TASK_A, _config(), apply=True, source_worktree="wt-src", project="sample",
+    )
+    assert res_bare.status == "failed"
 
 
 def test_unavailable_backend_and_dual_authority_outage_preserve_entry(
