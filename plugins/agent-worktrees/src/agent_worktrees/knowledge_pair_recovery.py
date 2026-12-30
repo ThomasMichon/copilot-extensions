@@ -228,6 +228,9 @@ def recover(
                     revalidate_creation=revalidate,
                     prepared_source=prepared_source,
                     retained_branch_head=retained_head,
+                    origin=record.origin,
+                    interface=record.interface,
+                    dispatch_attempt=record.dispatch_attempt,
                 )
                 if not stamp:
                     raise ValueError("native companion allocation did not complete; inspect retained effects")

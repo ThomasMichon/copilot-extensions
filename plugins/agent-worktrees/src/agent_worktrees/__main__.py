@@ -1378,6 +1378,8 @@ def _worktree_to_dict(
         d["pair_id"] = rec.pair_id
     if rec.pair_role:
         d["pair_role"] = rec.pair_role
+    if rec.pair_ref:
+        d["pair_ref"] = rec.pair_ref
     if rec.pair_kind:
         d["pair_kind"] = rec.pair_kind
     if rec.resources and not current_only:

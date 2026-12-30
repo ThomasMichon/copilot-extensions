@@ -7,8 +7,11 @@ import os
 import posixpath
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import Lock
 from time import monotonic
 from typing import TypeGuard
 
@@ -21,6 +24,21 @@ _POSIX_LOOKUP_TIMEOUT_S = 15.0
 _WINDOWS_LOOKUP_TIMEOUT_S = 45.0
 _POSIX_SNAPSHOT_BUDGET_S = 25.0
 _WINDOWS_SNAPSHOT_BUDGET_S = 60.0
+_ACTIVE_SNAPSHOT: ContextVar[RepositoryResourceSnapshot | None] = ContextVar(
+    "agent_dispatch_active_repo_resource_snapshot", default=None,
+)
+
+
+@contextmanager
+def active_repository_resource_snapshot(
+    snapshot: RepositoryResourceSnapshot,
+) -> Iterator[RepositoryResourceSnapshot]:
+    """Share one transient snapshot across nested repository lookups in the same refresh."""
+    token = _ACTIVE_SNAPSHOT.set(snapshot)
+    try:
+        yield snapshot
+    finally:
+        _ACTIVE_SNAPSHOT.reset(token)
 
 
 def default_lookup_timeout() -> float:
@@ -63,6 +81,9 @@ def validate_resource_arguments(values: Sequence[object]) -> None:
 def registered_repository_root(
     name: str, *, execution: bool = False, timeout: float | None = None,
 ) -> Path:
+    active = _ACTIVE_SNAPSHOT.get()
+    if active is not None:
+        return active.root(name, execution=execution, timeout=timeout)
     effective_timeout = default_lookup_timeout() if timeout is None else timeout
     root, repo_class = _registered_repository(name, timeout=effective_timeout)
     _check_execution_class(name, repo_class, execution=execution)
@@ -157,22 +178,74 @@ def resolve_resource_argument(
 class RepositoryResourceSnapshot:
     """One operation's transient roots and shared registry lookup deadline."""
 
-    def __init__(self, *, execution: bool = True, budget: float | None = None):
+    def __init__(
+        self,
+        *,
+        execution: bool = True,
+        budget: float | None = None,
+        preloaded_roots: Mapping[str, tuple[Path, str]] | None = None,
+    ):
         self._execution = execution
-        self._roots: dict[str, tuple[Path, str]] = {}
-        self._errors: dict[str, str] = {}
+        self._roots: dict[str, tuple[Path, str]]
+        self._preloaded_names: set[str]
+        self._errors: dict[str, str]
+        self._budget: float
+        self._deadline: float
+        self._cache_owner: object | None = None
+        self._cache_generation: int | None = None
+        self._pointers_path: Path | None = None
+        active = _ACTIVE_SNAPSHOT.get() if preloaded_roots is None and budget is None else None
+        if active is not None:
+            self._roots = active._roots
+            self._preloaded_names = active._preloaded_names
+            self._errors = active._errors
+            self._budget = active._budget
+            self._deadline = active._deadline
+            self._cache_owner = active._cache_owner
+            self._cache_generation = active._cache_generation
+            self._pointers_path = active._pointers_path
+            return
+        self._roots = {}
+        self._preloaded_names = set()
+        if preloaded_roots:
+            for name, (root, repo_class) in preloaded_roots.items():
+                try:
+                    if root.is_dir():
+                        self._roots[name] = (root, repo_class)
+                        self._preloaded_names.add(name)
+                except OSError:
+                    pass
+        self._errors = {}
         self._budget = default_snapshot_budget() if budget is None else budget
         self._deadline = monotonic() + self._budget
+
+    def resolved_roots(self) -> dict[str, tuple[Path, str]]:
+        """Return a shallow copy of repository roots successfully resolved in this snapshot."""
+        return dict(self._roots)
+
+    def newly_resolved_roots(self) -> dict[str, tuple[Path, str]]:
+        """Return only repository roots freshly resolved via registry lookup in this snapshot."""
+        return {
+            name: val
+            for name, val in self._roots.items()
+            if name not in self._preloaded_names
+        }
 
     def with_execution(self, *, execution: bool) -> RepositoryResourceSnapshot:
         """Share this operation's cache/deadline, not its admission mode."""
         view = RepositoryResourceSnapshot(execution=execution, budget=self._budget)
         view._roots = self._roots
+        view._preloaded_names = self._preloaded_names
         view._errors = self._errors
         view._deadline = self._deadline
+        view._cache_owner = self._cache_owner
+        view._cache_generation = self._cache_generation
+        view._pointers_path = self._pointers_path
         return view
 
-    def root(self, name: str, *, execution: bool | None = None) -> Path:
+    def root(
+        self, name: str, *, execution: bool | None = None, timeout: float | None = None,
+    ) -> Path:
         if name in self._errors:
             raise RegistrarError(self._errors[name])
         if name not in self._roots:
@@ -181,8 +254,9 @@ class RepositoryResourceSnapshot:
                 raise RegistrarError(
                     f"repository resource resolution exceeded its shared {self._budget:g}s budget"
                 )
+            eff_timeout = min(remaining, timeout) if timeout is not None else remaining
             try:
-                self._roots[name] = _registered_repository(name, timeout=remaining)
+                self._roots[name] = _registered_repository(name, timeout=eff_timeout)
             except RegistrarError as exc:
                 self._errors[name] = str(exc)
                 raise
@@ -208,12 +282,82 @@ class RepositoryResourceSnapshot:
         return self._roots[name][1] in {"reference", "knowledge"}
 
 
+class RepoRootCache:
+    """Thread-safe short-TTL per-instance cache of resolved registered repository roots."""
+
+    def __init__(self, *, ttl_seconds: float = 30.0) -> None:
+        self._ttl = ttl_seconds
+        self._lock = Lock()
+        self._entries: dict[str, tuple[Path, str, float]] = {}
+        self._sig: tuple[int, int] | None = None
+        self._generation: int = 0
+
+    @staticmethod
+    def _pointer_sig(pointers_path: Path) -> tuple[int, int] | None:
+        try:
+            st = pointers_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._generation += 1
+
+    def build_snapshot(self, pointers_path: Path, *, now: float) -> RepositoryResourceSnapshot:
+        sig = self._pointer_sig(pointers_path)
+        preloaded: dict[str, tuple[Path, str]] = {}
+        with self._lock:
+            if sig != self._sig:
+                self._entries.clear()
+                self._sig = sig
+                self._generation += 1
+            expired: list[str] = []
+            for name, (root, repo_class, expires_at) in self._entries.items():
+                if now < expires_at:
+                    preloaded[name] = (root, repo_class)
+                else:
+                    expired.append(name)
+            for name in expired:
+                self._entries.pop(name, None)
+            generation = self._generation
+        snap = RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
+        snap._cache_owner = self
+        snap._cache_generation = generation
+        snap._pointers_path = pointers_path
+        return snap
+
+    def record_fresh(self, snapshot: RepositoryResourceSnapshot, *, now: float) -> None:
+        fresh = snapshot.newly_resolved_roots()
+        if not fresh:
+            return
+        if snapshot._cache_owner is not self or snapshot._cache_generation is None:
+            return
+        cur_sig = (
+            self._pointer_sig(snapshot._pointers_path)
+            if snapshot._pointers_path is not None
+            else None
+        )
+        fresh_expires_at = now + self._ttl
+        with self._lock:
+            if snapshot._cache_generation != self._generation:
+                return
+            if snapshot._pointers_path is not None and cur_sig != self._sig:
+                self._entries.clear()
+                self._sig = cur_sig
+                self._generation += 1
+                return
+            for name, (root, repo_class) in fresh.items():
+                self._entries[name] = (root, repo_class, fresh_expires_at)
+
+
 def execution_root(
     repository: object, cwd: str | Path | None, *,
     snapshot: RepositoryResourceSnapshot | None = None,
     resolve_resources: bool = True,
 ) -> str | Path | None:
-    snapshot = snapshot or RepositoryResourceSnapshot()
+    snapshot = snapshot or _ACTIVE_SNAPSHOT.get() or RepositoryResourceSnapshot()
     if repository is not None:
         if not isinstance(repository, str) or not _NAME.fullmatch(repository):
             raise RegistrarError("execution_repo must be a registered repository name")
@@ -234,7 +378,7 @@ def resolve_execution_resources(
     bind_relative_executable: bool = False,
 ) -> tuple[list[str], str | None]:
     """Resolve source arguments separately from an explicitly named execution cwd."""
-    snapshot = snapshot or RepositoryResourceSnapshot()
+    snapshot = snapshot or _ACTIVE_SNAPSHOT.get() or RepositoryResourceSnapshot()
     resolved_cwd = snapshot.resolve(cwd, directory=True, execution=True) if cwd is not None else None
     # Without an independently fenced cwd, preserve the legacy refusal to
     # execute resources from a read-only repository in an implicit context.

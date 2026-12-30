@@ -335,6 +335,9 @@ def _prepare_pair(
                 legacy_machine=record.machine if record.machine_identity is None else None,
                 revalidate_creation=revalidate_creation,
                 retained_pair_path=paired_allocation_location.original(record, root),
+                origin=record.origin,
+                interface=record.interface,
+                dispatch_attempt=record.dispatch_attempt,
             )
             if stamp is None:
                 raise ValueError("paired creation did not establish its required companion")
