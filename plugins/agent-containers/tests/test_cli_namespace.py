@@ -116,6 +116,31 @@ def test_namespace_list_fails_closed_when_docker_daemon_absent_for_explicit_dock
     assert "docker_engine" in captured.err
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Cannot connect to the Docker daemon at tcp://10.0.0.5:2375. Is the docker daemon running?",
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock: permission denied",
+        "error during connect: open //./pipe/docker_engine: Access is denied.",
+    ],
+    ids=["remote-tcp", "unix-permission-denied", "windows-pipe-access-denied"],
+)
+def test_namespace_list_propagates_remote_and_permission_docker_failures(
+    capsys: pytest.CaptureFixture[str], stderr: str,
+) -> None:
+    with (
+        patch("agent_containers.resolver.load_config", return_value=ContainersConfig()),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "docker ps failed:" in captured.err
+
+
 def test_namespace_list_json(capsys: pytest.CaptureFixture[str]) -> None:
     async def _list_specs(self: object) -> list[dict[str, str]]:
         return [{"name": "example-web-1", "display_name": "example-web-1 (example-web)",

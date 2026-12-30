@@ -264,9 +264,15 @@ def list_containers(
             if info is not None:
                 containers.append(info)
     except RuntimeError as exc:
-        from ._docker_availability import allow_docker_unavailable
-
-        if not allow_docker_unavailable(config, bool(driver_fleets), _drivers().has_docker_fleets(config), exc):
+        checker: Any = None
+        try:
+            from ._docker_availability import allow_docker_unavailable as checker
+        except ImportError:
+            pass
+        has_docker = _drivers().has_docker_fleets(config) if driver_fleets else True
+        if checker is None and (not driver_fleets or has_docker):
+            raise
+        if checker is not None and not checker(config, bool(driver_fleets), has_docker, exc):
             raise
         log.debug("Docker unavailable; skipping Docker inventory (%s)", exc)
     if driver_fleets:
@@ -783,12 +789,7 @@ def cmd_stop(config: ContainersConfig, name: str) -> int:
 
             assert fleet is not None
             try:
-                decision = stop_restricted_member(
-                    config,
-                    fleet,
-                    info,
-                    force_abandon=False,
-                )
+                decision = stop_restricted_member(config, fleet, info, force_abandon=False)
             except (RescueError, RuntimeError) as exc:
                 print(str(exc), file=sys.stderr)
                 return _BUSY_EXIT

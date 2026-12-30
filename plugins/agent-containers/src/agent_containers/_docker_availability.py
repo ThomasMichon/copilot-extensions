@@ -21,16 +21,18 @@ def has_explicit_docker_fleets(config: ContainersConfig) -> bool:
 
 
 def is_docker_daemon_absent(exc: RuntimeError) -> bool:
-    """True only when Docker CLI or its local engine socket/pipe is absent, not on auth/runtime errors."""
+    """True only when a local Docker engine pipe/socket is absent, not on remote/auth/runtime errors."""
     text = str(exc).lower().replace("\\", "/")
-    if "docker cli not found on path" in text:
-        return True
+    if any(token in text for token in ("permission denied", "access denied", "access is denied")):
+        return False
+    if any(scheme in text for scheme in ("tcp://", "http://", "https://", "ssh://")):
+        return False
     if (
         ("open //./pipe/docker_engine:" in text or "open //./pipe/dockerdesktoplinuxengine:" in text)
         and "the system cannot find the file specified" in text
     ):
         return True
-    if "cannot connect to the docker daemon" in text or "is the docker daemon running?" in text:
+    if "cannot connect to the docker daemon at unix://" in text:
         return True
     return "dial unix " in text and "no such file or directory" in text
 
