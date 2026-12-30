@@ -377,6 +377,92 @@ def test_sync_main_marketplace_stages_archive_before_acquiring_exclusive_lock(
     assert events == ["archive", "lock_enter", "lock_exit"]
 
 
+def test_sync_main_marketplace_in_place_avoids_staging_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+
+    def fail_extract(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("in-place sync must not extract archive to a staging directory")
+
+    monkeypatch.setattr(main_marketplace, "_safe_extract_tar", fail_extract)
+    target2 = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2),
+        suite_root=suite_root,
+    )
+    assert target2 == target
+    assert json.loads((target2 / "plugins" / "agent-roles" / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.8.3-dev1"
+    assert not list(suite_root.glob(".main-marketplace-staging-*"))
+
+
+def test_sync_main_marketplace_in_place_rejects_windows_escaping_members_and_duplicate_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import tarfile
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2), suite_root=suite_root,
+    )
+
+    def _tar_with(member_name: str, payload: bytes) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:") as tf:
+            info = tarfile.TarInfo(member_name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        return buf.getvalue()
+
+    for bad_name in (r"..\outside.txt", r"C:\outside\escaped.txt", "plugins/bad:name.txt"):
+        monkeypatch.setattr(
+            main_marketplace, "_git_archive",
+            lambda _co, _cm, *, deadline=None, _n=bad_name: _tar_with(_n, b"escape"),
+        )
+        with pytest.raises(ValueError, match="Unsafe tar member path"):
+            main_marketplace.sync_main_marketplace(
+                ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+            )
+    assert not (suite_root / "outside.txt").exists()
+
+    dup_json = b'{"plugins": [], "plugins": [{"name": "agent-roles", "source": "./plugins/agent-roles"}]}'
+    monkeypatch.setattr(
+        main_marketplace, "_git_archive",
+        lambda _co, _cm, *, deadline=None: _tar_with(".github/plugin/marketplace.json", dup_json),
+    )
+    with pytest.raises(promoted_footprint.PromotedFootprintError, match="Duplicate"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+        )
+
+
+def test_sync_tree_in_place_replaces_existing_symlinked_leaf_pointing_outside(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external\n", encoding="utf-8")
+    dst = tmp_path / "marketplace"
+    dst.mkdir()
+    leaf = dst / "leaf.txt"
+    try:
+        leaf.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks require elevated privileges on this host")
+    main_marketplace._sync_tree_in_place((set(), {Path("leaf.txt"): (b"replaced\n", False)}), dst)
+    assert not leaf.is_symlink()
+    assert leaf.read_text(encoding="utf-8") == "replaced\n"
+    assert outside.read_text(encoding="utf-8") == "external\n"
+
+
 def test_sync_main_marketplace_from_checkout_resolves_tree_and_validates(
     tmp_path: Path,
 ) -> None:
