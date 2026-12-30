@@ -463,11 +463,28 @@ def test_prepare_applications_batch_deduplicates_acquisition_and_runs_concurrent
     @contextmanager
     def _fake_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
         acquire_calls.append([item["filename"] for item in expected])
+        wheel_bytes_total = len(expected) * len(shared_whl_bytes)
         ev = {
             "schema": "copilot-extensions.wheel-acquisition",
             "version": 1,
+            "policy_id": _kw["policy_id"],
+            "metadata_bytes": 512,
+            "wheel_bytes": wheel_bytes_total,
+            "request_count": 2 * len(expected),
+            "redirect_count": 0,
+            "control_bytes": 1024,
+            "temporary_highwater_bytes": max(1024 + wheel_bytes_total, 2 * wheel_bytes_total),
             "files": [
-                {"filename": item["filename"], "sha256": item["sha256"], "size": len(shared_whl_bytes)}
+                {
+                    "filename": item["filename"],
+                    "sha256": item["sha256"],
+                    "size": len(shared_whl_bytes),
+                    "feed": "sha256:" + "1" * 64,
+                    "uploaded": "2026-12-01T00:00:00+00:00",
+                    "source_origins": ["a" * 64],
+                    "yanked": False,
+                    "withdrawn": False,
+                }
                 for item in expected
             ],
         }
@@ -524,16 +541,79 @@ def test_prepare_applications_batch_deduplicates_acquisition_and_runs_concurrent
     assert list(result) == ["app-a", "app-b", "app-c"]
     # Single deduplicated acquisition for all 3 apps sharing shared-dep!
     assert acquire_calls == [[shared_whl_name]]
-    # Distinct per-component policy_id stamped in each component's acquisition.json.
-    policy_ids = {
-        json.loads((output / comp / "acquisition.json").read_text(encoding="utf-8"))["policy_id"]
-        for comp in ("app-a", "app-b", "app-c")
-    }
-    assert len(policy_ids) == 3
+    # Distinct per-component policy_id stamped AND full v1 schema accepted by WheelInstallInputs._acquisition().
+    from installer_wheel_snapshot import WheelInstallInputs, retain_wheel_inputs
+
+    policy_ids: set[str] = set()
     for comp in ("app-a", "app-b", "app-c"):
+        raw_ev = (output / comp / "acquisition.json").read_text(encoding="ascii")
+        ev_doc = json.loads(raw_ev)
+        policy_ids.add(ev_doc["policy_id"])
+        with retain_wheel_inputs(
+            {shared_whl_name: downloaded_dir / shared_whl_name},
+            {shared_whl_name: shared_sha},
+            max_wheels=8, max_archive_bytes=16 << 20, max_total_bytes=16 << 20,
+            max_snapshot_bytes=32 << 20, deadline=time.monotonic() + 30,
+        ) as retained_snap:
+            validated = WheelInstallInputs(
+                snapshot=retained_snap, binding_json="{}", distributions=(), acquisition_json=raw_ev,
+            )._acquisition()
+            assert validated["policy_id"] == ev_doc["policy_id"]
+            assert validated["wheel_bytes"] == len(shared_whl_bytes)
         lock_doc = json.loads((output / comp / "registry-lock.json").read_text(encoding="utf-8"))
         assert lock_doc["phase"] == "profile-prepared"
         assert lock_doc["install_ready"] is True
+    assert len(policy_ids) == 3
+
+
+def test_acquire_chunk_bounded_splits_over_512mib_union_and_run_pool_preserves_cleanup_error(
+    tmp_path: Path,
+) -> None:
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import source_preparation_process as processes
+    from installer_wheel_inputs import WheelError
+
+    # 1. Six 100 MiB wheels from two individually valid 300 MiB apps exceed 512 MiB combined:
+    #    _acquire_chunk_bounded bisects cleanly when byte budget is exceeded.
+    cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    files = [
+        {"name": f"pkg-{i}", "filename": f"pkg_{i}-1.0.0-py3-none-any.whl", "sha256": f"sha256:{i:064x}"}
+        for i in range(6)
+    ]
+    cutoffs = {f"pkg-{i}": cutoff for i in range(6)}
+    seen_chunks: list[int] = []
+
+    @contextmanager
+    def _budget_limited_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
+        seen_chunks.append(len(expected))
+        if len(expected) * (100 << 20) > (512 << 20):
+            raise WheelError("wheel acquisition byte budget exceeded")
+        yield SimpleNamespace(names=[r["filename"] for r in expected])
+
+    with ExitStack() as owner:
+        acquired = closed._acquire_chunk_bounded(
+            owner, files, cutoffs, acquire_fn=_budget_limited_acquire, kwargs={},
+        )
+    assert seen_chunks == [6, 3, 3]
+    assert sum(len(sub) for sub, _acq in acquired) == 6
+
+    # 2. _run_pool preserves OwnedCleanupError custody even when an ordinary error occurs first.
+    owned_mod = processes.procutil_module("owned_process")
+    cleanup_err = owned_mod.OwnedCleanupError("unsettled child job", object())
+
+    def _fail_ordinary() -> None:
+        raise RuntimeError("ordinary failure")
+
+    def _fail_cleanup() -> None:
+        raise cleanup_err
+
+    with pytest.raises(closed.BatchPreparationError) as caught:
+        closed._run_pool([_fail_ordinary, _fail_cleanup], max_workers=2)
+    assert processes._cleanup_unconfirmed(caught.value)
+    assert cleanup_err in caught.value.exceptions
+    assert any(isinstance(e, RuntimeError) and str(e) == "ordinary failure" for e in caught.value.exceptions)
 
 
 @pytest.mark.parametrize("fault", [
