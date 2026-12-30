@@ -93,16 +93,16 @@ class WindowsPrivacy:
     def descriptor(self) -> ctypes.c_void_p:
         c, w = self.c, self.w
         desc = w.LPVOID()
-        sddl = f"O:{self.account}D:P(A;OICI;FA;;;{self.account})"
-        if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(desc), None):
+        if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{self.account}D:P(A;OICI;FA;;;{self.account})", 1, c.byref(desc), None,
+        ):
             raise c.WinError(c.get_last_error())
         return cast("ctypes.c_void_p", desc)
 
     def validate(self, handle: int, directory: bool) -> None:
-        c, w, s = self.c, self.w, self.security
+        c, w, s, k = self.c, self.w, self.security, self.kernel
         owner, dacl, desc = w.LPVOID(), w.LPVOID(), w.LPVOID()
-        code = s.GetSecurityInfo(handle, 1, 5, c.byref(owner), None, c.byref(dacl), None, c.byref(desc))
-        if code:
+        if code := s.GetSecurityInfo(handle, 1, 5, c.byref(owner), None, c.byref(dacl), None, c.byref(desc)):
             raise c.WinError(code)
         try:
             if not owner or self.sid(owner) != self.account or not dacl:
@@ -128,7 +128,7 @@ class WindowsPrivacy:
             if access & 0x1F01FF != 0x1F01FF:
                 raise PermissionError("diagnostic DACL must grant TokenUser full access")
         finally:
-            self.kernel.LocalFree(desc)
+            k.LocalFree(desc)
 
     def mkdir(self, path: PathInput) -> None:
         c, k = self.c, self.kernel
@@ -166,11 +166,10 @@ class WindowsPrivacy:
         try:
             self.validate(handle, False)
             open_osfhandle = cast(Callable[[int, int], int], getattr(msvcrt, "open_osfhandle"))
-            fd = open_osfhandle(handle, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"))
+            return open_osfhandle(handle, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"))
         except BaseException:
-            self.kernel.CloseHandle(handle)
+            k.CloseHandle(handle)
             raise
-        return fd
 
 
 _windows: WindowsPrivacy | None = None
@@ -236,27 +235,26 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
 
 
 def _tail_record_is_blank(record: str) -> bool:
-    # Clipping can leave only the last byte of a UTF-8 whitespace character.
     return not record.replace("\ufffd", "").strip()
 
 
 def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
     """Omit the uncertain boundary record and split credentials anywhere in the tail."""
     records = iter(text.split("\n"))
-    first = next((record for record in records if not _tail_record_is_blank(record)), "")
+    first = next((r for r in records if not _tail_record_is_blank(r)), "")
     compact = "".join(first.casefold().split()).lstrip("\ufffd")
     markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
-    omit_value = split_header.search(first) is not None or (
-        bool(compact) and any(marker.endswith(compact) for marker in markers)
+    omit = split_header.search(first) is not None or (
+        bool(compact) and any(m.endswith(compact) for m in markers)
     )
     kept = []
-    for record in records:
-        if omit_value and _tail_record_is_blank(record):
+    for r in records:
+        if omit and _tail_record_is_blank(r):
             continue
-        is_header = split_header.search(record) is not None
-        if not (omit_value or is_header):
-            kept.append(record)
-        omit_value = is_header
+        hdr = split_header.search(r) is not None
+        if not (omit or hdr):
+            kept.append(r)
+        omit = hdr
     return "\n".join(kept)
 
 
@@ -269,21 +267,27 @@ _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
 _SKIP_LINE = re.compile(
     r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
     r"|Traceback \(most recent call last\):\s*"
-    r"|(?:authorization\s*:|http\.extraheader\s*=)\s*\*\*\*)$",
+    r"|(?:authorization\s*:|http\.extraheader\s*=)\s*\*\*\*"
+    r"|[~^\s]+)$",
     re.I,
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
-_P = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|/(?:[^/\s\"'<>|]+/)+)"
-_LOCAL_PATH = re.compile(
-    rf"""(?:"{_P}[^"]*"|'{_P}[^']*'|(?:\\\\\?\\)?[A-Za-z]:[/\\][^\s"'<>|]+|\\\\[^\s"'<>|]+|(?<![A-Za-z0-9_.:/+-])/(?:[A-Za-z0-9._~-]+/)+[^\s"'<>|]*)"""
+_CARET = re.compile(r"^[~^\s]+$")
+_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|/[^\s\"'<>|])"
+_QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
+_UPATH = re.compile(
+    r"(?:\\\\\?\\|(?<![A-Za-z0-9_]))[A-Za-z]:[/\\][^\s\"'<>|,]+"
+    r"|\\\\[^\s\"'<>|,]+"
+    r"|(?<![A-Za-z0-9_.:/+-])/[^\s\"'<>|/,]+(?:/[^\s\"'<>|/,]*)*"
 )
+_AMBIG_PATH = re.compile(r"<path>\s+[^\s:/]*[/\\]")
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _extract_safe_lines(lines: list[str]) -> list[str]:
     kept: list[str] = []
     skip_src = False
-    for line in lines:
+    for idx, line in enumerate(lines):
         if _TB_FRAME.match(line):
             skip_src = True
             continue
@@ -291,10 +295,15 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
             skip_src = False
             if line.startswith((" ", "\t")):
                 continue
+        if line.startswith((" ", "\t")) and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
+            continue
         s = line.strip()
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
-        safe = " ".join(_LOCAL_PATH.sub("<path>", _CTRL.sub(" ", s)).split())
+        safe = _UPATH.sub("<path>", _QPATH.sub("<path>", _CTRL.sub(" ", s)))
+        if _AMBIG_PATH.search(safe):
+            continue
+        safe = " ".join(safe.split())
         if safe:
             kept.append(safe)
     return kept
@@ -334,35 +343,34 @@ def record_caller_output(
     failed: bool, lines_cls: Any, safe_fn: Callable[[Callable[[str], str], str], str],
     redactor_fn: Callable[[], Callable[[str], str]],
 ) -> dict[str, Any]:
-    """Archive bounded redacted stderr prefix/tail and populate phases and diagnostic."""
     caller: dict[str, Any] = {"status": "available" if any(prefix.values()) else "empty", "phases": {}}
     captured: dict[bool, list[str]] = {False: [], True: []}
     redact: Callable[[str], str] | None = None
-    for channel in ("stdout", "stderr", "stderr_tail") if failed else ("stdout", "stderr"):
-        data = prefix.get(channel, b"")
+    for ch in ("stdout", "stderr", "stderr_tail") if failed else ("stdout", "stderr"):
+        data = prefix.get(ch, b"")
         if not data:
             continue
         if len(data) > 4096 or not data.endswith(b"\n"):
             raise ValueError("caller output is not bounded complete-line evidence")
         text = data.decode("utf-8", errors="replace")
-        if channel == "stdout":
+        if ch == "stdout":
             if matches := list(_WHEEL_PHASE.finditer(text)):
-                caller["phases"][channel] = {"phase": matches[-1].group(1), "state": matches[-1].group(2)}
+                caller["phases"][ch] = {"phase": matches[-1].group(1), "state": matches[-1].group(2)}
             continue
         redact = redact or redactor_fn()
-        active, tail = redact, channel == "stderr_tail"
+        active, tail = redact, ch == "stderr_tail"
         lines: list[str] = []
         rec = lines_cls(lambda t, _r=active, _l=lines: _l.append(safe_fn(_r, t)))
         rec.feed(stderr_tail_records(text, lines_cls._PREFIX) if tail else text)
         rec.finish()
-        inst_key = "installer_tail" if tail else "installer"
+        ik = "installer_tail" if tail else "installer"
         for line in lines:
             if (m := _WHEEL_PHASE.match(line)) is not None:
-                prev = caller["phases"].get(channel)
+                prev = caller["phases"].get(ch)
                 if prev is None or prev["state"] != "failed" or m.group(2) == "failed":
-                    caller["phases"][channel] = {"phase": m.group(1), "state": m.group(2)}
+                    caller["phases"][ch] = {"phase": m.group(1), "state": m.group(2)}
             elif (m := _INST_PHASE.match(line)) is not None:
-                caller["phases"][inst_key] = {"phase": m.group(1), "state": "entered"}
+                caller["phases"][ik] = {"phase": m.group(1), "state": "entered"}
         name = "caller-stderr-tail.log" if tail else "caller-stderr.log"
         write_caller_stderr(directory / name, "\n".join(lines), tail=tail)
         caller["stderr_tail_log" if tail else "stderr_log"] = name

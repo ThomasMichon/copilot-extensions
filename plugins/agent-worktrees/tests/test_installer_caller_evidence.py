@@ -407,7 +407,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('install progress\\n' * 400)\n"
         f"sys.stderr.write({markers!r})\n"
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
-        "sys.stderr.write('RuntimeError: startup probe failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\" and C:/Work/private/f and /tmp/private/f\\n')\n"
+        "sys.stderr.write('RuntimeError: startup probe failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", /operator-private, \"/operator-private\", /\\u00e1l\\u00eece/private/f, C:/Work/private/f (https://example.com/a/b)\\n')\n"
+        "sys.stderr.write('Ambiguous unquoted path C:\\\\Users\\\\Alice Smith\\\\slot\\n')\n"
+        "sys.stderr.write('Ambiguous posix path /Users/Alice Smith/slot\\n')\n"
         "sys.stderr.write('Traceback (most recent call last):\\n')\n"
         "sys.stderr.write('  File \"C:\\\\Users\\\\example\\\\install_source.py\", line 864, in main\\n')\n"
         "sys.stderr.write('    engine._child(cmd)\\n')\n"
@@ -450,11 +452,14 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert caller["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
     assert caller["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
     diagnostic = caller["diagnostic"]
-    assert "RuntimeError: startup probe failed at <path> and <path> and <path>" in diagnostic
+    assert "RuntimeError: startup probe failed at <path>, <path>, <path>, <path>, <path> (https://example.com/a/b)" in diagnostic
     assert "synthetic-secret" not in diagnostic
     assert "Alice Smith" not in diagnostic
+    assert "operator-private" not in diagnostic
+    assert "\u00e1l\u00eece" not in diagnostic
     assert "private" not in diagnostic
     assert "Users" not in diagnostic
+    assert "Ambiguous" not in diagnostic
     assert "Traceback" not in diagnostic
     assert "install_source.py" not in diagnostic
     assert "engine._child" not in diagnostic
@@ -471,7 +476,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert emitted["caller_output"]["phases"]["stderr_tail"] == {"phase": "offline", "state": "failed"}
     assert emitted["caller_output"]["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
     assert emitted["caller_output"]["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
-    assert "RuntimeError: startup probe failed at <path> and <path> and <path>" in emitted["caller_output"]["diagnostic"]
+    assert "RuntimeError: startup probe failed at <path>, <path>, <path>, <path>, <path> (https://example.com/a/b)" in emitted["caller_output"]["diagnostic"]
 
 
 def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
@@ -506,7 +511,8 @@ def test_unusable_tail_falls_back_to_usable_prefix_diagnostic(
     tb_block = (
         "Traceback (most recent call last):\n"
         '  File "C:\\Users\\example\\install_source.py", line 1, in <module>\n'
-        "    main()\n"
+        "    main(arg)\n"
+        "    ~~~~^^^^^\n"
         "subprocess.CalledProcessError: Command ['python.exe'] returned non-zero exit status 1.\n"
     )
     payload = "RuntimeError: actual failure\n" + tb_block * 40
