@@ -43,6 +43,7 @@ def test_preparation_rechecks_only_missing_release_or_tag_after_create(
 ) -> None:
     directory, server, kwargs = hosted
     waits: list[float] = []
+    verified_assets: list[int] = []
 
     def gh(argv: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
         if server.release is not None and argv[0] == "api":
@@ -59,17 +60,24 @@ def test_preparation_rechecks_only_missing_release_or_tag_after_create(
                 return subprocess.CompletedProcess(argv, 1, "", "gh: Forbidden (HTTP 403)")
         return server.gh(argv, **options)
 
+    def verify_downloads(repository: str, assets: list[tuple[str, int, str]]) -> None:
+        assert repository == kwargs["repository"]
+        verified_assets.extend(asset_id for _, asset_id, _ in assets)
+
     if effect == "wrong tag":
         server.failure = "tag-race"
     monkeypatch.setattr(_original.publisher, "_gh", gh)
+    monkeypatch.setattr(_original.publisher, "verify_asset_downloads", verify_downloads)
     monkeypatch.setattr(_original.readiness.time, "sleep", waits.append)
     if error is None:
         assert _original.readiness.prepare_artifacts(directory, **kwargs) == server.tag
         assert waits == [1]
         assert set(server.assets) == {path.name for path in directory.iterdir()}
+        assert sorted(verified_assets) == sorted(asset["id"] for asset in server.assets.values())
     else:
         with pytest.raises(_original.artifacts.PromotionArtifactError, match=error):
             _original.readiness.prepare_artifacts(directory, **kwargs)
         assert bool(waits) == (effect == "missing")
         assert not server.assets
+        assert not verified_assets
     assert sum("POST" in argv for argv in server.writes) == 1
