@@ -259,10 +259,29 @@ async def _observe_hosts(
                         _record_host_unreachable(admissions, host, reason)
                     elif claimed_probe and host in admissions:
                         admissions[host].cancel_probe()
+                peer_mismatch: dict[str, Any] | None = None
+                if isinstance(error, RemoteBridgeError) and (
+                    error.code in ("unsupported_operation", "unsupported_version")
+                    or error.status == 426
+                ):
+                    mismatch_reason = (
+                        error.code
+                        if error.code in ("unsupported_operation", "unsupported_version")
+                        else "unsupported_version"
+                    )
+                    peer_mismatch = {
+                        "kind": "version_or_capability",
+                        "reason": mismatch_reason,
+                    }
+                    for field in ("required_version", "hosting_version"):
+                        val = error.details.get(field)
+                        if type(val) is int and val >= 0:
+                            peer_mismatch[field] = val
                 return host, {
                     "availability": "unavailable",
                     "reason": reason,
                     "complete": False,
+                    **({"peer_mismatch": peer_mismatch} if peer_mismatch is not None else {}),
                 }
 
     if deadline is None:
@@ -346,6 +365,21 @@ def _report(
     ) and all(row.get("active") is not None for row, _conflict in reconciled)
     identities_agree = not any(conflict for _row, conflict in reconciled)
     consistent = identities_agree and (not scope.get("active") or activities_known)
+    sources_hosts: dict[str, dict[str, Any]] = {}
+    for host, result in observations.items():
+        entry = {key: value for key, value in result.items() if key != "bridges"}
+        if entry.get("availability") == "available" and "peer_mismatch" not in entry:
+            missing_caps: list[str] = []
+            if entry.get("identity_complete") is False:
+                missing_caps.append("bridge_inventory_v2")
+            if scope.get("active") and entry.get("activity_reason") == "native_activity_unsupported":
+                missing_caps.append("bridge_activity")
+            if missing_caps:
+                entry["peer_mismatch"] = {
+                    "kind": "capability",
+                    "missing_capabilities": missing_caps,
+                }
+        sources_hosts[host] = entry
     return {
         "version": 1,
         "identity_version": 2,
@@ -359,10 +393,7 @@ def _report(
         ),
         **({"complete_strict": consistent and strict_complete} if strict_complete is not None else {}),
         "sources": {
-            "hosts": {
-                host: {key: value for key, value in result.items() if key != "bridges"}
-                for host, result in observations.items()
-            }
+            "hosts": sources_hosts,
         },
     }
 

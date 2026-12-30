@@ -889,6 +889,8 @@ def _cmd_service(
     elif action == "status":
         status_args = argparse.Namespace(**vars(args), _service_status_probe=True)
         core._cmd_status(status_args)
+        if getattr(args, "json", False):
+            return
         pid = core._service_pid()
         if pid:
             print(f"  PID:  {pid}")

@@ -7,6 +7,25 @@ import sys
 from typing import Any
 
 
+def _format_peer_mismatch(mismatch: dict[str, Any]) -> str:
+    reason = mismatch.get("reason")
+    missing = mismatch.get("missing_capabilities")
+    parts: list[str] = []
+    if isinstance(reason, str) and reason:
+        parts.append(reason)
+    required = mismatch.get("required_version")
+    hosting = mismatch.get("hosting_version")
+    if type(required) is int and type(hosting) is int:
+        parts.append(f"hosting protocol {hosting} < required {required}")
+    elif type(required) is int:
+        parts.append(f"required protocol {required}")
+    if isinstance(missing, list) and missing:
+        names = [str(item) for item in missing if isinstance(item, str) and item]
+        if names:
+            parts.append(f"missing capabilities ({', '.join(names)})")
+    return "; ".join(parts) or "version_or_capability_mismatch"
+
+
 def _scope(args: argparse.Namespace) -> dict[str, Any]:
     from . import __main__ as core
 
@@ -95,6 +114,34 @@ def command(args: argparse.Namespace) -> None:
             f"(last seen: {evidence['last_seen'] or 'unknown'}).",
             file=sys.stderr,
         )
+    for host, evidence in sorted(((result.get("sources") or {}).get("hosts") or {}).items()):
+        if not isinstance(evidence, dict):
+            continue
+        mismatch = evidence.get("peer_mismatch")
+        reason = evidence.get("reason")
+        if isinstance(mismatch, dict):
+            detail = _format_peer_mismatch(mismatch)
+        elif reason in ("unsupported_operation", "unsupported_version"):
+            detail = reason
+        elif evidence.get("availability") == "available":
+            missing_caps: list[str] = []
+            if evidence.get("identity_complete") is False:
+                missing_caps.append("bridge_inventory_v2")
+            if scope.get("active") and evidence.get("activity_reason") == "native_activity_unsupported":
+                missing_caps.append("bridge_activity")
+            detail = (
+                f"missing capabilities ({', '.join(missing_caps)})"
+                if missing_caps
+                else ""
+            )
+        else:
+            detail = ""
+        if detail:
+            print(
+                f"[WARN] Bridge host {host} version/capability mismatch: {detail} "
+                f"(inspect 'agent-bridge status' or run 'worktree-manager update' on {host}).",
+                file=sys.stderr,
+            )
     if excluded_hosts := result.get("excluded_hosts"):
         print(f"[INFO] Excluded Bridge hosts: {', '.join(excluded_hosts)}.", file=sys.stderr)
     if result.get("fleet_summary", {}).get("discovery_complete") is False:
