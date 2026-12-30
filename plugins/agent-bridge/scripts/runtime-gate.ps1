@@ -85,18 +85,24 @@ foreach ($argument in $forwardArgs) {
         } elseif ($argument -cin @('--e', '--en', '--ens', '--ensu', '--ensur', '--ensure')) {
             if (-not $verb) {
                 $ensureOptIn = $true
-            } elseif ($argument -cne '--e' -and ($verb -cin @(
-                'status', 'inspect', 'list', 'show', 'potential-targets', 'targets', 'sessions', 'result'
-            ))) {
+            } elseif ($argument -cne '--e' -and (
+                ($verb -cin @(
+                    'status', 'inspect', 'list', 'show', 'potential-targets', 'targets',
+                    'sessions', 'list-sessions', 'session-list', 'result'
+                )) -or ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions')))
+            )) {
                 $ensureOptIn = $true
             }
             continue
         } elseif ($argument -cin @('--n', '--no', '--no-', '--no-e', '--no-en', '--no-ens', '--no-ensu', '--no-ensur', '--no-ensure')) {
             if (-not $verb) {
                 $ensureOptOut = $true
-            } elseif ($argument -cnotin @('--n', '--no', '--no-') -and ($verb -cin @(
-                'status', 'inspect', 'list', 'show', 'potential-targets', 'targets', 'sessions', 'result'
-            ))) {
+            } elseif ($argument -cnotin @('--n', '--no', '--no-') -and (
+                ($verb -cin @(
+                    'status', 'inspect', 'list', 'show', 'potential-targets', 'targets',
+                    'sessions', 'list-sessions', 'session-list', 'result'
+                )) -or ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions')))
+            )) {
                 $ensureOptOut = $true
             }
             continue

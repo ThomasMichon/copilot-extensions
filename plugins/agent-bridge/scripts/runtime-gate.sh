@@ -71,8 +71,8 @@ for ARGUMENT in "$@"; do
                 if [[ -z "$VERB" ]]; then
                     ENSURE_OPT_IN=1
                 elif [[ "$ARGUMENT" != --e ]]; then
-                    case "$VERB" in
-                        status|inspect|list|show|potential-targets|targets|sessions|result)
+                    case "$VERB:$SUBVERB" in
+                        status:*|inspect:*|list:*|show:*|potential-targets:*|targets:*|sessions:*|list-sessions:*|session-list:*|session:list|session:sessions|result:*)
                             ENSURE_OPT_IN=1
                             ;;
                     esac
@@ -83,8 +83,8 @@ for ARGUMENT in "$@"; do
                 if [[ -z "$VERB" ]]; then
                     ENSURE_OPT_OUT=1
                 elif [[ "$ARGUMENT" != --n && "$ARGUMENT" != --no && "$ARGUMENT" != --no- ]]; then
-                    case "$VERB" in
-                        status|inspect|list|show|potential-targets|targets|sessions|result)
+                    case "$VERB:$SUBVERB" in
+                        status:*|inspect:*|list:*|show:*|potential-targets:*|targets:*|sessions:*|list-sessions:*|session-list:*|session:list|session:sessions|result:*)
                             ENSURE_OPT_OUT=1
                             ;;
                     esac

@@ -505,20 +505,27 @@ def test_shipped_runtime_gate_never_provisions_on_passive_reads_and_emits_json(
     assert not installer_marker.exists()
     assert "PUBLICATION_SPY" not in no_ens_send.stderr
 
-    # Abbreviated --ens on a passive read opts into the provisioning-capable path.
-    calls.write_text("", encoding="utf-8")
-    ens_status = subprocess.run(
-        [*base_cmd, "--ens", "status"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=20,
-        **no_window_kwargs(),
-    )
-    assert ens_status.returncode in {3, 53}
-    assert "PUBLICATION_SPY" in ens_status.stderr
+    # Abbreviated --ens on a passive read and post-verb --ensure on session-list aliases
+    # opt into the provisioning-capable path.
+    for opt_in_argv in (
+        ["--ens", "status"],
+        ["list-sessions", "--ensure"],
+        ["session-list", "--ensure"],
+        ["session", "list", "--ensure"],
+    ):
+        calls.write_text("", encoding="utf-8")
+        ens_res = subprocess.run(
+            [*base_cmd, *opt_in_argv],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            **no_window_kwargs(),
+        )
+        assert ens_res.returncode in {3, 53}, f"{opt_in_argv}: {ens_res.stdout}\n{ens_res.stderr}"
+        assert "PUBLICATION_SPY" in ens_res.stderr
 
     # On PowerShell, two successive invocations in ONE process must not leak
     # AGENT_BRIDGE_NO_ENSURE=1 from a passive call into a subsequent --ensure call.
