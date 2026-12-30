@@ -125,6 +125,7 @@ class ServingRuntime:
     version: str
     process: process_exit.ProcessExitReference
     protocol_version: int | None = None
+    native_listener: int | None = None
 
     def refuse(self, active: dict[str, Any] | None) -> str | None:
         if active != self.route:
@@ -181,7 +182,9 @@ class ServingRuntime:
 
 
 @contextmanager
-def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
+def observe_serving(
+    root: Path, *, native_probe: bool = False,
+) -> Iterator[ServingRuntime | None]:
     """Capture a native reference only after the routed daemon identifies itself."""
     try:
         from zdd import breadcrumb
@@ -216,13 +219,27 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
             or endpoint.pid <= 0
             or endpoint.generation <= 0
             or not 0 < endpoint.port < 65536
-            or not _local_bind_supported(endpoint.bind)
+            or (not native_probe and not _local_bind_supported(endpoint.bind))
             or not isinstance(endpoint.version, str)
             or not endpoint.process_start_time
         ):
             raise ServingReconcileError("active route does not identify an adopted local daemon")
         core = _core()
-        health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+        inode = None
+        if native_probe:
+            from .client_read_budget import ReadDeadlineExpired, command_deadline, pinned_loopback
+            from .native_serving_listener import listener_inode
+
+            if sys.platform != "linux":
+                raise ServingReconcileError("native owner verification requires Linux user systemd")
+            inode = listener_inode(endpoint)
+            try:
+                with pinned_loopback(), command_deadline(3):
+                    health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+            except ReadDeadlineExpired:
+                raise ServingReconcileError("native serving health observation timed out") from None
+        else:
+            health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
         slot = health.get("slot") if isinstance(health, dict) else None
         if (
             not isinstance(health, dict)
@@ -247,6 +264,7 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
             observed = ServingRuntime(
                 root, active.copy(), health["version"], reference,
                 protocol_version=parse_protocol_version(health),
+                native_listener=inode,
             )
             refusal = observed.refuse((routing.read_table(root, strict=True) or {}).get("active"))
             if refusal:
@@ -300,10 +318,15 @@ def reconcile_serving(args: argparse.Namespace) -> None:
     from .venue_cli import _cmd_deploy
 
     code = 0
+    native_probe = getattr(args, "probe_native_owner", False)
     try:
         if getattr(args, "force", False) or getattr(args, "recover", False):
             raise ServingReconcileError("serving reconcile cannot force retirement or run recovery")
-        with observe_serving(Path(config_dir())) as serving:
+        if native_probe and not getattr(args, "probe_serving", False):
+            raise ServingReconcileError("native owner verification requires a read-only probe")
+        root = Path(config_dir())
+        observation = observe_serving(root, native_probe=True) if native_probe else observe_serving(root)
+        with observation as serving:
             state = (
                 compare_serving_version(serving.version, __version__)
                 if serving is not None else "inactive-or-forwarded"
@@ -312,17 +335,28 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                 raise ServingReconcileError("serving daemon is newer than the selected runtime")
             if state == "current" and serving is not None:
                 verify_target_protocol(getattr(serving, "protocol_version", None))
-            if state in ("older", "different-source"):
+            result = {"ok": True, "serving_reconcile": state, "skipped": serving is None}
+            if native_probe:
+                from .native_serving_owner import verify_native_serving_owner
+
+                if serving is None or state != "current":
+                    raise ServingReconcileError("no verified current local worker for native ownership")
+                result.update(
+                    native_owner=verify_native_serving_owner(serving),
+                    consumer_continuity="unverified",
+                )
+            elif state in ("older", "different-source"):
                 if getattr(args, "probe_serving", False):
                     code = 10
                 else:
                     _cmd_deploy(args, serving=serving)
                     return
-            result = {"ok": True, "serving_reconcile": state, "skipped": serving is None}
     except ServingReconcileError as exc:
         result = {"ok": False, "error": str(exc)}
     if getattr(args, "json", False):
         _core()._json_out(result)
+    elif result["ok"] and native_probe:
+        print("[OK] Selected native service owns the serving worker; consumer continuity is unverified.")
     elif result["ok"]:
         print(f"[OK] Serving runtime reconcile: {result['serving_reconcile']} (no cutover).")
     else:

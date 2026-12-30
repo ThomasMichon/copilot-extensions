@@ -1115,6 +1115,17 @@ Unconfirmed predecessor cleanup is reported separately from successful incoming
 readiness; it does not restore the incumbent or trigger a legacy process-tree
 reap. Missing native identity, changed routing or unsupported native pinning
 leaves cleanup unconfirmed rather than falling back to numeric-PID signaling.
+
+The read-only `deploy --reconcile-serving --probe-serving --probe-native-owner`
+check distinguishes a current serving worker from one owned by the selected
+Linux user service. It requires the enrolled unit definition, the worker's exact
+MainPID and cgroup, a stable native invocation and authenticated access to the
+same literal loopback endpoint. It checks that the worker holds the unique TCP
+listener and that the listener does not change during the proof. A detached
+worker can be healthy and current while this check refuses. It does not start
+the selected service, move connections, drain
+the incumbent or verify consumer continuity. JSON reports consumer continuity
+as `unverified` even when native ownership is verified.
 Explicit required-graceful/serving reconciliation and conditional repair keep
 their existing graceful-only contracts; they do not opt into this fallback.
 Ordinary no-drain deployment explicitly disables writer-owned reconciliation
