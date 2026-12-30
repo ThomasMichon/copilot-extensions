@@ -19,9 +19,10 @@ def _core() -> ModuleType:
 
 def _cmd_agent_show(args: argparse.Namespace) -> None:
     core = _core()
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
 
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     from .remote_acp_config import is_remote_address
     project = core._sender_repo() if is_remote_address(args.name) else None
     try:
@@ -113,8 +114,10 @@ def _listing_project(args: argparse.Namespace) -> str | None:
 def _cmd_agents(args: argparse.Namespace) -> None:
     if getattr(args, "stream", False):
         sys.exit(_run_agents_stream(args))
+    from .cli_ensure import resolve_ensure
+
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     project = _listing_project(args)
     query_kwargs: dict[str, Any] = {"project": project} if project is not None else {}
     list_with_incomplete = getattr(client, "list_agents_with_incomplete", None)
@@ -573,7 +576,12 @@ def _cmd_live_sessions(args: argparse.Namespace) -> None:
         args.live = True
         command(args)
         return
-    client = core._get_client()
+    from .cli_ensure import resolve_ensure
+
+    passive_live = action in {None, "list", "resolve"} or (
+        action == "cli-mode" and getattr(args, "cli_mode_action", None) == "status"
+    )
+    client = core._get_client(ensure=resolve_ensure(args, default=not passive_live))
     if action == "resolve":
         try:
             session = client.resolve_live_session(args.handle)
@@ -724,10 +732,11 @@ def _cmd_live_sessions(args: argparse.Namespace) -> None:
 
 
 def _cmd_machines(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
 
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     try:
         machines, topology_errors = client.list_machines_with_diagnostics()
     except BridgeClientError as exc:

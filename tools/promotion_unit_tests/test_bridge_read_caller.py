@@ -191,4 +191,4 @@ def test_owned_cursor_read_retains_caller_discovery(
     ))
     assert json.loads(capsys.readouterr().out) == {"session_id": "managed-1", "events": []}
     assert client.callers == [caller or "worktree-cursor"]
-    assert client.ensure == [False, True]
+    assert client.ensure == [False, False]
