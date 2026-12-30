@@ -1305,6 +1305,7 @@ def test_direct_automatic_marker_is_invisible_to_pending_scan_and_cleans_up_on_p
 ) -> None:
     """Direct CLI automatic generation markers never enter pending scans and clean up on partial arm failure."""
     import argparse
+    from typing import Any
 
     from agent_worktrees import checkout_hydration_auto as auto
 
@@ -1318,8 +1319,8 @@ def test_direct_automatic_marker_is_invisible_to_pending_scan_and_cleans_up_on_p
     real_arm = auto.arm_automatic_generation
     arm_calls: list[Path] = []
 
-    def _spy_arm(ledger: Path) -> tuple[Path, str]:
-        res = real_arm(ledger)
+    def _spy_arm(ledger: Path, **kw: Any) -> tuple[Path, str]:
+        res = real_arm(ledger, **kw)
         arm_calls.append(res[0])
         if len(arm_calls) == 1:
             # Concurrent pending scan while direct marker is armed must see zero candidates!
@@ -1338,6 +1339,69 @@ def test_direct_automatic_marker_is_invisible_to_pending_scan_and_cleans_up_on_p
     assert json.loads(capsys.readouterr().out)["code"] == "busy"
     assert len(arm_calls) == 2
     assert not arm_calls[0].exists() and env.checkout.exists() and pair.k_checkout.exists()
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_entry_completion_before_automatic_marker_publication_supersedes_it(
+    env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    paired: bool,
+) -> None:
+    """An entry that finishes before marker publication (with its lease already released)
+    supersedes automatic CLI dehydration until a subsequent exit parks a new generation."""
+    import argparse
+
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    if paired:
+        pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+        pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+        pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    else:
+        monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+        monkeypatch.setattr(auto, "policy_mode", lambda *_a, **_k: auto.MODE_AUTOMATIC)
+
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+    argv = ["dehydrate", WT_ID, "--automatic", "--json"]
+    if paired:
+        argv.insert(3, "--paired")
+
+    # 1. Entry runs and COMPLETES (releasing its lease) BEFORE `dehydrate --automatic` starts.
+    prior_gen = auto.current_entry_generation(env.ledger)
+    assert auto.entry_refusal(tracking.load_record(env.ledger), env.config) is None
+    assert not auto.entry_lease_pending(env.ledger)
+    assert auto.current_entry_generation(env.ledger) != prior_gen
+
+    # Both --plan and execution MUST refuse with `superseded` and keep checkouts intact.
+    assert cli.cmd_hydration(parser.parse_args([*argv, "--plan"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "superseded"
+    assert cli.cmd_hydration(parser.parse_args(argv)) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "superseded"
+    assert env.checkout.exists() and not env.entry.exists()
+    if paired:
+        assert pair.k_checkout.exists()
+
+    # 2. Even if the entry window expires, binding to the pre-entry generation still refuses!
+    entry_file = auto._state_dir(env.ledger) / auto.ENTRY_STATE
+    entry_data = json.loads(entry_file.read_text(encoding="utf-8"))
+    entry_data["at"] = float(entry_data["at"]) - (auto.ENTRY_LEASE_TTL + 60.0)
+    entry_file.write_text(json.dumps(entry_data), encoding="utf-8")
+    with pytest.raises(hydration.HydrationRefused) as exc_info:
+        auto.arm_automatic_generation(env.ledger, expected_generation=prior_gen)
+    assert exc_info.value.code == "superseded"
+
+    # 3. Once the launched session exits (`note_exit`), the parked generation allows dehydration.
+    assert auto.note_exit(tracking.load_record(env.ledger), env.config) is True
+    if paired:
+        assert auto.note_exit(tracking.load_record(pair.k_ledger), pair.k_config) is True
+    assert cli.cmd_hydration(parser.parse_args(argv)) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is True and not env.checkout.exists()
+    if paired:
+        assert out["paired"]["complete"] is True and not pair.k_checkout.exists()
 
 
 def test_paired_dehydrate_refuses_broken_pair_ref_and_rehydrate_verifies_checkout_exists(

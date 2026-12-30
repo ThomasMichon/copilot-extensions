@@ -326,6 +326,102 @@ class _WorktreesLifecycleMixin:
         )
         return pair if status == "paired" else None
 
+    def _checkout_dir_exists(
+        self,
+        project: str,
+        worktree_id: str,
+        *,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        """Verify the authoritative checkout directory exists on disk before accepting not-dehydrated."""
+        from .worktree_adapter import _extract_last_json_object
+
+        started = self._clock()
+
+        def _rem() -> float:
+            if timeout_budget_s is None:
+                return self._timeout_s
+            left = float(timeout_budget_s) - max(0.0, self._clock() - started)
+            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+
+        rec_timeout = _rem()
+        if rec_timeout <= 0.0:
+            return False
+        rec_state, wt_obj = self._read_exact_record_response(
+            project, worktree_id, timeout_budget_s=rec_timeout,
+        )
+        if rec_state == "missing":
+            return False
+        if rec_state == "ok" and isinstance(wt_obj, dict):
+            raw_path = wt_obj.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                cleaned = raw_path.strip()
+                self._path_map[(project, worktree_id)] = cleaned
+                return Path(cleaned).is_dir()
+
+        cached = self._path_map.get((project, worktree_id))
+        if isinstance(cached, str) and cached.strip():
+            return Path(cached.strip()).is_dir()
+
+        list_timeout = _rem()
+        if list_timeout <= 0.0:
+            return False
+        argv = [*self._prefix(), "-p", project, "list", "--all", "--json"]
+        try:
+            res = self._runner(argv, list_timeout)
+        except Exception:
+            return False
+        if res.returncode != 0:
+            return False
+        payload = _extract_last_json_object(res.stdout or "")
+        entries = payload.get("worktrees") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("id") != worktree_id:
+                continue
+            raw_path = entry.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                cleaned = raw_path.strip()
+                self._path_map[(project, worktree_id)] = cleaned
+                return Path(cleaned).is_dir()
+            return False
+        return False
+
+    def _pair_members_already_finalized(
+        self,
+        project: str,
+        worktree_id: str,
+        pair_project: str,
+        pair_wt_id: str,
+        *,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        """Return True only when BOTH paired records already report ``status == 'finalized'``."""
+        started = self._clock()
+
+        def _rem() -> float:
+            if timeout_budget_s is None:
+                return self._timeout_s
+            left = float(timeout_budget_s) - max(0.0, self._clock() - started)
+            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+
+        h_timeout = _rem()
+        if h_timeout <= 0.0:
+            return False
+        h_state, h_obj = self._read_exact_record_response(
+            project, worktree_id, timeout_budget_s=h_timeout,
+        )
+        if h_state != "ok" or not isinstance(h_obj, dict) or h_obj.get("status") != "finalized":
+            return False
+        s_timeout = _rem()
+        if s_timeout <= 0.0:
+            return False
+        s_state, s_obj = self._read_exact_record_response(
+            pair_project, pair_wt_id, timeout_budget_s=s_timeout,
+        )
+        return s_state == "ok" and isinstance(s_obj, dict) and s_obj.get("status") == "finalized"
+
     def _run_rehydrate_status(
         self,
         project: str,
@@ -337,15 +433,21 @@ class _WorktreesLifecycleMixin:
         """Return ``(ok, restored_from_dehydrated)`` for one ``rehydrate`` invocation."""
         from .worktree_adapter import _extract_last_json_object
 
+        started = self._clock()
+
+        def _rem() -> float:
+            if timeout_budget_s is None:
+                return self._timeout_s
+            left = float(timeout_budget_s) - max(0.0, self._clock() - started)
+            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+
         argv = [*self._prefix(), "-p", project, "rehydrate", worktree_id]
         if paired:
             argv.append("--paired")
         argv.append("--json")
-        eff_timeout = (
-            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
-            if timeout_budget_s is not None
-            else self._timeout_s
-        )
+        eff_timeout = _rem()
+        if eff_timeout <= 0.0:
+            return False, False
         try:
             res = self._runner(argv, eff_timeout)
         except Exception:
@@ -355,7 +457,12 @@ class _WorktreesLifecycleMixin:
             already = isinstance(payload, dict) and payload.get("already") is True
             return True, not already
         if isinstance(payload, dict) and payload.get("code") == "not-dehydrated":
-            return True, False
+            rem_check = _rem()
+            if rem_check <= 0.0:
+                return False, False
+            if self._checkout_dir_exists(project, worktree_id, timeout_budget_s=rem_check):
+                return True, False
+            return False, False
         return False, False
 
     def _run_rehydrate(
@@ -620,20 +727,31 @@ class _WorktreesLifecycleMixin:
             return False
         if pair_status == "paired" and sibling is not None:
             pair_project, pair_wt_id = sibling
-            rem_sib = _remaining()
-            if rem_sib is not None and rem_sib <= 0.0:
+            rem_fin_check = _remaining()
+            if rem_fin_check is not None and rem_fin_check <= 0.0:
                 return False
-            if not self._run_safe_finalize(
-                pair_project, pair_wt_id, timeout_budget_s=rem_sib, allow_paired_retention=True,
-            ):
-                return False
-            rem_har = _remaining()
-            if rem_har is not None and rem_har <= 0.0:
-                return False
-            if not self._run_safe_finalize(
-                project, worktree_id, timeout_budget_s=rem_har, allow_paired_retention=True,
-            ):
-                return False
+            already_finalized = self._pair_members_already_finalized(
+                project,
+                worktree_id,
+                pair_project,
+                pair_wt_id,
+                timeout_budget_s=rem_fin_check,
+            )
+            if not already_finalized:
+                rem_sib = _remaining()
+                if rem_sib is not None and rem_sib <= 0.0:
+                    return False
+                if not self._run_safe_finalize(
+                    pair_project, pair_wt_id, timeout_budget_s=rem_sib, allow_paired_retention=True,
+                ):
+                    return False
+                rem_har = _remaining()
+                if rem_har is not None and rem_har <= 0.0:
+                    return False
+                if not self._run_safe_finalize(
+                    project, worktree_id, timeout_budget_s=rem_har, allow_paired_retention=True,
+                ):
+                    return False
             rem_clean = _remaining()
             if rem_clean is not None and rem_clean <= 0.0:
                 return False

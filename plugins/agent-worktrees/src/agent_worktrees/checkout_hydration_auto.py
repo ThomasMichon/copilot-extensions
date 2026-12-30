@@ -39,6 +39,7 @@ from typing import Any, Callable, TypeVar
 
 from . import checkout_hydration as hydration
 from . import checkout_hydration_catalog as catalog
+from . import checkout_hydration_generation as generation_state
 from . import config as cfg
 
 _T = TypeVar("_T")
@@ -47,8 +48,10 @@ POLICY_KEY = "checkout_dehydration"
 MODE_MANUAL = "manual"
 MODE_AUTOMATIC = "automatic"
 ENTRY_LEASE = "hydration-entry.json"
-CANDIDATE = "dehydration-candidate.json"
-DIRECT_GENERATION = "dehydration-direct.json"
+CANDIDATE = generation_state.CANDIDATE
+DIRECT_GENERATION = generation_state.DIRECT_GENERATION
+ENTRY_STATE = generation_state.ENTRY_STATE
+_UNSET = generation_state._UNSET
 PAIR_READINESS = hydration.PAIR_READINESS
 # Long enough to cover entry -> session registration; dehydration retries later.
 ENTRY_LEASE_TTL = 120.0
@@ -266,7 +269,7 @@ def ensure_hydrated(record: Any, config: Any) -> dict[str, Any]:
     write_entry_lease(ledger)
     try:
         # A new entry supersedes the earlier exit; its own exit queues again.
-        withdraw_candidate(ledger)
+        note_entry(ledger)
         if not _catalog_claims(record, config):
             return {"schema": hydration.SCHEMA, "worktree_id": record.worktree_id,
                     "state": catalog.STATE_HYDRATED, "already": True}
@@ -633,14 +636,18 @@ def note_exit(record: Any, config: Any) -> bool:
     if catalog.is_dehydrated(record):
         return False
     marker = _state_dir(hydration._ledger(record.worktree_id, config)) / CANDIDATE
+    generation = secrets.token_hex(8)
+    now = time.time()
     with _candidate_lock(marker):
-        _write_json(marker, {"version": 1, "exited_at": time.time(), "attempts": 0,
-                             "generation": secrets.token_hex(8)})
+        _write_json(marker, {"version": 1, "exited_at": now, "attempts": 0, "generation": generation})
+        generation_state.record_parked_generation(
+            marker.with_name(ENTRY_STATE), generation, write_json=_write_json, now=now,
+        )
     return True
 
 
 def withdraw_candidate(ledger: Path) -> None:
-    """Entry supersedes any queued post-exit candidate and direct-request generation."""
+    """Drop queued post-exit candidate and direct-request generation markers."""
     marker = _state_dir(ledger) / CANDIDATE
     direct = _state_dir(ledger) / DIRECT_GENERATION
     try:
@@ -651,31 +658,36 @@ def withdraw_candidate(ledger: Path) -> None:
         raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
 
 
-def arm_automatic_generation(ledger: Path) -> tuple[Path, str]:
-    """Publish a fresh entry-invalidated generation marker invisible to pending scans."""
-    lock_marker = _state_dir(ledger) / CANDIDATE
-    direct_marker = _state_dir(ledger) / DIRECT_GENERATION
-    generation = secrets.token_hex(8)
-    try:
-        with _candidate_lock(lock_marker):
-            _write_json(
-                direct_marker,
-                {"version": 1, "exited_at": time.time(), "attempts": 0, "generation": generation},
-            )
-    except TimeoutError as exc:
-        raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
-    return direct_marker, generation
+def note_entry(ledger: Path) -> str:
+    return generation_state.record_entry_generation(
+        ledger, state_dir=_state_dir, candidate_lock=_candidate_lock, write_json=_write_json, drop=_drop,
+    )
+
+
+def current_entry_generation(ledger: Path) -> str | None:
+    return generation_state.current_entry_generation(
+        ledger, state_dir=_state_dir, candidate_lock=_candidate_lock, read_json=_read_json,
+    )
+
+
+def automatic_entry_refusal(ledger: Path, *, expected_generation: object = _UNSET) -> str | None:
+    return generation_state.automatic_entry_refusal(
+        ledger, state_dir=_state_dir, candidate_lock=_candidate_lock, read_json=_read_json,
+        ttl=ENTRY_LEASE_TTL, expected_generation=expected_generation,
+    )
+
+
+def arm_automatic_generation(ledger: Path, *, expected_generation: object = _UNSET) -> tuple[Path, str]:
+    return generation_state.arm_automatic_generation(
+        ledger, state_dir=_state_dir, candidate_lock=_candidate_lock, read_json=_read_json,
+        write_json=_write_json, ttl=ENTRY_LEASE_TTL, expected_generation=expected_generation,
+    )
 
 
 def release_automatic_generation(marker: Path, generation: str) -> None:
-    """Drop an armed CLI automatic generation only if no entry or newer request replaced it."""
-    lock_marker = marker.with_name(CANDIDATE)
-    try:
-        with _candidate_lock(lock_marker):
-            if _generation(marker) == generation:
-                _drop(marker)
-    except TimeoutError:
-        pass
+    generation_state.release_automatic_generation(
+        marker, generation, candidate_lock=_candidate_lock, read_json=_read_json, drop=_drop,
+    )
 
 
 def _generation(marker: Path) -> str | None:
@@ -712,33 +724,16 @@ def _drop(marker: Path) -> None:
 
 
 def _drop_generation(marker: Path, generation: str) -> None:
-    """Drop the candidate only while it is still ``generation``."""
-    try:
-        with _candidate_lock(marker):
-            if _generation(marker) == generation:
-                _drop(marker)
-    except TimeoutError:
-        pass  # left for the next pass, which re-gates it
+    generation_state.drop_generation(
+        marker, generation, candidate_lock=_candidate_lock, read_json=_read_json, drop=_drop,
+    )
 
 
 def _retain(marker: Path, generation: str, reason: str) -> str:
-    """Count a transient refusal for ``generation``; never recreates a withdrawn candidate."""
-    try:
-        with _candidate_lock(marker):
-            try:
-                data = _read_json(marker)
-            except ValueError:
-                data = None
-            if data is None or data.get("generation") != generation:
-                return "superseded"
-            attempts = int(data.get("attempts", 0) or 0) + 1
-            if attempts >= MAX_ATTEMPTS:
-                _drop(marker)
-                return "expired"
-            _write_json(marker, {**data, "attempts": attempts, "last_reason": reason})
-            return "retained"
-    except TimeoutError:
-        return "retained"  # untouched; the next pass re-gates it
+    return generation_state.retain_candidate(
+        marker, generation, reason, max_attempts=MAX_ATTEMPTS,
+        candidate_lock=_candidate_lock, read_json=_read_json, write_json=_write_json, drop=_drop,
+    )
 
 
 def _confirm_retired(record: Any, ledger: Path) -> str | None:
@@ -781,8 +776,11 @@ def _final_check(
             return "policy-manual"
         try:
             with _candidate_lock(marker.with_name(CANDIDATE)):
-                if _generation(marker) != generation:
-                    return "superseded"
+                refusal = generation_state.verify_marker_generation_locked(
+                    marker, generation, read_json=_read_json, ttl=ENTRY_LEASE_TTL,
+                )
+                if refusal is not None:
+                    return refusal
         except TimeoutError:
             return "busy"
         try:

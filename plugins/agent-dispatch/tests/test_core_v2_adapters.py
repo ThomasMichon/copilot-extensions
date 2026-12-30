@@ -1435,6 +1435,7 @@ def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_wo
             max_concurrent=1,
             workspace_key_cleanup_retry_base_seconds=15.0,
             max_workspace_key_cleanups_per_cycle=2,
+            monotonic_clock=lambda: clock["now"],
         )
         # Cycle 1 at t=100: bounded to 2 keys, leaving the other 2 for next cycle!
         clock["now"] = 100.0
@@ -2282,5 +2283,132 @@ def test_supervisor_v2_rehydrates_parked_workspace_before_waking_and_on_abandon_
         assert events[-1] == "release:wt-wake"
     finally:
         store.close()
+
+
+def test_legacy_not_dehydrated_verifies_checkout_dir_and_partial_paired_cleanup_retries_directly(
+    tmp_path: Path,
+) -> None:
+    """Legacy `not-dehydrated` must verify the authoritative checkout dir exists (failing
+    closed when missing), and already-finalized pairs whose harness was removed before a
+    companion-removal failure must retry `cleanup --paired` directly without sibling finalize."""
+    present_wt = tmp_path / "wt-present"
+    present_wt.mkdir()
+    missing_wt = tmp_path / "wt-missing"  # intentionally absent!
+    pair_har_wt = tmp_path / "wt-pair-har"
+    pair_har_wt.mkdir()
+    pair_sib_wt = tmp_path / "wt-pair-sib"  # intentionally absent to test missing paired sibling!
+
+    statuses: dict[tuple[str, str], str] = {
+        ("my-project", "wt-partial"): "active",
+        ("knowledge-repo", "wt-partial-k"): "active",
+    }
+    harness_removed = [False]
+    cleanup_attempts = [0]
+    calls: list[tuple[str, str, str]] = []
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        proj = cmd[cmd.index("-p") + 1] if "-p" in cmd else ""
+        if "dehydrate" in cmd and "--capabilities" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"paired_rehydrate": False, "automatic_paired_dehydrate": False}), "",
+            )
+        if "record" in cmd:
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            if wt_id == "wt-present":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"ok": True, "worktree": {"id": wt_id, "path": str(present_wt), "local_pair": None}}), "",
+                )
+            if wt_id == "wt-missing":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"ok": True, "worktree": {"id": wt_id, "path": str(missing_wt), "local_pair": None}}), "",
+                )
+            if wt_id == "wt-pair-har":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({
+                        "ok": True,
+                        "worktree": {
+                            "id": wt_id,
+                            "path": str(pair_har_wt),
+                            "local_pair": {"verified": True, "project": "knowledge-repo", "worktree_id": "wt-pair-sib"},
+                        },
+                    }), "",
+                )
+            if wt_id == "wt-pair-sib":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"ok": True, "worktree": {"id": wt_id, "path": str(pair_sib_wt), "local_pair": None}}), "",
+                )
+            if wt_id == "wt-partial":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({
+                        "ok": True,
+                        "worktree": {
+                            "id": wt_id,
+                            "status": statuses[("my-project", "wt-partial")],
+                            "local_pair": {"verified": True, "project": "knowledge-repo", "worktree_id": "wt-partial-k"},
+                        },
+                    }), "",
+                )
+            if wt_id == "wt-partial-k":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({
+                        "ok": True,
+                        "worktree": {
+                            "id": wt_id,
+                            "status": statuses[("knowledge-repo", "wt-partial-k")],
+                            "local_pair": None,
+                        },
+                    }), "",
+                )
+        if "rehydrate" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, json.dumps({"code": "not-dehydrated", "complete": False}), "",
+            )
+        if "finalize" in cmd:
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            calls.append(("finalize", proj, wt_id))
+            if wt_id == "wt-partial-k" and harness_removed[0]:
+                # Simulate mutation admission rejecting sibling finalize once parent harness is gone!
+                return subprocess.CompletedProcess(
+                    cmd, 1, json.dumps({"success": False, "error": "parent-absent"}), "parent checkout absent",
+                )
+            statuses[(proj, wt_id)] = "finalized"
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"success": True, "status": "finalized"}), "")
+        if "cleanup" in cmd and "--paired" in cmd:
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            calls.append(("cleanup-paired", proj, wt_id))
+            cleanup_attempts[0] += 1
+            if cleanup_attempts[0] == 1:
+                # Harness removed, companion removal fails (leaving retained receipt).
+                harness_removed[0] = True
+                return subprocess.CompletedProcess(
+                    cmd, 1, json.dumps({"ok": False, "error": "companion-remove-failed"}), "locked",
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ok": True, "removed": True, "worktree_id": wt_id}), "",
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+    auth = WorktreesWorkspaceAuthority(launch_prefix=["agent-worktrees"], runner=_runner)
+
+    # 1. Legacy not-dehydrated: present checkout succeeds, missing checkout fails closed!
+    assert auth.rehydrate_workspace("wt-present", task_id="t1", repo="my-project") is True
+    assert auth.rehydrate_workspace("wt-missing", task_id="t2", repo="my-project") is False
+    # Paired legacy fallback: harness present but sibling missing -> fails closed!
+    assert auth.rehydrate_workspace("wt-pair-har", task_id="t3", repo="my-project") is False
+    pair_sib_wt.mkdir()
+    assert auth.rehydrate_workspace("wt-pair-har", task_id="t3", repo="my-project") is True
+
+    # 2. Partial paired cleanup (harness removed, companion failed) -> retry skips finalize and
+    #    calls `cleanup --paired` directly so the retained receipt authorizes recovery!
+    assert auth.release_workspace("wt-partial", task_id="t4", repo="my-project") is False
+    assert calls == [
+        ("finalize", "knowledge-repo", "wt-partial-k"),
+        ("finalize", "my-project", "wt-partial"),
+        ("cleanup-paired", "my-project", "wt-partial"),
+    ]
+    calls.clear()
+    assert auth.release_workspace("wt-partial", task_id="t4", repo="my-project") is True
+    assert calls == [("cleanup-paired", "my-project", "wt-partial")]
 
 

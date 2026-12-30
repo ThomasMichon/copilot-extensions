@@ -131,6 +131,9 @@ def _run_dehydrate(
             f"automatic dehydration is disabled for {config.repo_name} (checkout_dehydration.mode != automatic)",
         )
     harness_ledger = hydration._ledger(worktree_id, config)
+    expected_harness_gen = (
+        auto_hydration.current_entry_generation(harness_ledger) if automatic else None
+    )
     _harness_anchor, harness_root = hydration._repo(config)
     initial_harness = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
     declares_worktree_pair = (
@@ -169,12 +172,22 @@ def _run_dehydrate(
                         "policy-manual",
                         f"automatic dehydration is disabled for {config.repo_name}",
                     )
+                if automatic:
+                    entry_refusal = auto_hydration.automatic_entry_refusal(
+                        harness_ledger, expected_generation=expected_harness_gen,
+                    )
+                    if entry_refusal is not None:
+                        raise hydration.HydrationRefused(
+                            entry_refusal, "automatic dehydration superseded by entry",
+                        )
                 return hydration.inspect_or_already_dehydrated_locked(
                     worktree_id, config, reconcile_existing=False,
                 )
         if not automatic:
             return hydration.dehydrate(worktree_id, config)
-        marker, generation = auto_hydration.arm_automatic_generation(harness_ledger)
+        marker, generation = auto_hydration.arm_automatic_generation(
+            harness_ledger, expected_generation=expected_harness_gen,
+        )
         try:
             return hydration.dehydrate(
                 worktree_id,
@@ -188,6 +201,9 @@ def _run_dehydrate(
 
     pair_config = cfg.load_project_config(pair_claim.project)
     sibling_ledger = hydration._ledger(pair_claim.worktree_id, pair_config)
+    expected_sibling_gen = (
+        auto_hydration.current_entry_generation(sibling_ledger) if automatic else None
+    )
     _sibling_anchor, sibling_root = hydration._repo(pair_config)
 
     armed: list[tuple[Any, str]] = []
@@ -208,6 +224,16 @@ def _run_dehydrate(
                 if s_refusal is not None:
                     return s_refusal
                 return None
+            h_entry = auto_hydration.automatic_entry_refusal(
+                harness_ledger, expected_generation=expected_harness_gen,
+            )
+            if h_entry is not None:
+                return h_entry
+            s_entry = auto_hydration.automatic_entry_refusal(
+                sibling_ledger, expected_generation=expected_sibling_gen,
+            )
+            if s_entry is not None:
+                return s_entry
         try:
             fresh_harness = tracking.load_record(harness_ledger)
             fresh_sibling = tracking.load_record(sibling_ledger)
@@ -223,8 +249,12 @@ def _run_dehydrate(
 
     try:
         if automatic and not plan_only:
-            armed.append(auto_hydration.arm_automatic_generation(harness_ledger))
-            armed.append(auto_hydration.arm_automatic_generation(sibling_ledger))
+            armed.append(auto_hydration.arm_automatic_generation(
+                harness_ledger, expected_generation=expected_harness_gen,
+            ))
+            armed.append(auto_hydration.arm_automatic_generation(
+                sibling_ledger, expected_generation=expected_sibling_gen,
+            ))
         # Hold BOTH members' finalize/lifecycle/launch-admission guards in consistent order
         # across reciprocal pair verification, admission validation, and both removals so a
         # concurrent harness launch can never use the knowledge sibling mid-removal.
