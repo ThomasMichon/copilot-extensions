@@ -408,16 +408,29 @@ def test_profile_assignment_maintain_bounds_lock_wait_and_stops_on_deadline(
             lock_timeouts.append(timeout)
             super().__init__(path, timeout=timeout, **kw)
 
-    def _sync_first(wid: str, _a: Any, *, deadline: Any = None) -> None:
+    def _sync_first(wid: str, _a: Any, *, deadline: Any = None) -> bool:
         del deadline
         synced.append(wid)
         expired_flag[0] = True
+        return True
 
     monkeypatch.setattr(tracking, "_RecordLock", _RecordingLock)
     monkeypatch.setattr(profile_assignment, "_sync_record_best_effort", _sync_first)
     profile_assignment.maintain(deadline=_FakeDeadline())
     assert lock_timeouts and all(t is not None and t <= 0.4 for t in lock_timeouts)
     assert synced == ["wt-1"]
+
+    # A subsequent maintenance call with budget retries the skipped wt-2 reflection.
+    expired_flag[0] = False
+
+    def _sync_next(wid: str, _a: Any, *, deadline: Any = None) -> bool:
+        del deadline
+        synced.append(wid)
+        return True
+
+    monkeypatch.setattr(profile_assignment, "_sync_record_best_effort", _sync_next)
+    profile_assignment.maintain(deadline=None)
+    assert "wt-2" in synced
 
 
 def test_scan_sessions_fast_and_event_reads_stop_cooperatively_on_deadline(
@@ -467,3 +480,63 @@ def test_scan_sessions_fast_and_event_reads_stop_cooperatively_on_deadline(
         turns, last, ok = sessions_messages.read_checked(sroot / "s2")
     assert ok is False and turns == 0 and last is None
     assert not (sroot / "s2" / ".aw-turns.json").exists()
+
+    # A corrupt sidecar is still repaired after a complete scan with budget remaining.
+    (sroot / "s2" / ".aw-turns.json").write_text("{not valid json", encoding="utf-8")
+    turns2, _last2, ok2 = sessions_messages.read_checked(sroot / "s2")
+    assert turns2 == 200 and ok2 is False
+    assert '"turns": 200' in (sroot / "s2" / ".aw-turns.json").read_text(encoding="utf-8")
+
+
+def test_status_sole_entry_fallback_fetches_and_has_remote_timeout_before_deadline_keeps_flag_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    repo_cfg = cfg.RepoConfig(
+        anchor=str(anchor), worktree_root=str(tmp_path), remote="origin", default_branch="dev",
+    )
+    # repo_name ("project") differs from sole entry key ("repo") in repos dict.
+    config = cfg.Config(
+        srcroot=str(tmp_path), machine="host", platform=cfg.detect_platform(),
+        repo_name="project", repos={"repo": repo_cfg},
+    )
+    records = [_make_record(tmp_path, "wt-a", repo="repo")]
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(profile_assignment, "maintain", lambda **_k: 0)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tmp_path / "tracking")
+    monkeypatch.setattr(tracking, "list_records", lambda *a, **k: records)
+    monkeypatch.setattr(sessions, "scan_sessions_fast", lambda *_a, **_k: sessions.SessionContext())
+    monkeypatch.setattr(core, "_build_active_paths", lambda _r, _c: set())
+    monkeypatch.setattr(output, "_json_output", emitted.append)
+    monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda _r: False)
+    monkeypatch.setattr(
+        git_ops, "classify_worktree",
+        lambda *_a, **_k: WorktreeStateInfo(state=WorktreeState.UNUSED),
+    )
+
+    # 1. Sole-entry fallback repo is included in anchor_repos and fetched/confirmed.
+    fetches: list[str] = []
+    confirmed: list[str] = []
+    monkeypatch.setattr(git_ops, "has_remote", lambda *_a, **_k: True)
+    monkeypatch.setattr(git_ops, "fetch", lambda remote, **_k: fetches.append(remote))
+    monkeypatch.setattr(tracking, "record_repo_fetch_confirmed", confirmed.append)
+    plenty = list_watchdog.ListDeadline(deadline=time.monotonic() + 20.0)
+    assert status_cli._cmd_status_fleet(
+        argparse.Namespace(json=True, history=False, mux_details=False), deadline=plenty,
+    ) == 0
+    assert fetches == ["origin"] and confirmed == ["repo"]
+
+    # 2. has_remote() probe timeout before command deadline sets degraded=True, NOT deadline_exceeded.
+    emitted.clear()
+
+    def _timeout_remote(*_a: Any, **_k: Any) -> bool:
+        raise subprocess.TimeoutExpired(["git", "remote"], 15.0)
+
+    monkeypatch.setattr(git_ops, "has_remote", _timeout_remote)
+    assert status_cli._cmd_status_fleet(
+        argparse.Namespace(json=True, history=False, mux_details=False), deadline=plenty,
+    ) == 0
+    assert emitted[0]["degraded"] is True
+    assert "deadline_exceeded" not in emitted[0]

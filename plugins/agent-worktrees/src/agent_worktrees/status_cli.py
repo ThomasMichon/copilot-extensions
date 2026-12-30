@@ -480,9 +480,13 @@ def _cmd_status_fleet(
     # only for repo identities backed by that anchor.
     configured_repos = getattr(config, "repos", None) or {}
     default_repo_name = getattr(config, "repo_name", "")
+    default_keys = {default_repo_name} | {
+        name for name, cfg_repo in configured_repos.items()
+        if cfg_repo is repo or cfg_repo == repo
+    }
     anchor_repos = {
         r.repo for r in records
-        if r.repo and (r.repo == default_repo_name or r.repo not in configured_repos)
+        if r.repo and (r.repo in default_keys or r.repo not in configured_repos)
     }
     if any(not cast(Any, tracking).is_repo_fetch_fresh(r) for r in anchor_repos):
         if deadline.expired():
@@ -494,7 +498,8 @@ def _cmd_status_fleet(
             except subprocess.TimeoutExpired:
                 has_rem = False
                 degraded = True
-                deadline_exceeded = True
+                if deadline.expired():
+                    deadline_exceeded = True
             if has_rem:
                 fetch_timeout = deadline.capped(STATUS_FETCH_TIMEOUT_SECONDS, floor=0.0)
                 if fetch_timeout <= 0.0:

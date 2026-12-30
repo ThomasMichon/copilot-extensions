@@ -330,12 +330,53 @@ def _expire_pending_locked(
             continue
         raw["disposition"] = "abandoned"
         raw["abandoned_at"] = _timestamp(now)
+        raw["record_sync_pending"] = True
         _retire_token(raw)
         changed.append((
             str(raw.get("worktree_id") or ""),
             _record_from_state(raw),
         ))
     return changed
+
+
+def _pending_record_syncs_locked(
+    state: dict[str, Any],
+) -> list[tuple[str, tracking.ProfileAssignment]]:
+    pending: list[tuple[str, tracking.ProfileAssignment]] = []
+    for raw in state.get("assignments", []):
+        if not isinstance(raw, dict) or raw.get("record_sync_pending") is not True:
+            continue
+        pending.append((
+            str(raw.get("worktree_id") or ""),
+            _record_from_state(raw),
+        ))
+    return pending
+
+
+def _clear_record_sync_pending(
+    path: Path,
+    synced: list[tuple[str, tracking.ProfileAssignment]],
+    *,
+    deadline: Any = None,
+) -> None:
+    if not synced or (deadline is not None and deadline.expired()):
+        return
+    synced_keys = {(wid, _assignment_identity(item)) for wid, item in synced}
+    try:
+        with tracking._RecordLock(path, require_sidecar=True, **_lock_kwargs(deadline)):
+            state = _load_state(path)
+            updated = False
+            for raw in state.get("assignments", []):
+                if not isinstance(raw, dict) or raw.get("record_sync_pending") is not True:
+                    continue
+                wid = str(raw.get("worktree_id") or "")
+                if (wid, _assignment_identity(_record_from_state(raw))) in synced_keys:
+                    raw.pop("record_sync_pending", None)
+                    updated = True
+            if updated:
+                _write_state(path, state)
+    except (OSError, OverflowError, TimeoutError, ProfileAssignmentStateError, TypeError, ValueError):
+        pass
 
 
 def _lock_kwargs(deadline: Any) -> dict[str, Any]:
@@ -394,15 +435,17 @@ def _sync_record_best_effort(
     assignment: tracking.ProfileAssignment,
     *,
     deadline: Any = None,
-) -> None:
+) -> bool:
     try:
         _sync_record(worktree_id, assignment, deadline=deadline)
+        return True
     except (OSError, OverflowError, TimeoutError, TypeError, ValueError) as exc:
         _diagnostic(
             "record-sync",
             "record metadata could not be refreshed; continuing without "
             f"making assignment metadata load-bearing ({type(exc).__name__})",
         )
+        return False
 
 
 def expire_pending(
@@ -419,6 +462,7 @@ def expire_pending(
     if not path.exists():
         return 0
     changed: list[tuple[str, tracking.ProfileAssignment]]
+    to_sync: list[tuple[str, tracking.ProfileAssignment]]
     with tracking._RecordLock(path, require_sidecar=True, **_lock_kwargs(deadline)):
         state = _load_state(path)
         changed = _expire_pending_locked(
@@ -429,10 +473,14 @@ def expire_pending(
         compacted = _compact_history(state, max(1, history_limit))
         if changed or compacted:
             _write_state(path, state)
-    for worktree_id, assignment in changed:
+        to_sync = _pending_record_syncs_locked(state)
+    synced: list[tuple[str, tracking.ProfileAssignment]] = []
+    for worktree_id, assignment in to_sync:
         if deadline is not None and deadline.expired():
             break
-        _sync_record_best_effort(worktree_id, assignment, deadline=deadline)
+        if _sync_record_best_effort(worktree_id, assignment, deadline=deadline) is not False:
+            synced.append((worktree_id, assignment))
+    _clear_record_sync_pending(path, synced, deadline=deadline)
     return len(changed)
 
 
