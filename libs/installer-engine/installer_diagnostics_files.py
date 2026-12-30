@@ -98,36 +98,35 @@ class WindowsPrivacy:
             raise self._err()
         return cast("ctypes.c_void_p", d)
 
-    def validate(self, handle: int, directory: bool) -> None:
+    def validate(self, h: int, is_dir: bool) -> None:
         c, w, s, k = self.c, self.w, self.security, self.kernel
-        owner, dacl, desc = w.LPVOID(), w.LPVOID(), w.LPVOID()
-        if code := s.GetSecurityInfo(handle, 1, 5, c.byref(owner), None, c.byref(dacl), None, c.byref(desc)):
+        o, d, sd = w.LPVOID(), w.LPVOID(), w.LPVOID()
+        if code := s.GetSecurityInfo(h, 1, 5, c.byref(o), None, c.byref(d), None, c.byref(sd)):
             raise c.WinError(code)
         try:
-            if not owner or self.sid(owner) != self.account or not dacl:
+            if not o or self.sid(o) != self.account or not d:
                 raise PermissionError("diagnostics require TokenUser ownership and a private DACL")
             ctrl, rev = w.WORD(), w.DWORD()
-            if not s.GetSecurityDescriptorControl(desc, c.byref(ctrl), c.byref(rev)):
+            if not s.GetSecurityDescriptorControl(sd, c.byref(ctrl), c.byref(rev)):
                 raise self._err()
-            if directory and not ctrl.value & 0x1000:
+            if is_dir and not ctrl.value & 0x1000:
                 raise PermissionError("diagnostic directory DACL must be protected")
             info = self.AclInfo()
-            if not s.GetAclInformation(dacl, c.byref(info), c.sizeof(info), 2):
+            if not s.GetAclInformation(d, c.byref(info), c.sizeof(info), 2):
                 raise self._err()
-            access = 0
+            acc = 0
             for idx in range(info.count):
                 ace = w.LPVOID()
-                if not s.GetAce(dacl, idx, c.byref(ace)):
+                if not s.GetAce(d, idx, c.byref(ace)):
                     raise self._err()
                 kind, flags = c.string_at(ace, 2)
-                mask = c.cast(ace.value + 4, c.POINTER(w.DWORD)).contents.value
                 if kind != 0 or flags & 8 or self.sid(ace.value + 8) != self.account:
                     raise PermissionError("diagnostic DACL permits a foreign or unsupported ACE")
-                access |= mask
-            if access & 0x1F01FF != 0x1F01FF:
+                acc |= c.cast(ace.value + 4, c.POINTER(w.DWORD)).contents.value
+            if acc & 0x1F01FF != 0x1F01FF:
                 raise PermissionError("diagnostic DACL must grant TokenUser full access")
         finally:
-            k.LocalFree(desc)
+            k.LocalFree(sd)
 
     def mkdir(self, path: PathInput) -> None:
         c, k, d = self.c, self.kernel, self.descriptor()
@@ -148,26 +147,25 @@ class WindowsPrivacy:
     def open(self, path: PathInput, create: bool) -> int:
         import msvcrt
 
-        c, k = self.c, self.kernel
-        desc = self.descriptor() if create else None
+        c, k, d = self.c, self.kernel, (self.descriptor() if create else None)
         try:
-            attr = self.Attributes(c.sizeof(self.Attributes), desc, False) if create else None
-            handle = k.CreateFileW(
+            a = self.Attributes(c.sizeof(self.Attributes), d, False) if create else None
+            h = k.CreateFileW(
                 _native(path), 0xC0020000 if create else 0x80020000, 7,
-                c.byref(attr) if attr else None, 1 if create else 3, 0x200080, None,
+                c.byref(a) if a else None, 1 if create else 3, 0x200080, None,
             )
         finally:
-            if desc:
-                k.LocalFree(desc)
-        if handle == c.c_void_p(-1).value:
+            if d:
+                k.LocalFree(d)
+        if h == c.c_void_p(-1).value:
             raise self._err()
         try:
-            self.validate(handle, False)
+            self.validate(h, False)
             return cast(Callable[[int, int], int], getattr(msvcrt, "open_osfhandle"))(
-                handle, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"),
+                h, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"),
             )
         except BaseException:
-            k.CloseHandle(handle)
+            k.CloseHandle(h)
             raise
 
 
@@ -187,33 +185,33 @@ def _posix_private(value: os.stat_result, label: str) -> None:
 
 
 def private_directory(path: PathInput, create: bool = False) -> Path:
-    path = Path(path)
-    ordinary(path)
+    p = Path(path)
+    ordinary(p)
     if os.name == "nt":
-        if not create and not path.is_dir():
+        if not create and not p.is_dir():
             raise PermissionError("diagnostic directory is unavailable")
-        windows().mkdir(path)
+        windows().mkdir(p)
     elif create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    value = path.lstat()
-    if not stat.S_ISDIR(value.st_mode):
+        p.mkdir(mode=0o700, exist_ok=True)
+    v = p.lstat()
+    if not stat.S_ISDIR(v.st_mode):
         raise PermissionError("diagnostics require an ordinary directory")
-    _posix_private(value, "diagnostics require a user-owned 0700 directory")
-    ordinary(path)
-    return path
+    _posix_private(v, "diagnostics require a user-owned 0700 directory")
+    ordinary(p)
+    return p
 
 
 def open_file(path: PathInput, create: bool = False) -> int:
-    path = Path(path)
-    ordinary(path)
-    before = None if create else path.lstat()
-    fd = windows().open(path, create) if os.name == "nt" else os.open(
-        path, (os.O_RDWR | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0), 0o600,
+    p = Path(path)
+    ordinary(p)
+    before = None if create else p.lstat()
+    fd = windows().open(p, create) if os.name == "nt" else os.open(
+        p, (os.O_RDWR | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0), 0o600,
     )
     try:
         v = os.fstat(fd)
-        ordinary(path)
-        n = path.lstat()
+        ordinary(p)
+        n = p.lstat()
         if (not stat.S_ISREG(v.st_mode) or v.st_nlink != 1 or (v.st_dev, v.st_ino) != (n.st_dev, n.st_ino)
                 or (before is not None and (before.st_dev, before.st_ino) != (v.st_dev, v.st_ino))):
             raise PermissionError("diagnostic file identity is not ordinary and exclusive")
@@ -270,7 +268,7 @@ _SKIP_LINE = re.compile(
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
-_HTTP_URL = re.compile(r"\bhttps?://[^\s\"'<>|),]+", re.I)
+_HTTP_URL = re.compile(r"\bhttps?://[^\s<>|]+", re.I)
 _QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|(?:~|\.{1,2})[/\\]|[/\\][^\s\"'<>|])"
 _QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
 _UPATH = re.compile(
@@ -298,12 +296,18 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
         urls: list[str] = []
+        src = _CTRL.sub(" ", s)
 
         def _stash(m: re.Match[str]) -> str:
-            urls.append(m.group(0).partition("?")[0].partition("#")[0])
+            raw = m.group(0)
+            base = raw.partition("?")[0].partition("#")[0]
+            cl = {"(": ")", '"': '"', "'": "'"}.get(src[m.start() - 1 : m.start()], "")
+            if cl and raw.endswith(cl) and not base.endswith(cl):
+                base += cl
+            urls.append(base)
             return f"\x01{len(urls) - 1}\x01"
 
-        clean = _HTTP_URL.sub(_stash, _CTRL.sub(" ", s))
+        clean = _HTTP_URL.sub(_stash, src)
         q = _QPATH.sub("<path>", clean)
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
