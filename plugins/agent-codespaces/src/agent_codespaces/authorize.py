@@ -36,9 +36,20 @@ def command(args: argparse.Namespace) -> int:
     return 0
 
 
+# Standard GitHub logins (1-39 chars, preserving legacy trailing-hyphen logins
+# such as `A-`) and Enterprise Managed User (EMU) underscore logins.
+_GITHUB_LOGIN_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9-]{0,38}|[A-Za-z0-9][A-Za-z0-9_-]{0,37}[A-Za-z0-9]"
+)
+
+
+def _is_valid_github_login(value: str) -> bool:
+    return bool(_GITHUB_LOGIN_RE.fullmatch(value))
+
+
 def authorize(account: str, progress) -> str:
     """Run gh in an isolated config, adopt only a scope/identity-verified result."""
-    if account and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", account):
+    if account and not _is_valid_github_login(account):
         raise ValueError("Invalid GitHub account.")
     root = picker_auth.auth_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -53,7 +64,7 @@ def authorize(account: str, progress) -> str:
     credential = oauth_device.acquire(lambda message: progress(target + "\n" + message))
     verified = oauth_device.verify(credential, account)
     login = verified["account"]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+    if not _is_valid_github_login(login):
         raise RuntimeError("GitHub returned an invalid login.")
     if verified["status"] != "ready":
         raise RuntimeError("Authorization did not grant a verified codespace scope.")
