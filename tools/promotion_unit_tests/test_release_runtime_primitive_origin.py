@@ -172,6 +172,11 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "from ntpath import abspath as rooted\ncandidate_abspath = rooted",
     "def cast(kind, value):\n    return kind\npath_class = cast(Path, None)",
     "def candidate(isinstance):\n    return isinstance(None, Path)",
+    "capture = fixture().add_argument(type=Path)",
+    "sys.modules['os.path'].abspath = replacement",
+    "from sys import modules as module_table\nalias = module_table",
+    "from pathlib import PurePath\nsetattr(PurePath, 'with_name', replacement)",
+    "import pathlib\npath_class = pathlib.PureWindowsPath",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"

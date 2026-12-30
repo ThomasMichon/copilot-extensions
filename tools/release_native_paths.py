@@ -242,6 +242,39 @@ def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
 
 _PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib"}
 _PLATFORM_PATHS = {"posixpath", "ntpath"}
+_PATH_CLASSES = {
+    f"pathlib.{prefix}{suffix}"
+    for prefix in ("", "Pure")
+    for suffix in ("Path", "PosixPath", "WindowsPath")
+}
+_CLI_PATH_ARGUMENTS = {
+    (_PRIMITIVE, "main"): {"p": {"--root"}, "session_parser": {"--footprint"}},
+    (RUNTIME + "versioned_runtime_readiness.py", "main"): {
+        "parser": {"--payload", "--deployment-manifest"},
+    },
+    (_SOURCE, "main"): {"parser": {"--payload", "--snapshot-root"}},
+    (_SOURCE, "add_runtime_cli_commands"): {
+        "redirects": {"--payload-dir", "--ownership-receipt"},
+        "subparsers.choices['activate']": {"--ownership-receipt"},
+        "context": {"--output"},
+        "parser": {"--context", "--receipt", "--path", "--output-receipt"},
+    },
+}
+
+
+def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: str) -> bool:
+    if (
+        not isinstance(parents.get(call), ast.Expr) or not isinstance(call.func, ast.Attribute)
+        or call.func.attr != "add_argument" or not call.args or not isinstance(call.args[0], ast.Constant)
+    ):
+        return False
+    scope = parents.get(call)
+    while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        scope = parents.get(scope)
+    if not isinstance(scope, ast.FunctionDef) or not isinstance(parents.get(scope), ast.Module):
+        return False
+    receivers = _CLI_PATH_ARGUMENTS.get((path, scope.name), {})
+    return call.args[0].value in receivers.get(ast.unparse(call.func.value), set())
 
 
 def plain_type_reference(node: ast.Name | ast.Attribute, parent: ast.AST | None) -> bool:
@@ -283,8 +316,8 @@ def _path_type_use(
         call = parents.get(parent)
         if not isinstance(call, ast.Call):
             return False
-        if parent.arg == "type" and isinstance(call.func, ast.Attribute):
-            return call.func.attr == "add_argument"
+        if parent.arg == "type":
+            return aliases.get("argparse") == "argparse" and _cli_path_argument(call, parents, path)
         return (
             path == RUNTIME + "versioned_runtime_fingerprint.py" and parent.arg == "path_type"
             and isinstance(call.func, ast.Name) and call.func.id == "_fingerprint_entries"
@@ -337,9 +370,16 @@ def native_namespace_allowed(
         return False
     if not isinstance(node.ctx, ast.Load):
         return isinstance(node, ast.Name) or not owned
-    if "pathlib.Path" in targets:
+    if targets & _PATH_CLASSES:
         return _path_type_use(node, parents, path, aliases)
     parent = parents.get(node)
+    if "sys.modules" in targets:
+        return (
+            path == _PRIMITIVE and isinstance(parent, ast.Subscript)
+            and parent.value is node and isinstance(parent.ctx, ast.Load)
+            and isinstance(parent.slice, ast.Name) and parent.slice.id == "__name__"
+            and isinstance(use := parents.get(parent), ast.Call) and parent in use.args
+        )
     if any(target.startswith("os.path.") for target in owned):
         return (
             isinstance(parent, ast.Call) and parent.func is node
@@ -363,7 +403,7 @@ def native_namespace_allowed(
         and parent.args[0] is node and isinstance(parent.args[1], ast.Constant)
         and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
         and all(
-            f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | {"pathlib.Path"}
+            f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | _PATH_CLASSES | {"sys.modules"}
             and target != "os.path"
             for target in targets & _PATH_NAMESPACES
         )
