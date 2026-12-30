@@ -98,7 +98,7 @@
         "_retirement_channel.py", "_retirement_custodian.py", "_shell_caller_owned.py", "_spawn_signals.py",
         "_suspended_handoff.py", "_terminal_offer.py", "async_foreground.py", "_windows_caller_owned.py",
         "_windows_job_types.py", "_windows_parent_job.py", "_windows_owned_output.py", "cleanup_diagnostics.py",
-        "daemon_broker.py", "daemon_instance_runtime.pyz", "daemon_instances.ps1", "daemon_instances.py",
+        "daemon_broker.py", "daemon_instances.ps1", "daemon_instances.py",
         "daemon_instances.sh", "daemon.py", "diagnostics.py", "interactive.py", "job_activity.py",
         "linux_daemon_scope.py", "log_rotation.py", "metrics_accounting.py", "metrics.py",
         "native_child.py", "native_daemon.ps1", "native_daemon.sh", "native_owned.ps1", "native_owned.sh",
