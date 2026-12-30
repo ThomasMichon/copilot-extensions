@@ -995,7 +995,7 @@ def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
     monkeypatch.setattr(recovery, "entry", lambda *args: None)
     monkeypatch.setattr(recovery.shutil, "which", lambda *args: "uv")
     resolved = ResolvedSource(
-        RuntimeSource("exact", repo=recovery.UPSTREAM, ref="a" * 40), tmp_path,
+        RuntimeSource("exact", repo=str(tmp_path / "object-donor"), ref="a" * 40), tmp_path,
         "a" * 40, "b" * 40, "c" * 40, "c" * 40,
     )
     names = ("agent-bridge", "agent-worktrees")
@@ -1017,6 +1017,7 @@ def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
         calls.append("prepare")
         assert source is resolved and selected == names
         assert output == tmp_path / "applications"
+        assert kwargs["source_descriptor"] == {"source": "github", "url": recovery.UPSTREAM}
         if fail_at == "prepare":
             raise ValueError("source preparation refused")
         return {name: output / name for name in selected}

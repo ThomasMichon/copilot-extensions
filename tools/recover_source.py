@@ -567,6 +567,7 @@ def prepare_application_suite(
     snapshots = prepare_applications(
         REPOSITORY / "tools/prepare_runtime_source.py", resolved, tuple(names),
         workspace / "applications", deadline=deadline, extras=extras,
+        source_descriptor=descriptor(report["repository"]),
     )
     report["targets"] = dict.fromkeys(names, "prepared-application")
     return {

@@ -692,6 +692,7 @@ def prepare_applications(
     deadline: float, environment: dict[str, str] | None = None,
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
+    source_descriptor: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Run the compatible or fresh release provider under existing custody."""
     from .runtime_build_toolkit import application_builders, release_preparer
@@ -704,6 +705,7 @@ def prepare_applications(
         return _prepare_applications(
             selected_tool, resolved, names, output,
             deadline=deadline, environment=environment, extras=extras, uv=uv,
+            source_descriptor=source_descriptor,
         )
 
 
@@ -712,6 +714,7 @@ def _prepare_applications(
     deadline: float, environment: dict[str, str] | None = None,
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
+    source_descriptor: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
@@ -759,6 +762,8 @@ def _prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    if source_descriptor is not None:
+        command.extend(["--source-descriptor", json.dumps(source_descriptor, sort_keys=True)])
     return _run_application_preparer(
         installer, provider, command, names, output, deadline=deadline, environment=environment,
     )

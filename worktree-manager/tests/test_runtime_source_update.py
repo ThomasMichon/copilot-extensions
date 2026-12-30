@@ -266,8 +266,12 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
 
     result = preparation.prepare_applications(
         tool, resolved, ("agent-worktrees",), output, deadline=deadline,
+        source_descriptor={"source": "github", "repo": "example/suite"},
     )
     assert "agent-worktrees" in result
+    assert json.loads(captured_command[captured_command.index("--source-descriptor") + 1]) == {
+        "source": "github", "repo": "example/suite",
+    }
     assert pre_child_state == [(True, False)]
     assert len(captured_cwd) == 1
     cwd = captured_cwd[0]
