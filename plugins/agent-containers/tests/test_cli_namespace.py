@@ -57,6 +57,65 @@ def test_namespace_list_empty_inventory_is_not_a_failed_query(
         assert "daemon is running and accessible" in captured.err
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "error during connect: open //./pipe/docker_engine: The system cannot find the file specified.",
+        r"error during connect: open \\.\pipe\docker_engine: The system cannot find the file specified.",
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+    ],
+)
+@pytest.mark.parametrize(
+    "config",
+    [
+        ContainersConfig(),
+        ContainersConfig(
+            fleets={
+                "external-cli": FleetConfig(
+                    copilot_auth_mode="host-copilot",
+                    copilot_cli_account="example_user",
+                )
+            }
+        ),
+    ],
+    ids=["empty-config", "auth-only-fleet-override"],
+)
+def test_namespace_list_tolerates_absent_docker_daemon_without_explicit_docker_fleets(
+    capsys: pytest.CaptureFixture[str], stderr: str, config: ContainersConfig,
+) -> None:
+    with (
+        patch("agent_containers.resolver.load_config", return_value=config),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == []
+    assert captured.err == ""
+
+
+def test_namespace_list_fails_closed_when_docker_daemon_absent_for_explicit_docker_fleet(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = ContainersConfig(
+        fleets={"web": FleetConfig(image="ubuntu:24.04")},
+    )
+    stderr = "error during connect: open //./pipe/docker_engine: The system cannot find the file specified."
+    with (
+        patch("agent_containers.resolver.load_config", return_value=config),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "docker_engine" in captured.err
+
+
 def test_namespace_list_json(capsys: pytest.CaptureFixture[str]) -> None:
     async def _list_specs(self: object) -> list[dict[str, str]]:
         return [{"name": "example-web-1", "display_name": "example-web-1 (example-web)",

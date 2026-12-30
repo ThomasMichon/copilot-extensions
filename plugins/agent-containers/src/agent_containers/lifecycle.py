@@ -6,12 +6,14 @@ Wraps ``docker`` CLI calls. Targets the Docker Desktop WSL2 backend, so
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from agent_procutil import no_window_flags
 
@@ -57,17 +59,17 @@ def _creation_flags() -> int:
     return no_window_flags()
 
 
-def _drivers():
+def _drivers() -> Any:
     from . import runtime_drivers  # lazy: optional external-runtime seam
     return runtime_drivers
 
 
-def _docker(args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess:
+def _docker(args: list[str], timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     """Run a docker CLI command, returning the CompletedProcess."""
     operation = _docker_operation_label(args)
     if args and args[0] in {"exec", "cp"}:  # driver-owned members leave Docker here
         if (routed := _drivers().run_routed(["docker", *args], timeout=timeout)) is not None:
-            return routed
+            return cast(subprocess.CompletedProcess[str], routed)
     if args and args[0] in {"start", "stop", "unpause", "rm"}:
         from .config import load_config
         from .lifecycle_ownership import pin_lifecycle_command
@@ -233,12 +235,10 @@ def _row_to_info(
 def list_containers(
     config: ContainersConfig, all_containers: bool = True
 ) -> list[DockerContainerInfo]:
-    """List fleet-relevant containers via ``docker ps``.
+    """List fleet-relevant containers via ``docker ps`` (including stopped).
 
-    Includes stopped containers by default (``-a``) so warm-but-stopped
-    fleet members are visible. Filters to fleet members per
-    :func:`_is_fleet_member`. Runtime-driver fleet members are appended;
-    Docker is optional when every configured fleet uses a driver.
+    Runtime-driver members are appended; Docker is optional when only driver
+    fleets are configured or Docker is absent with no explicit Docker fleets.
     """
     args = ["ps", "--no-trunc", "--format", _PS_FORMAT]
     if all_containers:
@@ -263,10 +263,12 @@ def list_containers(
             info = _row_to_info(line, config)
             if info is not None:
                 containers.append(info)
-    except RuntimeError:
-        if not driver_fleets or _drivers().has_docker_fleets(config):
+    except RuntimeError as exc:
+        from ._docker_availability import allow_docker_unavailable
+
+        if not allow_docker_unavailable(config, bool(driver_fleets), _drivers().has_docker_fleets(config), exc):
             raise
-        log.debug("Docker unavailable; listing runtime-driver fleets only")
+        log.debug("Docker unavailable; skipping Docker inventory (%s)", exc)
     if driver_fleets:
         containers = _drivers().merge_driver_members(config, containers, all_containers)
     return containers
@@ -356,7 +358,7 @@ def _resolve_member_fleet(config: ContainersConfig, info: DockerContainerInfo) -
 def inspect_state(name: str) -> str | None:
     """Return the container's state string, or None if it does not exist."""
     if (routed := _drivers().dispatch(name, "state"))[0]:
-        return routed[1]
+        return cast(str | None, routed[1])
     res = _docker(["inspect", "-f", "{{.State.Status}}", name])
     if res.returncode != 0:
         return None
@@ -380,10 +382,10 @@ def _parse_size(value: str) -> int:
     return int(amount * scale)
 
 
-def inspect_container(name: str) -> dict:
+def inspect_container(name: str) -> dict[str, Any]:
     """Return one container's Docker inspect document."""
     if (routed := _drivers().dispatch(name, "inspect"))[0]:
-        return routed[1]
+        return cast(dict[str, Any], routed[1])
     res = _docker(["inspect", name], timeout=30)
     if res.returncode != 0:
         detail = (res.stderr.strip() or res.stdout.strip())
@@ -404,7 +406,7 @@ def inspect_container(name: str) -> dict:
         raise RuntimeError(f"docker inspect {name} returned invalid JSON") from exc
     if not rows:
         raise RuntimeError(f"docker inspect {name} returned no container")
-    return rows[0]
+    return cast(dict[str, Any], rows[0])
 
 
 def restricted_policy_errors(
@@ -413,7 +415,7 @@ def restricted_policy_errors(
     *,
     workspace_folder: str,
     exec_user: str,
-    inspected: dict | None = None,
+    inspected: dict[str, Any] | None = None,
     migrating: bool = False,
 ) -> list[str]:
     """Inspect and validate the effective Docker boundary for a restricted fleet.
@@ -459,7 +461,7 @@ def restricted_policy_errors(
         if container.get("Image") != fleet.image:
             errors.append("container image differs from configured image")
         current_image = _docker(
-            ["image", "inspect", "--format", "{{.Id}}", fleet.image],
+            ["image", "inspect", "--format", "{{.Id}}", fleet.image or ""],
             timeout=30,
         )
         current_image_id = (
@@ -470,8 +472,8 @@ def restricted_policy_errors(
     if not home or not str(home).startswith("/"):
         errors.append("restricted home label is missing or invalid")
     try:
-        uid = int(uid_text)
-        gid = int(gid_text)
+        uid = int(uid_text or "")
+        gid = int(gid_text or "")
         if uid <= 0 or gid <= 0:
             raise ValueError
     except (TypeError, ValueError):
@@ -574,7 +576,7 @@ def restricted_policy_errors(
         expected_networks = {expected_network} if expected_network else set()
         if attached_networks != expected_networks:
             errors.append("attached networks differ from configured restricted network")
-        if expected_network != "none":
+        if expected_network and expected_network != "none":
             network = _docker(["network", "inspect", expected_network], timeout=30)
             try:
                 network_docs = json.loads(network.stdout) if network.returncode == 0 else []
@@ -608,14 +610,15 @@ def restricted_policy_errors(
             errors.append("PID limit is not a positive bound")
     else:
         try:
-            memory_bytes = _parse_size(fleet.effective_memory())
+            memory_bytes = _parse_size(fleet.effective_memory() or "")
             if int(host.get("Memory") or 0) != memory_bytes:
                 errors.append("memory limit differs from configured limit")
             if int(host.get("MemorySwap") or 0) != memory_bytes:
                 errors.append("swap limit differs from configured memory limit")
         except (TypeError, ValueError):
             errors.append("memory limit is invalid")
-        if int(host.get("NanoCpus") or 0) != int(fleet.effective_cpus() * 1_000_000_000):
+        effective_cpus = fleet.effective_cpus()
+        if effective_cpus is None or int(host.get("NanoCpus") or 0) != int(effective_cpus * 1_000_000_000):
             errors.append("CPU limit differs from configured limit")
         if int(host.get("PidsLimit") or 0) != fleet.effective_pids_limit():
             errors.append("PID limit differs from configured limit")
@@ -661,7 +664,7 @@ def restricted_policy_errors(
         "/tmp": tmp_flags | {"size=512m"},  # noqa: S108
         "/run": tmp_flags | {"size=64m"},
     }
-    for path, expected in (fixed_flags if migrating else expected_options).items():
+    for path, expected_opts in (fixed_flags if migrating else expected_options).items():
         actual = set(str(tmpfs.get(path, "")).split(",")) if path else set()
         if migrating:
             size_tokens = [opt for opt in actual if opt.startswith("size=")]
@@ -674,10 +677,8 @@ def restricted_policy_errors(
             if size_value <= 0:
                 errors.append(f"{path} tmpfs size budget is missing or invalid")
             actual = {opt for opt in actual if not opt.startswith("size=")}
-        if actual != expected:
+        if actual != expected_opts:
             errors.append(f"{path} tmpfs options differ from restricted policy")
-
-
     return errors
 
 
@@ -778,8 +779,9 @@ def cmd_stop(config: ContainersConfig, name: str) -> int:
             return _BUSY_EXIT
         if restricted and info.state == RUNNING:
             from .replacement import stop_restricted_member
-            from .rescue import RescueError
+            from .rescue_protocol import RescueError
 
+            assert fleet is not None
             try:
                 decision = stop_restricted_member(
                     config,
@@ -803,12 +805,8 @@ def cmd_stop(config: ContainersConfig, name: str) -> int:
             # verified capture must exist, or the loss is recorded, so
             # rescue status is never left missing or stale for a container
             # this command reports "stopped" without actually stopping.
-            from .rescue import (
-                RescueError,
-                container_generation,
-                record_telemetry_loss,
-                verified_capture_for_instance,
-            )
+            from .rescue import container_generation, record_telemetry_loss, verified_capture_for_instance
+            from .rescue_protocol import RescueError
 
             try:
                 generation = container_generation(inspect_container(info.container_id))
@@ -916,8 +914,9 @@ def cmd_remove(config: ContainersConfig, name: str, *, force: bool = False) -> i
                 migrating = False
 
             from .replacement import destroy_restricted_member
-            from .rescue import RescueError
+            from .rescue_protocol import RescueError
 
+            assert fleet is not None
             try:
                 decision = destroy_restricted_member(
                     config,
@@ -954,7 +953,7 @@ def cmd_remove(config: ContainersConfig, name: str, *, force: bool = False) -> i
 _BUSY_EXIT = 75
 
 
-def dispatch_stop_or_remove(args) -> int:
+def dispatch_stop_or_remove(args: argparse.Namespace) -> int:
     """``__main__``'s ``stop``/``remove`` dispatch, kept here (not inlined
     in ``__main__.py``) to stay under its own module-size budget -- see
     the module-level comment atop ``test_cli_operations.py``'s stop/remove
