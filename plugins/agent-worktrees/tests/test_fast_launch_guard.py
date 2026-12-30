@@ -69,6 +69,15 @@ def test_probe_session_liveness_o1_distinguishes_absent_stale_live_and_unknown(
     bad_dir.mkdir()
     (bad_dir / "inuse.notapid.lock").write_text("", encoding="utf-8")
     assert guard.probe_session_liveness_o1("bad-sid", allow_absent=False) == "unknown"
+    for idx, bad_name in enumerate(("inuse.999991.extra.lock", "inuse.0.lock", "inuse.-5.lock", "inuse.007.lock")):
+        malformed_sid = f"malformed-{idx}"
+        malformed_dir = tmp_path / malformed_sid
+        malformed_dir.mkdir()
+        (malformed_dir / bad_name).write_text("", encoding="utf-8")
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda _pid: False)
+        assert guard.probe_session_liveness_o1(malformed_sid, allow_absent=False) == "unknown"
+        assert guard.probe_session_liveness_o1(malformed_sid, allow_absent=True) == "unknown"
+        assert session_liveness.session_liveness(malformed_sid) == "unknown"
 
 
 def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
@@ -175,12 +184,21 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
     assert exc_info.value.code == "live-session-holder"
     monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda _pid: False)
 
-    # Conflicting live mux refuses unless own_pane matches active pane
+    # Conflicting live mux refuses unless own_pane AND caller mux session match
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("present", "%7"))
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name(rec.worktree_id))
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
     with pytest.raises(guard.FastLaunchRefusal) as exc_info:
         guard.check_fast_cold_admission(rec, own_pane="%9")
     assert exc_info.value.code == "mux-session-already-live"
     guard.check_fast_cold_admission(rec, own_pane="%7")
+
+    # Foreign server with identical pane ID (%7) still refuses
+    monkeypatch.setenv("PSMUX_SESSION", "wt-foreign-server")
+    with pytest.raises(guard.FastLaunchRefusal) as exc_info:
+        guard.check_fast_cold_admission(rec, own_pane="%7")
+    assert exc_info.value.code == "mux-session-already-live"
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name(rec.worktree_id))
 
     # Unknown mux probe fails closed
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("unknown", None))
@@ -536,3 +554,244 @@ def test_powershell_cross_language_fence_birth_and_spaced_path_scrubbing(tmp_pat
     )
     assert res2.returncode == 0, res2.stderr
     assert json.loads(res2.stdout)["owned"] is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows fast setup admission path")
+def test_setup_phase_native_resume_bypasses_heavy_verify_worktree_active_and_returns_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_worktrees import agent_policy, psmux_restore_store
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracking_dir = tmp_path / "worktrees"
+    sid = str(uuid4())
+    session_dir = tmp_path / "session-state" / sid
+    session_dir.mkdir(parents=True)
+    rec = tracking.create_new_record(
+        "wt-setup-fast", "worktree/wt-setup-fast", str(checkout), "demo", "test", "windows", tracking_dir,
+    )
+    rec.head_session = sid
+    rec.sessions = [tracking.SessionEntry(session_id=sid, started_at="2026-12-29T00:00:00")]
+    tracking.save_record(rec, rec.yaml_path)
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("PSMUX_PANE", "%3")
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name("wt-setup-fast"))
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: pytest.fail("Windows --phase setup must not call verify_worktree_active"),
+    )
+    monkeypatch.setattr(
+        psmux_restore_store, "other_mux_live",
+        lambda *_a, **_k: pytest.fail("Windows --phase setup must not call legacy other_mux_live"),
+    )
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%3"))
+
+    birth = process_start_time(os.getpid())
+    assert birth is not None
+    with launch_seed_state.local_launch_custody():
+        reply = launch_seed_native.prepare(
+            rec.yaml_path,
+            ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+            seed_id=None,
+            setup=True,
+            admission_only=True,
+            native_resume_session=sid,
+            pid=os.getpid(),
+            process_start_time=birth,
+        )
+    assert reply["version"] == 1
+    assert reply["setup_seed_id"] is None
+    contract = reply["contract"]
+    assert contract["contract"] == "agent-worktrees.native-seed"
+    assert contract["version"] == 1
+    assert "headed-live-owner-v1" in contract["backend_preparation_modes"]
+    assert "preadmitted-manifest-v1" in contract["backend_preadmission_modes"]
+
+    # Foreign PSMux server with identical pane ID (%3) MUST be refused (no cross-server exemption).
+    monkeypatch.setenv("PSMUX_SESSION", "wt-foreign-server")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
+
+    # Foreign pane (%9) on the matching server MUST also be refused.
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name("wt-setup-fast"))
+    monkeypatch.setenv("PSMUX_PANE", "%9")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
+
+    # Unverified caller session (no PSMUX_SESSION / TMUX server PID) MUST fail closed.
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.setenv("PSMUX_PANE", "%3")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
+
+
+def test_verified_caller_own_pane_tmux_server_pid_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    from agent_remote_driver import mux_observation
+    from agent_worktrees import locks
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: pytest.fail("verified_caller_own_pane must not sweep processes"),
+    )
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.delenv("PSMUX_PANE", raising=False)
+
+    data_dir = tmp_path / "psmux-data"
+    data_dir.mkdir()
+    monkeypatch.setattr(mux_observation, "_data_dir", lambda: data_dir)
+    monkeypatch.setattr(mux_observation, "_namespace", lambda: "")
+
+    wt_id = "wt-fallback"
+    sess_name = sessions.mux_session_name(wt_id)
+    pid_file = data_dir / f"{sess_name}.pid"
+
+    # 1. Missing rendezvous file -> None
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,4242,0")
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133800000000000000" if pid == 4242 else None)
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 2. Malformed rendezvous file -> None
+    pid_file.write_text("not-a-pid-entry\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 3. Matching live PID and exact birth time -> grants pane exemption
+    pid_file.write_text("4242:133800000000000000\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) == "%4"
+
+    # 4. Reused PID (same PID, different birth time) -> None
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133900000000000000" if pid == 4242 else None)
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 5. Mismatched foreign server PID in TMUX -> None
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133800000000000000" if pid in {4242, 7777} else None)
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,7777,0")
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 6. Namespaced data directory uses <namespace>__<session>.pid exclusively
+    monkeypatch.setattr(mux_observation, "_namespace", lambda: "iso-ns")
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,4242,0")
+    # Unnamespaced file must NOT satisfy a namespaced lookup
+    assert guard.verified_caller_own_pane(wt_id) is None
+    ns_pid_file = data_dir / f"iso-ns__{sess_name}.pid"
+    ns_pid_file.write_text("4242:133800000000000000\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) == "%4"
+
+
+def test_posix_native_tmux_preserves_own_pane_exemption_for_preadmitted_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    from agent_remote_driver.headed import launcher as headed_launcher
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_worktrees import agent_policy
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_PANE", raising=False)
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,5555,0")
+    monkeypatch.setenv("TMUX_PANE", "%7")
+
+    assert guard.verified_caller_own_pane("wt-posix", pane="%7") == "%7"
+    assert guard.verified_caller_own_pane("wt-posix") == "%7"
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracking_dir = tmp_path / "worktrees"
+    sid = str(uuid4())
+    (tmp_path / "session-state" / sid).mkdir(parents=True)
+    rec = tracking.create_new_record(
+        "wt-posix", "worktree/wt-posix", str(checkout), "demo", "test", "linux", tracking_dir,
+    )
+    rec.head_session = sid
+    rec.sessions = [tracking.SessionEntry(session_id=sid, started_at="2026-12-29T00:00:00")]
+    tracking.save_record(rec, rec.yaml_path)
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%7"))
+    monkeypatch.setattr(
+        headed_launcher, "prepare_headed_command",
+        lambda argv, **kwargs: ["python", "-I", "-S", "cached.pyz", "--startup-manifest", str(kwargs["startup_manifest"]), "--", *argv],
+    )
+
+    parent_birth = process_start_time(os.getpid())
+    assert parent_birth is not None
+    with launch_seed_state.local_launch_custody():
+        reply = launch_seed_native.prepare(
+            rec.yaml_path,
+            ["copilot", f"--resume={sid}"],
+            seed_id=None,
+            admission_only=True,
+            native_resume_session=sid,
+            headed=True,
+            preadmit_parent_pid=os.getpid(),
+            preadmit_parent_birth=parent_birth,
+            own_pane="%7",
+        )
+    assert reply["headed"]["preadmitted"] is True
+    assert reply["headed"]["session_id"] == sid
+
+    # A different active pane (%9 != %7) on POSIX tmux is still refused.
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%9"))
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["copilot", f"--resume={sid}"],
+                seed_id=None,
+                admission_only=True,
+                native_resume_session=sid,
+                headed=True,
+                preadmit_parent_pid=os.getpid(),
+                preadmit_parent_birth=parent_birth,
+                own_pane="%7",
+            )
+
+

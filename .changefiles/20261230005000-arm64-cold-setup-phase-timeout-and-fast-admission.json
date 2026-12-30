@@ -1,0 +1,9 @@
+{
+  "comment": "Grant Windows --phase setup the bounded 30s cold-start timeout, route Windows setup native-resume checks through O(1) fast cold admission, fold contract discovery into the JSON setup reply, and defer unrelated status-monitor/sqlite3/lifecycle imports in launch seed preparation.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

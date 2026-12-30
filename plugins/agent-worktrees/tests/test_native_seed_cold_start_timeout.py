@@ -32,11 +32,13 @@ def _literal(value: Path | str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def test_phase_timeout_selection_grants_cold_start_headroom_only_to_discovery_and_prepare(
+def test_phase_timeout_selection_grants_cold_start_headroom_only_to_discovery_setup_and_prepare(
     tmp_path: Path,
 ) -> None:
     cases = [
         (["--describe-contract"], 30000),
+        (["--phase", "setup"], 30000),
+        (["--phase=setup"], 30000),
         (["--phase", "prepare"], 30000),
         (["--phase=prepare"], 30000),
         (["--phase", "prepare", "--backend-mode", "headed-live-owner-v1", "--", "copilot"], 30000),
@@ -45,11 +47,10 @@ def test_phase_timeout_selection_grants_cold_start_headroom_only_to_discovery_an
         (["--phase", "spawned"], 10000),
         (["--phase", "returned"], 10000),
         (["--phase", "spawn-failed"], 10000),
-        (["--phase", "setup"], 10000),
         (
             [
                 "--phase", "returned", "--", "copilot",
-                "--phase", "prepare", "--describe-contract",
+                "--phase", "prepare", "--phase", "setup", "--describe-contract",
                 "--backend-mode", "headed-live-owner-v1",
             ],
             10000,
@@ -459,3 +460,135 @@ def test_describe_contract_timeout_survives_cleanup_exception(tmp_path: Path) ->
         "do not automatically retry."
     ) in result.stderr
     assert setup_log.read_text(encoding="utf-8") == result.stderr
+
+
+def test_setup_phase_cold_start_succeeds_past_ten_seconds(tmp_path: Path) -> None:
+    bootstrap = tmp_path / "slow-setup.py"
+    bootstrap.write_text(
+        "import json,time\n"
+        "time.sleep(11)\n"
+        "print(json.dumps({'version':1,'argv':['pwsh'],'environment':None,"
+        "'attempt_id':'a'*32,'resolution_id':'b'*32,'operation_id':'c'*32,"
+        "'parent_id':None,'setup_seed_id':None,"
+        "'contract':{'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],"
+        "'backend_process_receipts':['direct-v1','headed-native-child-v1'],"
+        "'backend_preadmission_modes':['preadmitted-manifest-v1']}}))\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "slow-setup.ps1"
+    driver.write_text(
+        f". {_literal(SCRIPT)}\n"
+        f"$runtime=@{{Python={_literal(sys.executable)};Bootstrap={_literal(bootstrap)}}}\n"
+        "$watch=[Diagnostics.Stopwatch]::StartNew()\n"
+        f"$reply=Invoke-AwNativeSeedPhase {_literal(tmp_path)} "
+        "@('--phase','setup','--record','wt.yaml','--','pwsh') -Runtime $runtime\n"
+        "$watch.Stop()\n"
+        "$diag=@{}\n"
+        f"$supported=Test-AwHeadedPreparation {_literal(tmp_path)} $runtime -Diagnostics $diag\n"
+        "@{reply_ok=($null -ne $reply -and $reply.version -eq 1);"
+        "elapsed=$watch.Elapsed.TotalSeconds;supported=$supported;diag=$diag} | "
+        "ConvertTo-Json -Compress -Depth 5\n",
+        encoding="utf-8",
+    )
+    result = run_caller_owned(
+        [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+        cwd=tmp_path, timeout=45, max_stdout_bytes=65536, max_stderr_bytes=65536,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["reply_ok"] is True, result.stderr
+    assert payload["supported"] is True
+    assert payload["diag"]["status"] == "supported"
+    assert payload["diag"]["preadmit_supported"] is True
+    assert 11 <= payload["elapsed"] < 25
+    assert not result.stderr
+
+
+def test_setup_phase_contract_avoids_redundant_describe_contract_probe_and_ignores_invalid(
+    tmp_path: Path,
+) -> None:
+    observed = tmp_path / "observed-phases.jsonl"
+    bootstrap = tmp_path / "provider-with-contract.py"
+    bootstrap.write_text(
+        "import json,sys\nfrom pathlib import Path\n"
+        f"with Path({str(observed)!r}).open('a',encoding='utf-8') as out:\n"
+        "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+        "if '--describe-contract' in sys.argv:\n"
+        "    print(json.dumps({'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],"
+        "'backend_process_receipts':['direct-v1','headed-native-child-v1'],"
+        "'backend_preadmission_modes':['preadmitted-manifest-v1']}))\n"
+        "    raise SystemExit(0)\n"
+        "phase = sys.argv[sys.argv.index('--phase') + 1]\n"
+        "if phase == 'setup':\n"
+        "    rec = sys.argv[sys.argv.index('--record') + 1]\n"
+        "    if rec == 'bad-id':\n"
+        "        contract = {'contract':'wrong','version':99}\n"
+        "    elif rec == 'bad-missing':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1}\n"
+        "    elif rec == 'bad-scalar':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':'headed-live-owner-v1',"
+        "'backend_process_receipts':['headed-native-child-v1']}\n"
+        "    elif rec == 'bad-preadmit-scalar':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],"
+        "'backend_process_receipts':['direct-v1','headed-native-child-v1'],"
+        "'backend_preadmission_modes':'preadmitted-manifest-v1'}\n"
+        "    else:\n"
+        "        contract = {\n"
+        "            'contract':'agent-worktrees.native-seed','version':1,\n"
+        "            'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],\n"
+        "            'backend_process_receipts':['direct-v1','headed-native-child-v1'],\n"
+        "            'backend_preadmission_modes':['preadmitted-manifest-v1'],\n"
+        "        }\n"
+        "    print(json.dumps({'version':1,'argv':['pwsh'],'environment':None,"
+        "'attempt_id':'a'*32,'resolution_id':'b'*32,'operation_id':'c'*32,"
+        "'parent_id':None,'setup_seed_id':None,'contract':contract}))\n"
+        "else:\n"
+        "    print(json.dumps({'recorded':True}))\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "cache-from-setup.ps1"
+    driver.write_text(
+        f". {_literal(SCRIPT)}\n"
+        f"$rtGood=@{{Python={_literal(sys.executable)};Bootstrap={_literal(bootstrap)}}}\n"
+        f"$setupGood=Invoke-AwNativeSeedPhase {_literal(tmp_path)} "
+        "@('--phase','setup','--record','wt.yaml','--','pwsh') -Runtime $rtGood\n"
+        "$diagGood=@{}\n"
+        f"$supGood=Test-AwHeadedPreparation {_literal(tmp_path)} $rtGood -Diagnostics $diagGood\n"
+        "$badCounts=@()\n"
+        "foreach ($tag in @('bad-id','bad-missing','bad-scalar','bad-preadmit-scalar')) {\n"
+        "  $script:AwNativeSeedContracts.Clear()\n"
+        "  $script:AwNativeSeedPreadmitContracts.Clear()\n"
+        f"  $null=Invoke-AwNativeSeedPhase {_literal(tmp_path)} "
+        "@('--phase','setup','--record',$tag,'--','pwsh') -Runtime $rtGood\n"
+        "  $badCounts += $script:AwNativeSeedContracts.Count\n"
+        "}\n"
+        "$diagBad=@{}\n"
+        f"$supBad=Test-AwHeadedPreparation {_literal(tmp_path)} $rtGood -Diagnostics $diagBad\n"
+        "@{good_ok=($null -ne $setupGood);sup_good=$supGood;diag_good=$diagGood;"
+        "bad_counts=$badCounts;sup_bad=$supBad;diag_bad=$diagBad} | ConvertTo-Json -Compress -Depth 5\n",
+        encoding="utf-8",
+    )
+    result = run_caller_owned(
+        [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+        cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["good_ok"] is True
+    assert payload["sup_good"] is True
+    assert payload["diag_good"]["status"] == "supported"
+    assert payload["diag_good"]["preadmit_supported"] is True
+    assert payload["bad_counts"] == [0, 0, 0, 0]
+    assert payload["sup_bad"] is True
+    assert payload["diag_bad"]["preadmit_supported"] is True
+    calls = [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
+    # Call 0: valid setup (caches contract -> NO --describe-contract!)
+    # Calls 1..4: malformed inline contracts (none poisons cache)
+    # Call 5: fallback --describe-contract after malformed setup
+    phases = [c[c.index("--phase") + 1] if "--phase" in c else "describe-contract" for c in calls]
+    assert phases == ["setup", "setup", "setup", "setup", "setup", "describe-contract"]
+

@@ -165,10 +165,12 @@ def probe_session_liveness_o1(
     """O(1) single-session lock check without any process-table scan."""
     if not session_id or "/" in session_id or "\\" in session_id or session_id in {".", ".."}:
         return "unknown"
+    if not allow_absent:
+        return session_liveness.session_liveness(session_id)
     try:
         sdir = sessions._session_state_dir() / session_id
         if not sdir.exists():
-            return "absent" if allow_absent else "unknown"
+            return "absent"
         if not sdir.is_dir() or sessions._is_detached_session(sdir):
             return "unknown"
         with os.scandir(sdir) as entries:
@@ -181,20 +183,66 @@ def probe_session_liveness_o1(
 
     unknown = False
     for name in lock_names:
-        match = re.fullmatch(r"inuse\.(\d+)\.lock", name)
+        match = re.fullmatch(r"inuse\.([1-9][0-9]*)\.lock", name)
         if match is None:
             unknown = True
             continue
         pid = int(match.group(1))
-        if pid <= 0:
-            unknown = True
-            continue
         state = session_liveness.lock_pid_state(pid, lock_path=sdir / name)
         if state is True:
             return "live"
         if state is None:
             unknown = True
     return "unknown" if unknown else "dead"
+
+
+def _psmux_pid_entry(pid_path: Path) -> tuple[int, str] | None:
+    """Parse a PSMux .pid rendezvous file (``<pid>:<birth>``) without process sweeps."""
+    try:
+        raw = pid_path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    match = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", raw)
+    if match is None:
+        return None
+    return int(match.group(1)), match.group(2)
+
+
+def verified_caller_own_pane(worktree_id: str, *, pane: str | None = None) -> str | None:
+    """Return the caller's mux pane ID only if its hosting mux session matches ``worktree_id``."""
+    resolved_pane = (
+        pane if pane is not None else (os.environ.get("PSMUX_PANE") or os.environ.get("TMUX_PANE") or "")
+    ).strip()
+    if not resolved_pane:
+        return None
+    expected = sessions.mux_session_name(worktree_id)
+    for key in ("PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
+        caller_session = os.environ.get(key, "").strip()
+        if caller_session:
+            return resolved_pane if caller_session == expected else None
+    if platform.system() != "Windows":
+        # Native POSIX tmux pane IDs are unique across all sessions on the server.
+        return resolved_pane
+    tmux_env = os.environ.get("TMUX", "").strip()
+    parts = tmux_env.split(",") if tmux_env else []
+    if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit() and not parts[1].startswith("0"):
+        caller_pid = int(parts[1])
+        try:
+            from agent_remote_driver.mux_observation import _data_dir, _namespace
+
+            root = _data_dir()
+            namespace = _namespace()
+            base = f"{namespace}__{expected}" if namespace else expected
+            entry = _psmux_pid_entry(root / f"{base}.pid")
+            if (
+                entry is not None
+                and entry[0] == caller_pid
+                and locks.process_start_time(caller_pid) == entry[1]
+            ):
+                return resolved_pane
+        except Exception:
+            return None
+    return None
 
 
 def _psmux_pid_live(pid_path: Path) -> bool | None:
@@ -372,7 +420,15 @@ def check_fast_cold_admission(
         if mux_status == "unknown":
             raise FastLaunchRefusal("mux-probe-unavailable")
         if mux_status == "present":
-            if not own_pane or active_pane != own_pane:
+            caller_session = (
+                os.environ.get("PSMUX_SESSION", "").strip()
+                or os.environ.get("PSMUX_TARGET_SESSION", "").strip()
+            )
+            if (
+                not own_pane
+                or active_pane != own_pane
+                or (caller_session and caller_session != sessions.mux_session_name(record.worktree_id))
+            ):
                 raise FastLaunchRefusal("mux-session-already-live")
 
 
