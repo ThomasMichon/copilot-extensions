@@ -6,9 +6,9 @@ import sys
 import packaging
 
 
-def test_payload_toolkit_imports_without_a_source_checkout():
+def test_payload_toolkit_imports_without_a_source_checkout() -> None:
     plugin = Path(__file__).resolve().parents[1]
-    toolkit = plugin / "scripts" / "_runtime_admission"
+    toolkit = plugin / "_runtime_admission"
     packaging_site = Path(packaging.__file__).resolve().parent.parent
     script = """
 import pathlib, sys
@@ -25,18 +25,18 @@ for module in (agent_procutil.owned_process, installer_dependency_policy,
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", script, str(toolkit), str(packaging_site)],
         capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_payload_toolkit_shell_assets_are_executable_in_git():
+def test_payload_toolkit_shell_assets_are_executable_in_git() -> None:
     repo = Path(__file__).resolve().parents[3]
     result = subprocess.run(
         ["git", "-C", str(repo), "ls-files", "--stage", "--",
-         "plugins/agent-worktrees/scripts/_runtime_admission"],
+         "plugins/agent-worktrees/_runtime_admission"],
         check=True, capture_output=True, text=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     shell_modes = [
         line.split(" ", 1)[0] for line in result.stdout.splitlines()

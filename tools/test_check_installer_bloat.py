@@ -254,8 +254,8 @@ def test_matches_any_glob_enforces_segment_boundaries() -> None:
     assert bloat._matches_any_glob("scripts/installation-context/installation_context.py", patterns) is True
     assert bloat._matches_any_glob("scripts/project-manager-release/runtime_recovery.py", patterns) is True
     assert bloat._matches_any_glob("scripts/project-manager-release/tools/local_install_source.py", patterns) is True
-    assert bloat._matches_any_glob("scripts/_runtime_admission/libs/installer-engine/installer_engine.py", patterns) is False
-    assert bloat._matches_any_glob("scripts/_runtime_admission/toolkit.json", patterns) is False
+    assert bloat._matches_any_glob("_runtime_admission/libs/installer-engine/installer_engine.py", ("scripts/**/*",)) is False
+    assert bloat._matches_any_glob("_runtime_admission/toolkit.json", ("scripts/**/*",)) is False
 
 
 def test_packaged_assets_projection_counts_release_files_and_duplicates(

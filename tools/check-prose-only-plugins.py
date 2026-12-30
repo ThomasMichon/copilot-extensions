@@ -212,10 +212,21 @@ def check_baseline_shrink_only(
     base: dict[str, EntryKind],
 ) -> tuple[list[str], list[str]]:
     """Verify ``candidate`` adds zero new entries and mutates zero kinds relative to ``base``."""
+    old_toolkit = "plugins/agent-worktrees/scripts/_runtime_admission/"
+    cold_toolkit = "plugins/agent-worktrees/_runtime_admission/"
+    # Moving the generated cold toolkit does not grant another baseline entry.
+    # Require the old location to disappear and preserve both suffix and kind.
+    relocated = {
+        path
+        for path, kind in candidate.items()
+        if path.startswith(cold_toolkit)
+        and (old := old_toolkit + path.removeprefix(cold_toolkit)) not in candidate
+        and base.get(old) == kind
+    }
     added = sorted(
         f"{path} ({kind})"
         for path, kind in candidate.items()
-        if path not in base
+        if path not in base and path not in relocated
     )
     changed_kind = sorted(
         f"{path}: base={base[path]!r}, candidate={candidate[path]!r}"

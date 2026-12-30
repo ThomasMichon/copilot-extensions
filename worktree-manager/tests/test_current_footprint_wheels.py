@@ -21,6 +21,7 @@ from worktree_manager import runtime_source_release as release
 from worktree_manager import runtime_source_self_update as update
 from worktree_manager import self_install, source_config
 from worktree_manager import engine_client
+from worktree_manager.runtime_build_toolkit import MANAGER_WHEEL_BUILDERS
 from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionError
 from worktree_manager.runtime_source_config import RuntimeSource
 
@@ -62,6 +63,8 @@ def release_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Si
 
     def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         assert calls == ["source-held"]
+        if hasattr(state, "expected_provider"):
+            assert command[command.index("--checkout") - 1] == str(state.expected_provider)
         assert command[command.index("--commit") + 1] == resolved.commit
         assert command[command.index("--repository") + 1] == "ThomasMichon/copilot-extensions"
         assert "--snapshot" in command
@@ -95,7 +98,8 @@ def release_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Si
     )
 
     @contextmanager
-    def preparation_python(*_args: Any) -> Iterator[Path]:
+    def preparation_python(*_args: Any, cache_dir: Path) -> Iterator[Path]:
+        assert cache_dir == root / "manager-source/uv-cache"
         yield Path(sys.executable)
 
     monkeypatch.setattr(release, "_preparation_python", preparation_python)
@@ -129,6 +133,53 @@ def test_released_wheels_stay_held_without_selecting_application_layout(
         assert state.calls == ["source-held", "prepared", "source-released", "wheels-held"]
         state.calls.append("consumed")
     assert state.calls[-2:] == ["consumed", "wheels-released"]
+
+
+def test_released_wheel_update_uses_the_admitted_provider_on_compatibility_miss(
+    release_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state = release_case
+    state.expected_provider = tmp_path / "admitted-toolkit/tools/bootstrap_manager_release.py"
+    selected_providers: list[Path] = []
+
+    @contextmanager
+    def select(
+        provider: Path, source: ResolvedSource, parent: Path, *, deadline: float,
+        owners: tuple[str, ...],
+    ) -> Iterator[Path]:
+        assert provider == tmp_path / "own-tools/bootstrap_manager_release.py"
+        assert source is state.resolved and state.calls == ["source-held"]
+        assert parent == state.root / "manager-source/runtime-sources/released"
+        assert deadline > state.now and owners == MANAGER_WHEEL_BUILDERS
+        selected_providers.append(provider)
+        yield state.expected_provider
+
+    monkeypatch.setattr(release, "release_preparer", select)
+    with release.prepared(
+        RuntimeSource().repo, state.root, environment={"APPROVED_AUTH": "fixture"},
+    ) as candidate:
+        assert candidate is not None and candidate[0] == state.selected.payload
+    assert len(selected_providers) == 1
+    assert state.calls[-1] == "wheels-released"
+
+
+def test_released_wheel_update_never_runs_provider_when_authority_refuses(
+    release_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = release_case
+
+    @contextmanager
+    def refuse(*_args: Any, **_kwargs: Any) -> Iterator[Path]:
+        raise SourceAcquisitionError("Independent release toolkit selects different source bytes")
+        yield Path(".")
+
+    monkeypatch.setattr(release, "release_preparer", refuse)
+    with pytest.raises(SourceAcquisitionError, match="different source bytes"):
+        with release.prepared(
+            RuntimeSource().repo, state.root, environment={"APPROVED_AUTH": "fixture"},
+        ):
+            pytest.fail("unverified release was prepared")
+    assert state.calls == ["source-held", "source-released"]
 
 
 def test_release_preparation_uses_bootstraps_qualified_uv(

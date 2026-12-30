@@ -76,7 +76,7 @@ plugins/*/scripts/launch-session.sh text eol=lf
 tools/hooks/* text eol=lf
 
 .github/workflows/*.lock.yml linguist-generated=true
-plugins/*/scripts/_runtime_admission/** linguist-generated=true
+plugins/*/_runtime_admission/** linguist-generated=true
 # POSIX entries of the uv-managed Python wrappers (Windows shells resolve the .cmd siblings).
 tools/run-python text eol=lf
 tools/run-tests text eol=lf

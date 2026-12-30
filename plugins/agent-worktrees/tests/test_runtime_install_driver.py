@@ -646,7 +646,7 @@ def test_stamp_source_identity_tracks_generated_files_in_source_snapshots(adapte
 
 def test_stamp_bootstrap_rejects_redirected_admission_sources(adapter: ModuleType, tmp_path: Path) -> None:
     payload = tmp_path / "payload"
-    base = payload / "scripts" / "_runtime_admission" / "libs"
+    base = payload / "_runtime_admission" / "libs"
     for name in ("update-driver", "single-instance-lease", "agent-procutil"):
         (base / name / "src").mkdir(parents=True)
     target = tmp_path / "outside"

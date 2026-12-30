@@ -18,6 +18,7 @@ import agent_procutil
 
 from worktree_manager.engine_environment import _engine_environment
 from worktree_manager import engine_client
+from worktree_manager.runtime_build_toolkit import MANAGER_WHEEL_BUILDERS, release_preparer
 from worktree_manager.runtime_source import acquire
 from worktree_manager.runtime_source_config import RuntimeSource
 from worktree_manager.self_install_runtime import load_runtime_installer
@@ -162,12 +163,14 @@ def prepared(
     with acquire(
         RuntimeSource("main", repo=repo), root=base,
         environment=environment, deadline=deadline, compact=os.name == "nt",
-    ) as resolved, _preparation_python(
+    ) as resolved, release_preparer(
+        provider, resolved, output.parent, deadline=deadline, owners=MANAGER_WHEEL_BUILDERS,
+    ) as selected_provider, _preparation_python(
         installer.engine, selected_uv, _engine_environment(environment), deadline,
         cache_dir=base / "uv-cache",
     ) as python:
         command = [
-            str(python), "-I", "-B", "-X", "utf8", str(provider),
+            str(python), "-I", "-B", "-X", "utf8", str(selected_provider),
             "--checkout", str(resolved.checkout), "--commit", resolved.commit,
             "--repository", repository, "--output", str(output),
             "--component", "worktree-manager", "--snapshot",
@@ -176,7 +179,8 @@ def prepared(
         ]
         try:
             result = installer.engine.run_owned(
-                command, cwd=Path(provider.anchor) if os.name == "nt" else provider.parent,
+                command,
+                cwd=Path(selected_provider.anchor) if os.name == "nt" else selected_provider.parent,
                 env=_engine_environment(environment),
                 timeout=deadline - time.monotonic(), deadline=deadline,
                 procutil=agent_procutil, construction_fd=None,
