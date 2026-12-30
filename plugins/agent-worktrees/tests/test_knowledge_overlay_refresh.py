@@ -1066,6 +1066,19 @@ def test_git_index_confirms_untracked_fails_closed_on_v4_split_and_sparse(
     idx.write_bytes(bad_body + hashlib.sha1(bad_body).digest())
     assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
 
+    # Unknown mandatory extension ('test', lowercase first byte) with valid checksum -> must fail closed.
+    ext_body = orig[:-20] + b"test" + struct.pack(">I", 0)
+    idx.write_bytes(ext_body + hashlib.sha1(ext_body).digest())
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+    # Tracked descendant nested under .github/copilot/settings.local.json/ -> must fail closed.
+    idx.write_bytes(orig)
+    nested = repo / ".github" / "copilot" / "settings.local.json" / "tracked-child.json"
+    nested.parent.mkdir(parents=True, exist_ok=True)
+    nested.write_text("{}\n", encoding="utf-8")
+    _git(repo, "add", "-f", ".github/copilot/settings.local.json/tracked-child.json")
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
 
 def test_collect_managed_checkouts_runs_multi_anchor_discovery_in_parallel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

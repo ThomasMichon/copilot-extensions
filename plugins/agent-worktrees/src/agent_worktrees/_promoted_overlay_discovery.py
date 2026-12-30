@@ -124,6 +124,7 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
         return False
     fixed_hdr = 40 + oid_len + 2  # 10*4-byte stat fields + oid + 2-byte flags (62 for SHA-1, 74 for SHA-256)
     normalized = rel_posix.lower()
+    descendant_prefix = normalized + "/"
     parts = normalized.split("/")
     blocked = {normalized, *("/".join(parts[:depth]) + "/" for depth in range(1, len(parts)))}
     offset = 12
@@ -144,7 +145,7 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
             entry_path = data[offset:nul].decode("utf-8", errors="strict").lower()
         except UnicodeDecodeError:
             return False
-        if entry_path in blocked:
+        if entry_path in blocked or entry_path.startswith(descendant_prefix):
             return False
         # DIRC v2/v3 pads each entry with 1..8 NUL bytes to an 8-byte boundary from entry_start.
         entry_len = (nul - entry_start) + 1
@@ -152,13 +153,15 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
         offset = entry_start + entry_len + pad
         if offset > payload_end:
             return False
-    # Validate extension headers after entries; refuse split-index ('link') or sparse ('sdir').
+    # Validate extension headers after entries; per gitformat-index, only extensions
+    # starting with 'A'-'Z' are optional; all other signatures (e.g. 'link', 'sdir',
+    # unknown mandatory extensions) must fail closed to authoritative git ls-files.
     while offset < payload_end:
         if offset + 8 > payload_end:
             return False
         sig = data[offset : offset + 4]
         ext_size = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
-        if sig in (b"link", b"sdir"):
+        if not (0x41 <= sig[0] <= 0x5A):
             return False
         offset += 8 + ext_size
         if offset > payload_end:
