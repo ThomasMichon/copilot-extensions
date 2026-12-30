@@ -134,12 +134,19 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
             return False
         flags = struct.unpack(">H", data[offset + fixed_hdr - 2 : offset + fixed_hdr])[0]
         offset += fixed_hdr
-        if version == 3 and (flags & 0x4000):
-            if offset + 2 > payload_end:
+        if flags & 0x4000:
+            if version != 3 or offset + 2 > payload_end:
+                return False
+            ext_flags = struct.unpack(">H", data[offset : offset + 2])[0]
+            if ext_flags & ~0x6000:
                 return False
             offset += 2
         nul = data.find(b"\x00", offset, payload_end)
         if nul < 0:
+            return False
+        name_len = flags & 0x0FFF
+        actual_len = nul - offset
+        if (actual_len < 0x0FFF) if name_len == 0x0FFF else (actual_len != name_len):
             return False
         try:
             entry_path = data[offset:nul].decode("utf-8", errors="strict").lower()
@@ -150,9 +157,10 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
         # DIRC v2/v3 pads each entry with 1..8 NUL bytes to an 8-byte boundary from entry_start.
         entry_len = (nul - entry_start) + 1
         pad = (8 - (entry_len % 8)) % 8
-        offset = entry_start + entry_len + pad
-        if offset > payload_end:
+        next_offset = entry_start + entry_len + pad
+        if next_offset > payload_end or any(data[nul:next_offset]):
             return False
+        offset = next_offset
     # Validate extension headers after entries; per gitformat-index, only extensions
     # starting with 'A'-'Z' are optional; all other signatures (e.g. 'link', 'sdir',
     # unknown mandatory extensions) must fail closed to authoritative git ls-files.

@@ -1071,6 +1071,35 @@ def test_git_index_confirms_untracked_fails_closed_on_v4_split_and_sparse(
     idx.write_bytes(ext_body + hashlib.sha1(ext_body).digest())
     assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
 
+    # Entry with mismatched 12-bit pathname length (valid checksum) -> must fail closed.
+    name_bytes = b".github/copilot/settings.local.jsonX\x00"
+    pad = (8 - ((62 + len(name_bytes)) % 8)) % 8
+    mismatched_body = (
+        struct.pack(">4sII", b"DIRC", 2, 1)
+        + b"\x00" * 60 + struct.pack(">H", len(name_bytes) - 2) + name_bytes + b"\x00" * pad
+    )
+    idx.write_bytes(mismatched_body + hashlib.sha1(mismatched_body).digest())
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+    # DIRC v3 entry with unsupported reserved extended flag bit 0x0001 -> must fail closed.
+    ok_name = b"readme.txt\x00"
+    v3_pad = (8 - ((64 + len(ok_name)) % 8)) % 8
+    v3_bad_ext = (
+        struct.pack(">4sII", b"DIRC", 3, 1)
+        + b"\x00" * 60 + struct.pack(">HH", 0x4000 | (len(ok_name) - 1), 0x0001) + ok_name + b"\x00" * v3_pad
+    )
+    idx.write_bytes(v3_bad_ext + hashlib.sha1(v3_bad_ext).digest())
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+    # DIRC v2 entry with extended flag bit 0x4000 set -> must fail closed.
+    v2_pad = (8 - ((62 + len(ok_name)) % 8)) % 8
+    v2_bad_flag = (
+        struct.pack(">4sII", b"DIRC", 2, 1)
+        + b"\x00" * 60 + struct.pack(">H", 0x4000 | (len(ok_name) - 1)) + ok_name + b"\x00" * v2_pad
+    )
+    idx.write_bytes(v2_bad_flag + hashlib.sha1(v2_bad_flag).digest())
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
     # Tracked descendant nested under .github/copilot/settings.local.json/ -> must fail closed.
     idx.write_bytes(orig)
     nested = repo / ".github" / "copilot" / "settings.local.json" / "tracked-child.json"
