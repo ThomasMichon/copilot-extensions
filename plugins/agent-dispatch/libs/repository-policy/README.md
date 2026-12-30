@@ -64,9 +64,16 @@ legacy probe's meaning or turn its preflight answer into launch permission.
 
 `repository_policy.receiving` owns that explicit adapter:
 `require_receiving_policy(path, context)` checks fresh canonical policy, while
-`build_receiving_policy_check(workspace, context, text_transport=False)` returns
-the isolated command and stdin archive for an existing transport. Text-only
-adapters select bounded base64 rather than reinterpret ZIP bytes as text.
+`build_receiving_policy_check(workspace, context, text_transport=False, allow_shell_snapshot=False)`
+returns the isolated command and stdin archive for an existing transport.
+Text-only adapters select bounded base64 rather than reinterpret ZIP bytes as
+text. When `allow_shell_snapshot=True` is opted in for Python-free slim Linux
+container guests, the command falls back to a read-only POSIX `sh` snapshot
+collector (`repository_policy.receiving_snapshot`) only when `python3` is absent
+or unrunnable, and `resolve_receiving_policy_output(output, context)` evaluates
+the bounded ASCII snapshot on the host with the exact same canonical parser and
+base/overlay merge rules (capping each policy file at 256 KiB and failing closed
+on symlinks in checked policy paths).
 The context is the selected execution owner's validated scope carried across
 its admitted transport, not ambient guest JSON or proof of permission.
 
