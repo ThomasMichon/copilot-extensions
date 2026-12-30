@@ -909,6 +909,7 @@ def main(
     ap.add_argument("--backend", choices=("native-acp",) if legacy else ("native-acp", "sdk"),
                     default="native-acp")
     ap.add_argument("--attempt-directory", default=None)
+    ap.add_argument("--startup-manifest", default=None)
     ap.add_argument("--startup-commit-pipe", action="store_true")
     ap.add_argument(
         "--lifetime-policy", choices=lifetime_policies,
@@ -958,6 +959,7 @@ def main(
                 child_argv, session_id=args.session_id, attempt_directory=args.attempt_directory,
                 state_file=args.state_file, cwd=args.cwd, port=args.port, ws_port=args.ws_port,
                 policy_context=args.repository_policy_context,
+                **({"startup_manifest": args.startup_manifest} if args.startup_manifest is not None else {}),
             ))
             return 128 - result if os.name == "posix" and result < 0 else result
         finally:
@@ -967,6 +969,8 @@ def main(
         ap.error("an explicitly supplied headed receiver requires headed execution")
     if lifetime_policy == "cli" or args.attempt_directory is not None:
         ap.error("cli lifetime and attempt directory require headed execution")
+    if args.startup_manifest is not None:
+        ap.error("pre-admitted startup manifest requires headed execution")
 
     try:
         asyncio.run(run(

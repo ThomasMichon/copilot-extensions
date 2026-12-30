@@ -37,12 +37,21 @@ from __future__ import annotations
 import dataclasses
 import logging
 from pathlib import Path
+from typing import Any
 
-from . import retained_record_writer, sessions, tracking, tracking_write
+from . import (
+    retained_record_writer,
+    sessions,
+    tracking,
+    tracking_lifecycle,
+    tracking_write,
+)
 from .execution_spaces import ExecutionSpaceError, require_project_record_mutation
 
 
-def _conclude_session_result(record, raw_worktree_id: str, session_id: str) -> dict:
+def _conclude_session_result(
+    record: tracking.WorktreeRecord, raw_worktree_id: str, session_id: str,
+) -> dict[str, Any]:
     entry = record.session_entry(session_id)
     return {
         "worktree_id": record.worktree_id or raw_worktree_id,
@@ -54,7 +63,7 @@ def _conclude_session_result(record, raw_worktree_id: str, session_id: str) -> d
     }
 
 
-def apply_session_conclude(args: dict) -> dict:
+def apply_session_conclude(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``session_conclude`` verb. Mirrors the former
     ``session_tracking_cli.cmd_conclude_session`` transaction exactly
     (including its post-save reload, kept for behavior parity). Returns
@@ -82,7 +91,9 @@ def apply_session_conclude(args: dict) -> dict:
     handoff_token = args.get("handoff_token")
     only_if_active = bool(args.get("only_if_active"))
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             require_project_record_mutation(record)
@@ -125,10 +136,10 @@ def apply_session_conclude(args: dict) -> dict:
                     "error": "lifecycle",
                     "message": "Session claim recovery refused: claim release is reserved or unverified.",
                 }
-            tracking.conclude_session(
+            tracking_lifecycle.conclude_session(
                 record, session_id, state=state, handoff_token=handoff_token, save=False,
             )
-        except (tracking.SessionLifecycleError, ValueError) as exc:
+        except (tracking_lifecycle.SessionLifecycleError, ValueError) as exc:
             return {"error": "lifecycle", "message": str(exc)}
         tracking.save_record(record, yaml_path)
 
@@ -136,7 +147,7 @@ def apply_session_conclude(args: dict) -> dict:
     return {"ok": True, **_conclude_session_result(record, worktree_id, session_id)}
 
 
-def apply_session_link_succession(args: dict) -> dict:
+def apply_session_link_succession(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``session_link_succession`` verb. Mirrors the
     former ``session_tracking_cli.cmd_link_succession`` transaction
     exactly (including its post-save reload, kept for behavior parity)."""
@@ -147,7 +158,9 @@ def apply_session_link_succession(args: dict) -> dict:
     predecessor_state = args.get("predecessor_state", "handed-off")
     handoff_token = args.get("handoff_token")
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             retained_record_writer.require_record(record)
@@ -172,7 +185,7 @@ def apply_session_link_succession(args: dict) -> dict:
         # other mechanism.
         prior_head = record.resolved_head_session
         try:
-            tracking.link_succession(
+            tracking_lifecycle.link_succession(
                 record,
                 predecessor_id,
                 successor_id,
@@ -180,11 +193,11 @@ def apply_session_link_succession(args: dict) -> dict:
                 handoff_token=handoff_token,
                 save=False,
             )
-        except tracking.SessionLifecycleError as exc:
+        except tracking_lifecycle.SessionLifecycleError as exc:
             return {"error": "lifecycle", "message": str(exc)}
         tracking.save_record(record, yaml_path)
         if prior_head != successor_id:
-            tracking.record_pr_claims_reassigned(
+            tracking_lifecycle.record_pr_claims_reassigned(
                 record,
                 predecessor_session_id=prior_head or predecessor_id,
                 successor_session_id=successor_id,
@@ -208,7 +221,7 @@ tracking_write.register_verb("session_conclude", apply_session_conclude, version
 tracking_write.register_verb("session_link_succession", apply_session_link_succession, version=2)
 
 
-def apply_resolve_handoff_successor(args: dict) -> dict:
+def apply_resolve_handoff_successor(args: dict[str, Any]) -> dict[str, Any]:
     """Registered as the ``session_resolve_handoff_successor`` verb --
     the retroactive-registration repair for issue #4557: a terminal
     (``kind`` in ``tracking.MANAGED_KINDS``, ``status`` finalized/complete/
@@ -248,7 +261,9 @@ def apply_resolve_handoff_successor(args: dict) -> dict:
     linked_at = args.get("linked_at")
     expected_worktree_path = args.get("expected_worktree_path")
 
-    with tracking._RecordLock(yaml_path, require_sidecar=True):
+    from . import fast_launch_guard
+
+    with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
         record = tracking.load_record(yaml_path)
         try:
             require_project_record_mutation(record)
@@ -317,13 +332,13 @@ def apply_resolve_handoff_successor(args: dict) -> dict:
             )
         )
         try:
-            tracking.link_handoff(
+            tracking_lifecycle.link_handoff(
                 record, handoff_token, successor_id, linked_at=event_at, save=False,
             )
-            tracking.conclude_session(
+            tracking_lifecycle.conclude_session(
                 record, successor_id, state="concluded", save=False,
             )
-        except tracking.SessionLifecycleError as exc:
+        except tracking_lifecycle.SessionLifecycleError as exc:
             return {"error": "lifecycle", "message": str(exc)}
         tracking.save_record(record, yaml_path)
         # Deliberately NOT tracking.record_pr_claims_reassigned() here: this

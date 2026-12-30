@@ -5,7 +5,7 @@
   both headed CLI and headless SDK/ACP Copilot sessions.
 - **Scope:** leaf (session-hosting foundation within [agent-fabric](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-29
 - **Reality docs:** [`plugins/agent-remote-driver/README.md`](../../../plugins/agent-remote-driver/README.md) ·
   [`plugins/agent-bridge/docs/architecture.md`](../../../plugins/agent-bridge/docs/architecture.md) ·
   [`docs/INVARIANTS.md`](../../../docs/INVARIANTS.md)
@@ -34,6 +34,15 @@ separate `live-sessions` architecture (`docs/COMPATIBILITY.md`).
 - **Minimal standalone footprint:** Ships with minimal dependencies so SSH hosts,
   containers, and Codespaces can host durable sessions without installing the
   full control-plane UI ([runtime-assembly](../../plugin-services/runtime-assembly/README.md)).
+- **Fast cached headed startup & sanitized refusal:** Headed execution reuses a
+  content-addressed Session Host runtime bundle cached outside removable
+  installation slots and verified against its trusted digest and interpreter
+  identity, avoiding per-launch bundle rebuilds and redundant support probes.
+  Pre-admitted launches bind their attempt, exact session, workspace, and
+  command through an explicit one-shot handoff without a blocking multi-process
+  admit callback loop or inherited environment state; legacy startup admission
+  callbacks surface bounded, allowlisted refusal reasons without leaking local
+  identifiers.
 
 ## Non-Goals / Boundaries
 

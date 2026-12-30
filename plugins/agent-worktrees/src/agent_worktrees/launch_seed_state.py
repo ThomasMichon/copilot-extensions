@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
@@ -17,6 +18,18 @@ from . import launch_admission, locks, status_monitor_runtime, tracking, trackin
 from . import terminal_pair_progress
 from .execution_spaces import ExecutionSpaceError, require_project_record_mutation
 from .worktree_status_daemon import _is_safe_identity_token
+
+_local_launch_custody: ContextVar[bool] = ContextVar("local_launch_custody", default=False)
+
+
+@contextmanager
+def local_launch_custody() -> Iterator[None]:
+    """Execute launch-critical CAS/receipt verbs directly under local file locks."""
+    token = _local_launch_custody.set(True)
+    try:
+        yield
+    finally:
+        _local_launch_custody.reset(token)
 
 
 class NativeSeedTransportError(ValueError):
@@ -367,6 +380,16 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
         min_version = max(min_version, 7)
     if verb == "launch_seed_stage" and args.get("creation_snapshot") is not None:
         min_version = max(min_version, 8)
+    if _local_launch_custody.get():
+        result = tracking_write.run_direct(verb, args, reason="launch-critical-local-custody")
+        if result.get("error") in {
+            "execution_space", "launch_admission",
+            "repository-agent-exposure-invalid", "repository-agent-exposure-denied",
+        }:
+            raise ValueError(result["message"])
+        if result.get("error") == "native_transport":
+            raise NativeSeedTransportError(result["message"])
+        return result
     enabled = status_monitor_runtime._status_monitor_enabled()
 
     def _is_live_incompatible(data: dict[str, Any] | None) -> bool:
