@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
 import stat
-from typing import TYPE_CHECKING, Any, Callable, cast
+from typing import TYPE_CHECKING, Any, Callable, Mapping, cast
 
 if TYPE_CHECKING:
     import ctypes
@@ -48,44 +49,36 @@ class WindowsPrivacy:
             _fields_ = [("count", w.DWORD), ("used", w.DWORD), ("free", w.DWORD)]
 
         self.Attributes, self.AclInfo = Attributes, AclInfo
-        signatures: tuple[tuple[Any, str, list[Any], Any], ...] = (
-            (self.kernel, "GetCurrentProcess", [], w.HANDLE),
-            (self.kernel, "CloseHandle", [w.HANDLE], w.BOOL),
-            (self.kernel, "LocalFree", [w.LPVOID], w.LPVOID),
-            (self.kernel, "CreateDirectoryW", [w.LPCWSTR, c.POINTER(Attributes)], w.BOOL),
-            (self.kernel, "CreateFileW",
-             [w.LPCWSTR, w.DWORD, w.DWORD, c.POINTER(Attributes), w.DWORD, w.DWORD, w.HANDLE], w.HANDLE),
-            (self.security, "OpenProcessToken", [w.HANDLE, w.DWORD, c.POINTER(w.HANDLE)], w.BOOL),
-            (self.security, "GetTokenInformation",
-             [w.HANDLE, c.c_int, w.LPVOID, w.DWORD, c.POINTER(w.DWORD)], w.BOOL),
-            (self.security, "ConvertSidToStringSidW", [w.LPVOID, c.POINTER(w.LPWSTR)], w.BOOL),
-            (self.security, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-             [w.LPCWSTR, w.DWORD, c.POINTER(w.LPVOID), w.LPVOID], w.BOOL),
-            (self.security, "GetSecurityInfo",
-             [w.HANDLE, c.c_int, w.DWORD, c.POINTER(w.LPVOID), w.LPVOID,
-              c.POINTER(w.LPVOID), w.LPVOID, c.POINTER(w.LPVOID)], w.DWORD),
-            (self.security, "GetSecurityDescriptorControl",
-             [w.LPVOID, c.POINTER(w.WORD), c.POINTER(w.DWORD)], w.BOOL),
-            (self.security, "GetAclInformation", [w.LPVOID, w.LPVOID, w.DWORD, c.c_int], w.BOOL),
-            (self.security, "GetAce", [w.LPVOID, w.DWORD, c.POINTER(w.LPVOID)], w.BOOL),
-        )
-        for dll, name, arguments, result in signatures:
+        k, s, P, L, D, B, H = self.kernel, self.security, c.POINTER, w.LPVOID, w.DWORD, w.BOOL, w.HANDLE
+        for dll, name, arguments, result in (
+            (k, "GetCurrentProcess", [], H), (k, "CloseHandle", [H], B), (k, "LocalFree", [L], L),
+            (k, "CreateDirectoryW", [w.LPCWSTR, P(Attributes)], B),
+            (k, "CreateFileW", [w.LPCWSTR, D, D, P(Attributes), D, D, H], H),
+            (s, "OpenProcessToken", [H, D, P(H)], B),
+            (s, "GetTokenInformation", [H, c.c_int, L, D, P(D)], B),
+            (s, "ConvertSidToStringSidW", [L, P(w.LPWSTR)], B),
+            (s, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w.LPCWSTR, D, P(L), L], B),
+            (s, "GetSecurityInfo", [H, c.c_int, D, P(L), L, P(L), L, P(L)], D),
+            (s, "GetSecurityDescriptorControl", [L, P(w.WORD), P(D)], B),
+            (s, "GetAclInformation", [L, L, D, c.c_int], B),
+            (s, "GetAce", [L, D, P(L)], B),
+        ):
             method = getattr(dll, name)
             method.argtypes, method.restype = arguments, result
-        token = w.HANDLE()
-        if not self.security.OpenProcessToken(self.kernel.GetCurrentProcess(), 8, c.byref(token)):
+        token = H()
+        if not s.OpenProcessToken(k.GetCurrentProcess(), 8, c.byref(token)):
             raise c.WinError(c.get_last_error())
         try:
-            size = w.DWORD()
-            self.security.GetTokenInformation(token, 1, None, 0, c.byref(size))
+            size = D()
+            s.GetTokenInformation(token, 1, None, 0, c.byref(size))
             if c.get_last_error() != 122 or not 0 < size.value <= 65536:
                 raise OSError("diagnostic TokenUser could not be read")
-            buffer = c.create_string_buffer(size.value)
-            if not self.security.GetTokenInformation(token, 1, buffer, size, c.byref(size)):
+            buf = c.create_string_buffer(size.value)
+            if not s.GetTokenInformation(token, 1, buf, size, c.byref(size)):
                 raise c.WinError(c.get_last_error())
-            self.account = self.sid(c.cast(buffer, c.POINTER(w.LPVOID)).contents.value)
+            self.account = self.sid(c.cast(buf, P(L)).contents.value)
         finally:
-            self.kernel.CloseHandle(token)
+            k.CloseHandle(token)
 
     def sid(self, pointer: int | ctypes.c_void_p | None) -> str | None:
         c, w = self.c, self.w
@@ -99,37 +92,33 @@ class WindowsPrivacy:
 
     def descriptor(self) -> ctypes.c_void_p:
         c, w = self.c, self.w
-        descriptor = w.LPVOID()
+        desc = w.LPVOID()
         sddl = f"O:{self.account}D:P(A;OICI;FA;;;{self.account})"
-        if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl, 1, c.byref(descriptor), None,
-        ):
+        if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(desc), None):
             raise c.WinError(c.get_last_error())
-        return cast("ctypes.c_void_p", descriptor)
+        return cast("ctypes.c_void_p", desc)
 
     def validate(self, handle: int, directory: bool) -> None:
-        c, w = self.c, self.w
-        owner, dacl, descriptor = w.LPVOID(), w.LPVOID(), w.LPVOID()
-        code = self.security.GetSecurityInfo(
-            handle, 1, 5, c.byref(owner), None, c.byref(dacl), None, c.byref(descriptor),
-        )
+        c, w, s = self.c, self.w, self.security
+        owner, dacl, desc = w.LPVOID(), w.LPVOID(), w.LPVOID()
+        code = s.GetSecurityInfo(handle, 1, 5, c.byref(owner), None, c.byref(dacl), None, c.byref(desc))
         if code:
             raise c.WinError(code)
         try:
             if not owner or self.sid(owner) != self.account or not dacl:
                 raise PermissionError("diagnostics require TokenUser ownership and a private DACL")
-            control, revision = w.WORD(), w.DWORD()
-            if not self.security.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision)):
+            ctrl, rev = w.WORD(), w.DWORD()
+            if not s.GetSecurityDescriptorControl(desc, c.byref(ctrl), c.byref(rev)):
                 raise c.WinError(c.get_last_error())
-            if directory and not control.value & 0x1000:
+            if directory and not ctrl.value & 0x1000:
                 raise PermissionError("diagnostic directory DACL must be protected")
             info = self.AclInfo()
-            if not self.security.GetAclInformation(dacl, c.byref(info), c.sizeof(info), 2):
+            if not s.GetAclInformation(dacl, c.byref(info), c.sizeof(info), 2):
                 raise c.WinError(c.get_last_error())
             access = 0
-            for index in range(info.count):
+            for idx in range(info.count):
                 ace = w.LPVOID()
-                if not self.security.GetAce(dacl, index, c.byref(ace)):
+                if not s.GetAce(dacl, idx, c.byref(ace)):
                     raise c.WinError(c.get_last_error())
                 kind, flags = c.string_at(ace, 2)
                 mask = c.cast(ace.value + 4, c.POINTER(w.DWORD)).contents.value
@@ -139,40 +128,39 @@ class WindowsPrivacy:
             if access & 0x1F01FF != 0x1F01FF:
                 raise PermissionError("diagnostic DACL must grant TokenUser full access")
         finally:
-            self.kernel.LocalFree(descriptor)
+            self.kernel.LocalFree(desc)
 
     def mkdir(self, path: PathInput) -> None:
-        c = self.c
-        descriptor = self.descriptor()
+        c, k = self.c, self.kernel
+        desc = self.descriptor()
         try:
-            attributes = self.Attributes(c.sizeof(self.Attributes), descriptor, False)
-            if not self.kernel.CreateDirectoryW(_native(path), c.byref(attributes)):
-                if c.get_last_error() != 183:
-                    raise c.WinError(c.get_last_error())
+            attr = self.Attributes(c.sizeof(self.Attributes), desc, False)
+            if not k.CreateDirectoryW(_native(path), c.byref(attr)) and c.get_last_error() != 183:
+                raise c.WinError(c.get_last_error())
         finally:
-            self.kernel.LocalFree(descriptor)
-        handle = self.kernel.CreateFileW(_native(path), 0x20000, 7, None, 3, 0x2200000, None)
+            k.LocalFree(desc)
+        handle = k.CreateFileW(_native(path), 0x20000, 7, None, 3, 0x2200000, None)
         if handle == c.c_void_p(-1).value:
             raise c.WinError(c.get_last_error())
         try:
             self.validate(handle, True)
         finally:
-            self.kernel.CloseHandle(handle)
+            k.CloseHandle(handle)
 
     def open(self, path: PathInput, create: bool) -> int:
         import msvcrt
 
-        c = self.c
-        descriptor = self.descriptor() if create else None
+        c, k = self.c, self.kernel
+        desc = self.descriptor() if create else None
         try:
-            attributes = self.Attributes(c.sizeof(self.Attributes), descriptor, False) if create else None
-            handle = self.kernel.CreateFileW(
+            attr = self.Attributes(c.sizeof(self.Attributes), desc, False) if create else None
+            handle = k.CreateFileW(
                 _native(path), 0xC0020000 if create else 0x80020000, 7,
-                c.byref(attributes) if attributes else None, 1 if create else 3, 0x200080, None,
+                c.byref(attr) if attr else None, 1 if create else 3, 0x200080, None,
             )
         finally:
-            if descriptor:
-                self.kernel.LocalFree(descriptor)
+            if desc:
+                k.LocalFree(desc)
         if handle == c.c_void_p(-1).value:
             raise c.WinError(c.get_last_error())
         try:
@@ -195,6 +183,11 @@ def windows() -> WindowsPrivacy:
     return _windows
 
 
+def _posix_private(value: os.stat_result, label: str) -> None:
+    if os.name != "nt" and (value.st_uid != cast(Callable[[], int], getattr(os, "getuid"))() or value.st_mode & 0o077):
+        raise PermissionError(label)
+
+
 def private_directory(path: PathInput, create: bool = False) -> Path:
     path = Path(path)
     ordinary(path)
@@ -207,8 +200,7 @@ def private_directory(path: PathInput, create: bool = False) -> Path:
     value = path.lstat()
     if not stat.S_ISDIR(value.st_mode):
         raise PermissionError("diagnostics require an ordinary directory")
-    if os.name != "nt" and (value.st_uid != cast(Callable[[], int], getattr(os, "getuid"))() or value.st_mode & 0o077):
-        raise PermissionError("diagnostics require a user-owned 0700 directory")
+    _posix_private(value, "diagnostics require a user-owned 0700 directory")
     ordinary(path)
     return path
 
@@ -216,22 +208,18 @@ def private_directory(path: PathInput, create: bool = False) -> Path:
 def open_file(path: PathInput, create: bool = False) -> int:
     path = Path(path)
     ordinary(path)
-    before = path.lstat() if not create else None
-    if os.name == "nt":
-        fd = windows().open(path, create)
-    else:
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY
-        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    before = None if create else path.lstat()
+    fd = windows().open(path, create) if os.name == "nt" else os.open(
+        path, (os.O_RDWR | os.O_CREAT | os.O_EXCL if create else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0), 0o600,
+    )
     try:
-        value = os.fstat(fd)
+        v = os.fstat(fd)
         ordinary(path)
-        named = path.lstat()
-        if (not stat.S_ISREG(value.st_mode) or value.st_nlink != 1
-                or (value.st_dev, value.st_ino) != (named.st_dev, named.st_ino)
-                or (before is not None and (before.st_dev, before.st_ino) != (value.st_dev, value.st_ino))):
+        n = path.lstat()
+        if (not stat.S_ISREG(v.st_mode) or v.st_nlink != 1 or (v.st_dev, v.st_ino) != (n.st_dev, n.st_ino)
+                or (before is not None and (before.st_dev, before.st_ino) != (v.st_dev, v.st_ino))):
             raise PermissionError("diagnostic file identity is not ordinary and exclusive")
-        if os.name != "nt" and (value.st_uid != cast(Callable[[], int], getattr(os, "getuid"))() or value.st_mode & 0o077):
-            raise PermissionError("diagnostic files require user-only access")
+        _posix_private(v, "diagnostic files require user-only access")
         return fd
     except BaseException:
         os.close(fd)
@@ -240,15 +228,10 @@ def open_file(path: PathInput, create: bool = False) -> int:
 
 def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
     """Write redacted caller evidence, keeping only complete lines in the stderr tail."""
-    if not tail:
-        with os.fdopen(open_file(path, create=True), "w", encoding="utf-8") as handle:
-            handle.write(text[:4096] + "\n")
-        return
-    data = (text + "\n").encode("utf-8")
-    if len(data) > 4096:
-        # Include the preceding byte so a line starting exactly at the budget is kept.
+    data = (text + "\n").encode("utf-8") if tail else (text[:4096] + "\n").encode("utf-8")
+    if tail and len(data) > 4096:
         data = data[-4097:].partition(b"\n")[2]
-    with os.fdopen(open_file(path, create=True), "wb") as handle:
+    with os.fdopen(open_file(path, True), "wb") as handle:
         handle.write(data)
 
 
@@ -275,3 +258,117 @@ def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
             kept.append(record)
         omit_value = is_header
     return "\n".join(kept)
+
+
+_WHEEL_PHASE = re.compile(
+    r"(?m)^Source wheel phase: phase="
+    r"(source-selection|retention|payload-snapshot|preparation|acquisition|offline)"
+    r" state=(starting|completed|failed)\b"
+)
+_INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
+_SKIP_LINE = re.compile(
+    r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
+    r"|Traceback \(most recent call last\):\s*"
+    r"|(?:authorization\s*:|http\.extraheader\s*=)\s*\*\*\*)$",
+    re.I,
+)
+_TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
+_P = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|/(?:[^/\s\"'<>|]+/)+)"
+_LOCAL_PATH = re.compile(
+    rf"""(?:"{_P}[^"]*"|'{_P}[^']*'|(?:\\\\\?\\)?[A-Za-z]:[/\\][^\s"'<>|]+|\\\\[^\s"'<>|]+|(?<![A-Za-z0-9_.:/+-])/(?:[A-Za-z0-9._~-]+/)+[^\s"'<>|]*)"""
+)
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _extract_safe_lines(lines: list[str]) -> list[str]:
+    kept: list[str] = []
+    skip_src = False
+    for line in lines:
+        if _TB_FRAME.match(line):
+            skip_src = True
+            continue
+        if skip_src:
+            skip_src = False
+            if line.startswith((" ", "\t")):
+                continue
+        s = line.strip()
+        if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
+            continue
+        safe = " ".join(_LOCAL_PATH.sub("<path>", _CTRL.sub(" ", s)).split())
+        if safe:
+            kept.append(safe)
+    return kept
+
+
+def _attach_diagnostic(result: dict[str, Any], sources: tuple[list[str], ...]) -> None:
+    caller = result.get("caller_output")
+    if not isinstance(caller, dict):
+        return
+    budget = min(512, 3584 - len(json.dumps({"installer_diagnostics": result})) - 24)
+    if budget < 16:
+        return
+    kept: list[str] = []
+    for lines in sources:
+        if lines and (kept := _extract_safe_lines(lines)):
+            break
+    sel: list[str] = []
+    for item in reversed(kept):
+        cand = "\n".join([item, *sel])
+        if len(json.dumps(cand)) <= budget:
+            sel.insert(0, item)
+        elif not sel:
+            item = item[:budget]
+            while item and len(json.dumps(item)) > budget:
+                item = item[:-max(1, (len(json.dumps(item)) - budget) // 2)]
+            if item:
+                sel.append(item)
+            break
+        else:
+            break
+    if sel:
+        caller["diagnostic"] = "\n".join(sel)
+
+
+def record_caller_output(
+    directory: Path, result: dict[str, Any], prefix: Mapping[str, bytes], *,
+    failed: bool, lines_cls: Any, safe_fn: Callable[[Callable[[str], str], str], str],
+    redactor_fn: Callable[[], Callable[[str], str]],
+) -> dict[str, Any]:
+    """Archive bounded redacted stderr prefix/tail and populate phases and diagnostic."""
+    caller: dict[str, Any] = {"status": "available" if any(prefix.values()) else "empty", "phases": {}}
+    captured: dict[bool, list[str]] = {False: [], True: []}
+    redact: Callable[[str], str] | None = None
+    for channel in ("stdout", "stderr", "stderr_tail") if failed else ("stdout", "stderr"):
+        data = prefix.get(channel, b"")
+        if not data:
+            continue
+        if len(data) > 4096 or not data.endswith(b"\n"):
+            raise ValueError("caller output is not bounded complete-line evidence")
+        text = data.decode("utf-8", errors="replace")
+        if channel == "stdout":
+            if matches := list(_WHEEL_PHASE.finditer(text)):
+                caller["phases"][channel] = {"phase": matches[-1].group(1), "state": matches[-1].group(2)}
+            continue
+        redact = redact or redactor_fn()
+        active, tail = redact, channel == "stderr_tail"
+        lines: list[str] = []
+        rec = lines_cls(lambda t, _r=active, _l=lines: _l.append(safe_fn(_r, t)))
+        rec.feed(stderr_tail_records(text, lines_cls._PREFIX) if tail else text)
+        rec.finish()
+        inst_key = "installer_tail" if tail else "installer"
+        for line in lines:
+            if (m := _WHEEL_PHASE.match(line)) is not None:
+                prev = caller["phases"].get(channel)
+                if prev is None or prev["state"] != "failed" or m.group(2) == "failed":
+                    caller["phases"][channel] = {"phase": m.group(1), "state": m.group(2)}
+            elif (m := _INST_PHASE.match(line)) is not None:
+                caller["phases"][inst_key] = {"phase": m.group(1), "state": "entered"}
+        name = "caller-stderr-tail.log" if tail else "caller-stderr.log"
+        write_caller_stderr(directory / name, "\n".join(lines), tail=tail)
+        caller["stderr_tail_log" if tail else "stderr_log"] = name
+        if failed:
+            captured[tail] = lines
+    result["caller_output"] = caller
+    if failed:
+        _attach_diagnostic(result, (captured[True], captured[False]))
+    return caller

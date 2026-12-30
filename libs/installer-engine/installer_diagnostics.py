@@ -25,8 +25,11 @@ from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping, Protoco
 class _FileAccess(Protocol):
     def open_file(self, path: Path, create: bool = False) -> int: ...
     def private_directory(self, path: Path, create: bool = False) -> Path: ...
-    def write_caller_stderr(self, path: Path, text: str, *, tail: bool) -> None: ...
-    def stderr_tail_records(self, text: str, split_header: re.Pattern[str]) -> str: ...
+    def record_caller_output(
+        self, directory: Path, result: dict[str, Any], prefix: Mapping[str, bytes], *,
+        failed: bool, lines_cls: Any, safe_fn: Callable[[Callable[[str], str], str], str],
+        redactor_fn: Callable[[], Callable[[str], str]],
+    ) -> dict[str, Any]: ...
 
 
 _FILES: _FileAccess | None = None
@@ -74,21 +77,44 @@ def notice(message: str) -> None:
         pass
 
 
+_SCHEMA = "copilot-extensions.installer-diagnostics"
+_ENV = "COPILOT_EXTENSIONS_DIAGNOSTICS_"
+_HEX32 = re.compile("[a-f0-9]{32}")
+_SLUG = re.compile("[a-z][a-z0-9-]{0,63}")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _load_sibling(filename: str, mod_name: str) -> Any:
+    path = Path(__file__).with_name(filename)
+    ordinary(path)
+    spec = cast(ModuleSpec, importlib.util.spec_from_file_location(mod_name, path))
+    module = importlib.util.module_from_spec(spec)
+    cast(Loader, spec.loader).exec_module(module)
+    return module
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate diagnostic metadata key")
+        value[key] = item
+    return value
+
+
 def files() -> _FileAccess:
     global _FILES
     if _FILES is None:
-        path = Path(__file__).with_name("installer_diagnostics_files.py")
-        ordinary(path)
-        spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_installer_diagnostics_files", path))
-        module = importlib.util.module_from_spec(spec)
-        cast(Loader, spec.loader).exec_module(module)
-        _FILES = cast(_FileAccess, module)
+        _FILES = cast(_FileAccess, _load_sibling("installer_diagnostics_files.py", "_installer_diagnostics_files"))
     return _FILES
 
 
 def warn() -> None:
     global _WARNED
-    os.environ["COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING"] = "1"
+    os.environ[_ENV + "MISSING"] = "1"
     try:
         directory = context()
         _record(directory / "missing-diagnostics.json", {"missing_diagnostics": True})
@@ -114,27 +140,25 @@ def diagnostic_root(environment: Mapping[str, str] | None = None) -> Path:
     raw = environment.get("USERPROFILE" if os.name == "nt" else "HOME")
     if not raw or not Path(raw).is_absolute():
         raise ValueError("diagnostics require an absolute per-user home")
-    home = Path(raw)
-    root = home / ".copilot-extensions" / "installer-diagnostics"
+    root = Path(raw) / ".copilot-extensions" / "installer-diagnostics"
     ordinary(root)
     return root
 
 
-def _read_record(path: Path) -> dict[str, Any]:
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        value: dict[str, Any] = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("duplicate diagnostic metadata key")
-            value[key] = item
-        return value
+def _open(path: Path, create: bool = False) -> int:
+    return files().open_file(path, create)
 
-    fd = files().open_file(path)
-    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+
+def _pdir(path: Path, create: bool = False) -> Path:
+    return files().private_directory(path, create)
+
+
+def _read_record(path: Path) -> dict[str, Any]:
+    with os.fdopen(_open(path), "r", encoding="utf-8") as handle:
         text = handle.read(8193)
     if len(text) > 8192:
         raise ValueError("diagnostic metadata exceeds its bound")
-    value = json.loads(text, object_pairs_hook=unique)
+    value = json.loads(text, object_pairs_hook=_unique_pairs)
     if not isinstance(value, dict):
         raise ValueError("diagnostic metadata must be an object")
     return value
@@ -143,44 +167,35 @@ def _read_record(path: Path) -> dict[str, Any]:
 def context(environment: Mapping[str, str] | None = None, *, plugin: str = "agent-worktrees") -> Path:
     environment = os.environ if environment is None else environment
     root = diagnostic_root(environment)
-    attempt = environment.get("COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT", "")
-    if re.fullmatch("[a-f0-9]{32}", attempt) is None:
+    attempt = environment.get(_ENV + "ATTEMPT", "")
+    if _HEX32.fullmatch(attempt) is None:
         raise ValueError("missing installer diagnostic correlation")
     directory = root / attempt
-    files().private_directory(root)
-    files().private_directory(directory)
+    _pdir(root)
+    _pdir(directory)
     receipt = _read_record(directory / "attempt.json")
-    if (receipt.get("schema") != "copilot-extensions.installer-diagnostics"
-            or receipt.get("attempt") != attempt
-            or receipt.get("plugin") != plugin):
+    if receipt.get("schema") != _SCHEMA or receipt.get("attempt") != attempt or receipt.get("plugin") != plugin:
         raise ValueError("installer diagnostics correlation mismatch")
     return directory
 
 
 def _redactor() -> Callable[[str], str]:
-    # Canonical source is packaged beside this standalone helper, not imported
-    # through ambient PYTHONPATH or another installed runtime.
-    path = Path(__file__).with_name("installer_diagnostics_redact.py")
-    ordinary(path)
-    spec = cast(ModuleSpec, importlib.util.spec_from_file_location("_installer_diagnostics_redact", path))
-    module = importlib.util.module_from_spec(spec)
-    cast(Loader, spec.loader).exec_module(module)
-    return cast(Callable[[str], str], module.redact)
+    # Canonical source is packaged beside this standalone helper.
+    return cast(Callable[[str], str], _load_sibling("installer_diagnostics_redact.py", "_installer_diagnostics_redact").redact)
 
 
 def reference() -> dict[str, Any]:
     try:
         directory = context()
         return {"attempt": directory.name, "directory": str(directory),
-                "missing_diagnostics": (os.environ.get("COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING") != "0"
+                "missing_diagnostics": (os.environ.get(_ENV + "MISSING") != "0"
                                         or (directory / "missing-diagnostics.json").exists())}
     except Exception:
         return {"missing_diagnostics": True}
 
 
 def _record(path: Path, document: Mapping[str, Any]) -> None:
-    fd = files().open_file(path, create=True)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(_open(path, True), "w", encoding="utf-8") as handle:
         json.dump(document, handle)
         handle.flush()
         os.fsync(handle.fileno())
@@ -190,27 +205,27 @@ def reserve_launch(
     environment: Mapping[str, str], *, plugin: str = "agent-worktrees",
 ) -> dict[str, str]:
     """Reserve correlation, not evidence that an installer executed."""
-    if re.fullmatch("[a-z][a-z0-9-]{0,63}", plugin) is None:
+    if _SLUG.fullmatch(plugin) is None:
         raise ValueError("invalid installer diagnostic plugin name")
     environment = dict(environment)
     root = diagnostic_root(environment)
     ordinary(root.parent)
     root.parent.mkdir(exist_ok=True)
-    files().private_directory(root, create=True)
+    _pdir(root, True)
     attempt = secrets.token_hex(16)
-    directory = files().private_directory(root / attempt, create=True)
+    directory = _pdir(root / attempt, True)
     _record(directory / "attempt.json", {
-        "schema": "copilot-extensions.installer-diagnostics", "attempt": attempt,
+        "schema": _SCHEMA, "attempt": attempt,
         "plugin": plugin, "attribution": "UNATTRIBUTED",
-        "producer": "launch-request", "started": datetime.now(timezone.utc).isoformat(),
+        "producer": "launch-request", "started": _now(),
     })
     _record(directory / "launch-request.json", {"attempt": attempt, "kind": "launch-request"})
     environment.update({
-        "COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT": attempt,
-        "COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY": str(directory),
-        "COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING": "0",
+        _ENV + "ATTEMPT": attempt,
+        _ENV + "DIRECTORY": str(directory),
+        _ENV + "MISSING": "0",
     })
-    environment.pop("COPILOT_EXTENSIONS_DIAGNOSTICS_WRITER", None)
+    environment.pop(_ENV + "WRITER", None)
     return environment
 
 
@@ -232,13 +247,13 @@ def launch_reference(
             if not path.name.endswith(".start.json"):
                 continue
             identifier = path.name.removesuffix(".start.json")
-            if re.fullmatch("[a-f0-9]{32}", identifier) is None:
+            if _HEX32.fullmatch(identifier) is None:
                 raise ValueError("invalid diagnostic writer name")
             record = _read_record(path)
             if record.get("writer") != identifier:
                 raise ValueError("diagnostic writer mismatch")
             result["installer_entry"] = "observed"
-            with os.fdopen(files().open_file(directory / f"{identifier}.log"), "rb"):
+            with os.fdopen(_open(directory / f"{identifier}.log"), "rb"):
                 pass
             writers.append(identifier)
         if writers:
@@ -263,7 +278,7 @@ def _validate_association(record: Mapping[str, Any], directory: Path) -> None:
         "schema", "attempt", "log_directory", "runtime_root", "runtime_slot",
         "package_version", "runtime_generation", "deployment_manifest_sha256",
     } or (
-        record["schema"] != "copilot-extensions.installer-diagnostics.installation"
+        record["schema"] != _SCHEMA + ".installation"
         or record["attempt"] != directory.name
         or record["log_directory"] != str(directory)
         or not isinstance(record["runtime_root"], str)
@@ -283,15 +298,15 @@ def _validate_association(record: Mapping[str, Any], directory: Path) -> None:
 def associate_installed(installation: Mapping[str, Any]) -> None:
     """Record the lifecycle owner's validated publication, never authorize it."""
     directory = context()
-    identifier = os.environ.get("COPILOT_EXTENSIONS_DIAGNOSTICS_WRITER", "")
-    if re.fullmatch("[a-f0-9]{32}", identifier) is None:
+    identifier = os.environ.get(_ENV + "WRITER", "")
+    if _HEX32.fullmatch(identifier) is None:
         raise ValueError("installation association requires its active diagnostic writer")
     if _read_record(directory / f"{identifier}.start.json").get("writer") != identifier:
         raise ValueError("installation association writer mismatch")
-    with os.fdopen(files().open_file(directory / f"{identifier}.log"), "rb"):
+    with os.fdopen(_open(directory / f"{identifier}.log"), "rb"):
         pass
     record = {
-        "schema": "copilot-extensions.installer-diagnostics.installation",
+        "schema": _SCHEMA + ".installation",
         "attempt": directory.name, "log_directory": str(directory), **installation,
     }
     _validate_association(record, directory)
@@ -305,45 +320,12 @@ def associate_installed(installation: Mapping[str, Any]) -> None:
 
 def phase(name: str) -> None:
     """Fixed phase labels survive missing presentation without exposing inputs."""
-    if re.fullmatch("[a-z][a-z0-9-]{0,63}", name) is None:
+    if _SLUG.fullmatch(name) is None:
         raise ValueError("invalid installer diagnostic phase")
     text = f"Installer phase: {name}"
     if _ACTIVE is not None:
         _ACTIVE.feed("stderr", text + "\n")
     notice(text)
-
-
-_CALLER_PHASE = re.compile(
-    rb"(?m)^Source wheel phase: phase="
-    rb"(source-selection|retention|payload-snapshot|preparation|acquisition|offline)"
-    rb" state=(starting|completed|failed)\b"
-)
-
-
-def _caller_output(directory: Path, prefix: Mapping[str, bytes], *, failed: bool) -> dict[str, Any]:
-    result: dict[str, Any] = {"status": "available" if any(prefix.values()) else "empty", "phases": {}}
-    for channel in ("stdout", "stderr", "stderr_tail") if failed else ("stdout", "stderr"):
-        data = prefix.get(channel, b"")
-        if not data:
-            continue
-        if len(data) > 4096 or not data.endswith(b"\n"):
-            raise ValueError("caller output is not bounded complete-line evidence")
-        if channel != "stderr_tail" and (matches := list(_CALLER_PHASE.finditer(data))):
-            phase, state = matches[-1].groups()
-            result["phases"][channel] = {"phase": phase.decode("ascii"), "state": state.decode("ascii")}
-        if channel == "stdout":
-            continue
-        redact = _redactor()
-        lines: list[str] = []
-        records = Lines(lambda text: lines.append(_safe(redact, text)))
-        text = data.decode("utf-8", errors="replace")
-        tail = channel == "stderr_tail"
-        records.feed(files().stderr_tail_records(text, Lines._PREFIX) if tail else text)
-        records.finish()
-        name = "caller-stderr-tail.log" if tail else "caller-stderr.log"
-        files().write_caller_stderr(directory / name, "\n".join(lines), tail=tail)
-        result["stderr_tail_log" if tail else "stderr_log"] = name
-    return result
 
 
 def complete_launch(
@@ -367,45 +349,48 @@ def complete_launch(
     if output_prefix is not None:
         try:
             failed = outcome != "returned" or native_exit not in (None, 0)
-            result["caller_output"] = _caller_output(directory, output_prefix, failed=failed)
+            files().record_caller_output(
+                directory, result, output_prefix, failed=failed,
+                lines_cls=Lines, safe_fn=_safe, redactor_fn=_redactor,
+            )
         except Exception:
             result["caller_output"] = {"status": "missing"}
-    _record(directory / "launch-result.json", {**result, "finished": datetime.now(timezone.utc).isoformat()})
+    _record(directory / "launch-result.json", {**result, "finished": _now()})
     return result
 
 
 def _initialize() -> tuple[Path, bool]:
-    if os.environ.get("COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT"):
+    if os.environ.get(_ENV + "ATTEMPT"):
         return context(), False
     root = diagnostic_root()
     ordinary(root.parent)
     root.parent.mkdir(exist_ok=True)
-    files().private_directory(root, create=True)
+    _pdir(root, True)
     attempt = secrets.token_hex(16)
-    directory = files().private_directory(root / attempt, create=True)
+    directory = _pdir(root / attempt, True)
     _record(directory / "attempt.json", {
-        "schema": "copilot-extensions.installer-diagnostics", "attempt": attempt,
+        "schema": _SCHEMA, "attempt": attempt,
         "plugin": "agent-worktrees", "attribution": "UNATTRIBUTED", "producer": "python",
-        "started": datetime.now(timezone.utc).isoformat(),
+        "started": _now(),
     })
-    os.environ["COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT"] = attempt
-    os.environ["COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY"] = str(directory)
+    os.environ[_ENV + "ATTEMPT"] = attempt
+    os.environ[_ENV + "DIRECTORY"] = str(directory)
     _prune(root, directory)
     return directory, True
 
 
 def _prune(root: Path, active: Path) -> None:
     for directory in root.iterdir():
-        if directory == active or re.fullmatch("[a-f0-9]{32}", directory.name) is None:
+        if directory == active or _HEX32.fullmatch(directory.name) is None:
             continue
         try:
-            files().private_directory(directory)
+            _pdir(directory)
             if not (directory / "completed.json").is_file():
                 continue
             receipt = _read_record(directory / "attempt.json")
             if (receipt.get("producer") != "python" or receipt.get("plugin") != "agent-worktrees"
                     or receipt.get("attempt") != directory.name
-                    or receipt.get("schema") != "copilot-extensions.installer-diagnostics"):
+                    or receipt.get("schema") != _SCHEMA):
                 continue
             completed = _read_record(directory / "completed.json")
             age = datetime.fromisoformat(completed["completed"]).astimezone(timezone.utc)
@@ -418,7 +403,7 @@ def _prune(root: Path, active: Path) -> None:
                 path.name.replace(".start.json", ".completed.json")).is_file() for path in entries):
                 continue
             for path in entries:
-                os.close(files().open_file(path))
+                os.close(_open(path))
             for path in entries:
                 path.unlink()
             directory.rmdir()
@@ -483,7 +468,7 @@ class Producer:
         self.binary: dict[str, BinaryTee] = {}
         self.redact = _redactor()
         self.lock = threading.RLock()
-        self.output = os.fdopen(files().open_file(directory / f"{identifier}.log", create=True),
+        self.output = os.fdopen(_open(directory / f"{identifier}.log", True),
                                 "w", encoding="utf-8", errors="replace", buffering=1)
         self.lines: dict[str, Lines] = {}
         for name in ("stdout", "stderr", "error"):
@@ -523,7 +508,7 @@ class Producer:
             try:
                 self.sequence += 1
                 record = {
-                    "schema": "copilot-extensions.installer-diagnostics.producer-checkpoint",
+                    "schema": _SCHEMA + ".producer-checkpoint",
                     "writer": self.identifier, "sequence": self.sequence,
                     "channels": channels, "binary": binary,
                 }
@@ -532,7 +517,7 @@ class Producer:
                     raise ValueError("producer checkpoint exceeds its record bound")
                 if self.checkpoints is None:
                     path = self.directory / f"{self.identifier}.producer.pending"
-                    self.checkpoints = os.fdopen(files().open_file(path, create=True), "wb", buffering=0)
+                    self.checkpoints = os.fdopen(_open(path, True), "wb", buffering=0)
                 data = memoryview(payload + b"\n")
                 while data:
                     written = self.checkpoints.write(data)
@@ -673,8 +658,7 @@ def writer(*, announce: bool = False) -> Iterator[Producer | None]:
     if _ACTIVE is not None:
         yield _ACTIVE
         return
-    names = ("COPILOT_EXTENSIONS_DIAGNOSTICS_ATTEMPT", "COPILOT_EXTENSIONS_DIAGNOSTICS_WRITER",
-             "COPILOT_EXTENSIONS_DIAGNOSTICS_DIRECTORY")
+    names = (_ENV + "ATTEMPT", _ENV + "WRITER", _ENV + "DIRECTORY")
     previous = {name: os.environ.get(name) for name in names}
     directory, identifier, producer, owner = None, secrets.token_hex(16), None, False
     original = sys.stdout, sys.stderr
@@ -683,12 +667,12 @@ def writer(*, announce: bool = False) -> Iterator[Producer | None]:
         directory, owner = _initialize()
         parent = previous[names[1]] or ""
         _record(directory / f"{identifier}.start.json", {
-            "writer": identifier, "parent": parent if re.fullmatch("[a-f0-9]{32}", parent) else None,
+            "writer": identifier, "parent": parent if _HEX32.fullmatch(parent) else None,
             "kind": "python-installer" if owner else "retained-installer",
         })
         producer = Producer(directory, identifier)
         os.environ[names[1]] = identifier
-        os.environ["COPILOT_EXTENSIONS_DIAGNOSTICS_MISSING"] = "0"
+        os.environ[_ENV + "MISSING"] = "0"
         if announce and original[1] is not None and os.environ.get("COPILOT_EXTENSIONS_HUMAN_UTF8") != "1":
             notice(f"Installer diagnostics: {directory}")
     except Exception:
@@ -730,7 +714,7 @@ def writer(*, announce: bool = False) -> Iterator[Producer | None]:
         _ACTIVE = None
         if directory is not None and producer is not None:
             try:
-                result = {"exit": outcome, "completed": datetime.now(timezone.utc).isoformat(),
+                result = {"exit": outcome, "completed": _now(),
                           "missing_diagnostics": producer.failed, **(failure or {})}
                 _record(directory / f"{identifier}.completed.json", result)
                 if owner:
@@ -789,7 +773,7 @@ def _partial_preview(
 
 def _validate_checkpoint(record: Mapping[str, Any], identifier: str) -> None:
     if (set(record) != {"schema", "writer", "sequence", "channels", "binary"}
-            or record["schema"] != "copilot-extensions.installer-diagnostics.producer-checkpoint"
+            or record["schema"] != _SCHEMA + ".producer-checkpoint"
             or record["writer"] != identifier or type(record["sequence"]) is not int
             or record["sequence"] < 1 or not isinstance(record["channels"], dict)
             or set(record["channels"]) != {"stdout", "stderr", "error"}
@@ -813,13 +797,13 @@ def _validate_checkpoint(record: Mapping[str, Any], identifier: str) -> None:
 
 def recover_producer_checkpoint(environment: Mapping[str, str], identifier: str) -> dict[str, Any]:
     """Recover a fixed private snapshot; never assert quiescence or retire raw."""
-    if re.fullmatch("[a-f0-9]{32}", identifier) is None:
+    if _HEX32.fullmatch(identifier) is None:
         raise ValueError("invalid producer writer")
     directory = context(environment)
     if _read_record(directory / f"{identifier}.start.json").get("writer") != identifier:
         raise ValueError("producer writer identity mismatch")
     path = directory / f"{identifier}.producer.pending"
-    with os.fdopen(files().open_file(path), "rb") as source:
+    with os.fdopen(_open(path), "rb") as source:
         length = os.fstat(source.fileno()).st_size
         start = max(0, length - (2 * _CHECKPOINT_BOUND + 2))
         source.seek(start)
@@ -835,21 +819,13 @@ def recover_producer_checkpoint(environment: Mapping[str, str], identifier: str)
     if len(payload) > _CHECKPOINT_BOUND:
         raise ValueError("producer checkpoint exceeds its record bound")
 
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate checkpoint key")
-            result[key] = value
-        return result
-
-    record = json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
+    record = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_pairs)
     if not isinstance(record, dict):
         raise ValueError("producer checkpoint must be an object")
     _validate_checkpoint(record, identifier)
     output = directory / f"{identifier}.recovered.{secrets.token_hex(8)}.log"
     redact = _redactor()
-    with os.fdopen(files().open_file(output, create=True), "w", encoding="utf-8") as destination:
+    with os.fdopen(_open(output, True), "w", encoding="utf-8") as destination:
         for channel, state in record["channels"].items():
             preview = _partial_preview(state, record["binary"].get(channel), redact)
             if preview:
@@ -866,7 +842,7 @@ def recover_producer_checkpoint(environment: Mapping[str, str], identifier: str)
 def archive_snapshot(path: Path, destination: TextIO, redact: Callable[[str], str]) -> None:
     """Bounded logical records from a fixed byte count, with split credentials."""
     ordinary(path)
-    with os.fdopen(files().open_file(path), "rb") as handle:
+    with os.fdopen(_open(path), "rb") as handle:
         remaining = os.fstat(handle.fileno()).st_size
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         lines = Lines(lambda line: destination.write(_safe(redact, line) + "\n"))
@@ -892,7 +868,7 @@ def _present_snapshot(path: Path, sink: TextIO) -> bool:
         return False
     try:
         descriptor = sink.fileno()
-        source = os.fdopen(files().open_file(path), "rb")
+        source = os.fdopen(_open(path), "rb")
     except (OSError, ValueError, AttributeError):
         return False
     with source:
@@ -946,37 +922,33 @@ def capture(*, presentation: bool = False) -> Iterator[dict[str, BinaryIO]]:
     streams: list[BinaryIO] = []
     directory = None
     writer = secrets.token_hex(16)
-    try:
-        directory = context()
-        redact = _redactor()
-        for channel in ("stdout", "stderr"):
-            path = directory / f"{writer}.{channel}.raw"
-            fd = files().open_file(path, create=True)
-            streams.append(os.fdopen(fd, "wb", buffering=0))
-        marker = directory / f"{writer}.pending"
-        with os.fdopen(files().open_file(marker, create=True), "w", encoding="utf-8") as handle:
-            handle.write("private raw transport; inherited writers may remain\n")
-    except Exception:
+    def _close_streams() -> None:
         for stream in streams:
             try:
                 stream.close()
             except (OSError, ValueError):
                 warn()
+
+    try:
+        directory = context()
+        redact = _redactor()
+        for channel in ("stdout", "stderr"):
+            streams.append(os.fdopen(_open(directory / f"{writer}.{channel}.raw", True), "wb", buffering=0))
+        with os.fdopen(_open(directory / f"{writer}.pending", True), "w", encoding="utf-8") as handle:
+            handle.write("private raw transport; inherited writers may remain\n")
+    except Exception:
+        _close_streams()
         streams = []
         warn()
     try:
         yield {"stdout": streams[0], "stderr": streams[1]} if streams else {}
     finally:
-        for stream in streams:
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                warn()
+        _close_streams()
         if streams:
             try:
                 # Snapshot lengths, not EOF: retained descendants may append.
                 path = cast(Path, directory) / f"{writer}.log"
-                with os.fdopen(files().open_file(path, create=True), "w", encoding="utf-8") as handle:
+                with os.fdopen(_open(path, True), "w", encoding="utf-8") as handle:
                     for channel in ("stdout", "stderr"):
                         handle.write(f"[{channel}]\n")
                         archive_snapshot(cast(Path, directory) / f"{writer}.{channel}.raw", handle, redact)

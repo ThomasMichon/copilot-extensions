@@ -4731,6 +4731,18 @@ credential headers and their possible values, including chains of headers
 separated by blank records. Records containing only Unicode whitespace or
 replacement characters do not end a credential chain.
 It drops the oldest complete records if redaction exceeds the 4 KiB limit.
+For a failed or interrupted launch, the caller also scans cleaned redacted
+stderr lines (including the cleaned `stderr_tail` after dropping the uncertain
+boundary record) for recognized `Source wheel phase:` (`phases.stderr_tail`,
+retaining explicit `state=failed` over later non-failure markers) and
+`Installer phase:` (`phases.installer` / `phases.installer_tail`) markers
+without overwriting prefix or explicit failure phases, and attaches an optional
+bounded, path- and credential-sanitized `diagnostic` excerpt inside
+`caller_output` (preferring cleaned `stderr_tail` and falling back to `stderr`
+prefix only if the tail yields no safe line; omitting traceback boilerplate and
+omission placeholders, sized to keep both `launch-result.json` and update
+telemetry event details within their serialized bounds; omitted if no safe line
+survives or on success).
 The caller does not archive opaque stdout.
 This evidence is not an
 installer-owned log or proof that the installer entered. The terminal record

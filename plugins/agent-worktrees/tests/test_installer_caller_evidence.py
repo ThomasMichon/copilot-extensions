@@ -13,11 +13,14 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import update_telemetry as ut
 
 import agent_procutil as procutil
 from agent_procutil._output_relay import OutputRelayExitError
 from agent_procutil.streaming import SyncProcessOutput
-from agent_worktrees import installer_diagnostics, installer_run
+from agent_worktrees import installer_diagnostics, installer_run, update_events
+from agent_worktrees import update_runtime as runtime
+from agent_worktrees import update_runtime_plan
 
 
 pytestmark = pytest.mark.real_installer_processes
@@ -375,3 +378,205 @@ def test_strict_final_settlement_records_already_observed_native_exit(
     assert record["native_exit"] == 9
     assert record["relay_exit"] == 1
     assert record["publication"] == "unverified"
+
+
+@pytest.mark.parametrize("marker_order", ["wheel-first", "installer-first"])
+@pytest.mark.parametrize("receipt_matched", [False, True])
+def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe_diagnostic(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+    marker_order: str, receipt_matched: bool,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    events_path = tmp_path / "events.jsonl"
+    run_log = ut.Run(run_id="test-run", events_path=events_path, proc="engine", owner="owner", is_owner=True, enabled=True)
+    monkeypatch.setattr(update_events, "_run", run_log)
+
+    markers = (
+        "Source wheel phase: phase=offline state=failed\n"
+        "Source wheel phase: phase=acquisition state=starting\n"
+        "Installer phase: start\n"
+        if marker_order == "wheel-first"
+        else "Installer phase: start\n"
+        "Source wheel phase: phase=offline state=failed\n"
+        "Source wheel phase: phase=acquisition state=starting\n"
+    )
+    program = (
+        "import sys\n"
+        "sys.stderr.write('Source wheel phase: phase=retention state=starting\\n')\n"
+        "sys.stderr.write('Installer phase: prepare\\n')\n"
+        "sys.stderr.write('install progress\\n' * 400)\n"
+        f"sys.stderr.write({markers!r})\n"
+        "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
+        "sys.stderr.write('RuntimeError: startup probe failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\" and C:/Work/private/f and /tmp/private/f\\n')\n"
+        "sys.stderr.write('Traceback (most recent call last):\\n')\n"
+        "sys.stderr.write('  File \"C:\\\\Users\\\\example\\\\install_source.py\", line 864, in main\\n')\n"
+        "sys.stderr.write('    engine._child(cmd)\\n')\n"
+        "sys.stderr.write(\"subprocess.CalledProcessError: Command ['C:\\\\\\\\Users\\\\\\\\example\\\\\\\\python.exe'] returned non-zero exit status 1.\\n\")\n"
+        "sys.exit(1)\n"
+    )
+    step = update_runtime_plan.RuntimeUpdateStep(
+        name="agent-dispatch",
+        phase="runtime_reconcile",
+        payload=tmp_path,
+        runtime_root=tmp_path / "runtime",
+        environment=private_environment,
+        target_version="1.0.0",
+        argv=(sys.executable, "-I", "-B", "-c", program),
+        deadline_s=15,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.reconcile.runtime_deployed_version",
+        lambda _name, *, root: "1.0.0" if receipt_matched else None,
+    )
+    status = runtime._execute_runtime_step(step)
+    assert status == "installer exited 1"
+
+    root = tmp_path / ".copilot-extensions" / "installer-diagnostics"
+    [record_path] = root.glob("*/launch-result.json")
+    helper = installer_diagnostics._helper()
+    record = helper._read_record(record_path)
+    assert record["plugin"] == "agent-dispatch"
+    assert record["outcome"] == "returned"
+    assert record["native_exit"] == 1
+    assert record["relay_exit"] is None
+    assert record["publication"] == ("receipt-matched" if receipt_matched else "unverified")
+    assert record["installer_entry"] == "missing"
+    assert record["missing_diagnostics"] is True
+
+    caller = record["caller_output"]
+    assert caller["status"] == "available"
+    assert caller["phases"]["stderr"] == {"phase": "retention", "state": "starting"}
+    assert caller["phases"]["stderr_tail"] == {"phase": "offline", "state": "failed"}
+    assert caller["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
+    assert caller["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
+    diagnostic = caller["diagnostic"]
+    assert "RuntimeError: startup probe failed at <path> and <path> and <path>" in diagnostic
+    assert "synthetic-secret" not in diagnostic
+    assert "Alice Smith" not in diagnostic
+    assert "private" not in diagnostic
+    assert "Users" not in diagnostic
+    assert "Traceback" not in diagnostic
+    assert "install_source.py" not in diagnostic
+    assert "engine._child" not in diagnostic
+    assert "invocation diagnostic record omitted" not in diagnostic
+
+    lines = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    diag_events = [item for item in lines if item.get("event") == "info" and "installer_diagnostics" in item.get("details", {})]
+    assert len(diag_events) == 1
+    emitted = diag_events[0]["details"]["installer_diagnostics"]
+    assert emitted["native_exit"] == 1
+    assert emitted["relay_exit"] is None
+    assert emitted["publication"] == ("receipt-matched" if receipt_matched else "unverified")
+    assert emitted["missing_diagnostics"] is True
+    assert emitted["caller_output"]["phases"]["stderr_tail"] == {"phase": "offline", "state": "failed"}
+    assert emitted["caller_output"]["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
+    assert emitted["caller_output"]["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
+    assert "RuntimeError: startup probe failed at <path> and <path> and <path>" in emitted["caller_output"]["diagnostic"]
+
+
+def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    boundary = b"Source wheel phase: phase=offline state=failed\n"
+    ending = b"plain terminal failure\n"
+    # Position the phase line right across the 4096-byte tail boundary with no later phase line.
+    padding = b"p" * (4096 - len(boundary) - len(ending) + 6)
+    data = b"prefix\n" + padding + boundary + ending
+    with (tmp_path / "output").open("wb") as stream:
+        result = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({data!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-logger", output_fd=stream.fileno(),
+        )
+    assert result.rc == 1
+    assert result.diagnostics is not None
+    caller = result.diagnostics["caller_output"]
+    assert "stderr_tail" not in caller["phases"]
+    assert "installer" not in caller["phases"]
+    assert caller["diagnostic"] == "plain terminal failure"
+    assert "installer_tail" not in caller["phases"]
+
+
+def test_unusable_tail_falls_back_to_usable_prefix_diagnostic(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    tb_block = (
+        "Traceback (most recent call last):\n"
+        '  File "C:\\Users\\example\\install_source.py", line 1, in <module>\n'
+        "    main()\n"
+        "subprocess.CalledProcessError: Command ['python.exe'] returned non-zero exit status 1.\n"
+    )
+    payload = "RuntimeError: actual failure\n" + tb_block * 40
+    with (tmp_path / "out-fallback").open("wb") as stream:
+        res = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.write({payload!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert res.rc == 1
+    assert res.diagnostics is not None
+    caller = res.diagnostics["caller_output"]
+    assert "stderr_tail_log" in caller
+    assert caller["diagnostic"] == "RuntimeError: actual failure"
+
+
+def test_diagnostic_excerpt_respects_event_budget_and_omits_unsafe_only_stderr(
+    tmp_path: Path, private_environment: dict[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(installer_diagnostics, "_notify", lambda _message: None)
+    events_path = tmp_path / "budget-events.jsonl"
+    run_log = ut.Run(run_id="budget-run", events_path=events_path, proc="engine", owner="owner", is_owner=True, enabled=True)
+    monkeypatch.setattr(update_events, "_run", run_log)
+
+    # Worst-case JSON expansion: control bytes, backslashes, quotes, and long lines.
+    noisy = (b"\x01\x02\\\"\x07failure-detail " * 200) + b"\n"
+    with (tmp_path / "out-noisy").open("wb") as stream:
+        noisy_res = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.buffer.write({noisy!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-dispatch", output_fd=stream.fileno(),
+        )
+    assert noisy_res.diagnostics is not None
+    update_events.installer_diagnostics("agent-dispatch@copilot-extensions", noisy_res.diagnostics, phase="runtime_reconcile")
+    helper = installer_diagnostics._helper()
+    helper._read_record(Path(noisy_res.diagnostics["directory"]) / "launch-result.json")
+    emitted_lines = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+    assert emitted_lines[-1]["details"] != {"truncated": True}
+    assert "installer_diagnostics" in emitted_lines[-1]["details"]
+    assert "diagnostic" in emitted_lines[-1]["details"]["installer_diagnostics"]["caller_output"]
+
+    # Unsafe/omission-only stderr: no diagnostic excerpt should be invented.
+    unsafe_only = (
+        "Authorization:\n" + "bea" + "rer synthetic-secret\n"
+        "Traceback (most recent call last):\n"
+        '  File "C:\\Users\\example\\install_source.py", line 1, in <module>\n'
+        "    main()\n"
+        "subprocess.CalledProcessError: Command ['python.exe'] returned non-zero exit status 1.\n"
+    )
+    with (tmp_path / "out-unsafe").open("wb") as stream:
+        unsafe_res = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             f"import sys; sys.stderr.write({unsafe_only!r}); sys.exit(1)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-logger", output_fd=stream.fileno(),
+        )
+    assert unsafe_res.diagnostics is not None
+    assert "diagnostic" not in unsafe_res.diagnostics["caller_output"]
+
+    # Exit 0 control: no diagnostic excerpt or stderr_tail_log emitted.
+    with (tmp_path / "out-ok").open("wb") as stream:
+        ok_res = installer_run.run_installer(
+            [sys.executable, "-I", "-B", "-c",
+             "import sys; sys.stderr.write('normal stderr\\n'); sys.exit(0)"],
+            cwd=tmp_path, env=private_environment, deadline_s=10,
+            diagnostics=True, diagnostic_plugin="agent-logger", output_fd=stream.fileno(),
+        )
+    assert ok_res.rc == 0
+    assert ok_res.diagnostics is not None
+    assert "diagnostic" not in ok_res.diagnostics["caller_output"]
+    assert "stderr_tail_log" not in ok_res.diagnostics["caller_output"]

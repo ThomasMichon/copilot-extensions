@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve terminal caller phases and bounded sanitized failure diagnostic excerpts in installer diagnostics",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
