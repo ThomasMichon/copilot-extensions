@@ -74,7 +74,7 @@ def _persisted_docker_context_is_default() -> bool:
         text = config_file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return True
-    except OSError:
+    except (OSError, UnicodeError):
         return False
     try:
         raw = json.loads(text)

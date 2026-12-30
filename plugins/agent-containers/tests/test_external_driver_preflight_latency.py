@@ -212,8 +212,10 @@ def test_persisted_non_default_docker_context_retains_collision_probe(
     )
     assert _docker_availability.local_docker_daemon_unavailable() is False
 
-    # Malformed config.json also fails safe (retains Docker probe).
+    # Malformed config.json and invalid UTF-8 both fail safe (retain Docker probe).
     (docker_cfg / "config.json").write_text("{not-json", encoding="utf-8")
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+    (docker_cfg / "config.json").write_bytes(b"\xff\xfe")
     assert _docker_availability.local_docker_daemon_unavailable() is False
 
     # PermissionError reading config.json fails safe (retains Docker probe, never aborts).
