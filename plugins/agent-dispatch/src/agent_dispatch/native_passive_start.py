@@ -12,7 +12,17 @@ from zdd.native_passive_unit import REFUSED_EXIT, NativePreparationError
 
 from . import __version__, config
 from .install_paths import install_dir, native_systemd_suffix
-from .source_start import require_selected_preparation
+from .source_start import _require_selected_facts
+
+
+def require_selected_preparation() -> Path:
+    """Prove the selected complete physical slot, including ordinary releases."""
+    from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+    facts = runtime_slot_paths(sys.prefix)
+    if facts is None:
+        raise ValueError("native preparation requires a physical selected coordinator slot")
+    return _require_selected_facts(facts, owner="Coordinator standby")
 
 
 def _selected_target() -> tuple[Path, str]:

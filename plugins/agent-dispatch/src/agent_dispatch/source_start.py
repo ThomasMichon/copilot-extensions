@@ -103,16 +103,6 @@ def require_selected_generation() -> Path:
     return _require_selected_facts(facts, owner="Coordinator")
 
 
-def require_selected_preparation() -> Path:
-    """Prove the selected complete physical slot, including ordinary releases."""
-    from agent_procutil._daemon_instance_identity import runtime_slot_paths
-
-    facts = runtime_slot_paths(sys.prefix)
-    if facts is None:
-        raise ValueError("native preparation requires a physical selected coordinator slot")
-    return _require_selected_facts(facts, owner="Coordinator standby")
-
-
 def config_identity(cfg: Any, *, base_dir: Path | None = None) -> str:
     # Authentication is exercised by the probe, not serialized into health.
     database = Path(cfg.db_path).expanduser()
