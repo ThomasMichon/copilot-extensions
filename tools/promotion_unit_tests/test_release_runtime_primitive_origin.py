@@ -162,9 +162,24 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "path_class = Path\npath_class.with_name = replacement",
     "from pathlib import Path as PathType\npath_class = PathType",
     "import pathlib\npath_class = pathlib.Path",
+    "candidate_abspath = os.path.abspath",
+    "from os.path import abspath as rooted\ncandidate_abspath = rooted",
+    "import pathlib\npath_class = getattr(pathlib, 'Path')",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
     source = (ROOT / relative).read_text(encoding="utf-8")
     with pytest.raises(UnitEvidenceError, match="native loader namespace is mutated"):
+        dynamic_loads(ast.parse(source + "\n" + body), relative)
+
+
+@pytest.mark.parametrize(("relative", "body", "reason"), [
+    (CONTEXT + "_installation_context_files.py", "from fixture_native_origin import *", "wildcard import"),
+    (SLOT_OWNERSHIP, "os.path.abspath = replacement", "native loader namespace is mutated"),
+    (SLOT_OWNERSHIP, "del sys.modules", "native loader namespace is mutated"),
+    (SLOT_OWNERSHIP, "stat.S_ISREG = replacement", "native loader namespace is mutated"),
+])
+def test_composed_context_fragment_cannot_replace_shared_bindings(relative: str, body: str, reason: str) -> None:
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match=reason):
         dynamic_loads(ast.parse(source + "\n" + body), relative)

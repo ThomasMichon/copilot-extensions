@@ -175,6 +175,9 @@ READ_GLOBALS = {
     (_INSTALLATION, "_load_fragments"): ("_FRAGMENT_FILES", "_fragment_directory", "_native_fragment"),
     (SLOT_OWNERSHIP, "_short_slot_reader"): ("Path", "cast", "_fragment_directory", "_native_fragment"),
 }
+COMPOSED_IMPORTS = {
+    "Path": "pathlib.Path", "cast": "typing.cast", **{name: name for name in ("os", "sys", "stat")},
+}
 
 PATH_PARAMETERS = {"_runtime_component": "name", "native_path": "path",
                    "_native_fragment": "path", "_fragment_directory": "script"}
@@ -252,12 +255,16 @@ def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AS
     if isinstance(parent, (ast.arg, ast.AnnAssign)):
         return parent.annotation is child
     if (
-        path == RUNTIME + "versioned_runtime_publication.py" and isinstance(parent, ast.Assign)
+        isinstance(parent, ast.Assign)
         and parent.value is child and isinstance(child, ast.Subscript)
         and isinstance(child.value, ast.Name) and child.value.id == "dict" and len(parent.targets) == 1
         and isinstance(target := parent.targets[0], ast.Name)
     ):
-        return target.id in {"_RecoveryEntries", "_PublicationProofs"}
+        return (path, target.id) in {
+            (RUNTIME + "versioned_runtime_publication.py", "_RecoveryEntries"),
+            (RUNTIME + "versioned_runtime_publication.py", "_PublicationProofs"),
+            (RUNTIME + "standalone_build.py", "DirectoryIdentities"),
+        }
     return isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child
 
 
@@ -273,8 +280,8 @@ def native_namespace_allowed(
     if not isinstance(root, ast.Name):
         return True
     bases = {origins.get(root.id, ""), *imports.get(root.id, ())}
-    if root.id == "Path" and path.startswith(CONTEXT + "_installation_context_"):
-        bases.add("pathlib.Path")
+    if path.startswith(CONTEXT + "_installation_context_") and root.id in COMPOSED_IMPORTS:
+        bases.add(COMPOSED_IMPORTS[root.id])
     targets = {".".join((base, *reversed(members))) for base in bases}
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
@@ -283,9 +290,14 @@ def native_namespace_allowed(
         return isinstance(node, ast.Name) or not owned
     if "pathlib.Path" in targets:
         return _path_type_use(node, parents, path)
+    parent = parents.get(node)
+    if any(target.startswith("os.path.") for target in owned):
+        return (
+            isinstance(parent, ast.Call) and parent.func is node
+            or isinstance(parent, ast.Attribute) and parent.value is node
+        )
     if not targets & _PATH_NAMESPACES:
         return True
-    parent = parents.get(node)
     if isinstance(parent, ast.Attribute) and parent.value is node:
         return True
     if (
@@ -301,5 +313,9 @@ def native_namespace_allowed(
         and parent.func.id in {"getattr", "hasattr"} and len(parent.args) >= 2
         and parent.args[0] is node and isinstance(parent.args[1], ast.Constant)
         and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
-        and f"os.{parent.args[1].value}" not in _PATH_NAMESPACES
+        and all(
+            f"{target}.{parent.args[1].value}" not in _PATH_NAMESPACES | {"pathlib.Path"}
+            and target != "os.path"
+            for target in targets & _PATH_NAMESPACES
+        )
     )

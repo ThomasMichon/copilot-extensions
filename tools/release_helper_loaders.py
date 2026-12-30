@@ -11,7 +11,7 @@ from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
-    CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
+    COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
     indirect_component_reference, native_binding_allowed, native_namespace_allowed,
 )
 from retained_actor_presentation import (
@@ -724,9 +724,11 @@ class _Discovery:
             self.handled.update(node for node in nodes if isinstance(node, ast.Call))
             return
         if scope is self.tree and is_fragment:
-            for name, expected in (("Path", "pathlib.Path"), ("cast", "typing.cast")):
+            for name, expected in COMPOSED_IMPORTS.items():
                 if (writes[name] or self.relative == CONTEXT_BASE) and aliases.get(name) != expected:
                     self.fail(scope, "composed native context import is rebound")
+            if "*" in imports:
+                self.fail(scope, "wildcard import is unsupported in a composed native fragment")
             if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
                 self.fail(scope, "composed native context origin helper is rebound")
         if owned_native:
