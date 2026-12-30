@@ -413,6 +413,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Download dquoted \"https://example.com/d?token=\"dquoted-secret\"\"\\n')\n"
         "sys.stderr.write(\"Download squoted 'https://example.com/d?token='squoted-secret''\\n\")\n"
         "sys.stderr.write('Authorization:\\nAuthorization:\\nmultiline-secret\\n')\n"
+        "sys.stderr.write('Bea' + 'rer \\x1b[31mansi-secret\\x1b[0m\\n')\n"
         "sys.stderr.write('RuntimeError: {\"url\":\"https://example.com/a\",\"path\":\"/operator-private/slot\"}\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
@@ -488,6 +489,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "dquoted-secret" not in diagnostic
     assert "squoted-secret" not in diagnostic
     assert "multiline-secret" not in diagnostic
+    assert "ansi-secret" not in diagnostic
     assert '"url"' not in diagnostic
     assert "#frag" not in diagnostic
     assert "Alice Smith" not in diagnostic
