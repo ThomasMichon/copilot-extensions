@@ -45,6 +45,7 @@ class _WorktreesLifecycleMixin:
         _pair_map: dict[tuple[str, str], tuple[str, str, str, str | None, str | None] | None]
         _pair_map_runtime_key: tuple[Any, ...] | None
         _hydration_caps_cache: tuple[tuple[Any, ...], dict[str, bool], float] | None
+        _no_pair: bool
 
         def _prefix(self) -> list[str]: ...
         def resolve_project(
@@ -262,15 +263,20 @@ class _WorktreesLifecycleMixin:
                     found_entry = entry
             if found_entry is None:
                 return "unknown", None
+            has_pair_metadata = any(
+                bool(found_entry.get(k)) for k in ("pair_id", "pair_role", "pair_kind", "pair_ref")
+            )
             if found_entry.get("pair_kind") == "worktree" and found_entry.get("pair_role") == "harness":
                 declared_pair = True
                 candidate = self._pair_map.get(cache_key)
                 if candidate is None:
                     return "unverified_pair", None
-            elif "pair_ref" in found_entry or "pair_kind" in found_entry:
+            elif not has_pair_metadata or found_entry.get("pair_kind") == "anchor" or found_entry.get("pair_role") == "knowledge":
+                # Older agent-worktrees list --all --json emits pair_id/pair_role/pair_kind for
+                # paired worktrees and omits pairing keys for unpaired worktrees.
                 return "unpaired", None
             else:
-                return "unknown", None
+                return "unverified_pair", None
         else:
             declared_pair = True
 

@@ -1965,6 +1965,31 @@ def test_supervisor_v2_dehydrates_parked_suspended_workspace_after_one_hour(tmp_
         sup._dehydrated_attachments.discard(att1.id)
         sup.run_cycle(now=1010.0 + 7205.0)
         assert [row[0] for row in ws.dehydrated] == ["wt-susp-1", "wt-susp-2", "wt-susp-1"]
+
+        # Slow deferred cleanup (20s > 12s dehydration budget) must NOT starve dehydration!
+        mono_box = {"t": 5000.0}
+        store.enqueue_workspace_cleanup("wt-slow-cleanup", task_id="t-slow", now=1010.0 + 7210.0)
+        orig_release = ws.release_workspace
+
+        def _slow_release(worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            mono_box["t"] += 20.0
+            return orig_release(worktree_id, task_id=task_id, repo=repo)
+
+        ws.release_workspace = _slow_release  # type: ignore[method-assign]
+        sup_slow = SupervisorV2(
+            store=store,
+            bridge=_FakeBridge(),
+            workspaces=ws,
+            supervisor_id="sup-1",
+            suspended_dehydrate_after_seconds=3600.0,
+            max_dehydrations_per_cycle=1,
+            dehydration_cycle_budget_seconds=12.0,
+            monotonic_clock=lambda: mono_box["t"],
+        )
+        before_dehyd = len(ws.dehydrated)
+        sup_slow.run_cycle(now=1010.0 + 7220.0)
+        assert len(ws.dehydrated) == before_dehyd + 1
+        assert ws.dehydrated[-1][3] is not None and ws.dehydrated[-1][3] == pytest.approx(12.0)
     finally:
         store.close()
 
@@ -2041,7 +2066,24 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
             )
         if "list" in cmd:
             return subprocess.CompletedProcess(
-                cmd, 0, json.dumps({"worktrees": [{"id": "wt-upg", "path": "/tmp/wt-upg"}]}), "",
+                cmd,
+                0,
+                json.dumps({
+                    "worktrees": [
+                        {
+                            "id": "wt-upg",
+                            "path": "/tmp/wt-upg",
+                            "pair_id": "wt-upg",
+                            "pair_role": "harness",
+                            "pair_kind": "worktree",
+                        },
+                        {
+                            "id": "wt-legacy-unpaired",
+                            "path": "/tmp/wt-legacy-unpaired",
+                        },
+                    ],
+                }),
+                "",
             )
         if "cleanup" in cmd and "--paired" in cmd:
             proj = cmd[cmd.index("-p") + 1]
@@ -2064,11 +2106,17 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
         return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
 
     auth = WorktreesWorkspaceAuthority(launch_prefix=[str(bin_path)], runner=_runner)
-    # 1. Older runtime omits pair_ref -> cleanup returns False, AND fallback rehydrate_workspace
-    #    defers resume (returns False) because pair discovery cannot confirm unpaired!
+    # 1. Older runtime omits pair_ref on a declared pair -> cleanup returns False, AND fallback
+    #    rehydrate_workspace defers resume (returns False); meanwhile legacy unpaired worktrees
+    #    (no pair_* keys in list) and --no-pair workspaces rehydrate cleanly (returns True)!
     assert auth.release_workspace("wt-upg", task_id="t1", repo="my-project") is False
     assert finalized == []
     assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is False
+    assert auth.rehydrate_workspace("wt-legacy-unpaired", task_id="t-unp", repo="my-project") is True
+    no_pair_auth = WorktreesWorkspaceAuthority(
+        launch_prefix=[str(bin_path)], runner=_runner, no_pair=True,
+    )
+    assert no_pair_auth.rehydrate_workspace("wt-legacy-unpaired", task_id="t-np", repo="my-project") is True
 
     # 2. Runtime binary upgraded in place -> next retry rediscovers pair_ref, finalizes both,
     #    and physically removes via cleanup --paired without restarting the adapter!

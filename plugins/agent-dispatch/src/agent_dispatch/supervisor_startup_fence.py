@@ -220,14 +220,42 @@ class TerminalStartupMixin:
             if fleet is None and local_sid is None:
                 continue
             existing_token = res.get("cooling_token")
+            foreign_seen: dict[str, tuple[str, float]] = getattr(self, "_foreign_cooling_seen", {})
+            self._foreign_cooling_seen = foreign_seen
+            orphan_grace_s = float(getattr(self, "_orphan_cooling_grace_seconds", 120.0))
             if isinstance(existing_token, str) and existing_token:
-                # Never adopt another supervisor's active cooling_token (its stop callback
-                # may still be in flight and clearing resume exclusion would race it).
-                if owned_tokens.get(key) != existing_token:
-                    self._cold_retry_after[key] = now + 60.0
-                    continue
-                cold_cooling_token: str | None = existing_token
+                if owned_tokens.get(key) == existing_token:
+                    cold_cooling_token: str | None = existing_token
+                else:
+                    # Never steal a live concurrent supervisor's active cooling_token,
+                    # but recover an orphaned claim left behind by a crashed supervisor
+                    # or lost HTTP claim response once the token stays unchanged past
+                    # the orphan grace window.
+                    prev = foreign_seen.get(key)
+                    if prev is None or prev[0] != existing_token:
+                        first_seen = now
+                        raw_updated = res.get("updated_at")
+                        if isinstance(raw_updated, (int, float)) and raw_updated > 0:
+                            first_seen = min(first_seen, float(raw_updated))
+                        elif isinstance(raw_updated, str) and raw_updated.strip():
+                            try:
+                                from datetime import datetime
+
+                                parsed_ts = datetime.fromisoformat(
+                                    raw_updated.strip().replace("Z", "+00:00")
+                                ).timestamp()
+                                first_seen = min(first_seen, parsed_ts)
+                            except ValueError:
+                                pass
+                        foreign_seen[key] = (existing_token, first_seen)
+                    else:
+                        first_seen = prev[1]
+                    if (now - first_seen) < orphan_grace_s:
+                        self._cold_retry_after[key] = min(now + 60.0, first_seen + orphan_grace_s)
+                        continue
+                    cold_cooling_token = existing_token
             else:
+                foreign_seen.pop(key, None)
                 cold_cooling_token = None
             verdict: Any = tracking.UNKNOWN
             try:
@@ -284,6 +312,7 @@ class TerminalStartupMixin:
                 self._cold_retry_after[key] = now + 60.0
                 continue
             owned_tokens.pop(key, None)
+            foreign_seen.pop(key, None)
             self._cold_retry_after[key] = now + 300.0
             cooled += 1
             log.info("reconciled cold body for task %s (%s)", task.get("id"), key)

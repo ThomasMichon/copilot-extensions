@@ -1298,3 +1298,43 @@ def test_completed_entry_during_automatic_cli_dehydrate_supersedes_it(
     assert env.checkout.exists() and not env.entry.exists()
     if paired:
         assert pair.k_checkout.exists()
+
+
+def test_direct_automatic_marker_is_invisible_to_pending_scan_and_cleans_up_on_partial_arm(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Direct CLI automatic generation markers never enter pending scans and clean up on partial arm failure."""
+    import argparse
+
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+    pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+    pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    # Make companion dirty so paired dehydrate refuses; a concurrent pending scan must NOT
+    # see the direct generation marker or dehydrate the harness alone!
+    (pair.k_checkout / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+
+    real_arm = auto.arm_automatic_generation
+    arm_calls: list[Path] = []
+
+    def _spy_arm(ledger: Path) -> tuple[Path, str]:
+        res = real_arm(ledger)
+        arm_calls.append(res[0])
+        if len(arm_calls) == 1:
+            # Concurrent pending scan while direct marker is armed must see zero candidates!
+            assert auto._candidates(pair.h_config) == []
+            assert auto.run_pending(pair.h_config)["candidates"] == []
+            assert env.checkout.exists()
+        elif len(arm_calls) == 2:
+            # Simulate failure arming the second marker: first marker MUST be cleaned up!
+            raise hydration.HydrationRefused("busy", "simulated second arm failure")
+        return res
+
+    monkeypatch.setattr(auto, "arm_automatic_generation", _spy_arm)
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "busy"
+    assert len(arm_calls) == 2
+    assert not arm_calls[0].exists() and env.checkout.exists() and pair.k_checkout.exists()

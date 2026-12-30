@@ -172,11 +172,6 @@ def _run_dehydrate(
     _sibling_anchor, sibling_root = hydration._repo(pair_config)
 
     armed: list[tuple[Any, str]] = []
-    if automatic and not plan_only:
-        h_armed = auto_hydration.arm_automatic_generation(harness_ledger)
-        armed.append(h_armed)
-        s_armed = auto_hydration.arm_automatic_generation(sibling_ledger)
-        armed.append(s_armed)
 
     def _joint_final_check() -> str | None:
         if automatic:
@@ -208,6 +203,9 @@ def _run_dehydrate(
         return None
 
     try:
+        if automatic and not plan_only:
+            armed.append(auto_hydration.arm_automatic_generation(harness_ledger))
+            armed.append(auto_hydration.arm_automatic_generation(sibling_ledger))
         # Hold BOTH members' finalize/lifecycle/launch-admission guards in consistent order
         # across reciprocal pair verification, admission validation, and both removals so a
         # concurrent harness launch can never use the knowledge sibling mid-removal.

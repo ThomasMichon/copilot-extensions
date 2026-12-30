@@ -48,6 +48,7 @@ MODE_MANUAL = "manual"
 MODE_AUTOMATIC = "automatic"
 ENTRY_LEASE = "hydration-entry.json"
 CANDIDATE = "dehydration-candidate.json"
+DIRECT_GENERATION = "dehydration-direct.json"
 PAIR_READINESS = hydration.PAIR_READINESS
 # Long enough to cover entry -> session registration; dehydration retries later.
 ENTRY_LEASE_TTL = 120.0
@@ -639,30 +640,42 @@ def note_exit(record: Any, config: Any) -> bool:
 
 
 def withdraw_candidate(ledger: Path) -> None:
-    """Entry supersedes a queued exit (under the candidate lock)."""
+    """Entry supersedes any queued post-exit candidate and direct-request generation."""
     marker = _state_dir(ledger) / CANDIDATE
+    direct = _state_dir(ledger) / DIRECT_GENERATION
     try:
         with _candidate_lock(marker):
             _drop(marker)
+            _drop(direct)
     except TimeoutError as exc:
         raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
 
 
 def arm_automatic_generation(ledger: Path) -> tuple[Path, str]:
-    """Publish a fresh entry-invalidated generation marker for direct automatic CLI dehydration."""
-    marker = _state_dir(ledger) / CANDIDATE
+    """Publish a fresh entry-invalidated generation marker invisible to pending scans."""
+    lock_marker = _state_dir(ledger) / CANDIDATE
+    direct_marker = _state_dir(ledger) / DIRECT_GENERATION
     generation = secrets.token_hex(8)
     try:
-        with _candidate_lock(marker):
-            _write_json(marker, {"version": 1, "exited_at": time.time(), "attempts": 0, "generation": generation})
+        with _candidate_lock(lock_marker):
+            _write_json(
+                direct_marker,
+                {"version": 1, "exited_at": time.time(), "attempts": 0, "generation": generation},
+            )
     except TimeoutError as exc:
         raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
-    return marker, generation
+    return direct_marker, generation
 
 
 def release_automatic_generation(marker: Path, generation: str) -> None:
-    """Drop an armed CLI automatic generation only if no entry or newer exit replaced it."""
-    _drop_generation(marker, generation)
+    """Drop an armed CLI automatic generation only if no entry or newer request replaced it."""
+    lock_marker = marker.with_name(CANDIDATE)
+    try:
+        with _candidate_lock(lock_marker):
+            if _generation(marker) == generation:
+                _drop(marker)
+    except TimeoutError:
+        pass
 
 
 def _generation(marker: Path) -> str | None:
@@ -767,7 +780,7 @@ def _final_check(
         if repo_name is not None and policy_mode(repo_name) != MODE_AUTOMATIC:
             return "policy-manual"
         try:
-            with _candidate_lock(marker):
+            with _candidate_lock(marker.with_name(CANDIDATE)):
                 if _generation(marker) != generation:
                     return "superseded"
         except TimeoutError:

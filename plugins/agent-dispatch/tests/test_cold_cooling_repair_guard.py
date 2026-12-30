@@ -121,3 +121,55 @@ def test_cold_repair_excludes_second_cooler_skips_newly_cooled_and_bounds_task_l
     sup_budget.cool_dormant_bodies()
     assert len(lookups) == 3
     assert str(getattr(sup_budget, "_cold_probe_cursor", "")) != first_cursor
+
+
+def test_cold_repair_recovers_orphaned_cooling_claim_after_supervisor_crash_or_lost_response(
+    tmp_path: Path,
+) -> None:
+    """After a supervisor dies or loses its claim response, a replacement supervisor leaves
+    the claim undisturbed within the grace window, then recovers it once orphaned."""
+    queue = OwnerResultQueue(tmp_path / "orphan.db")
+    task = queue.create("Orphaned cold review", labels=["review"])
+    res_raw, _ = queue.reserve_spawn(task.id)
+    res = queue.record_spawn(
+        res_raw.key,
+        session_handle="local-body:orphan",
+        startup_complete=True,
+        startup_revision=res_raw.startup_revision,
+    )
+    queue.claim_one("orig-owner", task_id=task.id)
+    queue.start(task.id, "orig-owner")
+    queue.suspend(task.id, "orig-owner", reason="turn ended")
+    cold = queue.record_cold(res.key, startup_revision=res.startup_revision)
+    # Simulate a crashed supervisor / lost HTTP claim response: token persisted in DB,
+    # never recorded in the replacement supervisor's in-memory _owned_cooling_tokens.
+    assert cold.session_handle is not None
+    claimed = queue.claim_spawn_cooling(
+        cold.key,
+        state=SpawnState.COLD,
+        session_handle=cold.session_handle,
+        startup_revision=cold.startup_revision,
+    )
+    assert claimed.cooling_token
+
+    client = cast(DispatchClient, QueueBackedClient(queue))
+    replacement = Supervisor(
+        client,
+        spawn_fn=lambda _: pytest.fail("no replacement"),
+        repo=TEST_REPO,
+        local_body_verdict_fn=lambda _: tracking.GONE,
+    )
+    # Within the orphan grace window: replacement must NOT steal the token (could be a live cooler).
+    assert replacement.cool_dormant_bodies() == 0
+    still_claimed = queue.get_reservation(cold.key)
+    assert still_claimed is not None and still_claimed.cooling_token == claimed.cooling_token
+
+    # Once the same token has remained orphaned past the grace window, replacement recovers it!
+    setattr(replacement, "_orphan_cooling_grace_seconds", 0.0)
+    replacement._cold_retry_after.clear()
+    assert replacement.cool_dormant_bodies() == 1
+    recovered = queue.get_reservation(cold.key)
+    assert recovered is not None and recovered.cooling_token is None
+    # Task restart is unblocked once the orphaned guard is cleared!
+    resumed = queue.resume(task.id, "orig-owner", reuse_session=True)
+    assert resumed.status == "started"

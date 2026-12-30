@@ -249,8 +249,8 @@ class SupervisorV2(
             now=ts,
         )
 
-        self._begin_dehydration_cycle()
         self._drain_deferred_cleanups(ts=ts, report=report)
+        self._begin_dehydration_cycle()
         active_attachments = self._store.list_active_attachments(
             repo=self._repo, target=self._scope_target, machine=self._machine,
             labels=self._labels, reject_labels=self._reject_labels, allow_owner=self._supervisor_id,
