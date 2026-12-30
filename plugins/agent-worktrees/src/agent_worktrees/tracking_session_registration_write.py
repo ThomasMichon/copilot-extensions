@@ -357,7 +357,9 @@ def _apply_session_register_locked(args: dict[str, Any]) -> dict[str, Any]:
         evidence = _collect_replacement_evidence(
             yaml_path, session_id, pid=pid, pane_id=pane_id,
         )
-        with tracking._RecordLock(yaml_path, require_sidecar=True):
+        from . import fast_launch_guard
+
+        with fast_launch_guard.worktree_launch_fence(yaml_path), tracking._RecordLock(yaml_path, require_sidecar=True):
             record = tracking.load_record(yaml_path)
             try:
                 retained_record_writer.require_record(record)

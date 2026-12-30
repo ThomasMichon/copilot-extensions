@@ -234,7 +234,7 @@ function Start-AwPaneBoundaryAsync {
             '--installation-file', $awInstallationFile
         )) { $info.ArgumentList.Add($arg) }
         $proc = [Diagnostics.Process]::Start($info)
-        if ($proc) { $proc.Dispose(); return $true }
+        if ($proc) { return $proc }
     } catch {
         try {
             $errLine = ConvertTo-Json -Compress -InputObject @{
@@ -246,7 +246,7 @@ function Start-AwPaneBoundaryAsync {
             [IO.File]::AppendAllText((Join-Path $awManagerRoot 'pane-notifier-errors.jsonl'), $errLine + "`n")
         } catch {}
     }
-    return $false
+    return $null
 }
 
 function Invoke-AwPaneBoundary {
@@ -298,7 +298,7 @@ $awSessionIncarnation = ''
 $awNativePane = ''
 $awBoundaryInstallation = ''
 $awInstallationFile = Join-Path $env:TEMP "aw-pane-inst-$PID.txt"
-$awBoundaryAsyncStarted = $false
+$awBoundaryStartProc = $null
 $awChildAttempted = $false
 if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBin) {
     $native = Invoke-AwPaneBoundaryProcess $awPsmuxBin @(
@@ -308,7 +308,7 @@ if ($awManagerRoot -and $awProject -and $awWt -and $awMuxSession -and $awPsmuxBi
         $awSessionIncarnation = $Matches[1]
         $awNativePane = $Matches[2]
         # Keep DB/mapping registration off the launch critical path while retaining original installation binding.
-        $awBoundaryAsyncStarted = Start-AwPaneBoundaryAsync 'start'
+        $awBoundaryStartProc = Start-AwPaneBoundaryAsync 'start'
     }
 }
 
@@ -633,7 +633,19 @@ if ($receiptPath -and (
 }
 
 if ($awManagerRoot) {
-    if (-not $awBoundaryInstallation -and $awBoundaryAsyncStarted -and (Test-Path -LiteralPath $awInstallationFile -PathType Leaf)) {
+    if ($null -ne $awBoundaryStartProc) {
+        try {
+            if (-not $awBoundaryInstallation -and -not (Test-Path -LiteralPath $awInstallationFile -PathType Leaf)) {
+                # Child has already exited; wait briefly for async start to publish its original installation ID.
+                $null = $awBoundaryStartProc.WaitForExit(3000)
+            }
+        } catch {}
+        finally {
+            $awBoundaryStartProc.Dispose()
+            $awBoundaryStartProc = $null
+        }
+    }
+    if (-not $awBoundaryInstallation -and (Test-Path -LiteralPath $awInstallationFile -PathType Leaf)) {
         try {
             $capturedInst = [IO.File]::ReadAllText($awInstallationFile).Trim()
             if ($capturedInst -match '^[0-9a-f]{64}$') { $awBoundaryInstallation = $capturedInst }

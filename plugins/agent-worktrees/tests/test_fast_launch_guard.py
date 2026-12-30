@@ -110,12 +110,35 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
         guard.check_fast_cold_admission(rec_handoff)
     assert exc_info.value.code == "pending-handoff-active"
 
-    # Exceeded probe budget fails closed
-    many_sids = tuple(f"sid-{i}" for i in range(guard.MAX_SESSION_PROBES + 1))
-    rec_many = _fake_record(tmp_path, session_ids=many_sids)
+    # Exceeded active probe budget fails closed, while >16 concluded historical sessions succeed!
+    many_active: Any = SimpleNamespace(
+        worktree_id="wt-many-active",
+        worktree_path=str(tmp_path / "wt-many-active"),
+        status="active",
+        resolved_head_session=head_sid,
+        sessions=[SimpleNamespace(session_id=f"active-{i}", state="active") for i in range(guard.MAX_SESSION_PROBES + 1)],
+        pending_handoffs=[],
+        execution_leg_opaque=False,
+        session_backend_opaque=False,
+    )
     with pytest.raises(guard.FastLaunchRefusal) as exc_info:
-        guard.check_fast_cold_admission(rec_many)
+        guard.check_fast_cold_admission(many_active)
     assert exc_info.value.code == "session-probe-budget-exceeded"
+
+    many_historical: Any = SimpleNamespace(
+        worktree_id="wt-many-hist",
+        worktree_path=str(tmp_path / "wt-many-hist"),
+        status="active",
+        resolved_head_session=head_sid,
+        sessions=[
+            *[SimpleNamespace(session_id=f"hist-{i}", state="concluded") for i in range(25)],
+            SimpleNamespace(session_id=head_sid, state="active"),
+        ],
+        pending_handoffs=[],
+        execution_leg_opaque=False,
+        session_backend_opaque=False,
+    )
+    guard.check_fast_cold_admission(many_historical, native_resume_session=head_sid)
 
     # Conflicting live mux refuses unless own_pane matches active pane
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("present", "%7"))

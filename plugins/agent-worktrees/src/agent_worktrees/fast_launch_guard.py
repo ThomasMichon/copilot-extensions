@@ -296,14 +296,21 @@ def check_fast_cold_admission(
     if record.pending_handoffs:
         raise FastLaunchRefusal("pending-handoff-active")
 
-    registered_ids: list[str] = []
+    active_ids: list[str] = []
+    historical_ids: list[str] = []
     seen: set[str] = set()
+    _concluded_states = frozenset({"concluded", "handed-off", "retired"})
     for entry in getattr(record, "sessions", None) or ():
         sid = getattr(entry, "session_id", None)
-        if isinstance(sid, str) and sid and sid not in seen:
-            seen.add(sid)
-            registered_ids.append(sid)
-    if len(registered_ids) > MAX_SESSION_PROBES:
+        if not isinstance(sid, str) or not sid or sid in seen:
+            continue
+        seen.add(sid)
+        state_val = getattr(entry, "state", "active")
+        if state_val in _concluded_states:
+            historical_ids.append(sid)
+        else:
+            active_ids.append(sid)
+    if len(active_ids) > MAX_SESSION_PROBES:
         raise FastLaunchRefusal("session-probe-budget-exceeded")
 
     if native_resume_session is not None:
@@ -317,11 +324,13 @@ def check_fast_cold_admission(
         if resume_state != "dead":
             raise FastLaunchRefusal("session-liveness-unknown")
 
-    for sid in registered_ids:
+    # Probe all active/unresolved sessions plus the most recent concluded sessions
+    # within the remaining bounded budget, never failing merely due to long history.
+    remaining_budget = max(0, MAX_SESSION_PROBES - len(active_ids))
+    probe_ids = active_ids + historical_ids[-remaining_budget:] if remaining_budget else active_ids
+    for sid in probe_ids:
         if sid == native_resume_session:
             continue
-        # Registered historical sessions on a record may have been pruned;
-        # only a live lock or unreadable state blocks launch.
         state = probe_session_liveness_o1(sid, allow_absent=True)
         if state == "live":
             raise FastLaunchRefusal("live-session-holder")
