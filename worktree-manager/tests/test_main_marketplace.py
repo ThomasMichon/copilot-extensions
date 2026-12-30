@@ -499,7 +499,7 @@ def test_sync_main_marketplace_repairs_non_durable_mirror_after_reboot(
     suite_root = tmp_path / "suite"
     selection = RuntimeSource("main", repo="https://example.invalid/repo.git")
     boot = ["windows:11111111-1111-1111-1111-111111111111"]
-    monkeypatch.setattr(main_marketplace.os, "sync", None, raising=False)
+    monkeypatch.setattr(os, "sync", None, raising=False)
     monkeypatch.setattr(main_marketplace, "_kernel_boot_id", lambda: boot[0])
 
     main_marketplace.sync_main_marketplace(
