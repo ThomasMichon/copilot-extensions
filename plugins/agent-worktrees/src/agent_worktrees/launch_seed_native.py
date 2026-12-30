@@ -136,11 +136,13 @@ def prepare(
         and bool(preadmit_parent_birth)
     )
     fast_admission = preadmitted_requested or (setup and os.name == "nt")
-    effective_own_pane = own_pane
-    if fast_admission and not effective_own_pane and setup:
+    effective_own_pane: str | None = None
+    if fast_admission and (setup or own_pane):
         from . import fast_launch_guard
 
-        effective_own_pane = fast_launch_guard.verified_caller_own_pane(record_path.stem)
+        effective_own_pane = fast_launch_guard.verified_caller_own_pane(
+            record_path.stem, pane=own_pane,
+        )
     try:
         # Admission-only preparation performs no seed mutation. Seeded preparation
         # uses the existing seed authority's own guards, never a nested lease.
@@ -214,7 +216,7 @@ def prepare(
                     planned_status=planned_status,
                     native_resume_session=native_resume_session,
                     target_session_id=session_id,
-                    own_pane=own_pane,
+                    own_pane=effective_own_pane,
                     require_cold_stop=not admission_only or native_resume_session is not None,
                 )
                 attempt.mkdir(parents=True, exist_ok=True)

@@ -208,16 +208,18 @@ def _psmux_pid_entry(pid_path: Path) -> tuple[int, str] | None:
     return int(match.group(1)), match.group(2)
 
 
-def verified_caller_own_pane(worktree_id: str) -> str | None:
+def verified_caller_own_pane(worktree_id: str, *, pane: str | None = None) -> str | None:
     """Return the caller's mux pane ID only if its hosting mux session matches ``worktree_id``."""
-    pane = (os.environ.get("PSMUX_PANE") or os.environ.get("TMUX_PANE") or "").strip()
-    if not pane:
+    resolved_pane = (
+        pane if pane is not None else (os.environ.get("PSMUX_PANE") or os.environ.get("TMUX_PANE") or "")
+    ).strip()
+    if not resolved_pane:
         return None
     expected = sessions.mux_session_name(worktree_id)
     for key in ("PSMUX_SESSION", "PSMUX_TARGET_SESSION"):
         caller_session = os.environ.get(key, "").strip()
         if caller_session:
-            return pane if caller_session == expected else None
+            return resolved_pane if caller_session == expected else None
     if platform.system() == "Windows":
         tmux_env = os.environ.get("TMUX", "").strip()
         parts = tmux_env.split(",") if tmux_env else []
@@ -229,10 +231,13 @@ def verified_caller_own_pane(worktree_id: str) -> str | None:
                 root = _data_dir()
                 namespace = _namespace()
                 base = f"{namespace}__{expected}" if namespace else expected
-                pid_file = root / f"{base}.pid"
-                entry = _psmux_pid_entry(pid_file)
-                if entry is not None and entry[0] == caller_pid and _psmux_pid_live(pid_file) is True:
-                    return pane
+                entry = _psmux_pid_entry(root / f"{base}.pid")
+                if (
+                    entry is not None
+                    and entry[0] == caller_pid
+                    and locks.process_start_time(caller_pid) == entry[1]
+                ):
+                    return resolved_pane
             except Exception:
                 return None
     return None

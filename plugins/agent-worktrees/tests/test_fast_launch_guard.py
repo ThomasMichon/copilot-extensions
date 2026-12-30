@@ -662,3 +662,62 @@ def test_setup_phase_native_resume_bypasses_heavy_verify_worktree_active_and_ret
                 process_start_time=birth,
             )
 
+
+def test_verified_caller_own_pane_tmux_server_pid_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    from agent_remote_driver import mux_observation
+    from agent_worktrees import locks
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: pytest.fail("verified_caller_own_pane must not sweep processes"),
+    )
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.setenv("TMUX_PANE", "%4")
+    monkeypatch.delenv("PSMUX_PANE", raising=False)
+
+    data_dir = tmp_path / "psmux-data"
+    data_dir.mkdir()
+    monkeypatch.setattr(mux_observation, "_data_dir", lambda: data_dir)
+    monkeypatch.setattr(mux_observation, "_namespace", lambda: "")
+
+    wt_id = "wt-fallback"
+    sess_name = sessions.mux_session_name(wt_id)
+    pid_file = data_dir / f"{sess_name}.pid"
+
+    # 1. Missing rendezvous file -> None
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,4242,0")
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133800000000000000" if pid == 4242 else None)
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 2. Malformed rendezvous file -> None
+    pid_file.write_text("not-a-pid-entry\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 3. Matching live PID and exact birth time -> grants pane exemption
+    pid_file.write_text("4242:133800000000000000\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) == "%4"
+
+    # 4. Reused PID (same PID, different birth time) -> None
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133900000000000000" if pid == 4242 else None)
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 5. Mismatched foreign server PID in TMUX -> None
+    monkeypatch.setattr(locks, "process_start_time", lambda pid: "133800000000000000" if pid in {4242, 7777} else None)
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,7777,0")
+    assert guard.verified_caller_own_pane(wt_id) is None
+
+    # 6. Namespaced data directory uses <namespace>__<session>.pid exclusively
+    monkeypatch.setattr(mux_observation, "_namespace", lambda: "iso-ns")
+    monkeypatch.setenv("TMUX", "127.0.0.1:9999,4242,0")
+    # Unnamespaced file must NOT satisfy a namespaced lookup
+    assert guard.verified_caller_own_pane(wt_id) is None
+    ns_pid_file = data_dir / f"iso-ns__{sess_name}.pid"
+    ns_pid_file.write_text("4242:133800000000000000\n", encoding="ascii")
+    assert guard.verified_caller_own_pane(wt_id) == "%4"
+
+
