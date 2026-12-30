@@ -296,13 +296,14 @@ def serve_requested_preparation(
 def prepare_native_unit(
     selected: SelectedService, predecessor: routing.Endpoint, port: int, *,
     lease: CutoverLock, verify_definition: Callable[[NativeUnit], Path],
-    start_selected: Callable[[str, float], None], timeout: float,
+    start_selected: Callable[[NativeUnit, float], None], timeout: float,
     read_unit: ReadUnit | None = None,
 ) -> Preparation:
     """Run bounded prepare/readback and release; this is not promotion authority.
 
     The definition owner must return the exact interpreter the verified unit
     selects. That interpreter must answer the read-only preparation probe.
+    The start authority must refuse if the supplied exact unit state changed.
     """
     from .private_unix import connect
 
@@ -349,10 +350,15 @@ def prepare_native_unit(
             verify_definition(initial), selected.unit, selected.generation, deadline.remaining(),
         ) != runtime:
             raise NativePreparationError("selected native runtime changed before preparation start")
+        runtime.verify_unchanged(verify_definition(initial))
+        before_start = inspect(selected.unit, deadline.remaining())
+        if before_start != initial:
+            raise NativePreparationError("selected native service changed during runtime verification")
+        _verify_predecessor(selected, request)
         # A failed or uncertain start retains the request. Never replay it or
         # remove the fence while the native manager may still execute it.
         lease.require_owned()
-        start_selected(selected.unit, deadline.remaining())
+        start_selected(before_start, deadline.remaining())
         while not os.path.lexists(selected.stage / "readback-ready"):
             time.sleep(deadline.wait_slice())
         unit = inspect(selected.unit, deadline.remaining())

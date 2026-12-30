@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import NoReturn
 
@@ -123,9 +124,9 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root, True,
             )
 
-        def start(name: str, timeout: float) -> None:
+        def start(change: NativeUnit, timeout: float) -> None:
             nonlocal child
-            assert child is None and name == unit and timeout > 0
+            assert child is None and change == inspect(unit, timeout)
             child = subprocess.Popen(
                 [sys.executable, "-c", _CHILD, str(root), unit],
                 env={**os.environ, "INVOCATION_ID": "1" * 32},
@@ -178,8 +179,8 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
     def inspect(name: str, timeout: float) -> NativeUnit:
         return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, True)
 
-    def start(name: str, timeout: float) -> None:
-        starts.append(name)
+    def start(unit: NativeUnit, timeout: float) -> None:
+        starts.append(unit.name)
         raise TimeoutError("synthetic manager start observation expired")
 
     for _ in range(2):
@@ -249,7 +250,7 @@ def test_missing_restart_refusal_policy_prevents_request_and_unit_start(short_ro
     def inspect(name: str, timeout: float) -> NativeUnit:
         return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, False)
 
-    def start(name: str, timeout: float) -> None:
+    def start(unit: NativeUnit, timeout: float) -> None:
         pytest.fail("native manager must not be asked to start without a refusal exit fence")
 
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="non-restart policy"):
@@ -286,7 +287,7 @@ def test_mixed_version_runtime_refuses_without_request_or_native_start(short_roo
     def inspect(name: str, timeout: float) -> NativeUnit:
         return NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root, True)
 
-    def start(name: str, timeout: float) -> None:
+    def start(unit: NativeUnit, timeout: float) -> None:
         pytest.fail("unqualified selected executable must not start")
 
     before = routing.routing_table_path(root).read_bytes()
@@ -297,3 +298,41 @@ def test_mixed_version_runtime_refuses_without_request_or_native_start(short_roo
         )
     assert not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
+
+
+@pytest.mark.parametrize("changed", ["unit-job", "predecessor"])
+def test_changes_during_second_runtime_probe_never_start_the_unit(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    name = "agent-dispatch.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    initial = NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root, True)
+    observed = initial
+    probes = 0
+
+    def inspect(name: str, timeout: float) -> NativeUnit:
+        return observed
+
+    def probe(executable: Path, *args: object) -> RuntimeSupport:
+        nonlocal probes, observed
+        probes += 1
+        if probes == 2:
+            if changed == "unit-job":
+                observed = replace(initial, job=7)
+            else:
+                updated = {**old.to_dict(), "generation": old.generation + 1}
+                routing.routing_table_path(root).write_text(json.dumps({"active": updated}), encoding="utf-8")
+        return RuntimeSupport(executable, _signature(executable))
+
+    def start(unit: NativeUnit, timeout: float) -> None:
+        pytest.fail("native manager must not start after the observed state has changed")
+
+    monkeypatch.setattr(native_passive, "probe_runtime", probe)
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="changed"):
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
+            start_selected=start, timeout=5, read_unit=inspect,
+        )
+    assert probes == 2
