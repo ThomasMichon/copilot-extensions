@@ -91,6 +91,10 @@ _INSTALLED_ACTORS = {
         ("importlib", "stat", "Path"),
     ),
 }
+_RUNTIME_SOURCE = "libs/versioned-runtime/versioned_runtime_source.py"
+_RUNTIME_PRIMITIVE = "libs/versioned-runtime/versioned_runtime.py"
+_RUNTIME_SOURCE_LOADER = "810e0a9f6cfada670e23bbc1c999fa3eabd71b9f0ce29cafe2cc53e523642767"
+_RUNTIME_CACHE = ast.parse("lru_cache(maxsize=1)", mode="eval").body
 
 
 def _without_empty_type_parameters(node: ast.AST) -> ast.AST:
@@ -579,6 +583,22 @@ class _Discovery:
                 expected = "pathlib.Path" if name == "Path" else name
                 if aliases.get(name) != expected:
                     self.fail(scope, "installed runtime actor imports are rebound")
+            self.handled.update(node for node in nodes if isinstance(node, ast.Call))
+            return
+        if self.relative == _RUNTIME_SOURCE and isinstance(scope, ast.FunctionDef) and scope.name == "_runtime":
+            if (
+                self.parents[scope] is not self.tree
+                or _actor_digest(scope) != _RUNTIME_SOURCE_LOADER
+                or len(scope.decorator_list) != 1
+                or ast.dump(scope.decorator_list[0]) != ast.dump(_RUNTIME_CACHE)
+                or any(aliases.get(name) != expected for name, expected in (
+                    ("importlib", "importlib"), ("sys", "sys"), ("os", "os"), ("stat", "stat"),
+                    ("Path", "pathlib.Path"), ("lru_cache", "functools.lru_cache"),
+                ))
+            ):
+                self.fail(scope, "co-located runtime primitive loader or bindings changed")
+            # The packaged spelling is copied from the same canonical primitive.
+            self.result.add(_RUNTIME_PRIMITIVE)
             self.handled.update(node for node in nodes if isinstance(node, ast.Call))
             return
         if scope is self.actor_supervisor:

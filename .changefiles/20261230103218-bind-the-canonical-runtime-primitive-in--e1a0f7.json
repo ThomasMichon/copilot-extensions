@@ -1,0 +1,9 @@
+{
+  "comment": "Bind the canonical runtime primitive in derived release evidence",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
