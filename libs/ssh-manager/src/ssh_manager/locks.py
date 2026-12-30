@@ -50,6 +50,7 @@ _DRAIN_INLINE_BUDGET = 0.05
 @dataclass
 class _PendingRelease:
     lock: TargetLock
+    owned_stat: os.stat_result | None = None
     failures: int = 0
     next_attempt_at: float = 0.0
 
@@ -565,7 +566,13 @@ class TargetLock:
         except OSError:
             pass
 
-    def release(self, *, _draining: bool = False, _guard_timeout: float | None = None) -> None:
+    def release(
+        self,
+        *,
+        _draining: bool = False,
+        _guard_timeout: float | None = None,
+        _pending_entry: _PendingRelease | None = None,
+    ) -> None:
         """Release the lock if this process holds it."""
         if not self._held:
             return
@@ -580,17 +587,25 @@ class TargetLock:
                     if _draining:
                         with _PENDING_LOCK:
                             pending = _PENDING_RELEASES.get(self.path)
-                            if pending is None or pending.lock is not self:
-                                self._held = False
+                            if pending is None or (
+                                pending is not _pending_entry
+                                if _pending_entry is not None
+                                else pending.lock is not self
+                            ):
                                 return
+                    expected_stat = (
+                        _pending_entry.owned_stat
+                        if _draining and _pending_entry is not None
+                        else self._owned_stat
+                    )
                     holder, holder_stat, _ = self._read_lock_state(raise_on_error=True)
                     same_inode = (
                         holder_stat is not None
                         and (
-                            self._owned_stat is None
+                            expected_stat is None
                             or (
-                                holder_stat.st_dev == self._owned_stat.st_dev
-                                and holder_stat.st_ino == self._owned_stat.st_ino
+                                holder_stat.st_dev == expected_stat.st_dev
+                                and holder_stat.st_ino == expected_stat.st_ino
                             )
                         )
                     )
@@ -602,10 +617,10 @@ class TargetLock:
                         and remaining.pid == os.getpid()
                         and remaining_stat is not None
                         and (
-                            self._owned_stat is None
+                            expected_stat is None
                             or (
-                                remaining_stat.st_dev == self._owned_stat.st_dev
-                                and remaining_stat.st_ino == self._owned_stat.st_ino
+                                remaining_stat.st_dev == expected_stat.st_dev
+                                and remaining_stat.st_ino == expected_stat.st_ino
                             )
                         )
                     )
@@ -614,7 +629,11 @@ class TargetLock:
                         self._owned_stat = None
                         with _PENDING_LOCK:
                             pending = _PENDING_RELEASES.get(self.path)
-                            if pending is not None and pending.lock is self:
+                            if pending is not None and (
+                                pending is _pending_entry
+                                if _draining and _pending_entry is not None
+                                else pending.lock is self
+                            ):
                                 _PENDING_RELEASES.pop(self.path, None)
                         return
             except OSError as exc:
@@ -623,7 +642,7 @@ class TargetLock:
                 time.sleep(0.05)
         if not _draining:
             with _PENDING_LOCK:
-                _PENDING_RELEASES[self.path] = _PendingRelease(self)
+                _PENDING_RELEASES[self.path] = _PendingRelease(self, owned_stat=self._owned_stat)
         if last_error is not None:
             raise last_error
 
@@ -658,7 +677,11 @@ def drain_pending_releases(
             break
         item_timeout = min(guard_timeout, max(0.0, remaining_budget)) if guard_timeout > 0.0 else 0.0
         try:
-            entry.lock.release(_draining=True, _guard_timeout=item_timeout)
+            entry.lock.release(
+                _draining=True,
+                _guard_timeout=item_timeout,
+                _pending_entry=entry,
+            )
         except OSError:
             pass
         with _PENDING_LOCK:

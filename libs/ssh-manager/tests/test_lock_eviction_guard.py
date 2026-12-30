@@ -423,6 +423,74 @@ def test_unrelated_target_drain_backs_off_and_bounds_inline_budget(
     contended2.path.unlink(missing_ok=True)
 
 
+def test_resumed_drain_preserves_ownership_after_same_instance_reacquire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    import threading
+
+    lock_dir = tmp_path / "locks"
+    lock = _make("cs-same-instance-reacq", lock_dir, op="session-host")
+    lock.acquire()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    orig_guard = lock._mutation_guard
+    fail_first_release = True
+    drain_paused = threading.Event()
+    resume_drain = threading.Event()
+    drain_tid: list[int] = []
+
+    @contextmanager
+    def coordinated_guard(*, timeout: float = 5.0) -> Any:
+        if fail_first_release:
+            raise OSError("temporary guard contention")
+        if drain_tid and threading.get_ident() == drain_tid[0]:
+            drain_paused.set()
+            assert resume_drain.wait(timeout=5.0)
+        with orig_guard(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(lock, "_mutation_guard", coordinated_guard)
+    with pytest.raises(OSError, match="temporary guard contention"):
+        lock.release()
+    assert lock.path in locks_mod._PENDING_RELEASES
+
+    fail_first_release = False
+    errors: list[BaseException] = []
+
+    def run_drain() -> None:
+        drain_tid.append(threading.get_ident())
+        try:
+            locks_mod.drain_pending_releases(guard_timeout=2.0, max_inline_budget=2.0)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_drain)
+    worker.start()
+    assert drain_paused.wait(timeout=5.0)
+
+    # While drain is paused right before taking the guard, remove the old file and
+    # reacquire the exact same TargetLock instance (clearing the pending entry).
+    lock.path.unlink()
+    lock.acquire()
+    assert lock._held is True
+    assert lock.path.exists()
+    assert lock.path not in locks_mod._PENDING_RELEASES
+
+    # Resume the stale drain: it must neither unlink the fresh lock nor clear _held.
+    resume_drain.set()
+    worker.join(timeout=5.0)
+    assert errors == []
+    assert lock.path.exists()
+    assert lock._held is True
+
+    # Subsequent release() on the same instance cleanly removes the live-PID lock.
+    lock.release()
+    assert not lock.path.exists()
+    assert lock._held is False
+
+
 def test_release_retries_under_guard_and_never_deletes_unguarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
