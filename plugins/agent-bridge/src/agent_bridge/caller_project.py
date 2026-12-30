@@ -138,7 +138,10 @@ def owning_project() -> str | None:
     if not raw_reference:
         if use_probe:
             dir_status, dir_value = _probe_worktrees(cli, "worktree-dir")
-            if dir_status == "error" and _managed_env_present():
+            if dir_status == "error" and (
+                _managed_env_present()
+                or (owner_status == "absent" and _is_timeout_error(dir_value))
+            ):
                 if _is_timeout_error(dir_value):
                     raise _custody_timeout_error("worktree-dir")
                 raise _custody_lookup_error("worktree-dir")

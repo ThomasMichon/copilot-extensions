@@ -291,3 +291,28 @@ def test_owner_ref_timeout_with_managed_cwd_not_misclassified_as_missing_owner(
     assert "not a binding mismatch" in str(exc_info.value).lower()
     assert "rebind" not in str(exc_info.value).lower()
 
+
+def test_absent_owner_ref_followed_by_worktree_dir_timeout_refuses_as_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import provider_process
+
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(shutil, "which", lambda _: "selected-worktrees")
+
+    def run(argv: list[str], *, timeout: float, **_kwargs: Any) -> SimpleNamespace:
+        if argv[1:] == ["get", "owner-ref"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if argv[1:] == ["get", "worktree-dir"]:
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+        raise AssertionError(f"unexpected argv {argv}")
+
+    monkeypatch.setattr(provider_process, "run_captured", run)
+    with pytest.raises(CallerProjectContextError) as exc_info:
+        owning_project()
+    assert exc_info.value.reason == "custody_lookup_timeout"
+    assert exc_info.value.retryable is True
+    assert "not a binding mismatch" in str(exc_info.value).lower()
+    assert "not admitted" in str(exc_info.value).lower()
+    assert "rebind" not in str(exc_info.value).lower()
+
