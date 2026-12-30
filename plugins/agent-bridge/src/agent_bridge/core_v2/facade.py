@@ -34,6 +34,7 @@ from .legacy_inflight import (
     end_if_idle_in_flight_legacy_session,
     end_in_flight_legacy_session,
     get_in_flight_legacy_session,
+    has_in_flight_legacy_session,
     list_in_flight_legacy_sessions,
     resume_in_flight_legacy_session,
     start_legacy_session,
@@ -557,6 +558,8 @@ class CoreV2SessionFacade(
                 sid = f"v2-{uuid.uuid4().hex[:12]}"
 
             meta.setdefault("name", sid)
+            if has_in_flight_legacy_session(self, sid):
+                raise ValueError(f"session_id {sid!r} is already owned by an in-flight legacy start")
             ws_key = _workspace_key(agent_name, effective_target, caller_id)
             record = self._registry.get(sid)
             if record is None and ws_key is not None:

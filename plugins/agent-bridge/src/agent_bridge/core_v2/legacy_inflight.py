@@ -306,6 +306,11 @@ def get_in_flight_legacy_session(facade: CoreV2SessionFacade, session_id: str) -
     return entry.placeholder
 
 
+def has_in_flight_legacy_session(facade: CoreV2SessionFacade, session_id: str) -> bool:
+    """Return whether ``session_id`` is currently reserved by an in-flight legacy start."""
+    return session_id in _in_flight_map(facade)
+
+
 def list_in_flight_legacy_sessions(
     facade: CoreV2SessionFacade, existing_ids: set[str],
 ) -> list[Any]:
@@ -431,6 +436,11 @@ async def _reconcile_live_legacy_session(
     ) or owner_native_resume:
         return DELEGATE_TO_LEGACY
 
+    from agent_bridge.queued_resume import is_session_stopping
+
+    if is_session_stopping(sess):
+        return DELEGATE_TO_LEGACY
+
     client = getattr(sess, "client", None)
     status = getattr(sess, "status", None)
     if status not in (SessionStatus.IDLE, SessionStatus.RUNNING) or not (
@@ -457,6 +467,8 @@ async def _reconcile_live_legacy_session(
             from agent_bridge.session_manager import DaemonDrainingError
 
             raise DaemonDrainingError("session")
+        if is_session_stopping(sess):
+            return False
         entry_now = _in_flight_map(facade).get(session_id)
         if entry_now is not None and entry_now.cancel_requested:
             raise ValueError(f"Session {session_id} is being ended; cannot resume")

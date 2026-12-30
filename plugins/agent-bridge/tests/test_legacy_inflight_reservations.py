@@ -509,3 +509,216 @@ def test_cli_conflict_does_not_recurse_on_missing_status_and_forwards_isolation(
     assert len(retry_client.starts) == 2
     assert retry_client.starts[1]["subdir"] == "apps/sample"
     assert retry_client.starts[1]["plugin_policy"] == "isolated"
+
+
+@pytest.mark.asyncio
+async def test_v2_create_rejects_inflight_legacy_session_id_across_workspaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_hosting(_target: SpawnTarget, **_kw: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _gated_hosting)
+    monkeypatch.setattr("agent_bridge.core_v2.facade.supports_core_v2_target", lambda t, **_kw: t is not None and t.type == "local")
+
+    legacy_target = _driver_exec_target()
+    start_task = asyncio.create_task(
+        facade.start_session(legacy_target, agent_name="container:box-cross", session_id="shared-sid-1")
+    )
+    await entered.wait()
+
+    other_ws = tmp_path / "other-ws"
+    other_ws.mkdir()
+    v2_target = SpawnTarget(type="local", cwd=str(other_ws), explicit_cwd=True)
+
+    # Rejected before effects (start_session v2 path) AND at _register_prepared_session.
+    with pytest.raises(ValueError, match="already owned by an in-flight legacy start"):
+        await facade.start_session(v2_target, session_id="shared-sid-1", use_core_v2=True)
+    with pytest.raises(ValueError, match="already owned by legacy manager"):
+        await facade._register_prepared_session("shared-sid-1", {"target": {}}, str(other_ws))
+
+    assert facade._registry.get("shared-sid-1") is None
+    assert facade.get_session("shared-sid-1") is not None
+
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+
+@pytest.mark.asyncio
+async def test_resume_during_pending_stop_of_recent_legacy_session_queues_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    async def _allow_hosting(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    fake_acp = _RunningClient()
+    fake_acp.new_session = AsyncMock(return_value="acp-stop-race")  # type: ignore[attr-defined]
+    fake_acp.stderr_tail = lambda: ""  # type: ignore[attr-defined]
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _allow_hosting)
+    monkeypatch.setattr("agent_bridge.session_start.hostable_locally", lambda _t: False)
+    monkeypatch.setattr(
+        "agent_bridge.session_manager.spawn",
+        AsyncMock(return_value=MagicMock(proc=MagicMock(pid=5151), pid=5151, alive=True)),
+    )
+    monkeypatch.setattr("agent_bridge.session_manager.AcpClient", lambda **_kw: fake_acp)
+    monkeypatch.setattr("agent_bridge.session_start.start_client", AsyncMock())
+
+    session = await facade.start_session(_driver_exec_target(), agent_name="container:box-stop")
+    assert session.status == SessionStatus.IDLE
+
+    stop_fenced = asyncio.Event()
+    stop_release = asyncio.Event()
+    orig_quiesce = legacy._quiesce_session
+
+    async def _gated_quiesce(sess: Any, **kw: Any) -> bool:
+        stop_fenced.set()
+        await stop_release.wait()
+        return await orig_quiesce(sess, **kw)
+
+    monkeypatch.setattr(legacy, "_quiesce_session", _gated_quiesce)
+    legacy_resume_called = asyncio.Event()
+    orig_resume = legacy._resume_session_admitted
+
+    async def _observed_resume(*a: Any, **kw: Any) -> Any:
+        legacy_resume_called.set()
+        return await orig_resume(*a, **kw)
+
+    monkeypatch.setattr(legacy, "_resume_session_admitted", _observed_resume)
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting",
+        AsyncMock(return_value=MagicMock()),
+    )
+
+    stop_task = asyncio.create_task(facade.stop_session(session.session_id))
+    await asyncio.wait_for(stop_fenced.wait(), timeout=5.0)
+
+    # Resume arriving while stop is active must NOT take the live-IDLE shortcut; it must queue!
+    resumed = await facade.resume_session(session.session_id)
+    assert getattr(resumed, "resume_queued", False) is True
+
+    stop_release.set()
+    await stop_task
+    await asyncio.wait_for(legacy_resume_called.wait(), timeout=5.0)
+    pending = getattr(session, "_queued_resume_task", None)
+    if pending is not None and not pending.done():
+        pending.cancel()
+        with pytest.raises((asyncio.CancelledError, Exception)):
+            await pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_stage", ["pre_connect", "post_connect"])
+async def test_container_start_cancellation_pre_and_post_connect_ownership_and_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_stage: str,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    mgr = SessionManager(db)
+
+    claimed: list[tuple[str, str]] = []
+    released: list[tuple[str, str]] = []
+
+    def _fake_claim(name: str, owner: str) -> tuple[str, str]:
+        claimed.append((name, owner))
+        return ("ok", "")
+
+    def _fake_release(name: str, owner: str) -> bool:
+        released.append((name, owner))
+        return True
+
+    stage_entered = asyncio.Event()
+
+    async def _ensure_ready(_ct: dict[str, Any]) -> None:
+        if cancel_stage == "pre_connect":
+            stage_entered.set()
+            await asyncio.Future()
+
+    async def _prepare_host(_ct: dict[str, Any], _port: Any) -> dict[str, Any]:
+        return {
+            "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+            "state_command": ["true"],
+            "workspace_folder": "/workspace",
+            "remote_env": {},
+        }
+
+    async def _connect_host(*_a: Any, **_kw: Any) -> tuple[Any, str]:
+        stage_entered.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", AsyncMock())
+    monkeypatch.setattr("agent_bridge.session_manager._claim_container", _fake_claim)
+    monkeypatch.setattr("agent_bridge.session_manager._release_container_claim", _fake_release)
+    monkeypatch.setattr("agent_bridge.session_host.container_transport.ensure_container_ready", _ensure_ready)
+    monkeypatch.setattr("agent_bridge.session_host.container_transport.prepare_container_session_host", _prepare_host)
+    monkeypatch.setattr("agent_bridge.session_host.container_transport.cleanup_container_session_host", AsyncMock(return_value=True))
+    monkeypatch.setattr("agent_bridge.session_host.container_transport.build_container_spawner", lambda *_a, **_kw: MagicMock(transport=MagicMock()))
+    monkeypatch.setattr("agent_bridge.venue_plugins.resolve_controller_cwd", AsyncMock(return_value=None))
+    monkeypatch.setattr("agent_bridge.session_start._container_remote_child_argv", lambda *_a, **_kw: ["copilot", "--acp"])
+    monkeypatch.setattr(mgr, "_acquire_container_lock", lambda sid, name: mgr._container_lock_sessions.__setitem__(sid, name))
+    monkeypatch.setattr(mgr, "_connect_via_session_host", _connect_host)
+
+    target = SpawnTarget(
+        type="command",
+        cwd="/workspace",
+        container={"name": "box-cancel", "workspace_folder": "/workspace"},
+        caller_worktree="wt-owner",
+    )
+    start_task = asyncio.create_task(
+        mgr.start_session(target, agent_name="container:box-cancel", caller_id="wt-owner", creation_session_id=f"c-{cancel_stage}")
+    )
+    await asyncio.wait_for(stage_entered.wait(), timeout=5.0)
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    sid = f"c-{cancel_stage}"
+    sess = mgr.get_session(sid)
+    assert sess is not None
+    assert sess.status == SessionStatus.FAILED
+    assert claimed == [("box-cancel", "wt-owner")]
+
+    if cancel_stage == "pre_connect":
+        assert sid not in mgr._container_lock_sessions
+        assert released == [("box-cancel", "wt-owner")]
+        assert (sess.target.container or {}).get("launch_pending_session_id") is None
+    else:
+        assert sid in mgr._container_lock_sessions
+        assert released == []
+        assert (sess.target.container or {}).get("launch_pending_session_id") == sid
+
+        # Inconclusive teardown must retain session and lock fence.
+        async def _inconclusive_recover(**_kw: Any) -> int:
+            mgr._remote_recovery_inconclusive.add(sid)
+            return 0
+
+        monkeypatch.setattr(mgr, "_recover_remote_host_records", _inconclusive_recover)
+        with pytest.raises(RemoteHostRecoveryPendingError):
+            await mgr.end_session(sid)
+        assert mgr.get_session(sid) is not None
+        assert sid in mgr._container_lock_sessions
+        assert (sess.target.container or {}).get("launch_pending_session_id") == sid
+
+        # Confirmed teardown (clean recovery probe with no remote host) clears fence and lock.
+        monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(return_value=0))
+        await mgr.end_session(sid)
+        assert mgr.get_session(sid) is None
+        assert sid not in mgr._container_lock_sessions
+
