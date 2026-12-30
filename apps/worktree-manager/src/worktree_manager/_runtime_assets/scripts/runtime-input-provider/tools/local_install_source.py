@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from standalone_python_artifacts import ArtifactBuilder as _Builder
     from versioned_runtime_source import SourceIdentity
 preparation, materialization, preparation_process = prepare_runtime_source, materialize_main, source_preparation_process
+_PROFILE_PYTHON: list[str] = globals().get("_PROFILE_PYTHON", [sys.executable])
 
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
@@ -644,7 +645,7 @@ def _prepare_profiles(
     preparation._remaining(deadline)
     result = preparation_process.run(
         [
-            sys.executable, str(Path(__file__).with_name("local_install_profile.py")),
+            *_PROFILE_PYTHON, str(Path(__file__).with_name("local_install_profile.py")),
             "--install-source", str(built), "--output", str(output / "profiles"),
             "--uv", uv, "--deadline", str(deadline),
             "--application-components", json.dumps(components),
@@ -776,13 +777,8 @@ def prepare_applications(
     adopter_ref: str | None = None,
     reuse_root: Path | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners.
-
-    Suite mode admits a commit of this suite's fetched dev/main branch and composes it with
-    the selected Main head. Adopter mode (``adopter_ref``) admits an exact commit merged into
-    another repository's fetched remote-tracking ref and archives that commit alone: no Main
-    seed, no finalized-Main ancestry, and only declared ordinary (non-component) projects.
-    """
+    """Prepare applications from a fetched suite commit and Main seed, or declared adopter projects
+    from an exact commit merged into the adopter's fetched ref (no suite Main seed)."""
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)

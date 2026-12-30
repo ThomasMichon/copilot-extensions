@@ -71,11 +71,11 @@ and seasoning policy, before native installation admission. A dependency-only
 input preserves Manager's approved bundled artifact mapping without installing
 the first-party source projects. Host UV discovery excludes the toolkit and
 current directory, not ordinary tool directories beneath the caller's home.
-The isolated child uses that directory after its source and standard-library
-paths; it does not
-rely on a warmed parent, execute site startup hooks or install into an existing
-runtime. These are the fresh controller's tools, not a change to the selected
-application's dependency profile. Preview does not publish application runtimes
+The isolated recovery child and its released-wheel and source-build application
+producers use that directory after their source and standard-library paths.
+They do not rely on a warmed parent, execute site startup hooks or install
+into an existing runtime. These are the fresh controller's tools, not a change
+to the selected application's dependency profile. Preview does not publish application runtimes
 or activate services and may report footprint observation unavailable.
 
 An exception escaping native execution custody still leaves cleanup unconfirmed.
