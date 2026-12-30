@@ -35,7 +35,13 @@ def _require_workspace(workspace: str) -> None:
 
 
 def _policy_check(
-    workspace: str, operation: str, metadata: dict[str, Any], *, text_transport: bool = False,
+    workspace: str,
+    operation: str,
+    metadata: dict[str, Any],
+    *,
+    text_transport: bool = False,
+    allow_shell_snapshot: bool = False,
+    context: str | None = None,
 ) -> tuple[str, bytes | None]:
     _require_workspace(workspace)
     declaration = metadata.get("portable_receiving_policy")
@@ -55,19 +61,44 @@ def _policy_check(
     from .portable_policy import guest_policy_check
 
     return guest_policy_check(
-        workspace, operation, **({"text_transport": True} if text_transport else {}),
+        workspace,
+        operation,
+        text_transport=text_transport,
+        allow_shell_snapshot=allow_shell_snapshot,
+        context=context,
     )
 
 
-def _answer(rc: int, output: str, error: str, *, portable: bool = True) -> dict[str, Any]:
+def _answer(
+    rc: int,
+    output: str,
+    error: str,
+    *,
+    portable: bool = True,
+    context: str | None = None,
+    operation: str = "launch",
+) -> dict[str, Any]:
     from .hosting_policy import validate_policy_result
 
     if rc:
+        from repository_policy.receiving import summarize_receiving_policy_error
+
+        detail = (
+            summarize_receiving_policy_error(output, error, rc)
+            if portable
+            else (error.strip() or output.strip() or f"exit {rc}")
+        )
         raise AgentHostingError(
             ("Guest repository hosting refused or receiver unsupported: " if portable else
              "Selected provider has no portable receiving handoff; legacy receiver refused or unsupported: ")
-            + (error.strip() or output.strip() or f"exit {rc}")
+            + detail
         )
+    if portable and context is not None:
+        from repository_policy.receiving import resolve_receiving_policy_output
+
+        resolved = resolve_receiving_policy_output(output, context, operation=operation)
+        validate_policy_result(resolved)
+        return dict(resolved)
     try:
         result: dict[str, Any] = json.loads(output)
     except (TypeError, ValueError) as exc:
@@ -390,8 +421,20 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
         assert effective is not None
         containment_prelude = remote_subdir_guard_prelude(workspace, effective)
         workspace = effective
+    is_driver_exec = venue.get("transport") == "driver-exec"
+    portable_context: str | None = None
+    if is_driver_exec and metadata.get("portable_receiving_policy") is not None:
+        from .portable_policy import selected_context
+
+        portable_context = selected_context()
     command, payload = await asyncio.to_thread(
-        _policy_check, workspace, operation, metadata, text_transport=bool(venue.get("driver")),
+        _policy_check,
+        workspace,
+        operation,
+        metadata,
+        text_transport=bool(venue.get("driver")),
+        allow_shell_snapshot=is_driver_exec,
+        context=portable_context,
     )
     if containment_prelude:
         command = containment_prelude + command
@@ -401,4 +444,11 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
         rc, output, error = await _run_provider(argv, timeout=90, **options)
     else:
         rc, output, error = await _run_provider(argv, timeout=90, input_bytes=payload, **options)
-    return _answer(rc, output.decode(), error.decode(), portable=payload is not None)
+    return _answer(
+        rc,
+        output.decode(),
+        error.decode(),
+        portable=payload is not None,
+        context=portable_context,
+        operation=operation,
+    )
