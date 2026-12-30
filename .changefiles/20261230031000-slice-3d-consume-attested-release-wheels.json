@@ -1,0 +1,13 @@
+{
+  "comment": "Consume CI-published attested first-party release wheels during promoted Main suite and Manager updates, discovering the release index once, verifying bundles in bounded parallel, and falling back to client-side source builds only on typed absence while failing closed on verification errors.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
