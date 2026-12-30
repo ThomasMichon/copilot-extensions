@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 import re
 import subprocess
+from typing import Any
 from . import credential_store, gh_account, oauth_device, picker_auth
 
 
-def add_parser(sub) -> None:
+def add_parser(sub: Any) -> None:
     parser = sub.add_parser("authorize", help="Explicitly sign in/authorize CodeSpaces on this device")
     parser.add_argument("--account", default="", help="Required GitHub login, if already selected")
     parser.add_argument("--user-initiated", action="store_true", help="Confirm explicit operator activation")
@@ -47,7 +49,7 @@ def _is_valid_github_login(value: str) -> bool:
     return bool(_GITHUB_LOGIN_RE.fullmatch(value))
 
 
-def authorize(account: str, progress) -> str:
+def authorize(account: str, progress: Callable[[str], None]) -> str:
     """Run gh in an isolated config, adopt only a scope/identity-verified result."""
     if account and not _is_valid_github_login(account):
         raise ValueError("Invalid GitHub account.")

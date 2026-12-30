@@ -1,6 +1,7 @@
 """Read-only account-aware authentication state for the pool contribution."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 import os
 import subprocess
 from pathlib import Path
@@ -149,9 +150,11 @@ def blocked_payload(auth: dict[str, object]) -> dict[str, object]:
     return {"entries": [], "summary": summary(auth)}
 
 
-def frames(payload: dict[str, object]):
+def frames(payload: dict[str, object]) -> Iterator[dict[str, object]]:
     yield {"type": "begin"}
-    for entry in payload["entries"]:
-        yield {"type": "row", "entry": entry}
+    entries = payload["entries"]
+    if isinstance(entries, Iterable):
+        for entry in entries:
+            yield {"type": "row", "entry": entry}
     yield {"type": "summary", "summary": payload["summary"]}
     yield {"type": "done"}
