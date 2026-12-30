@@ -432,7 +432,7 @@ def test_restoration_retries_wrapped_read_contention(
     monkeypatch.setattr(state, "sleep", lambda seconds: None)
 
     def locked_once(
-        path: Path, *, jsonc_header: bool = False,
+        path: Path, *, jsonc_header: bool = False, allow_utf8_bom: bool = False,
     ) -> tuple[str, dict[str, Any]]:
         if path == settings:
             attempts.append(path)
@@ -440,7 +440,7 @@ def test_restoration_retries_wrapped_read_contention(
                 error = OSError("localized lock violation")
                 setattr(error, "winerror", 33)
                 raise PluginStateError(f"cannot read {path}") from error
-        return read(path, jsonc_header=jsonc_header)
+        return read(path, jsonc_header=jsonc_header, allow_utf8_bom=allow_utf8_bom)
 
     monkeypatch.setattr(state, "read_json_object", locked_once)
     restore(snapshot, home)

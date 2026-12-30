@@ -166,8 +166,8 @@ def _replace_state(source: str, destination: Path) -> None:
         kernel.CloseHandle(handle)
 
 
-def _open_state_text(path: Path, *, encoding: str = "utf-8") -> TextIO:
-    return io.TextIOWrapper(open_binary_shared(path), encoding=encoding)
+def _open_state_text(path: Path) -> TextIO:
+    return io.TextIOWrapper(open_binary_shared(path), encoding="utf-8")
 
 
 def read_json_object_with_stat(
@@ -180,12 +180,13 @@ def read_json_object_with_stat(
     """Read one JSON object and return ``os.fstat`` from the exact handle read."""
     if not path.exists():
         return "", {}, None
-    encoding = "utf-8-sig" if allow_utf8_bom else "utf-8"
     try:
         if max_bytes is None:
-            with _open_state_text(path, encoding=encoding) as stream:
+            with _open_state_text(path) as stream:
                 st = os.fstat(stream.fileno())
                 raw = stream.read()
+            if allow_utf8_bom:
+                raw = raw.removeprefix("\ufeff")
         else:
             if not stat.S_ISREG(path.stat().st_mode):
                 raise PluginStateError("bounded settings read requires a regular file")
@@ -198,7 +199,7 @@ def read_json_object_with_stat(
                 payload = binary.read(max_bytes + 1)
             if len(payload) > max_bytes:
                 raise PluginStateError("settings exceed the byte limit")
-            raw = payload.decode(encoding)
+            raw = payload.decode("utf-8-sig" if allow_utf8_bom else "utf-8")
         header, body = _split_jsonc_header(raw) if jsonc_header else ("", raw)
         value = json.loads(body, object_pairs_hook=_reject_duplicates)
     except (OSError, UnicodeError, json.JSONDecodeError, PluginStateError) as exc:
