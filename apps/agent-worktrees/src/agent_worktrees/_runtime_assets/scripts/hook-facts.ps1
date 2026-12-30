@@ -438,7 +438,7 @@ function Get-SelectedWorktreesRuntime([string]$HomeRoot) {
     $selectorPath = [IO.Path]::Combine($HomeRoot, '.copilot-extensions', 'install-footprint')
     if ([IO.File]::Exists($selectorPath)) {
         try {
-            $item = Get-Item -LiteralPath $selectorPath -Force -ErrorAction Stop
+            $item = [IO.FileInfo]::new($selectorPath)
             if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 64) {
                 $raw = [IO.File]::ReadAllText($selectorPath)
                 if ($raw -ceq 'new' -or $raw -ceq "new`n" -or $raw -ceq "new`r`n") {

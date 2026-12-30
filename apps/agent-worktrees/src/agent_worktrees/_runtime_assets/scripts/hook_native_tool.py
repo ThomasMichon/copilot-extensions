@@ -2,10 +2,49 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
+from typing import Any
 
 Payload = dict[str, object]
+
+_SHELL = frozenset("bash sh shell powershell pwsh cmd run run_command execute exec terminal".split())
+_READ = frozenset("get-date get-item get-childitem get-content get-location pwd ls cat".split())
+_KEYS = ("command", "cmd", "script", "commandLine", "commandline", "input")
+_CONT = re.compile(r"[\\`^]\r?\n")
+
+
+def _shell_cmd(payload: Payload) -> str | None:
+    if (payload.get("toolName") or payload.get("tool_name")) not in _SHELL:
+        return None
+    raw = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
+    if isinstance(raw, str):
+        try:
+            args: Any = json.loads(raw)
+        except (ValueError, TypeError):
+            args = None
+        args = args if isinstance(args, dict) else {"command": raw}
+    elif isinstance(raw, dict):
+        args = raw
+    else:
+        return None
+    return next((v for k in _KEYS if isinstance(v := args.get(k), str) and v), None)
+
+
+def may_need_pr_observations(payload: Payload) -> bool:
+    if "toolCalls" in payload:
+        return True
+    cmd = _shell_cmd(payload)
+    return cmd is not None and "close" in _CONT.sub("", cmd).lower()
+
+
+def may_be_irrelevant_pre(payload: Payload) -> bool:
+    if "toolCalls" in payload or (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob"):
+        return True
+    cmd = _shell_cmd(payload)
+    return cmd is not None and (parts := cmd.lstrip(" \t").split(None, 1)) != [] and parts[0].lower() in _READ
 
 # Forward the caller's switches rather than using the resident's environment.
 POLICY_ENV_KEYS = (

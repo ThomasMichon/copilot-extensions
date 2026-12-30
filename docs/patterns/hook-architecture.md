@@ -139,7 +139,12 @@ on Unix. There is no resident environment enrollment in this transport
 change. The client keeps managed-session admission, resident handover proof,
 bounded IPC and its existing policy fallback.
 
-The launcher excludes WindowsApps interpreter aliases. When no interpreter
+Outside `COPILOT_EXTENSIONS_CONTEXT`, the `tool-hook.cmd` launcher prefers the
+installed `agent-worktrees` `current-version` slot interpreter (honoring
+`install-footprint`) before falling back to ambient `PATH` `python.exe` /
+`python3.exe` / `py.exe`, so hosts where Python < 3.10 precedes Python 3.10+ on
+system `PATH` do not fall back into PowerShell on every tool call. The launcher
+excludes WindowsApps interpreter aliases. When no interpreter
 or client is available it selects the existing PowerShell implementation
 before reading stdin. An interpreter older than Python 3.10 delegates to that
 same implementation before importing the client dependencies or reading stdin,
