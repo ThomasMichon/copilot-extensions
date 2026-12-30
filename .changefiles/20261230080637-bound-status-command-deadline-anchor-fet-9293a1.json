@@ -1,0 +1,9 @@
+{
+  "comment": "Bound status command deadline, anchor fetch, mux query, and parallel classification (#17875)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
