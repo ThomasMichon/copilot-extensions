@@ -4,7 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import Mock
 
-import keyring
 import pytest
 
 from agent_codespaces import auth_preflight, authorize, oauth_device, picker_auth
@@ -33,8 +32,8 @@ def test_authorize_accepts_emu_underscore_and_legacy_logins(
     def get_password(service: str, user: str) -> str | None:
         return keyring_store.get((service, user))
 
-    monkeypatch.setattr(keyring, "set_password", set_password)
-    monkeypatch.setattr(keyring, "get_password", get_password)
+    monkeypatch.setattr("keyring.set_password", set_password)
+    monkeypatch.setattr("keyring.get_password", get_password)
     monkeypatch.setattr(oauth_device, "acquire", lambda _progress: "synthetic-emu-credential")
     monkeypatch.setattr(
         oauth_device,
