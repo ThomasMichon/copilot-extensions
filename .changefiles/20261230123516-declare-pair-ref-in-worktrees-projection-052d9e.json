@@ -1,0 +1,9 @@
+{
+  "comment": "Declare pair_ref in worktrees_projection ROW_FIELDS so current-roster publication accepts paired worktree rows",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
