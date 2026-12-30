@@ -6,7 +6,9 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed as as_completed
 from contextlib import contextmanager
 import contextvars
+from dataclasses import dataclass
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -219,38 +221,104 @@ def _capture_heartbeat_sink() -> Callable[[str], None]:
     return _write
 
 
+@dataclass
+class _HeartbeatEntry:
+    label: str
+    interval_s: float
+    started: float
+    next_due: float
+    ctx: contextvars.Context
+    sink: Callable[[str], None]
+    active: bool = True
+
+
+_HEARTBEAT_LOCK = threading.Lock()
+_HEARTBEAT_COND = threading.Condition(_HEARTBEAT_LOCK)
+_HEARTBEAT_ACTIVE: dict[int, _HeartbeatEntry] = {}
+_HEARTBEAT_SEQ = 0
+_HEARTBEAT_QUEUE: queue.Queue[tuple[_HeartbeatEntry, str]] = queue.Queue(maxsize=4)
+_HEARTBEAT_STARTED = False
+
+
+def _heartbeat_scheduler_loop() -> None:
+    while True:
+        due: list[tuple[_HeartbeatEntry, str]] = []
+        with _HEARTBEAT_COND:
+            while not _HEARTBEAT_ACTIVE:
+                _HEARTBEAT_COND.wait()
+            now = time.monotonic()
+            next_wake = min(entry.next_due for entry in _HEARTBEAT_ACTIVE.values())
+            if next_wake > now:
+                _HEARTBEAT_COND.wait(timeout=next_wake - now)
+                continue
+            for entry in list(_HEARTBEAT_ACTIVE.values()):
+                if entry.active and entry.next_due <= now:
+                    entry.next_due = now + entry.interval_s
+                    elapsed = now - entry.started
+                    due.append((entry, f"{entry.label}: still working ({elapsed:.0f}s elapsed)"))
+        for item in due:
+            try:
+                _HEARTBEAT_QUEUE.put_nowait(item)
+            except queue.Full:
+                pass
+
+
+def _heartbeat_writer_loop() -> None:
+    while True:
+        entry, message = _HEARTBEAT_QUEUE.get()
+        if not entry.active:
+            continue
+        try:
+            entry.ctx.run(entry.sink, message)
+        except Exception:
+            pass
+
+
+def _ensure_heartbeat_threads() -> None:
+    global _HEARTBEAT_STARTED
+    if _HEARTBEAT_STARTED:
+        return
+    threading.Thread(
+        target=_heartbeat_scheduler_loop, name="heartbeat-scheduler", daemon=True,
+    ).start()
+    threading.Thread(
+        target=_heartbeat_writer_loop, name="heartbeat-writer", daemon=True,
+    ).start()
+    _HEARTBEAT_STARTED = True
+
+
 @contextmanager
 def phase_heartbeat(
     label: str, *, emit: Callable[[str], None] | None = None, interval_s: float = 15.0,
 ) -> Iterator[None]:
-    """Emit periodic progress lines without blocking on probe locks or emitting after exit."""
+    """Emit periodic progress lines via a bounded shared dispatcher with instant teardown."""
+    global _HEARTBEAT_SEQ
     if interval_s <= 0:
         yield
         return
     sink = emit if emit is not None else _capture_heartbeat_sink()
-    stop = threading.Event()
-    started = time.monotonic()
-    ctx = contextvars.copy_context()
-
-    def _beat() -> None:
-        while not stop.wait(interval_s):
-            if stop.is_set():
-                return
-            elapsed = time.monotonic() - started
-            try:
-                sink(f"{label}: still working ({elapsed:.0f}s elapsed)")
-            except Exception:
-                pass
-
-    thread = threading.Thread(
-        target=ctx.run, args=(_beat,), name=f"heartbeat-{label}", daemon=True,
+    now = time.monotonic()
+    entry = _HeartbeatEntry(
+        label=label,
+        interval_s=interval_s,
+        started=now,
+        next_due=now + interval_s,
+        ctx=contextvars.copy_context(),
+        sink=sink,
     )
-    thread.start()
+    with _HEARTBEAT_COND:
+        _ensure_heartbeat_threads()
+        _HEARTBEAT_SEQ += 1
+        token = _HEARTBEAT_SEQ
+        _HEARTBEAT_ACTIVE[token] = entry
+        _HEARTBEAT_COND.notify_all()
     try:
         yield
     finally:
-        stop.set()
-        thread.join(timeout=5.0)
+        with _HEARTBEAT_COND:
+            entry.active = False
+            _HEARTBEAT_ACTIVE.pop(token, None)
+            _HEARTBEAT_COND.notify_all()
 
 
 def run_parallel_tasks(
@@ -280,10 +348,10 @@ def run_parallel_tasks(
             _CANCEL_EVENT.reset(token)
 
     with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-        for index, task in enumerate(tasks):
-            ctx = contextvars.copy_context()
-            futures[pool.submit(ctx.run, _run_with_cancel, task)] = index
         try:
+            for index, task in enumerate(tasks):
+                ctx = contextvars.copy_context()
+                futures[pool.submit(ctx.run, _run_with_cancel, task)] = index
             for future in as_completed(futures):
                 index = futures[future]
                 try:

@@ -953,3 +953,74 @@ def test_application_profile_probe_cancels_promptly_under_parallel_preflight(
     assert time.monotonic() - t0 < 8.0
 
 
+def test_run_parallel_tasks_cancels_started_worker_on_submit_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from agent_worktrees import _update_parallel
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def _slow_worker() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        started.set()
+        assert ev.wait(timeout=5.0)
+        cancelled.set()
+        raise _update_parallel._ParallelUpdateCancelled("cancelled during submit")
+
+    real_submit = ThreadPoolExecutor.submit
+    calls = 0
+
+    def _interrupt_on_second(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert started.wait(timeout=5.0)
+            raise KeyboardInterrupt("Ctrl-C during submit")
+        return real_submit(self, *args, **kwargs)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", _interrupt_on_second)
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        _update_parallel.run_parallel_tasks([_slow_worker, _slow_worker], max_workers=2)
+    assert cancelled.is_set()
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_phase_heartbeat_teardown_is_immediate_when_sink_blocks() -> None:
+    import time
+    from agent_worktrees import _update_parallel
+
+    entered = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def _blocking_sink(msg: str) -> None:
+        delivered.append(msg)
+        entered.set()
+        release.wait(timeout=5.0)
+
+    threads_before = threading.active_count()
+    t0 = time.monotonic()
+    try:
+        with _update_parallel.phase_heartbeat("blocked-phase", emit=_blocking_sink, interval_s=0.02):
+            assert entered.wait(timeout=2.0)
+            # Let a second beat queue while sink is blocked.
+            time.sleep(0.05)
+        exit_elapsed = time.monotonic() - t0
+        assert exit_elapsed < 1.0
+        # Additional phases reuse the shared dispatcher without accumulating threads.
+        with _update_parallel.phase_heartbeat("second-phase", emit=lambda _m: None, interval_s=0.02):
+            pass
+        assert threading.active_count() <= threads_before + 2
+    finally:
+        release.set()
+    time.sleep(0.05)
+    # Any beat queued after the first blocked beat must have been dropped on close.
+    assert len(delivered) == 1
+
+
+

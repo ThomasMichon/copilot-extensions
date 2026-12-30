@@ -853,20 +853,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.payload is not None and not _verify_invocation_payload(args.payload, selected, args.component):
         parser.error("invocation payload differs from selected installation source")
     if args.install_application or args.stage_short_application:
-        print(json.dumps(install_application(
-            args.install_source, args.component, args.payload, args.root, **common_kwargs,
-            arguments=tuple(args.arguments[1:]),
-            **({"short_stage": True} if args.stage_short_application else {}),
-            **({"selected": selected} if install_application is _DEFAULT_INSTALL_APPLICATION else {}),
-            **({"global_bin": args.global_bin} if args.global_bin is not None else {}),
-        ), sort_keys=True))
+        kw: dict[str, Any] = {**common_kwargs, "arguments": tuple(args.arguments[1:])}
+        if args.stage_short_application:
+            kw["short_stage"] = True
+        if install_application is _DEFAULT_INSTALL_APPLICATION:
+            kw["selected"] = selected
+        if args.global_bin is not None:
+            kw["global_bin"] = args.global_bin
+        print(json.dumps(install_application(args.install_source, args.component, args.payload, args.root, **kw), sort_keys=True))
         return 0
     if args.native_session:
-        return native_session(
-            args.install_source, args.component, args.payload, args.root, **common_kwargs,
-            health_callable=args.health_callable,
-            **({"selected": selected} if native_session is _DEFAULT_NATIVE_SESSION else {}),
-        )
+        kw = {**common_kwargs, "health_callable": args.health_callable}
+        if native_session is _DEFAULT_NATIVE_SESSION:
+            kw["selected"] = selected
+        return native_session(args.install_source, args.component, args.payload, args.root, **kw)
     if args.native_inputs:
         with project_inputs(args.install_source, args.component, selected=selected, read_only=True) as (selected, inputs):
             print(_compact_json(native_selection(selected, inputs, verified=True)))
