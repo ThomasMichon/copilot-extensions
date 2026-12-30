@@ -193,6 +193,14 @@ def _cmd_deploy(
     from .config import config_dir, load_config, load_or_create_auth_token
     from .routing_state import active_route_is_forward
 
+    if getattr(args, "probe_native_owner", False) and (
+        not getattr(args, "probe_serving", False)
+        or not getattr(args, "reconcile_serving", False)
+        or getattr(args, "require_live_predecessor", False)
+        or conditional is not None or serving is not None
+    ):
+        raise ValueError("native owner verification requires the read-only serving reconcile probe")
+
     if getattr(args, "require_live_predecessor", False) and serving is None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
@@ -673,6 +681,10 @@ def add_deploy_cutover_flags(
         parser.add_argument(
             "--probe-serving", action="store_true",
             help="Installer-only read-only serving check; exits 10 when an older daemon needs a transition.",
+        )
+        parser.add_argument(
+            "--probe-native-owner", action="store_true",
+            help="Require the current local worker to belong to the selected Linux user service.",
         )
     # `default=argparse.SUPPRESS`, not `False`: the top-level `--json` flag
     # (`build_parser()`) already sets `args.json` in the shared Namespace

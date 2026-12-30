@@ -22,6 +22,9 @@ from .source_start import _usable_slot_python
 
 _SYSTEMD_TIMEOUT = 30
 _DISTRO_STOP_POLICY = Path("/usr/lib/systemd/user/service.d/10-timeout-abort.conf")
+_UNIT_DEFINITION_FIELDS = (
+    "LoadState", "UnitFileState", "FragmentPath", "DropInPaths", "WorkingDirectory",
+)
 
 
 def _literal_path(path: Path) -> str:
@@ -152,8 +155,8 @@ def _native(*argv: str) -> str:
     return stdout
 
 
-def _properties(name: str) -> dict[str, str]:
-    fields = ("LoadState", "UnitFileState", "FragmentPath", "DropInPaths", "WorkingDirectory")
+def _properties(name: str, *, extra: tuple[str, ...] = ()) -> dict[str, str]:
+    fields = (*_UNIT_DEFINITION_FIELDS, *extra)
     text = _native("systemctl", "--user", "show", "--all", f"--property={','.join(fields)}", name)
     pairs = [line.partition("=") for line in text.splitlines()]
     values = {key: value for key, separator, value in pairs if separator}

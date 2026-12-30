@@ -6,13 +6,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import http.client
 import io
+import ipaddress
 import socket
 from ssl import SSLContext
 import time
 from typing import Any, Iterator, Literal, cast
+import urllib.parse
 import urllib.request
 
 _deadline: ContextVar[float | None] = ContextVar("bridge_read_deadline", default=None)
+_pinned_loopback: ContextVar[bool] = ContextVar("bridge_pinned_loopback", default=False)
 
 
 class ReadDeadlineExpired(Exception):
@@ -40,6 +43,15 @@ def command_deadline(timeout: float | None) -> Iterator[None]:
         yield
     finally:
         _deadline.reset(token)
+
+
+@contextmanager
+def pinned_loopback() -> Iterator[None]:
+    token = _pinned_loopback.set(True)
+    try:
+        yield
+    finally:
+        _pinned_loopback.reset(token)
 
 
 def pause(seconds: float) -> None:
@@ -121,8 +133,26 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, request, context=self._context)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self, req: urllib.request.Request, fp: Any, code: int,
+        msg: str, headers: Any, newurl: str,
+    ) -> None:
+        return None
+
+
 def open_response(request: urllib.request.Request, *, timeout: float) -> Any:
     """Bound each raw header/body read, not only one socket operation."""
+    if _pinned_loopback.get():
+        target = urllib.parse.urlsplit(request.full_url)
+        if (
+            target.scheme != "http" or target.hostname is None or target.username is not None
+            or not ipaddress.ip_address(target.hostname).is_loopback
+        ):
+            raise ValueError("fixed Bridge observation requires literal loopback")
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(), _HTTPHandler(),
+        ).open(request, timeout=timeout)
     if remaining() is None:
         return urllib.request.urlopen(request, timeout=timeout)
     return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler()).open(
