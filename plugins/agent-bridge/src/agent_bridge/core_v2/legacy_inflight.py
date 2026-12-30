@@ -138,9 +138,18 @@ def _bind_legacy_session_id(
             legacy_kwargs["creation_session_id"] = explicit_session_id
 
 
+def _explicit_in_flight_ids(facade: CoreV2SessionFacade) -> set[str]:
+    table = facade.__dict__.get("_in_flight_explicit_legacy_ids")
+    if not isinstance(table, set):
+        table = set()
+        facade.__dict__["_in_flight_explicit_legacy_ids"] = table
+    return table
+
+
 def _session_id_occupied(facade: CoreV2SessionFacade, sid: str) -> bool:
     return (
         sid in _in_flight_map(facade)
+        or sid in _explicit_in_flight_ids(facade)
         or facade._registry.get(sid) is not None
         or facade._legacy.get_session(sid) is not None
     )
@@ -219,6 +228,7 @@ async def start_legacy_session(
     )
     if explicit_sid is not None and (
         explicit_sid in _in_flight_map(facade)
+        or explicit_sid in _explicit_in_flight_ids(facade)
         or facade._registry.get(explicit_sid) is not None
         or explicit_sid in facade._reserved_ws_keys.values()
     ):
@@ -237,9 +247,16 @@ async def start_legacy_session(
             reserved_sid=None,
             explicit_session_id=session_id,
         )
-        if target is not None:
-            return await facade._legacy.start_session(target, **legacy_kwargs)
-        return await facade._legacy.start_session(**legacy_kwargs)
+        explicit_set = _explicit_in_flight_ids(facade)
+        if explicit_sid is not None:
+            explicit_set.add(explicit_sid)
+        try:
+            if target is not None:
+                return await facade._legacy.start_session(target, **legacy_kwargs)
+            return await facade._legacy.start_session(**legacy_kwargs)
+        finally:
+            if explicit_sid is not None:
+                explicit_set.discard(explicit_sid)
 
     if explicit_sid is not None and _session_id_occupied(facade, explicit_sid):
         raise ValueError(
@@ -335,7 +352,7 @@ def get_in_flight_legacy_session(facade: CoreV2SessionFacade, session_id: str) -
 
 def has_in_flight_legacy_session(facade: CoreV2SessionFacade, session_id: str) -> bool:
     """Return whether ``session_id`` is currently reserved by an in-flight legacy start."""
-    return session_id in _in_flight_map(facade)
+    return session_id in _in_flight_map(facade) or session_id in _explicit_in_flight_ids(facade)
 
 
 def list_in_flight_legacy_sessions(

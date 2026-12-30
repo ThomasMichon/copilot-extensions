@@ -1311,4 +1311,44 @@ async def test_drain_refreshes_legacy_accounting_when_inflight_start_settles_mid
     assert started.session_id in result["busy"]
 
 
+@pytest.mark.asyncio
+async def test_unguarded_legacy_explicit_id_blocks_concurrent_v2_and_legacy_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_hosting(_target: SpawnTarget, **_kw: Any) -> None:
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _gated_hosting)
+    monkeypatch.setattr(
+        "agent_bridge.core_v2.facade.supports_core_v2_target",
+        lambda t, **_kw: t is not None and t.subdir is None,
+    )
+
+    local_subdir = SpawnTarget(type="local", cwd=str(tmp_path), explicit_cwd=True, subdir="apps/a")
+    start_task = asyncio.create_task(
+        facade.start_session(local_subdir, creation_session_id="local-explicit-1")
+    )
+    await entered.wait()
+
+    v2_target = SpawnTarget(type="local", cwd=str(tmp_path), explicit_cwd=True)
+    with pytest.raises(ValueError, match="already owned by an in-flight legacy start"):
+        await facade.start_session(v2_target, session_id="local-explicit-1", use_core_v2=True)
+    with pytest.raises(ValueError, match="already exists or is starting"):
+        await facade.start_session(local_subdir, creation_session_id="local-explicit-1")
+
+    start_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+
+
 
