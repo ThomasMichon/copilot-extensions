@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from typing import Any
 from . import credential_store, gh_account, oauth_device, picker_auth
 
@@ -56,7 +57,7 @@ def authorize(account: str, progress: Callable[[str], None]) -> str:
     root = picker_auth.auth_root()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.is_symlink() or (
-        os.name == "posix" and (
+        sys.platform != "win32" and (
             root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077
         )
     ):
@@ -73,7 +74,7 @@ def authorize(account: str, progress: Callable[[str], None]) -> str:
     destination = root / login.casefold()
     destination.mkdir(mode=0o700, exist_ok=True)
     if destination.is_symlink() or (
-        os.name == "posix" and (
+        sys.platform != "win32" and (
             destination.stat().st_uid != os.getuid() or destination.stat().st_mode & 0o077
         )
     ):
