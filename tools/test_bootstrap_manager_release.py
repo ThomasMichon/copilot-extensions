@@ -1229,3 +1229,17 @@ def test_agent_worktrees_declares_callback_timeout_seconds() -> None:
     record = {"name": "agent-worktrees", "setup": setup, "start": start, "callback_timeout_seconds": app["callback_timeout_seconds"]}
     assert rai.application_install_timeout(record) > 180
 
+
+def test_application_extras_rejects_unhashable_elements_with_parser_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "out"),
+            "--component", "agent-containers",
+            "--application-extras", '{"agent-containers":[{}]}',
+        ])
+    assert excinfo.value.code == 2
+    assert "Invalid --application-extras entry" in capsys.readouterr().err
+

@@ -192,10 +192,23 @@ def _read_state(state_path: Path) -> dict[str, Any] | None:
     return data
 
 
+def _kernel_boot_id() -> str | None:
+    try:
+        from update_driver.boot import kernel_boot_identity
+
+        return kernel_boot_identity()
+    except Exception:
+        return None
+
+
 def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
     state = _read_state(state_path)
     if state is None or state.get("commit") != commit or state.get("tree") != tree:
         return False
+    if "boot_id" in state:
+        current_boot = _kernel_boot_id()
+        if not isinstance(state["boot_id"], str) or current_boot is None or state["boot_id"] != current_boot:
+            return False
     if (
         not target.is_dir()
         or os.path.lexists(target / ".changefiles")
@@ -348,7 +361,9 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+def _sync_tree_in_place(
+    src: Path, dst: Path, *, deadline: float | None = None, fsync: bool = False,
+) -> None:
     """Mirror ``src`` over ``dst`` atomically per file with zero missing-directory window."""
     src_files: set[Path] = set()
     src_dirs: set[Path] = set()
@@ -382,7 +397,7 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
                             continue
                     except OSError:
                         pass
-            _write_atomic(dst_file, data, executable=executable, deadline=deadline, fsync=False)
+            _write_atomic(dst_file, data, executable=executable, deadline=deadline, fsync=fsync)
 
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
@@ -460,6 +475,9 @@ def _sync_main_marketplace_commit(
                 return target
             marker_path = target / IN_PROGRESS_MARKER_NAME
             in_place = os.path.lexists(target)
+            os_sync = getattr(os, "sync", None)
+            boot_id = None if callable(os_sync) else _kernel_boot_id()
+            per_file_fsync = not callable(os_sync) and boot_id is None
             if not in_place:
                 staging.rename(target)
             else:
@@ -480,8 +498,10 @@ def _sync_main_marketplace_commit(
                     (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                     deadline=deadline,
                 )
-                _sync_tree_in_place(staging, target, deadline=deadline)
-            state_doc = {
+                _sync_tree_in_place(staging, target, deadline=deadline, fsync=per_file_fsync)
+            if callable(os_sync):
+                os_sync()
+            state_doc: dict[str, Any] = {
                 "schema": MAIN_MARKETPLACE_SCHEMA,
                 "version": MAIN_MARKETPLACE_VERSION,
                 "commit": commit,
@@ -490,6 +510,8 @@ def _sync_main_marketplace_commit(
                 "path": str(target.resolve()),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
+            if boot_id is not None:
+                state_doc["boot_id"] = boot_id
             _write_atomic(
                 state_path,
                 (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),

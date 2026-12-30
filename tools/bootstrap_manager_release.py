@@ -570,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(args.application_extras, dict) or len(args.application_extras) > 64 or set(args.application_extras) - set(comps):
             parser.error("--application-extras must be an object mapping selected components to extra lists")
         for cn, rv in args.application_extras.items():
-            if not isinstance(cn, str) or not isinstance(rv, list) or len(rv) > 64 or len(set(rv)) != len(rv) or any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", v) for v in rv):
+            if not isinstance(cn, str) or not isinstance(rv, list) or len(rv) > 64 or any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", v) for v in rv) or len(set(rv)) != len(rv):
                 parser.error(f"Invalid --application-extras entry for {cn!r}")
             if rv:
                 extras[cn] = tuple(rv)
