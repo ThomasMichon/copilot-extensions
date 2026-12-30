@@ -9,6 +9,7 @@ import time
 import uuid
 from typing import Any, Sequence, cast
 
+from . import _daemon_instance_io as daemon_io
 from . import python_cache_files as files
 from . import python_cache_permissions as permissions
 from . import python_cache_store as store
@@ -23,7 +24,7 @@ def read(root: Path) -> dict[str, Any] | None:
         return None
     with files.installation(location) as directory:
         try:
-            with files.child(directory, _NAME, read=True) as entry:
+            with files.child(directory, _NAME, read=True, share_delete=True) as entry:
                 permissions.check_file(entry.path)
                 value = json.loads(entry.read(_LIMIT))
         except FileNotFoundError:
@@ -70,10 +71,10 @@ def write(root: Path, report: dict[str, Any]) -> None:
             directory.verify()
             destination = location / _NAME
             if files.present(destination):
-                with files.child(directory, _NAME, read=True) as entry:
+                with files.child(directory, _NAME, read=True, share_delete=True) as entry:
                     permissions.check_file(entry.path)
                     entry.verify()
-            os.replace(temporary, destination)
+            daemon_io._replace_snapshot(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -87,7 +88,7 @@ def describe(root: Path, *, argv: Sequence[str]) -> dict[str, Any]:
     )
     try:
         value = read(root)
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, OverflowError):
         return {"observation": "unavailable", "inspect_command": command}
     if value is None:
         return {"observation": "not-measured", "inspect_command": command}

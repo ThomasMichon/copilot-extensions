@@ -31,7 +31,9 @@ def ordinary(info: os.stat_result) -> bool:
     )
 
 
-def _windows_open(path: Path, *, delete: bool, read: bool = False) -> tuple[Any, Any]:
+def _windows_open(
+    path: Path, *, delete: bool, read: bool = False, share_delete: bool = False,
+) -> tuple[Any, Any]:
     import ctypes
     from ctypes import wintypes
 
@@ -47,8 +49,9 @@ def _windows_open(path: Path, *, delete: bool, read: bool = False) -> tuple[Any,
         wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
     ]
     kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    share_mode = 7 if share_delete else 3
     handle = kernel.CreateFileW(
-        str(path), 0x80 | (0x10000 if delete else 0) | (0x80000000 if read else 0), 3, None, 3,
+        str(path), 0x80 | (0x10000 if delete else 0) | (0x80000000 if read else 0), share_mode, None, 3,
         0x02000000 | 0x00200000, None,
     )
     if handle in (None, wintypes.HANDLE(-1).value):
@@ -143,7 +146,7 @@ class Entry:
 @contextlib.contextmanager
 def child(
     parent: Entry, name: str, *, expected: tuple[int, int] | None = None,
-    delete: bool = False, read: bool = False,
+    delete: bool = False, read: bool = False, share_delete: bool = False,
 ) -> Iterator[Entry]:
     parent.check_budget()
     if not name or name in (".", "..") or Path(name).name != name or ":" in name:
@@ -152,7 +155,7 @@ def child(
     descriptor, windows = None, None
     try:
         if sys.platform == "win32":
-            windows = _windows_open(path, delete=delete, read=read)
+            windows = _windows_open(path, delete=delete, read=read, share_delete=share_delete)
             parent.check_budget()
             info = path.lstat()
         else:
