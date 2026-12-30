@@ -1,0 +1,9 @@
+{
+  "comment": "Eliminate redundant serial external-driver preflight calls and add bounded preflight stage timing (#17852)",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import re
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -60,3 +63,20 @@ def allow_docker_unavailable(
     return (has_driver_fleets and not has_docker_fleets) or (
         is_docker_daemon_absent(exc) and not has_explicit_docker_fleets(config)
     )
+
+
+def local_docker_daemon_unavailable() -> bool:
+    """Fast probe returning True only when default local Docker endpoint is absent.
+
+    Returns False whenever ``DOCKER_HOST`` or ``DOCKER_CONTEXT`` is configured
+    (remote/custom daemon may be reachable) or when the default local pipe/socket
+    exists, so collision checks still query Docker whenever it could be running.
+    """
+    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+        return False
+    if sys.platform == "win32":
+        return not (
+            os.path.exists(r"\\.\pipe\docker_engine")
+            or os.path.exists(r"\\.\pipe\dockerDesktopLinuxEngine")
+        )
+    return not Path("/var/run/docker.sock").exists()

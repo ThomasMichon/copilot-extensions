@@ -533,7 +533,9 @@ def resolve_live_exec_target(
             f"Container '{name}' is not a discovered fleet member; refusing dispatch"
         )
 
-    inspected = lifecycle.inspect_container(name)
+    from .external_driver import ExternalDriver, is_member_ready
+
+    inspected = ExternalDriver.inspect_document(info) if getattr(info, "driver", None) else lifecycle.inspect_container(name)
     actual_profile = (
         (inspected.get("Config") or {}).get("Labels") or {}
     ).get(SECURITY_PROFILE_LABEL)
@@ -562,7 +564,6 @@ def resolve_live_exec_target(
             f"Container '{name}' changed identity during validation; "
             "refusing dispatch"
         )
-    from .external_driver import is_member_ready
     state = getattr(info, "state", "running")
     is_running = bool(getattr(info, "is_running", state == "running"))
     if not is_running or not is_member_ready(info):
@@ -858,7 +859,8 @@ class ContainerResolver:
             # Driver ids are qualified by fleet name so a duplicate id in
             # another runtime cannot redirect inspection or SSH preparation.
             handle = runtime_drivers.route_handle(info) if plan is not None else instance_id
-            inspection = await asyncio.to_thread(lifecycle.inspect_container, handle or name)
+            from .external_driver import ExternalDriver
+            inspection = ExternalDriver.inspect_document(info) if plan is not None else await asyncio.to_thread(lifecycle.inspect_container, handle or name)
             if not instance_id or inspection.get("Id") != instance_id:
                 raise RuntimeError("container instance changed before namespace SSH preparation")
             validate_session_owner(fleet, (inspection.get("Config") or {}).get("Labels") or {})

@@ -580,3 +580,54 @@ async def test_driver_exec_evaluates_python_free_shell_snapshot_for_root_and_sub
     assert secret_encoded not in str(exc_fail.value)
     assert SNAPSHOT_HEADER not in str(exc_fail.value)
 
+
+@pytest.mark.asyncio
+async def test_container_policy_logs_stage_timing_and_propagates_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+
+    calls: list[Call] = []
+    _fake_provider(monkeypatch, calls, (0, json.dumps(ALLOWED).encode(), b""))
+    with caplog.at_level("INFO", logger="agent-bridge"):
+        res = await query_provider_policy(
+            _target(portable_receiving_policy={"version": 1}), operation="launch",
+        )
+    assert res["allowed"] is True
+    assert any(
+        "Container hosting preflight timing:" in rec.message
+        and "result=ok" in rec.message
+        and "inspect=" in rec.message
+        and "policy_exec=" in rec.message
+        for rec in caplog.records
+    )
+
+    entered = asyncio.Event()
+
+    async def _slow_run(argv: list[str], **_kw: Any) -> tuple[int, bytes, bytes]:
+        if argv[1:2] == ["namespace-resolve"]:
+            return 1, b"", b"no binding"
+        entered.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr("agent_bridge.session_host.container_transport._run_provider", _slow_run)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="agent-bridge"):
+        task = asyncio.create_task(
+            query_provider_policy(
+                _target(portable_receiving_policy={"version": 1}), operation="launch",
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert any(
+        "Container hosting preflight timing:" in rec.message
+        and "result=cancelled" in rec.message
+        and "stage=inspect" in rec.message
+        for rec in caplog.records
+    )
+
