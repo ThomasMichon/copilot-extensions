@@ -1984,10 +1984,12 @@ def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
         _backdate(slot, ts)
         return slot
 
+    v_newest_unselected = "0.26.0-dev1+source.dddddddddddddddddddddddddddddddddddddddd.4444444444444444"
     v_curr = "0.25.8-dev1+source.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.1111111111111111"
     v_lkg = "0.23.29-dev1+source.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.2222222222222222"
     v_ret = "0.22.5-dev1+source.cccccccccccccccccccccccccccccccccccccccc.3333333333333333"
 
+    slot_newest = _write_short_slot(v_newest_unselected, old)
     slot_curr = _write_short_slot(v_curr, old)
     slot_lkg = _write_short_slot(v_lkg, old)
     slot_ret = _write_short_slot(v_ret, old - 200)
@@ -1998,6 +2000,7 @@ def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
         home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
     )
     assert set(summary.removed) == {slot_ret}
+    assert slot_newest.exists()
     assert slot_curr.exists()
     assert slot_lkg.exists()
     assert not slot_ret.exists()

@@ -82,6 +82,19 @@ def _is_ordinary_regular_file(path: Path) -> bool:
     return stat.S_ISREG(info.st_mode)
 
 
+def _slot_has_python(slot: Path, runtime: Any) -> bool:
+    """True when ``slot`` (ordinary or ``~s-*``) contains a runnable venv interpreter."""
+    subpaths: tuple[str, ...] = getattr(
+        runtime, "SLOT_PYTHON_SUBPATHS", ("bin/python", "Scripts/python.exe"),
+    )
+    for rel in subpaths:
+        for base in (slot / ".venv", slot):
+            candidate = base / rel
+            if _is_ordinary_regular_file(candidate):
+                return True
+    return False
+
+
 def _running_version_protected(app_root: Path, state: _RunState) -> set[str] | None:
     """Return raw version names held by live ``running-version.json`` entries, or ``None``."""
     running = app_root / "running-version.json"
@@ -193,7 +206,7 @@ def _protected_app_versions(
             if (
                 cand_slot is not None
                 and runtime._complete_at(cand_slot, candidate)
-                and runtime.slot_python(app_root, candidate) is not None
+                and _slot_has_python(cand_slot, runtime)
             ):
                 _add_protected(protected, str(candidate), norm_version)
                 break
