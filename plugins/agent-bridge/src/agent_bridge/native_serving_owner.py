@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import sys
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath
 
 from zdd import breadcrumb, routing
@@ -109,5 +110,8 @@ def verify_native_serving_owner(serving: ServingRuntime) -> dict[str, str | int]
             raise ServingReconcileError("selected native owner changed during verification")
         _assert_current(serving)
         return {"state": "verified", "unit": unit, "main_pid": serving.process.pid}
-    except (OSError, ValueError, BridgeClientError, BridgeConnectionError, ReadDeadlineExpired):
+    except (
+        OSError, ValueError, HTTPException, BridgeClientError, BridgeConnectionError,
+        ReadDeadlineExpired,
+    ):
         raise ServingReconcileError("selected Bridge native ownership evidence is unavailable") from None

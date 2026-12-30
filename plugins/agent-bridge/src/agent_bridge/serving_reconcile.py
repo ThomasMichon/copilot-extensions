@@ -181,7 +181,9 @@ class ServingRuntime:
 
 
 @contextmanager
-def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
+def observe_serving(
+    root: Path, *, native_probe: bool = False,
+) -> Iterator[ServingRuntime | None]:
     """Capture a native reference only after the routed daemon identifies itself."""
     try:
         from zdd import breadcrumb
@@ -222,7 +224,16 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
         ):
             raise ServingReconcileError("active route does not identify an adopted local daemon")
         core = _core()
-        health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+        if native_probe:
+            from .client_read_budget import ReadDeadlineExpired, command_deadline, pinned_loopback
+
+            try:
+                with pinned_loopback(), command_deadline(3):
+                    health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
+            except ReadDeadlineExpired:
+                raise ServingReconcileError("native serving health observation timed out") from None
+        else:
+            health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
         slot = health.get("slot") if isinstance(health, dict) else None
         if (
             not isinstance(health, dict)
@@ -306,7 +317,9 @@ def reconcile_serving(args: argparse.Namespace) -> None:
             raise ServingReconcileError("serving reconcile cannot force retirement or run recovery")
         if native_probe and not getattr(args, "probe_serving", False):
             raise ServingReconcileError("native owner verification requires a read-only probe")
-        with observe_serving(Path(config_dir())) as serving:
+        root = Path(config_dir())
+        observation = observe_serving(root, native_probe=True) if native_probe else observe_serving(root)
+        with observation as serving:
             state = (
                 compare_serving_version(serving.version, __version__)
                 if serving is not None else "inactive-or-forwarded"

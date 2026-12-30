@@ -19,6 +19,7 @@ import agent_bridge
 from agent_bridge import boot_enrollment, config, native_serving_owner, serving_reconcile, venue_cli
 from agent_bridge.install_paths import systemd_unit_name
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
+from agent_bridge.service_process_state import _service_health_on_port
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected native serving proof")
 
@@ -31,6 +32,7 @@ class BoundService:
     requests: list[tuple[str, bool]]
     native_calls: list[tuple[str, ...]]
     auth: str = "required"
+    health_redirect: bool = False
 
 
 @pytest.fixture
@@ -70,18 +72,30 @@ def bound_service(
             parts = self.headers.get("Authorization", "").split()
             authenticated = parts == ["Bearer", "isolated-proof-fixture"]
             fixture.requests.append((self.path, authenticated))
-            if fixture.auth == "redirect":
+            if self.path == "/health" and fixture.health_redirect:
                 self.send_response(302)
                 self.send_header("Location", "/different-endpoint")
                 self.end_headers()
-            elif fixture.auth == "denied" or (fixture.auth == "required" and not authenticated):
+            elif self.path in {"/health", "/different-endpoint"}:
+                body = json.dumps(health).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif fixture.auth == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "/different-endpoint")
+                self.end_headers()
+            elif fixture.auth == "denied" or (fixture.auth != "open" and not authenticated):
                 self.send_response(401)
                 self.end_headers()
             else:
                 body = b'{"epoch":"fixture","head":0,"floor":1}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header(
+                    "Content-Length", str(len(body) + (5 if fixture.auth == "truncated" else 0)),
+                )
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -108,7 +122,7 @@ def bound_service(
                 "slot": {"pid": 1234, "role": "active", "active": route},
             }
             core = Mock()
-            core._service_health_on_port.return_value = health
+            core._service_health_on_port.side_effect = _service_health_on_port
             core._pid_is_agent_bridge.return_value = True
             core._json_out.side_effect = lambda value: print(json.dumps(value))
             reference = MagicMock(pid=1234, start_time="123456")
@@ -126,6 +140,7 @@ def bound_service(
             monkeypatch.setattr(boot_enrollment, "_check_path", lambda _path: None)
             monkeypatch.setattr(boot_enrollment, "_native", show)
             monkeypatch.setattr(Path, "read_text", read_cgroups)
+            monkeypatch.setenv("no_proxy", "127.0.0.1")
             yield fixture
         finally:
             server.shutdown()
@@ -158,7 +173,9 @@ def test_native_probe_verifies_current_exact_unit_and_authenticated_access(
         "state": "verified", "unit": bound_service.fields["Id"], "main_pid": 1234,
     }
     assert outcome["consumer_continuity"] == "unverified"
-    assert bound_service.requests == [("/api/v1/status", False), ("/api/v1/status", True)]
+    assert bound_service.requests == [
+        ("/health", False), ("/api/v1/status", False), ("/api/v1/status", True),
+    ]
     assert len(bound_service.native_calls) == 2
 
 
@@ -182,10 +199,10 @@ def test_current_worker_without_exact_native_ownership_refuses_without_effect(
     code, result = _probe(capsys)
     assert code == 1 and result["ok"] is False
     assert route.read_bytes() == old
-    assert bound_service.requests == []
+    assert bound_service.requests == [("/health", False), ("/health", False)]
 
 
-@pytest.mark.parametrize("auth", ["open", "denied", "redirect"])
+@pytest.mark.parametrize("auth", ["open", "denied", "redirect", "truncated"])
 def test_native_proof_rejects_unauthenticated_or_redirected_status(
     bound_service: BoundService, capsys: pytest.CaptureFixture[str], auth: str,
 ) -> None:
@@ -193,10 +210,20 @@ def test_native_proof_rejects_unauthenticated_or_redirected_status(
     code, result = _probe(capsys)
     assert code == 1 and result["ok"] is False
     assert "native_owner" not in result and "isolated-proof-fixture" not in str(result)
-    expected = [("/api/v1/status", False)]
-    if auth == "denied":
+    expected = [("/health", False), ("/api/v1/status", False)]
+    if auth in {"denied", "truncated"}:
         expected.append(("/api/v1/status", True))
     assert bound_service.requests == expected
+
+
+def test_native_probe_does_not_follow_initial_health_redirect(
+    bound_service: BoundService, capsys: pytest.CaptureFixture[str],
+) -> None:
+    bound_service.health_redirect = True
+    code, result = _probe(capsys)
+    assert code == 1 and result["ok"] is False
+    assert bound_service.requests == [("/health", False)]
+    assert bound_service.native_calls == []
 
 
 @pytest.mark.parametrize("changed", ["invocation", "route"])
