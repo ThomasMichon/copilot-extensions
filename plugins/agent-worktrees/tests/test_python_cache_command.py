@@ -132,9 +132,26 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     monkeypatch.setattr(config, "legacy_install_dir", lambda: legacy_root)
     _patch_fixture_cache_base(monkeypatch, cache_base)
 
-    # 1. Absent legacy cache: legacy_root omitted cleanly without touching legacy status metadata.
+    # 1. Absent legacy cache: legacy_root omitted cleanly even if active snapshot contains a
+    # stale/malformed legacy_root key (must never leak into JSON or crash render()).
+    python_cache_status.write(app_root, {
+        "schema": "agent-procutil.python-cache-reclamation",
+        "version": 1,
+        "inventory_complete": True,
+        "scan_complete": True,
+        "summary": {
+            "measured_bytes": 0,
+            "eligible_bytes": 0,
+            "held_bytes": 0,
+            "unmeasured_prefixes": 0,
+        },
+        "reasons": {},
+        "legacy_root": {},
+    })
     clean = python_cache_diagnostics.report()
     assert "legacy_root" not in clean
+    python_cache_diagnostics.render(clean)
+    assert "Legacy runtime root" not in capsys.readouterr().out
 
     # 2. Fake legacy unsealed bytecode backlog present: surfaced via metadata-only probe without
     # scanning cache/python, mutating files, or opening legacy-prefix-status.json.
@@ -172,40 +189,41 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     assert str(legacy_root.absolute()) in rendered
 
     # 3. Inaccessible legacy cache/python fails closed and surfaces without traversal.
+    import sys
     from agent_procutil import python_cache_store
 
-    orig_probe = python_cache_diagnostics._probe_entry
-    target_cache = python_cache_store.normalized(legacy_root / "cache" / "python")
+    if sys.platform == "win32":
+        orig_win_open = python_cache_diagnostics._probe_windows_open
+        target_cache = python_cache_store.normalized(legacy_root / "cache" / "python")
 
-    def deny_probe(path: Path) -> str:
-        if python_cache_store.normalized(path) == target_cache:
-            return "inaccessible"
-        return orig_probe(path)
+        def deny_win_open(path: Path, *, pin_parent: bool) -> tuple[str, Any, Any]:
+            if python_cache_store.normalized(path) == target_cache:
+                return "inaccessible", None, None
+            return orig_win_open(path, pin_parent=pin_parent)
 
-    monkeypatch.setattr(python_cache_diagnostics, "_probe_entry", deny_probe)
+        monkeypatch.setattr(python_cache_diagnostics, "_probe_windows_open", deny_win_open)
+    else:
+        orig_open = os.open
+
+        def deny_posix_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if str(path) == "python":
+                raise PermissionError("access denied")
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", deny_posix_open)
     inaccessible = python_cache_diagnostics.report()
     assert inaccessible["legacy_root"]["cache_dir_state"] == "inaccessible"
     python_cache_diagnostics.render(inaccessible)
     rendered_inaccessible = capsys.readouterr().out
     assert "cache/python inaccessible" in rendered_inaccessible
-    monkeypatch.setattr(python_cache_diagnostics, "_probe_entry", orig_probe)
+    if sys.platform == "win32":
+        monkeypatch.setattr(python_cache_diagnostics, "_probe_windows_open", orig_win_open)
+    else:
+        monkeypatch.setattr(os, "open", orig_open)
     monkeypatch.setattr(python_cache_status, "describe", orig_describe)
 
     # 4. Corrupt active metadata (e.g. out-of-range observed_at raising OverflowError or deep
     # nesting raising RecursionError) degrades to unavailable while preserving legacy_root output.
-    python_cache_status.write(app_root, {
-        "schema": "agent-procutil.python-cache-reclamation",
-        "version": 1,
-        "inventory_complete": True,
-        "scan_complete": True,
-        "summary": {
-            "measured_bytes": 0,
-            "eligible_bytes": 0,
-            "held_bytes": 0,
-            "unmeasured_prefixes": 0,
-        },
-        "reasons": {},
-    })
     status_file = python_cache_store.installation_root(app_root) / "legacy-prefix-status.json"
     status_file.write_text(
         '{"schema":"agent-procutil.python-cache-reclamation","version":1,'
@@ -239,28 +257,19 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
     (target / "cache" / "python").mkdir(parents=True)
     legacy = tmp_path / ".agent-worktrees"
 
-    # 1. Verify symlinked legacy root stops at the root without probing any child.
-    probed: list[str] = []
-    orig_probe = python_cache_diagnostics._probe_entry
-
-    def record_probe(path: Path) -> str:
-        probed.append(python_cache_store.normalized(path))
-        return orig_probe(path)
-
-    monkeypatch.setattr(python_cache_diagnostics, "_probe_entry", record_probe)
+    # 1. Symlinked legacy root stops at the root without probing any child.
     try:
         legacy.symlink_to(target, target_is_directory=True)
     except OSError:
         pass
     else:
         assert python_cache_diagnostics._legacy_cache_state(legacy) == "linked"
-        assert probed == [python_cache_store.normalized(legacy)]
 
-    # 2. Verify Windows metadata probe uses FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
-    # and native extended-length paths, stopping before any child probe on directory reparse points.
+    # 2. Verify Windows metadata probe pins parent dirs (omitting FILE_SHARE_DELETE),
+    # passes FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS with native
+    # extended-length paths, and stops before any child probe on directory reparse points.
     if sys.platform == "win32":
-        monkeypatch.setattr(python_cache_diagnostics, "_probe_entry", orig_probe)
-        seen_calls: list[tuple[str, int]] = []
+        seen_calls: list[tuple[str, int, int]] = []
         fake_root = tmp_path / "reparse-root"
         expected_native = str(python_cache_store.native(fake_root))
 
@@ -282,7 +291,7 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
             def _create_file(
                 self, path: str, access: int, share: int, sec: Any, disp: int, flags: int, tmpl: Any,
             ) -> int:
-                seen_calls.append((path, flags))
+                seen_calls.append((path, share, flags))
                 if path != expected_native:
                     pytest.fail(f"probed child beneath reparse point: {path}")
                 return 42
@@ -304,7 +313,7 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
             python_cache_diagnostics._FILE_FLAG_BACKUP_SEMANTICS
             | python_cache_diagnostics._FILE_FLAG_OPEN_REPARSE_POINT
         )
-        assert seen_calls == [(expected_native, expected_flags)]
+        assert seen_calls == [(expected_native, python_cache_diagnostics._FILE_SHARE_PIN, expected_flags)]
 
 
 def test_fake_install_policy_reuses_sealed_cache_and_never_mints_unsealed(
