@@ -11,9 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import agent_procutil
 
-from . import engine_client
 from .engine_environment import _engine_environment
-from .runtime_source_release import _repository, _scoped_client
 
 if TYPE_CHECKING:
     from .runtime_source import ResolvedSource
@@ -21,6 +19,9 @@ if TYPE_CHECKING:
 
 def _release_access(repo: str) -> tuple[str, list[str]] | None:
     """Resolve GitHub owner/repo and repo-scoped ``repos gh`` command when available."""
+    from . import engine_client
+    from .runtime_source_release import _repository, _scoped_client
+
     repository = _repository(repo)
     client = engine_client.engine_base_command() if repository is not None else None
     if repository is not None and client is not None:
