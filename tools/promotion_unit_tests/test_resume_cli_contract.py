@@ -764,7 +764,7 @@ def test_executing_cli_disclosure_matches_actual_parser(
             "agent-bridge.status": {
                 "version": 1, "capabilities": [
                     "health-json", "exact-session-worktree-writer", "retained-native-recovery",
-                    "exact-session-absence",
+                    "exact-session-absence", "serving-identity",
                 ],
             },
             "agent-bridge.resume": {
@@ -798,15 +798,22 @@ def test_health_json_preserves_actual_response_without_ensuring(
         future_metadata={"opaque": [None, False, 0]},
     )
     boundary.invoke("--json", "status")
-    assert json.loads(capsys.readouterr().out) == boundary.health
+    doc = json.loads(capsys.readouterr().out)
+    identity = doc.pop("serving_identity")
+    assert doc == boundary.health
+    assert identity["schema"] == "agent-bridge.serving-identity"
+    assert identity["verdict"] == "unknown"
     assert boundary.calls == [("GET", "/health", {})]
     assert boundary.discovered == [True]
 
 
-def test_human_health_output_keeps_legacy_format(boundary: ResumeBoundary, capsys: Any) -> None:
+def test_human_health_output_reports_explicit_identity_line(boundary: ResumeBoundary, capsys: Any) -> None:
     boundary.invoke("status")
-    assert capsys.readouterr().out == (
+    out = capsys.readouterr().out
+    assert out == (
         "[OK] agent-bridge is running -- agent-bridge (http://example.invalid)\n"
+        "  Serving:  unknown | Selected: unknown (unavailable_non_local) "
+        "[unknown: serving_version_missing, selected_slot_unavailable_non_local]\n"
     )
     assert boundary.calls == [("GET", "/health", {})]
 
@@ -837,7 +844,11 @@ def test_health_json_keeps_legacy_provider_support_unknown(
     boundary.health.clear()
     boundary.health["service"] = "legacy"
     boundary.invoke("--json", "status")
-    assert json.loads(capsys.readouterr().out) == {"service": "legacy"}
+    doc = json.loads(capsys.readouterr().out)
+    identity = doc.pop("serving_identity")
+    assert doc == {"service": "legacy"}
+    assert identity["verdict"] == "unknown"
+    assert "serving_version_missing" in identity["reasons"]
     assert boundary.calls == [("GET", "/health", {})]
 
 

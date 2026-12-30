@@ -687,12 +687,41 @@ def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> di
     }
 
 
+_ISOLATED_PROVIDER = (
+    "import runpy,sys;sys.path.append(sys.argv[1]);"
+    "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')"
+)
+_RECOVERY_PROVIDER = (
+    "import json,runpy,sys;prefix=json.loads(sys.argv[1]);sys.path.append(prefix[-1]);"
+    "sys.argv=sys.argv[2:];"
+    "runpy.run_path(sys.argv[0],run_name='__main__',init_globals={'_PROFILE_PYTHON':prefix})"
+)
+
+
+def _application_provider_command(
+    native: Callable[[Path], str], provider: Path, tool_dependencies: Path | None,
+) -> list[str]:
+    python = native(Path(sys.executable))
+    script = native(provider)
+    if tool_dependencies is None:
+        return [python, "-I", "-B", "-X", "utf8", script]
+    from .runtime_source import _ordinary
+
+    _ordinary(tool_dependencies)
+    if not tool_dependencies.is_absolute() or not tool_dependencies.is_dir():
+        raise ValueError("Application producer requires an ordinary recovery tool dependency directory")
+    prefix = [python, "-I", "-S", "-B", "-X", "utf8", "-c"]
+    worker = [*prefix, _ISOLATED_PROVIDER, native(tool_dependencies)]
+    return [*prefix, _RECOVERY_PROVIDER, json.dumps(worker), script]
+
+
 def prepare_applications(
     tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
     source_descriptor: dict[str, Any] | None = None,
+    tool_dependencies: Path | None = None,
 ) -> dict[str, Path]:
     """Run the compatible or fresh release provider under existing custody."""
     from .runtime_build_toolkit import application_builders, release_preparer
@@ -705,7 +734,7 @@ def prepare_applications(
         return _prepare_applications(
             selected_tool, resolved, names, output,
             deadline=deadline, environment=environment, extras=extras, uv=uv,
-            source_descriptor=source_descriptor,
+            source_descriptor=source_descriptor, tool_dependencies=tool_dependencies,
         )
 
 
@@ -715,6 +744,7 @@ def _prepare_applications(
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
     source_descriptor: dict[str, Any] | None = None,
+    tool_dependencies: Path | None = None,
 ) -> dict[str, Path]:
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
@@ -747,12 +777,13 @@ def _prepare_applications(
         released = try_prepare_released_applications(
             tool, resolved, names, output, installer=installer, selected_uv=selected_uv,
             deadline=deadline, environment=environment, extras=extras,
+            tool_dependencies=tool_dependencies,
         )
         if released is not None:
             return released
     native: Callable[[Path], str] = installer.engine._native_retained_path
     command = [
-        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        *_application_provider_command(native, provider, tool_dependencies),
         "--source-checkout", str(resolved.checkout), "--source-commit", resolved.commit,
         "--main-head", resolved.main_head, "--branch", resolved.selection.branch,
         "--output", native(output), "--prepare-applications", "--uv", selected_uv,

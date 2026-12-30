@@ -703,10 +703,12 @@ only to pin a fixed port (e.g. for debugging).
 agent-bridge start # marketplace-isolation: allow service-management
 agent-bridge start --port 9280 --bind 127.0.0.1 # pin a fixed port (default is dynamic) -- marketplace-isolation: allow service-management
 
-# Health check (also shows the bound URL)
+# Health check (also shows the bound URL and serving vs selected identity)
 agent-bridge status
-# Passive raw health JSON; preserves readiness, draining and capability fields.
+# Health JSON enriched with CLI-owned `serving_identity`; preserves every `/health` field.
 agent-bridge --json status
+# Passive health JSON (does not ensure/start the daemon; emits one JSON document).
+agent-bridge --json service status
 
 # Version
 agent-bridge version
@@ -720,7 +722,7 @@ global `--json`. Only `version --contracts-json` emits the version-one
 `agent-bridge.cli-contracts` declaration, which includes:
 
 ```json
-{"schema":"agent-bridge.cli-contracts","version":1,"contracts":{"agent-bridge.resume":{"version":1,"capabilities":["exact-worktree-target"]},"agent-bridge.create":{"version":1,"capabilities":["keyed-worktree-writer"]},"agent-bridge.status":{"version":1,"capabilities":["health-json","exact-session-worktree-writer"]}}}
+{"schema":"agent-bridge.cli-contracts","version":1,"contracts":{"agent-bridge.resume":{"version":1,"capabilities":["exact-worktree-target"]},"agent-bridge.create":{"version":1,"capabilities":["keyed-worktree-writer"]},"agent-bridge.status":{"version":1,"capabilities":["health-json","exact-session-worktree-writer","retained-native-recovery","exact-session-absence","serving-identity"]}}}
 ```
 
 Select this metadata from the same executable/runtime used for resume, not a
@@ -738,9 +740,50 @@ selected CLI or report the unsupported requirement, including after rollback.
 They must not silently use positional routing or replay an effectful failure
 with older syntax. No ordinary automated caller is migrated by this expansion.
 
-The status contract declares CLI transport only. `--json status` returns the
-existing daemon health object without ensuring or starting it; a successful
-read is not a readiness permit. Human health output is unchanged.
+The status contract declares CLI transport only. `--json status` preserves every
+field of the daemon `/health` response verbatim and attaches a CLI-owned
+`serving_identity` (`schema: "agent-bridge.serving-identity"`, `version: 1`)
+block without mutating `/health` on the wire; a successful read is not a
+readiness permit. `--json service status` emits the same single JSON document
+passively (without ensuring or starting the daemon).
+
+**`serving_identity` fields (`status --json` and `status` text):**
+
+- `verdict`: `"match"` (live serving build matches a verified usable installed
+  selected slot with no routed active slot mismatch), `"mismatch"` (confirmed
+  discrepancy between serving and the installed selected slot or routed active
+  slot), or `"unknown"` (missing, unusable, non-local, or incomparable evidence).
+  CLI and HTTP protocol skew are reported independently under `comparisons.client`
+  and `comparisons.protocol` without overriding the deployment verdict.
+- `reasons`: list of machine-readable codes (empty on `"match"`), e.g.
+  `serving_older_than_selected`, `serving_source_build_differs_from_selected`,
+  `serving_differs_from_routed_active_slot`,
+  `serving_passive_differs_from_routed_active_slot`,
+  `selected_slot_unavailable`, `selected_slot_unavailable_non_local`,
+  `selected_slot_unusable`, `serving_profile_unconfirmed`,
+  `serving_version_missing`.
+- `serving`, `selected`, `client`: each reports `version`, `package_version`,
+  and descriptive `build_label` (`source_profile`, `source`, `profile`,
+  `repair`, `unqualified`, or `unknown`). `build_label` is metadata only and is
+  never treated as deployment proof: an installed `source_profile` slot serving
+  that exact build yields `"match"`, while a `source_profile` daemon whose
+  installed selection is unavailable yields `"unknown"`.
+- `comparisons`: independent `selected`, `routed_active`, `client`, and
+  `protocol` verdicts so an incomparable CLI or non-local host never obscures
+  proven facts.
+- `return_path`: `null` on `"match"` / `"unknown"`; on `"mismatch"`, points to
+  the documented owner path without executing it — `agent-bridge service restart`
+  only when the executing CLI matches the local selected slot, or
+  `worktree-manager update` (plus `worktree-manager runtime-source reset` first
+  when returning from an overridden source policy to the default marketplace
+  catalog).
+
+In fleet listings (`agent-bridge list --fleet`), peers that answer with
+`unsupported_operation` / `unsupported_version` or lack required capabilities
+(`bridge_inventory_v2`, or `bridge_activity` under `--active`) carry an explicit
+`peer_mismatch` block under `sources.hosts.<host>` (distinct from
+`unreachable_hosts`) and emit a per-peer `[WARN]` line on stderr.
+
 `status <exact-session-id> --full --worktree-writer` uses the existing negotiated
 [original keyed-writer inspection](../../../docs/retained-acquisition-writer.md#ordinary-keyed-creation).
 Missing daemon support, an ignored query or an unconfirmed original owner fails

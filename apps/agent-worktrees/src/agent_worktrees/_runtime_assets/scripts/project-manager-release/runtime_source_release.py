@@ -254,6 +254,7 @@ def try_prepare_released_applications(
     installer: Any, selected_uv: str, deadline: float,
     environment: dict[str, str] | None = None,
     extras: dict[str, tuple[str, ...]] | None = None,
+    tool_dependencies: Path | None = None,
 ) -> dict[str, Path] | None:
     """Consume CI-published attested release wheels for promoted Main suite updates.
 
@@ -262,7 +263,7 @@ def try_prepare_released_applications(
     reports typed absence/access unavailability (exit 3). Verification/tamper errors fail closed.
     """
     from .runtime_source_prepare import (
-        _discard_failed_output, _ensure_private_parent, _format_preparer_failure,
+        _application_provider_command, _discard_failed_output, _ensure_private_parent, _format_preparer_failure,
         _preparation_heartbeat, _require_fresh_output, _windows_safe_cwd,
     )
 
@@ -277,7 +278,7 @@ def try_prepare_released_applications(
     repository, client = access
     native: Callable[[Path], str] = installer.engine._native_retained_path
     command = [
-        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        *_application_provider_command(native, provider, tool_dependencies),
         "--checkout", str(resolved.checkout), "--commit", resolved.commit,
         "--main-head", resolved.main_head, "--repository", repository,
         "--output", native(output), "--snapshots", "--uv", selected_uv,

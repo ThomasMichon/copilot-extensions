@@ -69,7 +69,7 @@ def cli_contracts() -> dict[str, Any]:
                 "version": 1,
                 "capabilities": [
                     "health-json", "exact-session-worktree-writer", "retained-native-recovery",
-                    "exact-session-absence",
+                    "exact-session-absence", "serving-identity",
                 ],
             },
             "agent-bridge.resume": {
