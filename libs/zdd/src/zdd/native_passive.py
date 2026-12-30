@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from . import breadcrumb, process_exit, routing
@@ -30,6 +31,33 @@ _LOOPBACK = "127.0.0.1"
 ReadUnit = Callable[[str, float], NativeUnit]
 
 
+class StartAdmission(Enum):
+    """Decision supplied by the existing selected-unit authority, not a local policy."""
+
+    ALLOWED = "allowed"
+    MAINTENANCE_INHIBITED = "maintenance-inhibited"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class RetryReadback:
+    """A native retry completed diagnosis, not application readiness or release."""
+
+    request_id: str
+    incumbent: str
+    prior_outcome: str
+    repair_evidence: bool
+
+    def report(self) -> dict[str, object]:
+        return {
+            "schema": "zdd.native-passive-result", "version": 1,
+            "state": "native-retry-reconciled", "id": self.request_id,
+            "incumbent": self.incumbent, "prior_outcome": self.prior_outcome, "ready": False,
+            "next_action": "reconcile-retained-preparation" if self.repair_evidence
+            else "inspect-exact-prior-owner-and-retained-preparation",
+        }
+
+
 @dataclass(frozen=True)
 class SelectedService:
     root: Path
@@ -44,8 +72,6 @@ class SelectedService:
     def verify_unit(self, unit: NativeUnit) -> None:
         if unit.name != self.unit or unit.working_directory != self.root:
             raise NativePreparationError("native definition does not belong to this selection")
-        if unit.refusal_restart_prevented is not True:
-            raise NativePreparationError("selected native unit has no verified non-restart policy for staging refusal")
 
 
 @dataclass(frozen=True)
@@ -162,21 +188,28 @@ def _read_request(selected: SelectedService) -> _Request:
     return request
 
 
-def _verify_predecessor(selected: SelectedService, request: _Request) -> None:
-    request.deadline()
+def _verify_incumbent(selected: SelectedService, request: _Request) -> None:
     table = routing.read_table(selected.routing_root, strict=True) or {}
     old = request.predecessor
     if (
         old.pid is None or old.process_start_time is None or old.generation <= 0
         or old.client_host != _LOOPBACK or table.get("active") != old.to_dict()
         or os.path.lexists(breadcrumb.breadcrumb_path(selected.routing_root))
-        or not _holds_cutover_lock(lock_path(selected.routing_root), request.owner.pid)
-        or process_start_time(request.owner.pid) != request.owner.start_time
     ):
-        raise NativePreparationError("incumbent or cutover ownership changed during preparation")
+        raise NativePreparationError("incumbent ownership changed during preparation")
     with process_exit.open_process(old.pid, old.process_start_time) as process:
         if process.wait(0):
             raise NativePreparationError("incumbent exited during preparation")
+
+
+def _verify_predecessor(selected: SelectedService, request: _Request) -> None:
+    request.deadline()
+    _verify_incumbent(selected, request)
+    if (
+        not _holds_cutover_lock(lock_path(selected.routing_root), request.owner.pid)
+        or process_start_time(request.owner.pid) != request.owner.start_time
+    ):
+        raise NativePreparationError("cutover owner changed during preparation")
 
 
 def _holds_cutover_lock(path: Path, pid: int) -> bool:
@@ -196,22 +229,96 @@ def _holds_cutover_lock(path: Path, pid: int) -> bool:
         return False
 
 
-def _claim_data(request: _Request, peer: PeerIdentity, invocation: str) -> dict[str, object]:
-    return {"id": request.id, "pid": peer.pid, "birth": peer.start_time, "invocation": invocation}
+def _claim_data(request: _Request, peer: PeerIdentity, unit: NativeUnit) -> dict[str, object]:
+    return {
+        "id": request.id, "pid": peer.pid, "birth": peer.start_time,
+        "invocation": unit.invocation, "restarts": unit.restarts,
+        "unit": unit.name, "fragment": str(unit.fragment), "root": str(unit.working_directory),
+    }
+
+
+def _retry_readback(
+    selected: SelectedService, request: _Request, unit: NativeUnit, peer: PeerIdentity,
+) -> RetryReadback:
+    claim = _read_private(selected.stage / "claim.json")
+    if (
+        not isinstance(claim, dict) or claim.get("id") != request.id
+        or type(claim.get("pid")) is not int or claim["pid"] == peer.pid
+        or not isinstance(claim.get("birth"), str)
+        or not isinstance(claim.get("invocation"), str) or claim["invocation"] == unit.invocation
+        or type(claim.get("restarts")) is not int or unit.restarts <= claim["restarts"]
+        or claim.get("unit") != unit.name or claim.get("fragment") != str(unit.fragment)
+        or claim.get("root") != str(unit.working_directory)
+    ):
+        raise NativePreparationError("retained preparation does not establish a native retry")
+    prior = PeerIdentity(claim["pid"], claim["birth"], str(linux_uid()))
+    if not process_exit.observe_original_exit(prior.pid, prior.start_time):
+        raise NativePreparationError("prior native preparation may still be running")
+    try:
+        outcome = _read_private(selected.stage / "outcome.json")
+    except FileNotFoundError:
+        outcome = None
+    previous = "unconfirmed"
+    if (
+        isinstance(outcome, dict) and outcome.get("claim") == claim
+        and outcome.get("state") in ("refused", "refused-before-listener", "released")
+    ):
+        previous = outcome["state"]
+    incumbent = "unconfirmed"
+    try:
+        _verify_incumbent(selected, request)
+    except (OSError, ValueError, NativePreparationError, routing.ActivePublicationRefused):
+        pass
+    else:
+        incumbent = "exact-route-and-process-retained"
+    repair_evidence = False
+    if incumbent == "exact-route-and-process-retained" and previous in ("released", "refused-before-listener"):
+        evidence: dict[str, object] = {
+            "previous": claim, "retry": _claim_data(request, peer, unit), "outcome": previous,
+        }
+        try:
+            _write_new(selected.stage / "retry.json", evidence)
+        except FileExistsError:
+            if _read_private(selected.stage / "retry.json") == evidence:
+                repair_evidence = True
+        else:
+            repair_evidence = True
+    return RetryReadback(request.id, incumbent, previous, repair_evidence)
 
 
 def _release_matched_request(
-    selected: SelectedService, request: _Request, peer: PeerIdentity, invocation: str,
+    selected: SelectedService, request: _Request, peer: PeerIdentity, unit: NativeUnit,
+) -> None:
+    exact = _claim_data(request, peer, unit)
+    _clear_matched_request(selected, request, exact, "released")
+
+
+def _clear_matched_request(
+    selected: SelectedService, request: _Request, claim_data: dict[str, object], outcome_state: str,
+    retry_data: dict[str, object] | None = None,
 ) -> None:
     claim = selected.stage / "claim.json"
     ready = selected.stage / "readback-ready"
+    outcome = selected.stage / "outcome.json"
+    retry = selected.stage / "retry.json"
+    expected = {"request.json", claim.name, outcome.name}
+    if outcome_state == "released":
+        expected.add(ready.name)
+    if retry_data is not None:
+        expected.add(retry.name)
     if (
-        _read_request(selected) != request or _read_private(claim) != _claim_data(request, peer, invocation)
-        or _read_private(ready) != {"id": request.id}
-        or {entry.name for entry in selected.stage.iterdir()} != {"request.json", "claim.json", ready.name}
+        _read_request(selected) != request or _read_private(claim) != claim_data
+        or (outcome_state == "released" and _read_private(ready) != {"id": request.id})
+        or _read_private(outcome) != {"state": outcome_state, "claim": claim_data}
+        or (retry_data is not None and _read_private(retry) != retry_data)
+        or {entry.name for entry in selected.stage.iterdir()} != expected
     ):
         raise NativePreparationError("native preparation request changed before settlement")
-    ready.unlink()
+    if outcome_state == "released":
+        ready.unlink()
+    if retry_data is not None:
+        retry.unlink()
+    outcome.unlink()
     claim.unlink()
     _request_path(selected).unlink()
     selected.stage.rmdir()
@@ -241,7 +348,7 @@ def _listener(peer: PeerIdentity, fd: object, inode: object, port: int) -> int:
 
 def serve_requested_preparation(
     selected: SelectedService, *, read_unit: ReadUnit | None = None,
-) -> bool:
+) -> bool | RetryReadback:
     """Divert an admitted native startup before opening application state.
 
     No request preserves the existing boot path. Any present but unconfirmed
@@ -249,48 +356,153 @@ def serve_requested_preparation(
     """
     if not preparation_pending(selected.root):
         return False
-    from .private_unix import UnixListener
-
     inspect = read_unit if read_unit is not None else read_native_unit
     try:
         address = _readback_path(selected)
         request = _read_request(selected)
-        deadline = request.deadline()
-        _verify_predecessor(selected, request)
-        unit = inspect(selected.unit, deadline.remaining())
+        # A manager retry diagnoses retained evidence even after the staging
+        # deadline. It does not get a fresh deadline for the original effects.
+        unit = inspect(selected.unit, 2.0)
         selected.verify_unit(unit)
         peer = unit.peer()
         if peer.pid != os.getpid() or unit.invocation != os.environ.get("INVOCATION_ID"):
             raise NativePreparationError("preparation did not start in the selected native invocation")
-        # A manager retry must not consume the same request after a crash.
-        _write_new(selected.stage / "claim.json", _claim_data(request, peer, unit.invocation))
-        with socket.socket() as standby:
-            standby.bind((_LOOPBACK, request.port))
-            standby.listen(1)
-            fd, inode = standby.fileno(), os.fstat(standby.fileno()).st_ino
-            with closing(UnixListener(address)) as receiver:
-                # The socket pathname itself appears before listen has succeeded.
-                _write_new(selected.stage / "readback-ready", {"id": request.id})
-                with closing(receiver.accept(deadline, expected=request.owner)) as channel:
-                    _verify_predecessor(selected, request)
-                    write_frame(channel, {
-                        "operation": "passive-prepared", "id": request.id, "port": request.port,
-                        "fd": fd, "inode": inode, "ready": False,
-                    }, deadline)
-                    if read_frame(channel, deadline) != {"operation": "release-preparation", "id": request.id}:
-                        raise NativePreparationError("native preparation release was not confirmed")
-                    standby.close()
-                    write_frame(channel, {"released": request.id}, deadline)
-                    try:
-                        read_frame(channel, deadline)
-                    except PrivateIPCError as error:
-                        if error.reason is not Refusal.CLOSED:
-                            raise
-                    else:
-                        raise NativePreparationError("native preparation channel must close after release")
+        claim = _claim_data(request, peer, unit)
+        try:
+            _write_new(selected.stage / "claim.json", claim)
+        except FileExistsError:
+            return _retry_readback(selected, request, unit, peer)
+        outcome = selected.stage / "outcome.json"
+        try:
+            try:
+                _verify_predecessor(selected, request)
+            except NativePreparationError:
+                _write_new(outcome, {"state": "refused-before-listener", "claim": claim})
+                raise
+            _listen_and_readback(selected, request, address, outcome, claim)
+        except (OSError, ValueError, NativePreparationError, PrivateIPCError, routing.ActivePublicationRefused):
+            try:
+                _write_new(outcome, {"state": "refused", "claim": claim})
+            except FileExistsError:
+                pass  # The listener may already have verifiably closed.
+            raise
         return True
     except (OSError, ValueError, KeyError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None
+
+
+def reconcile_retained_preparation(
+    selected: SelectedService, request_id: str, *, lease: CutoverLock,
+    verify_definition: Callable[[NativeUnit], Path], read_unit: ReadUnit | None = None,
+) -> None:
+    """Settle a positively released or diagnosed no-listener standby."""
+    if sys.platform != "linux" or lease.path != lock_path(selected.routing_root):
+        raise NativePreparationError("exact selected cutover authority is required for recovery")
+    inspect = read_unit if read_unit is not None else read_native_unit
+    try:
+        lease.require_owned()
+        request = _read_request(selected)
+        if request.id != request_id:
+            raise NativePreparationError("retained preparation does not match the recovery request")
+        _verify_incumbent(selected, request)
+        claim = _read_private(selected.stage / "claim.json")
+        if not isinstance(claim, dict):
+            raise NativePreparationError("prior native preparation claim is unavailable")
+        outcome = _read_private(selected.stage / "outcome.json")
+        if (
+            not isinstance(outcome, dict) or outcome.get("claim") != claim
+            or outcome.get("state") not in ("released", "refused-before-listener")
+        ):
+            raise NativePreparationError("prior native preparation outcome is unconfirmed")
+        outcome_state = outcome["state"]
+        retry_path = selected.stage / "retry.json"
+        retry = _read_private(retry_path) if os.path.lexists(retry_path) else None
+        last = claim
+        if retry is not None:
+            if (
+                not isinstance(retry, dict) or retry.get("previous") != claim
+                or retry.get("outcome") != outcome_state or not isinstance(retry.get("retry"), dict)
+            ):
+                raise NativePreparationError("retained native retry evidence is unconfirmed")
+            last = retry["retry"]
+        elif outcome_state != "released":
+            raise NativePreparationError("native retry must reconcile a no-listener refusal")
+        peer = PeerIdentity(last["pid"], last["birth"], str(linux_uid()))
+        prior = PeerIdentity(claim["pid"], claim["birth"], str(linux_uid()))
+        unit = inspect(selected.unit, 2.0)
+        selected.verify_unit(unit)
+        verify_definition(unit)
+        if (
+            type(last.get("restarts")) is not int or not isinstance(last.get("invocation"), str)
+            or re.fullmatch(r"[a-f0-9]{32}", last["invocation"]) is None
+        ):
+            raise NativePreparationError("prior native preparation invocation is unavailable")
+        previous = NativeUnit(
+            unit.name, "active", "running", peer.pid, "", last["invocation"],
+            unit.fragment, unit.working_directory, restarts=last["restarts"],
+        )
+        if (
+            _claim_data(request, peer, previous) != last or not unit.clean_exit_of(previous)
+            or not process_exit.observe_original_exit(prior.pid, prior.start_time)
+            or not process_exit.observe_original_exit(peer.pid, peer.start_time)
+        ):
+            raise NativePreparationError("prior native preparation exit is unconfirmed")
+        lease.require_owned()
+        if inspect(selected.unit, 2.0) != unit:
+            raise NativePreparationError("native manager state changed during preparation recovery")
+        _verify_incumbent(selected, request)
+        _clear_matched_request(selected, request, claim, outcome_state, retry)
+    except (OSError, ValueError, KeyError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
+        raise NativePreparationError("native preparation recovery is unconfirmed; evidence retained") from None
+
+
+def _listen_and_readback(
+    selected: SelectedService, request: _Request, address: Path, outcome: Path,
+    claim: dict[str, object],
+) -> None:
+    from .private_unix import UnixListener
+
+    deadline = request.deadline()
+    with socket.socket() as standby:
+        try:
+            standby.bind((_LOOPBACK, request.port))
+        except OSError:
+            _write_new(outcome, {"state": "refused-before-listener", "claim": claim})
+            raise
+        standby.listen(1)
+        fd, inode = standby.fileno(), os.fstat(standby.fileno()).st_ino
+        with closing(UnixListener(address)) as receiver:
+            # The socket pathname itself appears before listen has succeeded.
+            _write_new(selected.stage / "readback-ready", {"id": request.id})
+            with closing(receiver.accept(deadline, expected=request.owner)) as channel:
+                _verify_predecessor(selected, request)
+                write_frame(channel, {
+                    "operation": "passive-prepared", "id": request.id, "port": request.port,
+                    "fd": fd, "inode": inode, "ready": False,
+                }, deadline)
+                if read_frame(channel, deadline) != {"operation": "release-preparation", "id": request.id}:
+                    raise NativePreparationError("native preparation release was not confirmed")
+                standby.close()
+                _write_new(outcome, {"state": "released", "claim": claim})
+                write_frame(channel, {"released": request.id}, deadline)
+                try:
+                    read_frame(channel, deadline)
+                except PrivateIPCError as error:
+                    if error.reason is not Refusal.CLOSED:
+                        raise
+                else:
+                    raise NativePreparationError("native preparation channel must close after release")
+
+
+def _require_start_admission(admit: Callable[[], StartAdmission]) -> None:
+    decision = admit()
+    if decision is StartAdmission.MAINTENANCE_INHIBITED:
+        raise NativePreparationError(
+            "explicit maintenance inhibits native preparation", state=decision.value,
+            next_action="recheck-owner-maintenance-window",
+        )
+    if decision is not StartAdmission.ALLOWED:
+        raise NativePreparationError("native preparation admission is unavailable")
 
 
 def _wait_for_clean_exit(
@@ -313,14 +525,16 @@ def _wait_for_clean_exit(
 def prepare_native_unit(
     selected: SelectedService, predecessor: routing.Endpoint, port: int, *,
     lease: CutoverLock, verify_definition: Callable[[NativeUnit], Path],
-    start_selected: Callable[[NativeUnit, float], None], timeout: float,
+    start_selected: Callable[[NativeUnit, float], None],
+    admit_start: Callable[[], StartAdmission], timeout: float,
     read_unit: ReadUnit | None = None,
 ) -> Preparation:
     """Run bounded prepare/readback and release; this is not promotion authority.
 
     The definition owner must return the exact interpreter the verified unit
     selects. That interpreter must answer the read-only preparation probe.
-    The start authority must refuse if the supplied exact unit state changed.
+    The start authority must refuse if the supplied exact unit state changed;
+    admission comes from that owner's existing scoped controls.
     """
     from .private_unix import connect
 
@@ -334,6 +548,7 @@ def prepare_native_unit(
         lease.require_owned()
     except CutoverBorrowError as error:
         raise NativePreparationError("exact cutover authority belongs to another execution") from error
+    _require_start_admission(admit_start)
     address = _readback_path(selected)
     inspect = read_unit if read_unit is not None else read_native_unit
     birth = process_start_time(os.getpid())
@@ -368,6 +583,7 @@ def prepare_native_unit(
         ) != runtime:
             raise NativePreparationError("selected native runtime changed before preparation start")
         runtime.verify_unchanged(verify_definition(initial))
+        _require_start_admission(admit_start)
         before_start = inspect(selected.unit, deadline.remaining())
         if before_start != initial:
             raise NativePreparationError("selected native service changed during runtime verification")
@@ -406,7 +622,7 @@ def prepare_native_unit(
         _wait_for_clean_exit(selected, unit, runtime, verify_definition, inspect, deadline)
         lease.require_owned()
         _verify_predecessor(selected, request)
-        _release_matched_request(selected, request, peer, unit.invocation)
+        _release_matched_request(selected, request, peer, unit)
         return Preparation(request.id, predecessor, port, peer, unit.name, unit.invocation, inode)
     except (OSError, ValueError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None

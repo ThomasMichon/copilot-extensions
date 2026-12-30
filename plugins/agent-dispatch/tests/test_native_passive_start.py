@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from zdd.native_passive import SelectedService
+from zdd.native_passive import RetryReadback, SelectedService
 from zdd.native_passive_runtime import emit_contract, probe_runtime
 from zdd.native_passive_unit import NativePreparationError
 
@@ -22,9 +22,9 @@ from agent_dispatch import __version__, config, coordinator_cli, native_passive_
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
 
-@pytest.mark.parametrize("refusal", [False, True])
+@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry"])
 def test_staged_dispatch_unit_never_constructs_ordinary_queue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
     root = tmp_path / "MiXeDRoot"
     root.mkdir()
@@ -34,18 +34,28 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     monkeypatch.setattr(config, "routing_dir", lambda: root)
     monkeypatch.setattr(native_passive_start, "require_selected_preparation", lambda: root)
     prepare = Mock(
-        return_value=True, side_effect=NativePreparationError("fixture refusal") if refusal else None,
+        return_value=(
+            RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
+            if case == "native-retry" else True
+        ),
+        side_effect=NativePreparationError("fixture refusal") if case == "refused" else None,
     )
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     serve = Mock(side_effect=AssertionError("preparation must never open the queue"))
     monkeypatch.setattr("agent_dispatch.server.serve", serve)
     serve_entry = unwrap(coordinator_cli._cmd_serve)
-    if refusal:
+    if case == "refused":
         with pytest.raises(SystemExit) as result:
             serve_entry(Namespace())
         assert result.value.code == 78
     else:
         assert serve_entry(Namespace()) == 0
+    if case != "prepared":
+        report = json.loads(capsys.readouterr().err)
+        assert report["ready"] is False
+        assert report["state"] == (
+            "native-retry-reconciled" if case == "native-retry" else "preparation-unconfirmed"
+        )
     serve.assert_not_called()
     expected_suffix = hashlib.sha256(os.fsencode(root).lower()).hexdigest()[:12]
     prepare.assert_called_once_with(SelectedService(

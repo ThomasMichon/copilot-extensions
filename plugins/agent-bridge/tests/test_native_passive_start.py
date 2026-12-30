@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from zdd.native_passive import SelectedService
+from zdd.native_passive import RetryReadback, SelectedService
 from zdd.native_passive_runtime import emit_contract, probe_runtime
 from zdd.native_passive_unit import NativePreparationError
 
@@ -20,9 +20,9 @@ from agent_bridge.install_paths import systemd_unit_name
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
 
-@pytest.mark.parametrize("refusal", [False, True])
+@pytest.mark.parametrize("case", ["prepared", "refused", "native-retry"])
 def test_staged_bridge_unit_never_constructs_ordinary_app(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
     (tmp_path / ".native-passive").mkdir(mode=0o700)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
@@ -32,17 +32,27 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
         native_passive_start, "_selected_launcher", lambda _home: (tmp_path, tmp_path / "bridge"),
     )
     prepare = Mock(
-        return_value=True, side_effect=NativePreparationError("fixture refusal") if refusal else None,
+        return_value=(
+            RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
+            if case == "native-retry" else True
+        ),
+        side_effect=NativePreparationError("fixture refusal") if case == "refused" else None,
     )
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     create_app = Mock(side_effect=AssertionError("preparation must never open the application"))
     monkeypatch.setattr("agent_bridge.app.create_app", create_app)
-    if refusal:
+    if case == "refused":
         with pytest.raises(SystemExit) as result:
             service_start_cli._run_start(Namespace())
         assert result.value.code == 78
     else:
         service_start_cli._run_start(Namespace())
+    if case != "prepared":
+        report = json.loads(capsys.readouterr().err)
+        assert report["ready"] is False
+        assert report["state"] == (
+            "native-retry-reconciled" if case == "native-retry" else "preparation-unconfirmed"
+        )
     create_app.assert_not_called()
     prepare.assert_called_once_with(SelectedService(
         tmp_path, tmp_path, systemd_unit_name(tmp_path), __version__,

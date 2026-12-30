@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
-from zdd.native_passive import SelectedService, preparation_pending, serve_requested_preparation
+from zdd.native_passive import RetryReadback, SelectedService, preparation_pending, serve_requested_preparation
 from zdd.native_passive_runtime import emit_contract
-from zdd.native_passive_unit import REFUSED_EXIT
+from zdd.native_passive_unit import REFUSED_EXIT, NativePreparationError
 
 from . import __version__, config
 from .install_paths import install_dir, native_systemd_suffix
@@ -30,12 +31,17 @@ def run_if_pending() -> bool:
         if not preparation_pending(root):
             return False
         selected, name = _selected_target()
-        serve_requested_preparation(SelectedService(
+        result = serve_requested_preparation(SelectedService(
             selected, config.routing_dir().resolve(strict=True), name, __version__,
         ))
+        if isinstance(result, RetryReadback):
+            print(json.dumps(result.report()), file=sys.stderr)
         return True
+    except NativePreparationError as error:
+        print(json.dumps(error.report()), file=sys.stderr)
+        raise SystemExit(REFUSED_EXIT) from None
     except (OSError, ValueError, RuntimeError):
-        print("agent-dispatch: native passive preparation refused; queue startup withheld", file=sys.stderr)
+        print(json.dumps(NativePreparationError("selected Dispatch preparation unavailable").report()), file=sys.stderr)
         raise SystemExit(REFUSED_EXIT) from None
 
 

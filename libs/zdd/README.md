@@ -795,11 +795,20 @@ is not application readiness, activation authority, or a
 replacement for the cutover orchestrator's publication and rollback. Ordinary
 startup without a request is unchanged. An uncertain start retains the request
 and refuses replay or ordinary startup; a restarted unit cannot consume the
-same request again. Refused startup exits with status 78. Preparation refuses
-before requesting a native start unless the loaded selected unit already
-prevents restart for that status. The adapter does not install or change this
-policy; service owners must supply and qualify it before use. The owner must
-resolve retained evidence before a retry.
+same request again. Refused startup exits with status 78 under the unit's
+normal restart policy. A positively identified native retry compares the
+retained claim and outcome to its own invocation and the incumbent route, and
+reports what it could prove. Finishing that diagnosis is not a serving-ready
+result. It neither consumes the request again nor opens the application.
+
+The start authority provides the actual scoped admission decision. An explicit
+maintenance inhibition refuses before writing the request or starting the
+unit; ordinary recovery does not require a maintenance exemption or a standing
+restart-prevention policy. With its existing cutover authority, the owner can
+settle a positively released preparation, or a refusal before listening that
+the native retry reconciled, via `reconcile_retained_preparation`. This
+rechecks exact native exit and the incumbent; unknown evidence remains fenced
+for inspection rather than force-cleared.
 
 ### `zdd.diagnostics` -- daemon-health audit + repair
 

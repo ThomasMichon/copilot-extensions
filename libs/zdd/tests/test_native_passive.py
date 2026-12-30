@@ -19,6 +19,7 @@ import pytest
 
 from zdd import diagnostics, native_passive, routing
 from zdd.cutover_lock import CutoverLock
+from zdd.native_passive import StartAdmission
 from zdd.native_passive_runtime import RuntimeSupport, _signature
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
 from zdd.private_protocol import Deadline, PeerIdentity
@@ -26,22 +27,23 @@ from zdd.private_protocol import Deadline, PeerIdentity
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux passive preparation")
 
 _CHILD = """
-import os, socket, sys, time
+import json, os, socket, sys, time
 from pathlib import Path
 from zdd import diagnostics, native_passive
-from zdd.native_passive_unit import NativeUnit
+from zdd.native_passive_unit import REFUSED_EXIT, NativePreparationError, NativeUnit
 from zdd.private_protocol import PeerIdentity
 
 root = Path(sys.argv[1])
 unit = sys.argv[2]
+retry = len(sys.argv) > 3
 selected = native_passive.SelectedService(root, root, unit, "1.2.3")
 NativeUnit.peer = lambda self: PeerIdentity(
     self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
 )
 def inspect(name, timeout):
     return NativeUnit(
-        name, "active", "running", os.getpid(), "/" + name, "1" * 32,
-        root / name, root, refusal_restart_prevented=True,
+        name, "active", "running", os.getpid(), "/" + name, ("2" if retry else "1") * 32,
+        root / name, root, restarts=int(retry),
     )
 if unit == "agent-bridge.service":
     listen = socket.socket.listen
@@ -50,7 +52,16 @@ if unit == "agent-bridge.service":
             time.sleep(.4)
         listen(sock, backlog)
     socket.socket.listen = delayed_listen
-assert native_passive.serve_requested_preparation(selected, read_unit=inspect)
+try:
+    result = native_passive.serve_requested_preparation(selected, read_unit=inspect)
+except NativePreparationError as error:
+    print(json.dumps(error.report()), flush=True)
+    raise SystemExit(REFUSED_EXIT) from None
+if retry:
+    assert isinstance(result, native_passive.RetryReadback)
+    print(json.dumps(result.report()), flush=True)
+else:
+    assert result is True
 """
 
 
@@ -73,6 +84,10 @@ def _interpreter(_unit: NativeUnit) -> Path:
     return Path(sys.executable)
 
 
+def _admitted() -> StartAdmission:
+    return StartAdmission.ALLOWED
+
+
 @pytest.fixture
 def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
@@ -84,6 +99,7 @@ def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize("unit,settlement", [
     ("agent-bridge.service", "clean"), ("agent-dispatch.service", "clean"),
     ("agent-dispatch.service", "restart"), ("agent-dispatch.service", "stop-post"),
+    ("agent-dispatch.service", "late-exit-proof"),
 ])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
     short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, settlement: str,
@@ -113,26 +129,28 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             nonlocal stop_post_seen
             assert name == unit and timeout > 0
             if child is None:
-                return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root, True)
+                return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
             if child.poll() is not None:
                 if settlement == "stop-post" and not stop_post_seen:
                     stop_post_seen = True
                     assert (selected.stage / "request.json").is_file()
                     return NativeUnit(
                         unit, "deactivating", "stop-post", 0, "/" + unit, "1" * 32,
-                        root / unit, root, True, result="success",
+                        root / unit, root, result="success",
                         exec_main_pid=child.pid, exec_code=1,
                     )
                 queued_restart = settlement == "restart"
+                if settlement == "late-exit-proof":
+                    raise NativePreparationError("fixture manager temporarily unavailable")
                 return NativeUnit(
                     unit, "activating" if queued_restart else "inactive",
-                    "auto-restart" if queued_restart else "dead", 0, "", "", root / unit, root, True,
+                    "auto-restart" if queued_restart else "dead", 0, "", "", root / unit, root,
                     job=7 if queued_restart else 0, result="signal" if queued_restart else "success",
                     exec_main_pid=child.pid, exec_code=2 if queued_restart else 1,
                     exec_status=15 if queued_restart else 0,
                 )
             return NativeUnit(
-                unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root, True,
+                unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root,
             )
 
         def start(change: NativeUnit, timeout: float) -> None:
@@ -150,20 +168,49 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert not (selected.stage / "readback-ready").exists()
 
         try:
-            if settlement == "restart":
-                with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="pending restart"):
+            if settlement in ("restart", "late-exit-proof"):
+                message = "pending restart" if settlement == "restart" else "temporarily unavailable"
+                with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match=message):
                     native_passive.prepare_native_unit(
                         selected, old, port, lease=lease, verify_definition=_interpreter,
-                        start_selected=start, timeout=5, read_unit=inspect,
+                        start_selected=start, admit_start=_admitted, timeout=5, read_unit=inspect,
                     )
                 assert (selected.stage / "request.json").is_file()
                 assert (selected.stage / "claim.json").is_file()
                 assert routing.routing_table_path(root).read_bytes() == before
+                assert child is not None and child.wait(timeout=1) == 0
+                if settlement == "restart":
+                    retry = subprocess.run(
+                        [sys.executable, "-c", _CHILD, str(root), unit, "retry"],
+                        env={**os.environ, "INVOCATION_ID": "2" * 32},
+                        capture_output=True, timeout=5, check=True,
+                    )
+                    report = json.loads(retry.stdout)
+                    assert report["state"] == "native-retry-reconciled"
+                    assert report["prior_outcome"] == "released" and report["ready"] is False
+                    assert report["incumbent"] == "exact-route-and-process-retained"
+                    assert (selected.stage / "claim.json").is_file()
+                    assert routing.routing_table_path(root).read_bytes() == before
+                else:
+                    prior_pid = child.pid
+                    held = json.loads((selected.stage / "request.json").read_text(encoding="utf-8"))
+                    after = NativeUnit(
+                        unit, "inactive", "dead", 0, "", "", root / unit, root,
+                        result="success", exec_main_pid=prior_pid, exec_code=1,
+                    )
+                    with CutoverLock(root) as lease:
+                        native_passive.reconcile_retained_preparation(
+                            selected, held["id"], lease=lease, verify_definition=_interpreter,
+                            read_unit=lambda _name, _timeout: after,
+                        )
+                    assert not selected.stage.exists()
+                    assert routing.routing_table_path(root).read_bytes() == before
                 return
             with CutoverLock(root) as lease:
                 result = native_passive.prepare_native_unit(
                     selected, old, port, lease=lease, verify_definition=_interpreter,
-                    start_selected=start, timeout=60 if unit == "agent-dispatch.service" else 5,
+                    start_selected=start, admit_start=_admitted,
+                    timeout=60 if unit == "agent-dispatch.service" else 5,
                     read_unit=inspect,
                 )
             assert child is not None and child.wait(timeout=1) == 0
@@ -189,7 +236,7 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
     starts: list[str] = []
 
     def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, True)
+        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root)
 
     def start(unit: NativeUnit, timeout: float) -> None:
         starts.append(unit.name)
@@ -199,7 +246,7 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
         with CutoverLock(root) as lease, pytest.raises(NativePreparationError):
             native_passive.prepare_native_unit(
                 selected, old, 9102, lease=lease, verify_definition=_interpreter,
-                start_selected=start, timeout=5, read_unit=inspect,
+                start_selected=start, admit_start=_admitted, timeout=5, read_unit=inspect,
             )
     assert starts == [unit]
     assert (selected.stage / "request.json").is_file()
@@ -244,7 +291,7 @@ def test_sibling_thread_cannot_use_cutover_lease_to_prepare(short_root: Path) ->
     with CutoverLock(root) as lease, ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(
             native_passive.prepare_native_unit, selected, old, 9102, lease=lease,
-            verify_definition=_interpreter, start_selected=forbidden, timeout=5,
+            verify_definition=_interpreter, start_selected=forbidden, admit_start=_admitted, timeout=5,
             read_unit=forbidden,
         )
         with pytest.raises(NativePreparationError, match="another execution"):
@@ -252,26 +299,83 @@ def test_sibling_thread_cannot_use_cutover_lease_to_prepare(short_root: Path) ->
     assert not selected.stage.exists()
 
 
-def test_missing_restart_refusal_policy_prevents_request_and_unit_start(short_root: Path) -> None:
+def test_scoped_maintenance_prevents_request_and_unit_start(short_root: Path) -> None:
     root = short_root
     old = _incumbent(root, 9101)
     before = routing.routing_table_path(root).read_bytes()
     unit = "agent-bridge.service"
     selected = native_passive.SelectedService(root, root, unit, "1.2.3")
 
-    def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, False)
+    def forbidden(*args: object) -> NoReturn:
+        pytest.fail("native manager must not be contacted inside an explicit maintenance inhibition")
 
-    def start(unit: NativeUnit, timeout: float) -> None:
-        pytest.fail("native manager must not be asked to start without a refusal exit fence")
-
-    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="non-restart policy"):
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="maintenance") as refusal:
         native_passive.prepare_native_unit(
             selected, old, 9102, lease=lease, verify_definition=_interpreter,
-            start_selected=start, timeout=5, read_unit=inspect,
+            start_selected=forbidden, admit_start=lambda: StartAdmission.MAINTENANCE_INHIBITED,
+            timeout=5, read_unit=forbidden,
         )
+    assert refusal.value.report()["state"] == "maintenance-inhibited"
     assert not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
+
+
+def test_native_manager_retry_diagnoses_a_refused_bind_without_replaying_it(
+    short_root: Path, supported_runtime: None,
+) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    before = routing.routing_table_path(root).read_bytes()
+    name = "agent-dispatch.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    attempts: list[subprocess.CompletedProcess[bytes]] = []
+
+    def inspect(unit: str, timeout: float) -> NativeUnit:
+        return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+
+    def start(unit: NativeUnit, timeout: float) -> None:
+        attempts.append(subprocess.run(
+            [sys.executable, "-c", _CHILD, str(root), unit.name],
+            env={**os.environ, "INVOCATION_ID": "1" * 32},
+            capture_output=True, timeout=timeout, check=False,
+        ))
+
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        with CutoverLock(root) as lease, pytest.raises(NativePreparationError):
+            native_passive.prepare_native_unit(
+                selected, old, occupied.getsockname()[1], lease=lease, verify_definition=_interpreter,
+                start_selected=start, admit_start=_admitted, timeout=2, read_unit=inspect,
+            )
+        assert len(attempts) == 1 and attempts[0].returncode == 78
+        claim = (selected.stage / "claim.json").read_bytes()
+        assert not (selected.stage / "readback.sock").exists()
+        retry = subprocess.run(
+            [sys.executable, "-c", _CHILD, str(root), name, "retry"],
+            env={**os.environ, "INVOCATION_ID": "2" * 32},
+            capture_output=True, timeout=3, check=True,
+        )
+        report = json.loads(retry.stdout)
+        assert report["state"] == "native-retry-reconciled"
+        assert report["prior_outcome"] == "refused-before-listener"
+        assert report["next_action"] == "reconcile-retained-preparation"
+        assert report["ready"] is False
+        assert (selected.stage / "claim.json").read_bytes() == claim
+        assert not (selected.stage / "readback.sock").exists()
+        assert routing.routing_table_path(root).read_bytes() == before
+        retained = json.loads((selected.stage / "retry.json").read_text(encoding="utf-8"))
+        settled = NativeUnit(
+            name, "inactive", "dead", 0, "", "", root / name, root, restarts=1,
+            result="success", exec_main_pid=retained["retry"]["pid"], exec_code=1,
+        )
+        with CutoverLock(root) as lease:
+            native_passive.reconcile_retained_preparation(
+                selected, report["id"], lease=lease, verify_definition=_interpreter,
+                read_unit=lambda _name, _timeout: settled,
+            )
+        assert not selected.stage.exists()
+        assert routing.routing_table_path(root).read_bytes() == before
 
 
 def test_long_socket_path_refuses_before_native_start_or_staging(short_root: Path) -> None:
@@ -286,7 +390,7 @@ def test_long_socket_path_refuses_before_native_start_or_staging(short_root: Pat
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="path is too long"):
         native_passive.prepare_native_unit(
             selected, old, 9102, lease=lease, verify_definition=_interpreter,
-            start_selected=forbidden, timeout=5, read_unit=forbidden,
+            start_selected=forbidden, admit_start=_admitted, timeout=5, read_unit=forbidden,
         )
     assert not selected.stage.exists()
 
@@ -297,7 +401,7 @@ def test_mixed_version_runtime_refuses_without_request_or_native_start(short_roo
     selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "unsupported")
 
     def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root, True)
+        return NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root)
 
     def start(unit: NativeUnit, timeout: float) -> None:
         pytest.fail("unqualified selected executable must not start")
@@ -306,7 +410,7 @@ def test_mixed_version_runtime_refuses_without_request_or_native_start(short_roo
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="preparation support"):
         native_passive.prepare_native_unit(
             selected, old, 9102, lease=lease, verify_definition=_interpreter,
-            start_selected=start, timeout=5, read_unit=inspect,
+            start_selected=start, admit_start=_admitted, timeout=5, read_unit=inspect,
         )
     assert not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
@@ -320,7 +424,7 @@ def test_changes_during_second_runtime_probe_never_start_the_unit(
     old = _incumbent(root, 9101)
     name = "agent-dispatch.service"
     selected = native_passive.SelectedService(root, root, name, "1.2.3")
-    initial = NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root, True)
+    initial = NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root)
     observed = initial
     probes = 0
 
@@ -345,7 +449,7 @@ def test_changes_during_second_runtime_probe_never_start_the_unit(
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="changed"):
         native_passive.prepare_native_unit(
             selected, old, 9102, lease=lease, verify_definition=_interpreter,
-            start_selected=start, timeout=5, read_unit=inspect,
+            start_selected=start, admit_start=_admitted, timeout=5, read_unit=inspect,
         )
     assert probes == 2
 
@@ -356,7 +460,7 @@ def test_unchanged_stop_post_uses_capped_poll_backoff(
     root = short_root
     name = "agent-dispatch.service"
     selected = native_passive.SelectedService(root, root, name, "1.2.3")
-    started = NativeUnit(name, "active", "running", 123, "/" + name, "1" * 32, root / name, root, True)
+    started = NativeUnit(name, "active", "running", 123, "/" + name, "1" * 32, root / name, root)
     intermediate = replace(
         started, active_state="deactivating", sub_state="stop-post", main_pid=0,
         exec_main_pid=started.main_pid, exec_code=1, result="success",

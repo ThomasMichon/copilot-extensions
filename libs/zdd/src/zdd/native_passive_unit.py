@@ -18,6 +18,20 @@ REFUSED_EXIT = 78
 class NativePreparationError(RuntimeError):
     """The native owner cannot establish passive preparation."""
 
+    def __init__(
+        self, message: str, *, state: str = "preparation-unconfirmed",
+        next_action: str = "inspect-selected-unit-and-retained-request",
+    ) -> None:
+        super().__init__(message)
+        self.state = state
+        self.next_action = next_action
+
+    def report(self) -> dict[str, object]:
+        return {
+            "schema": "zdd.native-passive-result", "version": 1,
+            "state": self.state, "next_action": self.next_action, "ready": False,
+        }
+
 
 def linux_uid() -> int:
     if sys.platform != "linux":
@@ -35,7 +49,6 @@ class NativeUnit:
     invocation: str
     fragment: Path
     working_directory: Path
-    refusal_restart_prevented: bool = False
     job: int = 0
     restarts: int = 0
     result: str = ""
@@ -93,7 +106,7 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
     if not re.fullmatch(r"agent-(bridge|dispatch)(?:-[a-f0-9]{12})?\.service", name):
         raise NativePreparationError("unsupported selected service name")
     fields = (
-        "Id", "Type", "Restart", "RestartForceExitStatus", "RestartPreventExitStatus",
+        "Id", "Type", "Restart", "RestartForceExitStatus",
         "LoadState", "UnitFileState",
         "NeedDaemonReload", "ActiveState",
         "SubState", "MainPID", "ControlGroup", "InvocationID", "FragmentPath", "WorkingDirectory",
@@ -122,7 +135,6 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             name, values["ActiveState"], values["SubState"], int(values["MainPID"]),
             values["ControlGroup"], values["InvocationID"], Path(values["FragmentPath"]),
             Path(values["WorkingDirectory"]),
-            str(REFUSED_EXIT) in values["RestartPreventExitStatus"].split(),
             int(values["Job"] or "0"), int(values["NRestarts"]), values["Result"],
             int(values["ExecMainPID"]), int(values["ExecMainCode"]), int(values["ExecMainStatus"]),
         )
