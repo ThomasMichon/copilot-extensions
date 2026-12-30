@@ -207,7 +207,10 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
                 source="local_os_peer", configured=True, present=True, token=None,
             )
             with cli.DispatchClient(
-                "http://localhost", token=None, control_token=None, transport=local_transport,
+                local_transport.base_url,
+                token=None,
+                control_token=None,
+                transport=local_transport,
             ) as client:
                 def local_request_probe(_control_token: str | None) -> Any:
                     return client._http.get(CONTROL_READINESS_PATH)

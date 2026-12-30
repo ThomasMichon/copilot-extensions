@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import socket
 import stat
@@ -101,9 +102,22 @@ class _AsyncLocalIPCByteStream(httpx.AsyncByteStream):
 class LocalControlIPCTransport(httpx.BaseTransport):
     """Mutually OS-authenticated ``httpx.BaseTransport`` over local UDS or Named Pipe."""
 
-    def __init__(self, endpoint: LocalControlEndpoint, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        endpoint: LocalControlEndpoint,
+        *,
+        timeout: float = 30.0,
+        run_directory: Path | None = None,
+    ) -> None:
         self.endpoint = endpoint
         self._timeout = timeout
+        scope_key = (
+            os.path.abspath(str(run_directory)).lower()
+            if run_directory is not None
+            else endpoint.endpoint
+        )
+        digest = hashlib.sha256(scope_key.encode("utf-8")).hexdigest()[:16]
+        self.base_url = f"http://local-ipc-{digest}.localhost"
         self._remaining_deadline: Callable[[], float | None] | None = None
         self._win_api: WinPipeAPI | None = None
         if sys.platform == "win32":

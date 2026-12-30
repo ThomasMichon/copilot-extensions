@@ -353,7 +353,12 @@ class WinPipeAPI:
                 continue
             raise httpx.ConnectError(f"cannot connect to local control pipe (win32 error {err})")
         try:
-            server_pid = self.native.peer_pid(handle, server=True)
+            try:
+                server_pid = self.native.peer_pid(handle, server=True)
+            except Exception as exc:
+                raise httpx.ConnectError(
+                    f"cannot inspect local control pipe server PID ({exc})",
+                ) from exc
             if server_pid != expected_pid:
                 raise httpx.ConnectError("local control pipe server PID mismatch")
             proc = self.native.k.OpenProcess(0x1000, False, server_pid)
@@ -361,6 +366,10 @@ class WinPipeAPI:
                 raise httpx.ConnectError("cannot inspect local control pipe server process")
             try:
                 server_sid = self.native.process_sid(int(proc))
+            except Exception as exc:
+                raise httpx.ConnectError(
+                    f"cannot inspect local control pipe server token ({exc})",
+                ) from exc
             finally:
                 self.native.k.CloseHandle(proc)
             if server_sid != self.current_sid:

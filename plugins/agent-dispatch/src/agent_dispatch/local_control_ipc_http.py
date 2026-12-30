@@ -107,6 +107,7 @@ async def _invoke_asgi_streaming(
     register_disconnect: Callable[[asyncio.Event], None],
     unregister_disconnect: Callable[[asyncio.Event], None],
     on_stream_response: Callable[[], bool] | None = None,
+    done_event: threading.Event | None = None,
 ) -> None:
     parsed = urlsplit(target)
     raw_path_str = parsed.path or "/"
@@ -200,6 +201,8 @@ async def _invoke_asgi_streaming(
     finally:
         disconnect_event.set()
         unregister_disconnect(disconnect_event)
+        if done_event is not None:
+            done_event.set()
 
 
 def _serve_h11_connection(

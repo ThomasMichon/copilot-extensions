@@ -244,12 +244,13 @@ def local_control_transport_for_args(
 
     if cfg_mod.wsl_windows_client():
         return None
+    run_directory = cfg_mod.run_dir()
     ep = discover_local_control_endpoint(
-        cfg_mod.run_dir(), routing_directory=cfg_mod.routing_dir(),
+        run_directory, routing_directory=cfg_mod.routing_dir(),
     )
     if ep is None:
         return None
-    return LocalControlIPCTransport(ep)
+    return LocalControlIPCTransport(ep, run_directory=run_directory)
 
 
 def control_token_source(

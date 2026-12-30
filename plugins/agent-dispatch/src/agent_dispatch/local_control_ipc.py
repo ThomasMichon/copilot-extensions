@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import os
 import secrets
 import select
@@ -81,6 +82,7 @@ _MAX_CONCURRENT_CONNECTIONS = 32
 _MAX_CONCURRENT_STREAMS = 64
 _UNIX_SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 _UNIX_CRED_STRUCT = struct.Struct("3i")
+_log = logging.getLogger("agent-dispatch.local-control-ipc")
 
 
 @dataclass(frozen=True)
@@ -374,7 +376,7 @@ class LocalControlServer:
         self._active_streams: set[_ByteStream] = set()
         self._busy_streams: set[_ByteStream] = set()
         self._busy_workers: set[threading.Thread] = set()
-        self._inflight_futures: set[Future[None]] = set()
+        self._inflight_calls: set[tuple[Future[None], _WorkerSlot, threading.Event]] = set()
         self._streams_lock = threading.Lock()
         self._active_disconnects: list[
             tuple[asyncio.AbstractEventLoop, asyncio.Event, _WorkerSlot]
@@ -499,6 +501,7 @@ class LocalControlServer:
                 ]
 
         cur_thread = threading.current_thread()
+        done_event = threading.Event()
         with self._streams_lock:
             if self._stop.is_set():
                 return
@@ -519,15 +522,18 @@ class LocalControlServer:
                     register_disconnect=_reg,
                     unregister_disconnect=_unreg,
                     on_stream_response=slot.promote_to_stream,
+                    done_event=done_event,
                 ),
                 loop,
             )
-            self._inflight_futures.add(fut)
+            entry = (fut, slot, done_event)
+            self._inflight_calls.add(entry)
         try:
             fut.result()
         finally:
+            done_event.set()
             with self._streams_lock:
-                self._inflight_futures.discard(fut)
+                self._inflight_calls.discard(entry)
                 self._busy_streams.discard(stream)
                 self._busy_workers.discard(cur_thread)
 
@@ -680,12 +686,19 @@ class LocalControlServer:
             self._unregister_stream(stream)
 
     async def stop_and_drain(self, *, timeout: float = 5.0) -> None:
-        """Stop new IPC admission and settle in-flight ASGI work before queue teardown."""
-        deadline = time.monotonic() + max(0.2, timeout)
+        """Stop new IPC admission and wait for in-flight handlers before queue teardown.
+
+        Streaming subscriptions are disconnected immediately and bounded by ``timeout``.
+        Non-streaming admitted handlers (including synchronous FastAPI routes running
+        in worker threads) are never cancelled at the soft deadline; shutdown waits
+        for their actual completion ``done_event`` before returning so shared SQLite
+        queues are never closed while a handler is still executing.
+        """
+        deadline = time.monotonic() + max(0.05, timeout)
         with self._streams_lock:
             self._stop.set()
             idle = list(self._active_streams - self._busy_streams)
-            inflight = list(self._inflight_futures)
+            inflight = list(self._inflight_calls)
             busy_workers = list(self._busy_workers)
         clear_control_endpoint(
             self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint,
@@ -706,17 +719,32 @@ class LocalControlServer:
         for stream in idle:
             with suppress(Exception):
                 stream.shutdown()
-        if inflight:
-            wrapped = [asyncio.wrap_future(fut) for fut in inflight]
+        stream_calls = [item for item in inflight if item[1].is_stream]
+        handler_calls = [item for item in inflight if not item[1].is_stream]
+        if stream_calls:
+            wrapped_streams = [asyncio.wrap_future(fut) for fut, _s, _ev in stream_calls]
             rem = max(0.05, deadline - time.monotonic())
-            with suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
-                    asyncio.gather(*wrapped, return_exceptions=True), timeout=rem,
+            await asyncio.wait(wrapped_streams, timeout=rem)
+        if handler_calls:
+            wrapped_handlers = [asyncio.wrap_future(fut) for fut, _s, _ev in handler_calls]
+            rem = max(0.01, deadline - time.monotonic())
+            _done, pending = await asyncio.wait(wrapped_handlers, timeout=rem)
+            if pending:
+                _log.warning(
+                    "local control IPC drain exceeded %.2fs soft deadline with %d handler(s) "
+                    "still active; waiting for actual handler completion before queue teardown",
+                    timeout,
+                    len(pending),
                 )
+                await asyncio.gather(*pending, return_exceptions=True)
+            for _fut, _slot, done_ev in handler_calls:
+                if not done_ev.is_set():
+                    await asyncio.to_thread(done_ev.wait)
         if busy_workers:
             def _join_busy() -> None:
+                join_deadline = max(deadline, time.monotonic() + 2.0)
                 for worker in busy_workers:
-                    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+                    worker.join(timeout=max(0.0, join_deadline - time.monotonic()))
 
             await asyncio.to_thread(_join_busy)
         await asyncio.to_thread(self.close)

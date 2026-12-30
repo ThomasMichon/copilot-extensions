@@ -1786,3 +1786,237 @@ def test_coordinator_lifespan_waits_for_inflight_local_ipc_mutation_before_closi
     finally:
         srv.close()
         q.close()
+
+
+def test_sync_handler_exceeding_drain_deadline_completes_before_queue_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synchronous FastAPI handlers exceeding soft drain deadline finish before queue.close."""
+    import asyncio
+    import threading
+    import time
+
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    run_dir = tmp_path / "sync-drain-run"
+    run_dir.mkdir()
+    db_path = tmp_path / "qsyncdrain.db"
+    q = TaskQueue(str(db_path))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+
+    entered = threading.Event()
+
+    @app.post("/_test-slow-sync-mutation")
+    def _slow_sync_mutation() -> dict[str, Any]:
+        entered.set()
+        # Exceeds the patched 0.05s soft drain deadline on purpose.
+        time.sleep(0.35)
+        created = cast(
+            Any, q.create("Committed by slow sync handler", repo="example-org/example-repo"),
+        )
+        return {"ok": True, "id": created.id}
+
+    srv = local_control_ipc.LocalControlServer(
+        None, run_directory=run_dir, version="0.1.0", own_loop=False,
+    )
+    srv.set_app(app)
+    srv.advertise()
+
+    orig_stop = srv.stop_and_drain
+
+    async def _short_deadline_stop() -> None:
+        await orig_stop(timeout=0.05)
+
+    monkeypatch.setattr(srv, "stop_and_drain", _short_deadline_stop)
+
+    client_result: dict[str, Any] = {}
+
+    def _run_client() -> None:
+        t = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=10.0)
+        try:
+            with httpx.Client(base_url=t.base_url, transport=t, trust_env=False) as hc:
+                resp = hc.post("/_test-slow-sync-mutation")
+                client_result["status"] = resp.status_code
+                client_result["body"] = resp.json()
+        except BaseException as exc:
+            client_result["error"] = exc
+        finally:
+            t.close()
+
+    async def _drive_lifespan() -> None:
+        client_thread = threading.Thread(target=_run_client, daemon=True)
+        async with app.router.lifespan_context(app):
+            client_thread.start()
+            assert await asyncio.to_thread(entered.wait, 5.0), "sync handler never entered"
+        await asyncio.to_thread(client_thread.join, 5.0)
+
+    try:
+        asyncio.run(_drive_lifespan())
+        assert "error" not in client_result, f"slow sync mutation failed: {client_result}"
+        assert client_result.get("status") == 200, client_result
+        verify_q = TaskQueue(str(db_path))
+        try:
+            task = verify_q.get(client_result["body"]["id"])
+            assert task is not None and task.title == "Committed by slow sync handler"
+        finally:
+            verify_q.close()
+    finally:
+        srv.close()
+        q.close()
+
+
+def test_ipc_receipt_scopes_isolate_distinct_installations_sharing_receipts_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two distinct IPC installations sharing a receipts DB never collide on create --key."""
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    from agent_dispatch import _dispatch_key_ledger, cli_convergence
+
+    _clear_control_and_policy_env(monkeypatch)
+    shared_receipts = tmp_path / "shared-receipts.sqlite3"
+    monkeypatch.setattr(_dispatch_key_ledger, "_default_receipts_db_path", lambda: shared_receipts)
+    monkeypatch.setattr(dispatch_config, "routing_dir", lambda: tmp_path / "no-routing")
+
+    run_a = tmp_path / "install-a"
+    run_b = tmp_path / "install-b"
+    run_a.mkdir()
+    run_b.mkdir()
+    qa = TaskQueue(str(tmp_path / "qa.db"))
+    qb = TaskQueue(str(tmp_path / "qb.db"))
+    app_a = create_app(qa, token=None, control_token=None, local_control_ipc=True)
+    app_b = create_app(qb, token=None, control_token=None, local_control_ipc=True)
+    srv_a = local_control_ipc.LocalControlServer(
+        app_a, run_directory=run_a, version="0.1.0", own_loop=True,
+    )
+    srv_b = local_control_ipc.LocalControlServer(
+        app_b, run_directory=run_b, version="0.1.0", own_loop=True,
+    )
+    try:
+        srv_a.advertise()
+        srv_b.advertise()
+        parser = main_cli.build_parser()
+        probe_args = parser.parse_args(
+            ["--local", "create", "Probe", "--repo", "example-org/example-repo"]
+        )
+
+        monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_a))
+        scope_a = cli_convergence._resolve_coordinator_scope(
+            probe_args, main_cli, "example-org/example-repo",
+        )
+        rc_a = main_cli.main(
+            [
+                "--local",
+                "create",
+                "Install A task",
+                "--repo",
+                "example-org/example-repo",
+                "--key",
+                "shared-idem-key",
+            ]
+        )
+        assert rc_a == 0
+        out_a = json.loads(capsys.readouterr().out)
+
+        monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_b))
+        scope_b = cli_convergence._resolve_coordinator_scope(
+            probe_args, main_cli, "example-org/example-repo",
+        )
+        assert scope_a != scope_b
+        assert "local-ipc-" in scope_a and "local-ipc-" in scope_b
+        # Different title with the SAME --key on installation B must contact B and succeed
+        # rather than returning A's cached task or rejecting as a parameter mismatch!
+        rc_b = main_cli.main(
+            [
+                "--local",
+                "create",
+                "Install B task",
+                "--repo",
+                "example-org/example-repo",
+                "--key",
+                "shared-idem-key",
+            ]
+        )
+        assert rc_b == 0
+        out_b = json.loads(capsys.readouterr().out)
+        assert out_a["title"] == "Install A task"
+        assert out_b["title"] == "Install B task"
+        assert qa.get(out_a["id"]) is not None and qb.get(out_b["id"]) is not None
+        assert qa.get(out_b["id"]) is None and qb.get(out_a["id"]) is None
+    finally:
+        srv_a.close()
+        srv_b.close()
+        qa.close()
+        qb.close()
+
+
+def test_windows_native_inspection_refusal_translates_to_connect_error() -> None:
+    """PrivateIPCError from peer_pid or process_sid becomes httpx.ConnectError, never crashes."""
+    from zdd.private_protocol import PrivateIPCError, Refusal
+
+    from agent_dispatch.local_control_ipc_win import WinPipeAPI
+
+    closed_handles: list[int] = []
+
+    class _FakeKernel:
+        def CreateFileW(self, *_a: Any) -> int:
+            return 101
+
+        def OpenProcess(self, *_a: Any) -> int:
+            return 202
+
+        def CloseHandle(self, h: int) -> int:
+            closed_handles.append(int(h))
+            return 1
+
+    class _FakeNative:
+        def __init__(self, *, fail_pid: bool, fail_sid: bool) -> None:
+            self.k = _FakeKernel()
+            self._fail_pid = fail_pid
+            self._fail_sid = fail_sid
+
+        def peer_pid(self, _handle: int, *, server: bool) -> int:
+            if self._fail_pid:
+                raise PrivateIPCError(Refusal.IDENTITY)
+            return 4242
+
+        def process_sid(self, _proc: int) -> str:
+            if self._fail_sid:
+                raise PrivateIPCError(Refusal.PRINCIPAL)
+            return "S-1-5-21-1"
+
+    for fail_pid, fail_sid, expected_closed in (
+        (True, False, [101]),
+        (False, True, [202, 101]),
+    ):
+        closed_handles.clear()
+        api = object.__new__(WinPipeAPI)
+        api.native = cast(Any, _FakeNative(fail_pid=fail_pid, fail_sid=fail_sid))
+        api.current_sid = "S-1-5-21-1"
+        with pytest.raises(httpx.ConnectError):
+            api.connect_client_pipe(
+                pipe_name=r"\\.\pipe\fake-ctrl",
+                expected_pid=4242,
+                expected_birth="birth-1",
+                birth_fn=lambda _p: "birth-1",
+                timeout=1.0,
+            )
+        assert closed_handles == expected_closed
+
+    # Verify evaluate_control_readiness translates that ConnectError into coordinator_unreachable.
+    probe = control_readiness.ControlSourceProbe(
+        source="local_os_peer", configured=True, present=True, token=None,
+    )
+
+    def _failing_probe(_tok: str | None) -> Any:
+        raise httpx.ConnectError("cannot inspect local control pipe server PID (refused)")
+
+    result = control_readiness.evaluate_control_readiness(
+        probe, request_probe=_failing_probe, has_data_token=False,
+    )
+    assert result["ready"] is False and result["status"] == "coordinator_unreachable"
