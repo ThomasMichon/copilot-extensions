@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import os
+import select
+import stat
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -14,6 +18,45 @@ log = logging.getLogger("agent-containers")
 
 _PROGRESS_ENV = "AGENT_CONTAINERS_PREFLIGHT_PROGRESS"
 _DEFAULT_SLOW_STAGE_S = 2.0
+_PIPE_WRITE_BUDGET_S = 0.05
+
+
+def _write_progress_bounded(stream: TextIO, line: str) -> None:
+    """Write one progress line without blocking indefinitely on an unread pipe."""
+    fd: int | None = None
+    try:
+        fd = stream.fileno()
+    except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+        fd = None
+
+    is_pipe = False
+    if fd is not None:
+        try:
+            is_pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+        except OSError:
+            is_pipe = False
+
+    if is_pipe and fd is not None and sys.platform != "win32":
+        try:
+            _, writable, _ = select.select([], [fd], [], 0.0)
+        except (OSError, ValueError):
+            return
+        if not writable:
+            return
+
+    def _do_write() -> None:
+        try:
+            stream.write(line)
+            stream.flush()
+        except OSError:
+            pass
+
+    if is_pipe:
+        worker = threading.Thread(target=_do_write, daemon=True)
+        worker.start()
+        worker.join(_PIPE_WRITE_BUDGET_S)
+        return
+    _do_write()
 
 
 class PreflightTimer:
@@ -52,14 +95,11 @@ class PreflightTimer:
                 total_s = max(0.0, time.monotonic() - self._started)
                 status = "failed" if failed else "ok"
                 out = self._stream if self._stream is not None else sys.stderr
-                try:
-                    out.write(
-                        f"[agent-containers] preflight {self.operation} {self.target}: "
-                        f"{name}={status} ({elapsed_s:.2f}s, total {total_s:.2f}s)\n"
-                    )
-                    out.flush()
-                except OSError:
-                    pass
+                line = (
+                    f"[agent-containers] preflight {self.operation} {self.target}: "
+                    f"{name}={status} ({elapsed_s:.2f}s, total {total_s:.2f}s)\n"
+                )
+                _write_progress_bounded(out, line)
 
     def summary(self) -> str:
         total_ms = int(round(max(0.0, time.monotonic() - self._started) * 1000))

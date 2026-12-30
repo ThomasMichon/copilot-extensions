@@ -96,7 +96,12 @@ def local_docker_daemon_unavailable() -> bool:
     context (honoring ``DOCKER_CONFIG``), or the default local pipe/socket
     exists, so collision checks still query Docker whenever it could be active.
     """
-    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+    if (
+        os.environ.get("DOCKER_HOST")
+        or os.environ.get("DOCKER_CONTEXT")
+        or os.environ.get("DOCKER_TLS_VERIFY")
+        or os.environ.get("DOCKER_CERT_PATH")
+    ):
         return False
     if not _persisted_docker_context_is_default():
         return False

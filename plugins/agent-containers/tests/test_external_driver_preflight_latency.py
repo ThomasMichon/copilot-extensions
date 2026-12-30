@@ -202,9 +202,19 @@ def test_persisted_non_default_docker_context_retains_collision_probe(
 
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
+    monkeypatch.delenv("DOCKER_CERT_PATH", raising=False)
     docker_cfg = tmp_path / "docker-cfg"
     docker_cfg.mkdir()
     monkeypatch.setenv("DOCKER_CONFIG", str(docker_cfg))
+
+    # DOCKER_TLS_VERIFY / DOCKER_CERT_PATH must retain Docker collision probes.
+    monkeypatch.setenv("DOCKER_TLS_VERIFY", "1")
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+    monkeypatch.delenv("DOCKER_TLS_VERIFY")
+    monkeypatch.setenv("DOCKER_CERT_PATH", str(docker_cfg))
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+    monkeypatch.delenv("DOCKER_CERT_PATH")
 
     # Non-default persisted context (e.g. colima/desktop-linux) must NOT skip Docker probe.
     (docker_cfg / "config.json").write_text(
@@ -256,3 +266,48 @@ def test_preflight_timer_emits_bounded_stderr_progress_without_touching_stdout(
     assert "[agent-containers] preflight exec example-1: hosting_policy=ok" in output
     assert "lookup" in timer.stages_ms and "hosting_policy" in timer.stages_ms
     assert any("Container preflight timing: op=exec target=example-1" in rec.message for rec in caplog.records)
+
+
+def test_preflight_timer_does_not_block_on_stalled_pipe_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat as stat_mod
+    import threading
+
+    from agent_containers import _preflight_progress
+
+    unblock = threading.Event()
+
+    class _StalledPipeStream:
+        def fileno(self) -> int:
+            return 99
+
+        def write(self, _data: str) -> int:
+            unblock.wait(timeout=5.0)
+            return len(_data)
+
+        def flush(self) -> None:
+            return None
+
+    import os as os_mod
+
+    orig_fstat = os_mod.fstat
+    fake_stat = type("_Stat", (), {"st_mode": stat_mod.S_IFIFO | 0o600})()
+    monkeypatch.setattr("os.fstat", lambda fd: fake_stat if fd == 99 else orig_fstat(fd))
+    monkeypatch.setattr("select.select", lambda _r, _w, _x, _t: ([], [], []))
+    monkeypatch.setattr(_preflight_progress, "_PIPE_WRITE_BUDGET_S", 0.05)
+
+    timer = PreflightTimer(
+        "example-1",
+        "exec",
+        emit_stderr=True,
+        slow_stage_s=0.0,
+        stream=_StalledPipeStream(),  # type: ignore[arg-type]
+    )
+    t0 = time.monotonic()
+    with timer.stage("lookup"):
+        pass
+    elapsed = time.monotonic() - t0
+    unblock.set()
+    assert elapsed < 1.0
+
