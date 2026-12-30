@@ -266,3 +266,135 @@ def test_real_exec_compound_command_respects_json_anchor_registry(tmp_path: Path
     else:
         assert decision["permissionDecision"] == "deny"
         assert "anchor" in decision["permissionDecisionReason"].lower()
+
+
+@pytest.mark.parametrize("event", ["preToolUse", "postToolUse"])
+@pytest.mark.parametrize("footprint", ["new", "legacy"])
+def test_exec_prefers_installed_worktrees_venv_over_older_path_python(
+    tmp_path: Path, event: str, footprint: str,
+) -> None:
+    """Installed slot Python wins over ambient PATH Python (e.g. system Python 3.9)."""
+    plugin = tmp_path / "plugin"
+    scripts = plugin / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("tool-hook.cmd", "tool-hook-fallback.ps1"):
+        shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
+    (scripts / "hook_client.py").write_text(
+        "import json, sys\n"
+        "sys.stdout.write(json.dumps({'exe': sys.executable, 'stdin': sys.stdin.read()}))\n",
+        encoding="utf-8",
+    )
+    (scripts / "pre-tool-hook.ps1").write_text("throw 'fallback must not run'\n", encoding="utf-8")
+    (scripts / "post-tool-hook.ps1").write_text("throw 'fallback must not run'\n", encoding="utf-8")
+
+    slot = "1.99.0-test"
+    ce_dir = tmp_path / ".copilot-extensions"
+    ce_dir.mkdir(parents=True)
+    (ce_dir / "install-footprint").write_text(f"{footprint}\n", encoding="utf-8")
+    app_root = (
+        ce_dir / "apps" / "agent-worktrees"
+        if footprint == "new"
+        else tmp_path / ".agent-worktrees"
+    )
+    venv_root = app_root / "versions" / slot / (".venv" if footprint == "new" else "")
+    venv_scripts = venv_root / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    (app_root / "current-version").write_text(f"{slot}\n", encoding="utf-8")
+    shutil.copyfile(sys.executable, venv_scripts / "python.exe")
+    exe_dir = Path(sys.executable).parent
+    pyvenv_cfg = exe_dir.parent / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
+        shutil.copyfile(pyvenv_cfg, venv_root / "pyvenv.cfg")
+    for dll in exe_dir.glob("python*.dll"):
+        shutil.copyfile(dll, venv_scripts / dll.name)
+
+    # Place a bogus python.exe first on PATH to simulate an unusable/old system Python.
+    bad_path_dir = tmp_path / "bad-system-python"
+    bad_path_dir.mkdir()
+    (bad_path_dir / "python.exe").write_bytes(b"not-a-valid-python")
+
+    env = dict(os.environ)
+    env.pop("COPILOT_EXTENSIONS_CONTEXT", None)
+    env.update(
+        COPILOT_PLUGIN_ROOT=str(plugin),
+        USERPROFILE=str(tmp_path),
+        HOME=str(tmp_path),
+        PATH=str(bad_path_dir),
+    )
+    entries = json.loads((PLUGIN / "hooks.json").read_text())["hooks"][event]
+    (entry,) = [item for item in entries if "exec" in item]
+    result = subprocess.run(
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"), *entry["args"]],
+        input='{"ok":true}', text=True, encoding="utf-8", capture_output=True,
+        cwd=tmp_path, env=env, timeout=15, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    observed = json.loads(result.stdout)
+    assert Path(observed["exe"]).samefile(venv_scripts / "python.exe")
+    assert observed["stdin"] == '{"ok":true}'
+
+
+def test_exec_skips_profile_venv_under_installation_context(tmp_path: Path) -> None:
+    """When COPILOT_EXTENSIONS_CONTEXT is set, tool-hook.cmd must not use profile venv."""
+    plugin = tmp_path / "plugin"
+    scripts = plugin / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("tool-hook.cmd", "tool-hook-fallback.ps1"):
+        shutil.copyfile(PLUGIN / "scripts" / name, scripts / name)
+    (scripts / "hook_client.py").write_text(
+        "import sys\nsys.stdout.write(sys.executable)\n", encoding="utf-8",
+    )
+    # Plant a broken profile venv that would fail if selected under context isolation.
+    bad_venv = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "1.0" / ".venv" / "Scripts"
+    bad_venv.mkdir(parents=True)
+    (bad_venv.parents[2] / "current-version").write_text("1.0\n", encoding="utf-8")
+    (bad_venv / "python.exe").write_bytes(b"profile-venv-must-not-run")
+
+    env = dict(os.environ)
+    env.update(
+        COPILOT_PLUGIN_ROOT=str(plugin),
+        COPILOT_EXTENSIONS_CONTEXT=str(tmp_path / "cell" / "plugins" / "agent-worktrees" / "install.json"),
+        USERPROFILE=str(tmp_path),
+        HOME=str(tmp_path),
+        PATH=str(Path(sys.executable).parent),
+    )
+    entries = json.loads((PLUGIN / "hooks.json").read_text())["hooks"]["preToolUse"]
+    (entry,) = [item for item in entries if "exec" in item]
+    result = subprocess.run(
+        [str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"), *entry["args"]],
+        input="{}", text=True, encoding="utf-8", capture_output=True,
+        cwd=tmp_path, env=env, timeout=15, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(result.stdout.strip()).samefile(Path(sys.executable))
+
+
+def test_hook_native_tool_prefilters_preserve_guard_superset() -> None:
+    """Fast pre-filters skip guard imports on non-matching commands without false negatives."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_test_hook_native_tool", PLUGIN / "scripts" / "hook_native_tool.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # may_need_pr_observations
+    assert not mod.may_need_pr_observations({"toolName": "powershell", "toolArgs": {"command": "git status"}})
+    assert not mod.may_need_pr_observations({"toolName": "edit", "toolArgs": {"path": "a.py"}})
+    assert mod.may_need_pr_observations({"toolName": "powershell", "toolArgs": {"command": "gh pr close 42"}})
+    assert mod.may_need_pr_observations({"toolName": "bash", "toolArgs": {"command": "gh pr cl\\\nose 42"}})
+    assert mod.may_need_pr_observations({"toolName": "powershell", "toolArgs": '{"command":"gh api repos/o/r/pulls/7 -f state=closed"}'})
+    assert mod.may_need_pr_observations({"toolCalls": [{"name": "powershell", "args": {"command": "git status"}}]})
+
+    # may_be_irrelevant_pre
+    assert not mod.may_be_irrelevant_pre({"toolName": "powershell", "toolArgs": {"command": "git status"}})
+    assert not mod.may_be_irrelevant_pre({"toolName": "powershell", "toolArgs": {"command": "Set-Content a.txt x"}})
+    assert not mod.may_be_irrelevant_pre({"toolName": "edit", "toolArgs": {"path": "a.py"}})
+    assert mod.may_be_irrelevant_pre({"toolName": "powershell", "toolArgs": {"command": "  Get-Date"}})
+    assert mod.may_be_irrelevant_pre({"toolName": "bash", "toolArgs": {"command": "ls -la"}})
+    assert mod.may_be_irrelevant_pre({"toolName": "view", "toolArgs": {"path": "a.py"}})
+    assert mod.may_be_irrelevant_pre({"toolCalls": [{"name": "view", "args": {}}]})
+

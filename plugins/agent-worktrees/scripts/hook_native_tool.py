@@ -2,10 +2,70 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from pathlib import Path
+from typing import Any
 
 Payload = dict[str, object]
+
+_SHELL_TOOLS = frozenset({
+    "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command",
+    "execute", "exec", "terminal",
+})
+_READ_TOOLS = frozenset({"view", "rg", "glob"})
+_SHELL_READ_HEADS = frozenset({
+    "get-date", "get-item", "get-childitem", "get-content", "get-location", "pwd", "ls", "cat",
+})
+_CMD_ARG_KEYS = ("command", "cmd", "script", "commandLine", "commandline", "input")
+_LINE_CONTINUATION = re.compile(r"[\\`^]\r?\n")
+
+
+def _extract_shell_command(payload: Payload) -> str | None:
+    tool = payload.get("toolName") or payload.get("tool_name")
+    if not isinstance(tool, str) or tool not in _SHELL_TOOLS:
+        return None
+    raw_args = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            args: Any = parsed if isinstance(parsed, dict) else {"command": raw_args}
+        except (ValueError, TypeError):
+            args = {"command": raw_args}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        return None
+    for key in _CMD_ARG_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def may_need_pr_observations(payload: Payload) -> bool:
+    """Strict superset of pr_supersede_guard.needs_observations before loading guards."""
+    if "toolCalls" in payload:
+        return True
+    cmd = _extract_shell_command(payload)
+    return cmd is not None and "close" in _LINE_CONTINUATION.sub("", cmd).lower()
+
+
+def may_be_irrelevant_pre(payload: Payload) -> bool:
+    """Strict superset of hook_pre_relevance.is_irrelevant before loading guards."""
+    if "toolCalls" in payload:
+        return True
+    tool = payload.get("toolName") or payload.get("tool_name")
+    if not isinstance(tool, str):
+        return False
+    if tool in _READ_TOOLS:
+        return True
+    cmd = _extract_shell_command(payload)
+    if not cmd:
+        return False
+    parts = cmd.lstrip(" \t").split(None, 1)
+    return bool(parts) and parts[0].lower() in _SHELL_READ_HEADS
 
 # Forward the caller's switches rather than using the resident's environment.
 POLICY_ENV_KEYS = (

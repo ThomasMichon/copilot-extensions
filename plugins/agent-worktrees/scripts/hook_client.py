@@ -28,18 +28,20 @@ if (
 import importlib.util
 import json
 import re
-import socket
 import time
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import cast
+from typing import Any, cast
 
 Payload = dict[str, object]
 
 
+def _tool_filter(name: str, payload: Payload) -> bool:
+    fn = getattr(_load_file(Path(__file__).resolve().with_name("hook_native_tool.py")), name, None)
+    return bool(fn(payload)) if callable(fn) else True
 def __getattr__(name: str) -> ModuleType:  # Tool hooks skip lifecycle-only imports.
-    if name in {"signal", "shutil", "subprocess"}:
+    if name in {"signal", "shutil", "subprocess", "socket"}:
         return cast(ModuleType, globals().setdefault(name, importlib.import_module(name)))
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -78,7 +80,7 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 def _selected_runtime_root(home: Path) -> Path | None:
     # footprint-follow: 1 -- live sessions follow a footprint migration (hook_runtime).
-    fn = getattr(_RUNTIME, "selected_runtime_root", None)
+    fn = getattr(_runtime(), "selected_runtime_root", None)
     return cast(Path | None, fn(home, load_sibling=_load_sibling)) if callable(fn) else None
 
 
@@ -196,6 +198,7 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
     if native and len(request) > (2 * 1024 * 1024 if kind == "preToolUse" else _MAX_RESPONSE):
         return None
     # Only an unanswered post event can have applied an effect a fallback would repeat.
+    import socket
     sent = False
     try:
         with socket.create_connection(
@@ -337,13 +340,11 @@ def _probe_terminal() -> Payload:
 
 
 def _session_launch_key(payload: Payload) -> str:
-    if _RUNTIME is None:
-        raise RuntimeError("Runtime hook helper is unavailable.")
-    return cast(str, _RUNTIME.session_launch_key(payload))
+    return cast(str, _rt(required=True).session_launch_key(payload))
 
 
 def _read_bounded_text(path: Path, limit: int = _MAX_RESPONSE) -> str | None:
-    return cast(str | None, _RUNTIME.read_bounded_text(path, limit=limit))
+    return cast(str | None, _rt().read_bounded_text(path, limit=limit))
 
 
 def _snapshot_context(
@@ -365,7 +366,7 @@ def _snapshot_context(
             and state.get("launchKey") == launch_key
             and isinstance(state.get("output"), str)
         ):
-            return cast(str, _RUNTIME.additional_context(state["output"]))
+            return cast(str, _rt().additional_context(state["output"]))
     except (OSError, UnicodeError, ValueError, TypeError):
         pass
 
@@ -375,7 +376,7 @@ def _snapshot_context(
         return ""
     stored_key, separator, output = raw.partition("\n")
     return (
-        cast(str, _RUNTIME.additional_context(output))
+        cast(str, _rt().additional_context(output))
         if separator and stored_key == launch_key
         else ""
     )
@@ -386,8 +387,9 @@ def _registration_context(payload: Payload, home: Path) -> str:
 
 
 def _machine_context(payload: Payload, home: Path) -> str:
+    import socket
     context = _snapshot_context(payload, home, snapshot_name="machine-context")
-    return cast(str, _RUNTIME.machine_context(context, hostname=socket.gethostname()))
+    return cast(str, _rt().machine_context(context, hostname=socket.gethostname()))
 
 
 def _command_catalog_context() -> str:
@@ -395,11 +397,11 @@ def _command_catalog_context() -> str:
     previous_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     try:
-        plugin, commands = _RUNTIME.payload_commands(scripts)
+        plugin, commands = _rt().payload_commands(scripts)
         helper = _load_sibling("command_binding.py")
         if helper is None:
             raise ValueError("Payload command binding helper is unavailable")
-        runtime_root = _RUNTIME.nonblocking_runtime_root(Path.home(), load_sibling=_load_sibling)
+        runtime_root = _rt().nonblocking_runtime_root(Path.home(), load_sibling=_load_sibling)
         binding = (
             helper.binding_for_payload(scripts.parent, plugin, runtime_root)
             if runtime_root is not None
@@ -433,7 +435,7 @@ def _command_catalog_context() -> str:
 def _guidance_degraded_reason(error: BaseException | None = None) -> str:
     if sys.version_info < (3, 10):
         return "unsupported-interpreter"
-    if _RUNTIME is None:
+    if _runtime() is None:
         return "runtime-helper-unavailable"
     if error is None:
         return "command-catalog-unavailable"
@@ -462,7 +464,7 @@ def _guidance_content(enriched: Payload, home: Path, decision_context: str) -> s
         if not isinstance(catalog, str) or not catalog.startswith(_COMMAND_CATALOG_HEADING):
             catalog = _command_catalog_context()
         if not catalog:
-            catalog = floor = cast(str, _RUNTIME.guidance_floor(
+            catalog = floor = cast(str, _rt().guidance_floor(
                 _guidance_degraded_reason(), Path(__file__).resolve().parent
             ))
         for context in (catalog, registration):
@@ -471,7 +473,7 @@ def _guidance_content(enriched: Payload, home: Path, decision_context: str) -> s
     if decision_context and decision_context not in contexts:
         contexts.append(decision_context)
     machine = _machine_context(enriched, home)
-    marker = cast(str, _RUNTIME.guidance_marker(enriched))
+    marker = cast(str, _rt().guidance_marker(enriched))
     content = _GUIDANCE_HEADER + "\n\n".join([*contexts, machine]) + "\n" + marker
     if len(content.encode("utf-8")) > _SESSION_GUIDANCE_MAX_BYTES:
         helper = _load_sibling("session_dynamic_guidance.py")
@@ -504,10 +506,10 @@ def _write_session_guidance(
         else _enrich_session_payload(payload)
     )
     try:
-        target = _RUNTIME.guidance_target(home, session_id)
+        target = _rt().guidance_target(home, session_id)
         if target is None:
             return False
-        wrote = cast(bool, _RUNTIME.write_guidance(
+        wrote = cast(bool, _rt().write_guidance(
             target, lambda: _render_guidance(enriched, home, decision_context),
             enriched, claim_launch=claim_launch,
         ))
@@ -516,7 +518,7 @@ def _write_session_guidance(
             handler = getattr(consolidator, "on_guidance_written", None) if consolidator else None
             if callable(handler):
                 try:
-                    handler(_RUNTIME, target, enriched, home=home, claim_launch=claim_launch)
+                    handler(_rt(), target, enriched, home=home, claim_launch=claim_launch)
                 except Exception:
                     pass
         return wrote
@@ -525,8 +527,10 @@ def _write_session_guidance(
 
 
 def _floor_document(reason: str, payload: Payload) -> str:
-    floor = _RUNTIME.guidance_floor(reason, Path(__file__).resolve().parent)
-    return _GUIDANCE_HEADER + cast(str, floor) + "\n" + cast(str, _RUNTIME.guidance_marker(payload))
+    return (
+        _GUIDANCE_HEADER + cast(str, _rt().guidance_floor(reason, Path(__file__).resolve().parent))
+        + "\n" + cast(str, _rt().guidance_marker(payload))
+    )
 
 
 def _render_guidance(enriched: Payload, home: Path, decision_context: str) -> str:
@@ -548,14 +552,11 @@ def _write_guidance_floor(payload: Payload, reason: str, *, home: Path | None = 
     metadata = payload.get("_agentWorktrees")
     owned = {
         **payload,
-        "_agentWorktrees": {
-            "pluginVersion": _plugin_version(),
-            **(metadata if isinstance(metadata, dict) else {}),
-        },
+        "_agentWorktrees": {"pluginVersion": _plugin_version(), **(metadata if isinstance(metadata, dict) else {})},
     }
     try:
-        target = _RUNTIME.guidance_target(home or Path.home(), session_id)
-        return target is not None and cast(bool, _RUNTIME.write_guidance(
+        target = _rt().guidance_target(home or Path.home(), session_id)
+        return target is not None and cast(bool, _rt().write_guidance(
             target, lambda: _floor_document(reason, owned), owned, claim_launch=True,
         ))
     except Exception:
@@ -564,29 +565,17 @@ def _write_guidance_floor(payload: Payload, reason: str, *, home: Path | None = 
 
 def _resident_started(payload: Payload, home: Path) -> bool:
     launch_key = _session_launch_key(payload)
-    if not launch_key:
-        return False
-    runtime = _selected_runtime_root(home)
-    if runtime is None:
-        return False
-    if _RUNTIME is None:
-        raise RuntimeError("Runtime hook helper is unavailable.")
-    return cast(bool, _RUNTIME.resident_started(runtime, launch_key))
+    runtime = _selected_runtime_root(home) if launch_key else None
+    return False if runtime is None else cast(bool, _rt(required=True).resident_started(runtime, launch_key))
 
 
 def _runtime_python(home: Path) -> Path | None:
     runtime = _selected_runtime_root(home)
-    if runtime is None:
-        return None
-    if _RUNTIME is None:
-        raise RuntimeError("Runtime hook helper is unavailable.")
-    return cast(Path | None, _RUNTIME.runtime_python(runtime))
+    return None if runtime is None else cast(Path | None, _rt(required=True).runtime_python(runtime))
 
 
 def _version_key(version: str) -> tuple[int | str, ...]:
-    if _RUNTIME is None:
-        raise RuntimeError("Runtime hook helper is unavailable.")
-    return cast(tuple[int | str, ...], _RUNTIME.version_key(version))
+    return cast(tuple[int | str, ...], _rt(required=True).version_key(version))
 
 
 def _bootstrap_first_install(payload: Payload) -> Payload:
@@ -602,7 +591,7 @@ def _fallback_legacy_session_start(
     if helper is None:
         return {"_stderr": "[agent-worktrees] Lifecycle transport is unavailable.\n"}
     return cast(Payload, helper.run_legacy_start(
-        payload, Path(__file__).resolve().parent, _runtime_python(Path.home()), _RUNTIME,
+        payload, Path(__file__).resolve().parent, _runtime_python(Path.home()), _runtime(),
         timeout=_SESSION_START_TIMEOUT_S, report_only=report_only,
     ))
 
@@ -612,9 +601,9 @@ def _external_update_driver_active(home: Path, python: Path) -> bool:
     if runtime is None:
         return False
     lock = _read_json(runtime / "updater.lock")
-    return cast(bool, _RUNTIME.external_update_driver_active(
+    return cast(bool, _rt().external_update_driver_active(
         lock, python, load_sibling=_load_sibling, now=time.time,
-        image=_RUNTIME.update_driver_image,
+        image=_rt().update_driver_image,
     ))
 
 
@@ -634,7 +623,7 @@ def _fallback_session_start(payload: Payload, home: Path) -> Payload:
     environment = python.parent.parent
     runtime_version = (environment.parent if environment.name == ".venv" else environment).name
     source_aware = _source_aware_lifecycle(payload)
-    capabilities = _RUNTIME.lifecycle_capabilities(python)
+    capabilities = _rt().lifecycle_capabilities(python)
     required = {"session-lifecycle-v1"}
     if source_aware:
         required.add("session-start-source-v1")
@@ -663,7 +652,7 @@ def _fallback_session_start(payload: Payload, home: Path) -> Payload:
     result = helper.run_start(
         python, payload, source_aware=source_aware,
         timeout=_SESSION_START_TIMEOUT_S, decision_timeout=_SESSION_START_DECISION_S,
-        python_arguments=["-I", *_RUNTIME.python_cache_arguments(python)],
+        python_arguments=["-I", *_rt().python_cache_arguments(python)],
     )
     return cast(Payload, result) if result is not None else (
         {} if contextual else _fallback_legacy_session_start(payload)
@@ -674,7 +663,7 @@ def _fallback_session_end(payload: Payload, home: Path) -> Payload:
     python = _runtime_python(home)
     if python is None:
         return {"_stderr": "[agent-worktrees] SessionEnd runtime is unavailable; closure is unconfirmed.\n"}
-    capabilities = _RUNTIME.lifecycle_capabilities(python)
+    capabilities = _rt().lifecycle_capabilities(python)
     if (capabilities is not None and "session-end-source-v1" not in capabilities) or (
         capabilities is None and python.parent.parent.name == ".venv"
     ):
@@ -687,7 +676,7 @@ def _fallback_session_end(payload: Payload, home: Path) -> Payload:
         return {"_stderr": "[agent-worktrees] Lifecycle transport is unavailable.\n"}
     return cast(Payload, helper.run_end(
         python, payload, timeout=_SESSION_END_TIMEOUT_S,
-        python_arguments=["-I", *_RUNTIME.python_cache_arguments(python)],
+        python_arguments=["-I", *_rt().python_cache_arguments(python)],
     ))
 
 
@@ -718,11 +707,26 @@ if __name__ == "__main__":
     # Standalone hook reads cannot write into their admitted payload.
     sys.dont_write_bytecode = True
 
-_RUNTIME = cast(ModuleType, _load_sibling("hook_runtime.py"))
+_UNLOADED: Any = object()
+_RUNTIME: ModuleType | None = _UNLOADED if __name__ == "__main__" else _load_sibling("hook_runtime.py")
+
+
+def _runtime() -> ModuleType | None:
+    global _RUNTIME
+    if _RUNTIME is _UNLOADED:
+        _RUNTIME = _load_sibling("hook_runtime.py")
+    return _RUNTIME
+
+
+def _rt(required: bool = False) -> ModuleType:
+    rt = _runtime()
+    if required and rt is None:
+        raise RuntimeError("Runtime hook helper is unavailable.")
+    return cast(ModuleType, rt)
 
 
 def _merge_pre_decisions(current: Payload, new: Payload) -> Payload:
-    merge = getattr(_RUNTIME, "merge_pre_decisions", None)
+    merge = getattr(_runtime(), "merge_pre_decisions", None)
     if callable(merge):
         return cast(Payload, merge(current, new))
     rank = {"allow": 0, "ask": 1, "deny": 2}
@@ -833,7 +837,7 @@ def decide(
         return _pre_unavailable("event payload is not an object")
     if kind == "preToolUse" and require_policy:
         return _fallback_pre(payload, home, require_policy=True)
-    if kind == "preToolUse" and ("toolCalls" in payload or (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob", "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command", "execute", "exec", "terminal")):
+    if kind == "preToolUse" and _tool_filter("may_be_irrelevant_pre", payload):
         helper = _load_sibling("hook_pre_relevance.py")
         irrelevant = getattr(helper, "is_irrelevant", None)
         if callable(irrelevant) and irrelevant(payload, contextual, _load_sibling):
@@ -910,7 +914,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = native.normalize_entry(
                 payload, deferred=strict_policy and "--only-pr-observations" in argv,
             )
-            raw = json.dumps(payload, separators=(",", ":"))
+            if kind == "preToolUse" and _tool_filter("may_need_pr_observations", payload):
+                raw = json.dumps(payload, separators=(",", ":"))
         admission_payload = (
             payload.get("event") if strict_policy and "--only-pr-observations" in argv else payload
         )
@@ -934,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
         if kind == "sessionStart":
             # The start marker precedes product work so a runtime-stopped hook stays observable.
             journal = _load_sibling("hook_telemetry.py")
-            journal_run = journal.begin(_selected_runtime_root(Path.home()), runtime=_RUNTIME) if journal else None
+            journal_run = journal.begin(_selected_runtime_root(Path.home()), runtime=_runtime()) if journal else None
             try:
                 payload = _enrich_session_payload(payload)
                 # Catalog evidence must survive cancellation of slow lifecycle work.
@@ -953,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
                 if initial is not None else decide(kind, payload, require_policy=True)
             )
         else:
-            if kind == "preToolUse":
+            if kind == "preToolUse" and _tool_filter("may_need_pr_observations", payload):
                 helper = _load_sibling("hook_pre_policy.py")
                 execute = getattr(helper, "execute_owned_observations", None)
                 handled = execute(payload, raw, _load_sibling, _merge_pre_decisions) if callable(execute) else None
@@ -967,13 +972,8 @@ def main(argv: list[str] | None = None) -> int:
             decision_context = result.get("additionalContext")
             payload["_dynamicBudgetS"] = max(0.0, 14.0 - (time.monotonic() - session_start_t0))
             _write_session_guidance(
-                payload,
-                claim_launch=False,
-                decision_context=(
-                    decision_context
-                    if isinstance(decision_context, str)
-                    else ""
-                ),
+                payload, claim_launch=False,
+                decision_context=decision_context if isinstance(decision_context, str) else "",
             )
         elif kind != "sessionEnd" and (result or strict_policy):
             sys.stdout.write(json.dumps(result, separators=(",", ":")))
@@ -995,6 +995,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    identity = getattr(_RUNTIME, "_writer_identity", lambda: None)() if sys.platform == "linux" else None
+    identity = getattr(_runtime(), "_writer_identity", lambda: None)() if sys.platform == "linux" else None
     shutdown = getattr(identity, "run_with_linux_writer_shutdown", None)
     raise SystemExit(shutdown(main) if callable(shutdown) else main())

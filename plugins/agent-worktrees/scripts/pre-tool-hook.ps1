@@ -528,7 +528,7 @@ try {
     $nativeRead = $singleShell -and $stop -eq $false -and
         (Test-NativePreToolRead $payload $true)
     if (-not $singleShell -or $nativeRead) {
-        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)
+        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts) -DecodedEvent $payload
     }
     if ($stop -eq $false -and $preparedMembership -and
         ($nativeRead -or (Test-NativePreToolRead $payload $preparedMembership))) { exit 0 }
