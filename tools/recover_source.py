@@ -554,6 +554,7 @@ def native_suite(project: str | None, packet: Document) -> int:
 
 def prepare_application_suite(
     project: str | None, resolved: ResolvedSource, workspace: Path, report: Document,
+    *, tool_dependencies: Path,
 ) -> Document:
     from worktree_manager import runtime_source_update as suite
     from worktree_manager.runtime_source_prepare import prepare_applications
@@ -568,6 +569,7 @@ def prepare_application_suite(
         REPOSITORY / "tools/prepare_runtime_source.py", resolved, tuple(names),
         workspace / "applications", deadline=deadline, extras=extras,
         source_descriptor=descriptor(report["repository"]),
+        tool_dependencies=tool_dependencies,
     )
     report["targets"] = dict.fromkeys(names, "prepared-application")
     return {
@@ -579,7 +581,7 @@ def prepare_application_suite(
 
 def apply(
     request: Document, resolved: ResolvedSource, workspace: Path, source: Path,
-    rows: dict[str, Document], report: Document,
+    rows: dict[str, Document], report: Document, *, tool_dependencies: Path | None = None,
 ) -> int:
     """Compose the native participant, repair, inventory and execution APIs."""
     from agent_worktrees.update_runtime_source import PreparedRuntimeSource
@@ -596,10 +598,13 @@ def apply(
     manager_root = Path(report["manager_root"])
     os.environ["WORKTREE_MANAGER_ROOT"] = str(manager_root)
     records = {}
-    application_packet = (
-        prepare_application_suite(request["project"], resolved, workspace, report)
-        if _on_profile_new_footprint() else None
-    )
+    application_packet = None
+    if _on_profile_new_footprint():
+        if tool_dependencies is None:
+            raise ValueError("Application recovery requires admitted tool dependencies")
+        application_packet = prepare_application_suite(
+            request["project"], resolved, workspace, report, tool_dependencies=tool_dependencies,
+        )
     report["stage"] = "native-preparation"
     initial = ["worktree-manager"] if application_packet is not None else ["worktree-manager", "agent-worktrees"]
     new = [
@@ -838,6 +843,7 @@ def execute_plan(path: Path, digest: str, report: Document) -> int:
         return apply(
             plan["request"], resolved, Path(plan["workspace"]),
             Path(plan["source"]), plan["rows"], report,
+            tool_dependencies=tools,
         )
 
 

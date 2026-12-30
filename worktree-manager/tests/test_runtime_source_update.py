@@ -286,6 +286,54 @@ def test_e17_prepare_applications_uses_short_non_extended_windows_cwd_and_native
         assert cwd == provider.parent
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_recovery_application_producer_imports_only_admitted_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool,
+) -> None:
+    from worktree_manager import runtime_source_release
+
+    tools = tmp_path / "tool-dependencies"
+    tools.mkdir()
+    (tools / "recovery_probe.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (tools / "sitecustomize.py").write_text("raise RuntimeError('site hook ran')\n", encoding="utf-8")
+    ambient = tmp_path / "ambient"
+    ambient.mkdir()
+    (ambient / "recovery_probe.py").write_text("VALUE = 0\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(ambient))
+    provider = tmp_path / ("bootstrap_manager_release.py" if released else "local_install_source.py")
+    provider.write_text(
+        "# --main-head prepare_released_snapshots\n"
+        "import sys, json\nfrom pathlib import Path\nfrom recovery_probe import VALUE\n"
+        "assert VALUE == 42 and sys.flags.isolated and sys.flags.no_site\n"
+        "assert 'sitecustomize' not in sys.modules\n"
+        "assert Path(sys.argv[0]).resolve() == Path(__file__).resolve()\n"
+        "output = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+        "print(json.dumps({'agent-worktrees': str(output / 'profiles/agent-worktrees/snapshot')}))\n",
+        encoding="utf-8",
+    )
+    if released:
+        (tmp_path / "local_install_source.py").write_text("raise AssertionError('unexpected fallback')\n")
+        monkeypatch.setattr(runtime_source_release, "_release_access", lambda repo: ("example/suite", ["fixture"]))
+
+    def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, cwd=options["cwd"], env=options["env"], timeout=options["timeout"],
+            capture_output=True, text=True, check=True, **agent_procutil.no_window_kwargs(),
+        )
+
+    monkeypatch.setattr(preparation, "_runtime_installer", lambda: SimpleNamespace(engine=SimpleNamespace(
+        _select_uv_executable=str, _native_retained_path=str, run_owned=run,
+    )))
+    resolved = ResolvedSource(
+        config.RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "c" * 40, "c" * 40,
+    )
+    output = tmp_path / "applications"
+    assert preparation.prepare_applications(
+        tmp_path / "prepare_runtime_source.py", resolved, ("agent-worktrees",), output,
+        deadline=time.monotonic() + 30, uv=Path("uv"), tool_dependencies=tools,
+    ) == {"agent-worktrees": output / "profiles/agent-worktrees/snapshot"}
+
+
 def test_e21_prepare_applications_creates_missing_output_parent_and_surfaces_stderr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

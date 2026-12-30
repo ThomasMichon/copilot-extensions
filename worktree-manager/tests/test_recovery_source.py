@@ -985,6 +985,7 @@ def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
         "commandBinding": {"source": {"kind": "directory"}, "sourceFingerprint": "unregistered"},
     }), encoding="utf-8")
     incumbent = receipt.read_bytes()
+    tool_dependencies = tmp_path / "tool-dependencies"
 
     def legacy_repair(*args: Any, **kwargs: Any) -> None:
         pytest.fail("application recovery must not use the captured legacy origin")
@@ -1018,6 +1019,7 @@ def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
         assert source is resolved and selected == names
         assert output == tmp_path / "applications"
         assert kwargs["source_descriptor"] == {"source": "github", "url": recovery.UPSTREAM}
+        assert kwargs["tool_dependencies"] == tool_dependencies
         if fail_at == "prepare":
             raise ValueError("source preparation refused")
         return {name: output / name for name in selected}
@@ -1045,11 +1047,17 @@ def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
     monkeypatch.setattr(recovery, "native_suite", execute)
     report: dict[str, Any] = {"manager_root": str(tmp_path / "manager"), "effects": [],
                               "repository": recovery.UPSTREAM}
+    def run_recovery() -> int:
+        return cast(int, recovery.apply(
+            request(operation="install"), resolved, tmp_path, tmp_path, {}, report,
+            tool_dependencies=tool_dependencies,
+        ))
+
     if fail_at in {"prepare", "footprint"}:
         with pytest.raises(ValueError, match="source preparation refused|footprint changed"):
-            recovery.apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+            run_recovery()
     else:
-        assert recovery.apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report) == {
+        assert run_recovery() == {
             "manager": 19, "suite": 37, "": 0,
         }[fail_at]
     assert calls == (["prepare"] if fail_at == "prepare" else
@@ -1230,6 +1238,50 @@ def test_admitted_apply_reports_queue_recovery_when_outcome_is_unavailable(
         assert report["child_observation_error"] == "FileNotFoundError"
     else:
         assert "driver_request" not in report and "child_observation_error" not in report
+
+
+def test_unsettled_recovery_retains_child_failure_without_cleanup_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from update_driver import core
+    from update_driver.participant import ENVIRONMENT_KEY, participant
+
+    runtime_install = importlib.import_module("runtime_install")
+    root = tmp_path / "queue"
+    monkeypatch.setattr(core, "default_root", lambda: root)
+    monkeypatch.setattr(runtime_install, "_execution_driver", lambda *args: core)
+    monkeypatch.setattr(recovery, "prepare_tool_dependencies", lambda *_args: tmp_path / "tools")
+    selection = {"source_commit": "a" * 40}
+    report: dict[str, Any] = {
+        "selection": selection, "manager_root": str(tmp_path / "manager"), "cleanup_authorized": False,
+    }
+    resolved = SimpleNamespace(commit="a" * 40, tree="b" * 40, document=lambda: {})
+    failure = {"stage": "suite-preparation", "exit_code": 1, "effects": [],
+               "error": "fixture provider lost execution custody"}
+    run_explicit = core.run_explicit
+
+    def execute(transaction: core.Transaction) -> int:
+        witness = transaction.participant_env()[ENVIRONMENT_KEY]
+        with pytest.raises(RuntimeError, match="fixture provider"):
+            with participant(root=root, witness=witness) as custody, custody.execution_scope():
+                raise RuntimeError(failure["error"])
+        transaction.log_path.write_text(json.dumps({
+            **failure, "schema": recovery.RESULT_SCHEMA, "selection": selection,
+            "driver_request": transaction.request.id,
+        }) + "\n", encoding="utf-8")
+        return 1
+
+    def run(spec: core.RequestSpec, *, runner: core.TrustedRunner) -> core.Request:
+        return run_explicit(spec, runner=runner, root=root, executor=execute)
+
+    monkeypatch.setattr(core, "run_explicit", run)
+    with pytest.raises(RuntimeError, match="unclosed participants"):
+        recovery.admitted_apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    (result,) = core.status(root=root)
+    assert result.state == "interrupted" and result.exit_code is None
+    assert report["native_exit_code"] is None and report["cleanup_authorized"] is False
+    assert report["child_outcome"] == failure
+    assert "recovery_hint" in report
 
 
 def test_admitted_apply_distinguishes_foundation_fence_from_queue_settlement(
