@@ -417,6 +417,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write(\"Relative backslash 'private-project\\\\config.json'\\n\")\n"
         "sys.stderr.write(\"Ambiguous apostrophe '/home/example/O'Neil/private'\\n\")\n"
         "sys.stderr.write(\"Ambiguous apostrophe2 '/home/example/O'Neil'\\n\")\n"
+        "sys.stderr.write(\"Ambiguous apostrophe3 '/home/example/O' Private Project'\\n\")\n"
+        "sys.stderr.write(\"Ambiguous apostrophe4 'C:\\\\Users\\\\O' Private Project'\\n\")\n"
         "sys.stderr.write('Ambiguous final-component path C:\\\\Users\\\\Alice\\\\My Secret File\\n')\n"
         "sys.stderr.write('Ambiguous unquoted path C:\\\\Users\\\\Alice Secret Project\\\\slot\\n')\n"
         "sys.stderr.write('Ambiguous posix final path /Users/Alice/My Secret File\\n')\n"
@@ -475,6 +477,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "Alice Smith" not in diagnostic
     assert "O'Neil" not in diagnostic
     assert "Neil" not in diagnostic
+    assert "Private Project" not in diagnostic
     assert "config.json" not in diagnostic
     assert "Secret File" not in diagnostic
     assert "Secret Project" not in diagnostic

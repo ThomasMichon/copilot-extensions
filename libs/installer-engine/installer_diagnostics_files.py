@@ -309,7 +309,7 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
         safe = _UPATH.sub("<path>", q)
-        if _LEAK_PATH.search(safe):
+        if _LEAK_PATH.search(safe) or ("<path>" in safe and ("'" in safe or '"' in safe)):
             continue
         for ui, u in enumerate(urls):
             safe = safe.replace(f"\x01{ui}\x01", u)
@@ -322,8 +322,8 @@ def _attach_diagnostic(result: dict[str, Any], sources: tuple[list[str], ...]) -
     caller = result.get("caller_output")
     if not isinstance(caller, dict):
         return
-    budget = min(512, 3584 - len(json.dumps({"installer_diagnostics": result})) - 24)
-    if budget < 16:
+    b = min(512, 3584 - len(json.dumps({"installer_diagnostics": result})) - 24)
+    if b < 16:
         return
     kept: list[str] = []
     for lines in sources:
@@ -331,12 +331,12 @@ def _attach_diagnostic(result: dict[str, Any], sources: tuple[list[str], ...]) -
             break
     sel: list[str] = []
     for item in reversed(kept):
-        if len(json.dumps("\n".join([item, *sel]))) <= budget:
+        if len(json.dumps("\n".join([item, *sel]))) <= b:
             sel.insert(0, item)
         elif not sel:
-            item = item[:budget]
-            while item and len(json.dumps(item)) > budget:
-                item = item[:-max(1, (len(json.dumps(item)) - budget) // 2)]
+            item = item[:b]
+            while item and len(json.dumps(item)) > b:
+                item = item[:-max(1, (len(json.dumps(item)) - b) // 2)]
             if item:
                 sel.append(item)
             break
