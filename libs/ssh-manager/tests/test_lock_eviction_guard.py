@@ -276,23 +276,151 @@ def test_invalid_or_missing_pid_protected_lock_is_not_deleted(
     assert lock.path.read_text(encoding="utf-8") == raw
 
 
+@pytest.mark.parametrize("raw", ["", "   ", '{"pid": 424242, "op": "session-ho'])
 @pytest.mark.parametrize("force", [False, True])
-def test_paused_legacy_empty_reservation_is_not_deleted(
+def test_paused_legacy_incomplete_reservation_is_not_deleted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    raw: str,
     force: bool,
 ) -> None:
     lock_dir = tmp_path / "locks"
     lock_dir.mkdir()
-    lock = _make("cs-legacy-empty", lock_dir)
-    lock.path.write_text("", encoding="utf-8")
+    lock = _make("cs-legacy-incomplete", lock_dir)
+    lock.path.write_text(raw, encoding="utf-8")
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 
     with pytest.raises(TargetBusyError) as exc_info:
         lock.acquire(force=force)
 
     assert exc_info.value.refusal_reason == "ambiguous"
-    assert lock.path.exists() and lock.path.read_text(encoding="utf-8") == ""
+    assert lock.path.exists() and lock.path.read_text(encoding="utf-8") == raw
+
+
+def test_release_propagates_read_permission_error_and_retains_pending_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock_dir = tmp_path / "locks"
+    lock = _make("cs-read-err", lock_dir, op="session-host")
+    lock.acquire()
+    assert lock.path.exists()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    orig_read_text = Path.read_text
+    deny = True
+
+    def flaky_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == lock.path and deny:
+            raise PermissionError("temporary sharing violation")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    # read_holder() preserves unreadable-state behavior (returns None).
+    assert lock.read_holder() is None
+
+    # release() must NOT treat PermissionError as absence: it retries, retains _held
+    # and pending cleanup, leaves the file untouched, and raises PermissionError.
+    with pytest.raises(PermissionError, match="temporary sharing violation"):
+        lock.release()
+    assert lock._held is True
+    assert lock.path.exists()
+    assert lock.path in locks_mod._PENDING_RELEASES
+
+    # Once the transient read error clears, an unrelated lock operation drains cleanup.
+    deny = False
+    other = _make("cs-read-err-other", lock_dir, op="remote-cmd")
+    other.acquire()
+    try:
+        assert not lock.path.exists()
+        assert lock._held is False
+        assert lock.path not in locks_mod._PENDING_RELEASES
+    finally:
+        other.release()
+
+
+def test_unrelated_target_drain_backs_off_and_bounds_inline_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    contended = _make("cs-contended-backoff", lock_dir, op="session-host")
+    contended.acquire()
+    probe_count = 0
+    seen_timeouts: list[float] = []
+
+    @contextmanager
+    def always_contended(*, timeout: float = 5.0) -> Any:
+        nonlocal probe_count
+        probe_count += 1
+        seen_timeouts.append(timeout)
+        raise OSError("persistently contended guard")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(contended, "_mutation_guard", always_contended)
+    with pytest.raises(OSError, match="persistently contended guard"):
+        contended.release()
+
+    # 1. Within the 0.25s backoff window, 5 unrelated acquire/release cycles (10 drain
+    # triggers) probe the persistently contended target only once with timeout=0.0.
+    probe_count = 0
+    seen_timeouts.clear()
+    for i in range(5):
+        other = _make(f"cs-workcount-{i}", lock_dir, op="remote-cmd")
+        other.acquire()
+        other.release()
+
+    assert probe_count == 1
+    assert seen_timeouts == [0.0]
+
+    # 2. Backoff doubles on repeated failure: ready at +0.25s, skipped at +0.60s, ready at +0.75s.
+    clock[0] = 100.25
+    locks_mod.drain_pending_releases()
+    assert probe_count == 2
+    clock[0] = 100.60
+    locks_mod.drain_pending_releases()
+    assert probe_count == 2
+    clock[0] = 100.75
+    locks_mod.drain_pending_releases()
+    assert probe_count == 3
+
+    # 3. Aggregate inline budget stops draining remaining entries once exhausted.
+    contended2 = _make("cs-contended-budget", lock_dir, op="session-host")
+    contended2.acquire()
+    probes2 = 0
+
+    @contextmanager
+    def slow_contended(*, timeout: float = 5.0) -> Any:
+        nonlocal probes2
+        probes2 += 1
+        clock[0] += 0.10
+        raise OSError("slow contended guard")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(contended2, "_mutation_guard", slow_contended)
+    with pytest.raises(OSError, match="slow contended guard"):
+        contended2.release()
+
+    probes2 = 0
+    probe_count = 0
+    # Make both pending entries ready simultaneously; first entry exhausts the 0.05s budget.
+    clock[0] = 200.0
+    monkeypatch.setattr(contended, "_mutation_guard", slow_contended)
+    locks_mod.drain_pending_releases(max_inline_budget=0.05)
+    assert probes2 == 1
+
+    # Cleanup pending registry and lock files so later tests remain isolated.
+    with locks_mod._PENDING_LOCK:
+        locks_mod._PENDING_RELEASES.pop(contended.path, None)
+        locks_mod._PENDING_RELEASES.pop(contended2.path, None)
+    contended.path.unlink(missing_ok=True)
+    contended2.path.unlink(missing_ok=True)
 
 
 def test_release_retries_under_guard_and_never_deletes_unguarded(

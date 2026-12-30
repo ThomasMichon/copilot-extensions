@@ -42,7 +42,19 @@ from pathlib import Path
 
 log = logging.getLogger("ssh-manager")
 _PENDING_LOCK = threading.Lock()
-_PENDING_RELEASES: dict[Path, TargetLock] = {}
+_DRAIN_BACKOFF_BASE = 0.25
+_DRAIN_BACKOFF_MAX = 30.0
+_DRAIN_INLINE_BUDGET = 0.05
+
+
+@dataclass
+class _PendingRelease:
+    lock: TargetLock
+    failures: int = 0
+    next_attempt_at: float = 0.0
+
+
+_PENDING_RELEASES: dict[Path, _PendingRelease] = {}
 
 # Windows GetExitCodeProcess sentinel for a process that is still running.
 _STILL_ACTIVE = 259
@@ -424,15 +436,21 @@ class TargetLock:
         holder, _, _ = self._read_lock_state()
         return holder
 
-    def _read_lock_state(self) -> tuple[LockHolder | None, os.stat_result | None, str | None]:
+    def _read_lock_state(
+        self, *, raise_on_error: bool = False,
+    ) -> tuple[LockHolder | None, os.stat_result | None, str | None]:
         try:
             info = self.path.lstat()
-            raw = self.path.read_text(encoding="utf-8")
+            raw = self.path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return None, None, None
         except OSError:
+            if raise_on_error:
+                raise
             return None, None, None
         return LockHolder.from_json(raw), info, raw
 
-    def _publish_self(self) -> bool:
+    def _publish_self(self) -> os.stat_result | None:
         holder = LockHolder(
             os.getpid(), self.op, self.target, time.time(), "",
             self.op in PROTECTED_LOCK_OPS,
@@ -442,11 +460,12 @@ class TargetLock:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 stream.write(json.dumps(holder.to_json_dict()))
+            stat = temp.lstat()
             try:
                 os.link(temp, self.path)
             except FileExistsError:
-                return False
-            return True
+                return None
+            return stat
         finally:
             try:
                 temp.unlink()
@@ -454,9 +473,13 @@ class TargetLock:
                 pass
 
     def _unlink_if_same(
-        self, expected_stat: os.stat_result | None, expected_holder: LockHolder | None,
+        self,
+        expected_stat: os.stat_result | None,
+        expected_holder: LockHolder | None,
+        *,
+        raise_on_read_error: bool = False,
     ) -> None:
-        current, current_stat, _ = self._read_lock_state()
+        current, current_stat, _ = self._read_lock_state(raise_on_error=raise_on_read_error)
         if current_stat is None:
             return
         if expected_stat is not None and (
@@ -474,25 +497,26 @@ class TargetLock:
         """Acquire the lock, refusing ``--force`` eviction of protected/ambiguous holders."""
         drain_pending_releases()
         self._dir.mkdir(parents=True, exist_ok=True)
-        empty_waits = 0
+        incomplete_waits = 0
         for _ in range(50):
             evict_holder: LockHolder | None = None
             evict_stat: os.stat_result | None = None
-            empty_reservation = False
+            incomplete_reservation = False
             with self._mutation_guard():
-                if self._publish_self():
+                published_stat = self._publish_self()
+                if published_stat is not None:
                     with _PENDING_LOCK:
                         _PENDING_RELEASES.pop(self.path, None)
-                    _, self._owned_stat, _ = self._read_lock_state()
+                    self._owned_stat = published_stat
                     self._held = True
                     return self
                 holder, holder_stat, raw = self._read_lock_state()
                 if holder_stat is None:
                     continue
                 if holder is None:
-                    if raw is not None and raw == "":
-                        # Preserve an in-progress legacy O_EXCL empty reservation.
-                        empty_reservation = True
+                    if raw is not None and (raw.strip() == "" or raw.lstrip().startswith("{")):
+                        # Preserve an in-progress legacy O_EXCL empty or partial-JSON reservation.
+                        incomplete_reservation = True
                     else:
                         self._unlink_if_same(holder_stat, None)
                         continue
@@ -519,9 +543,9 @@ class TargetLock:
                     evict_holder, evict_stat = holder, holder_stat
                 else:
                     raise TargetBusyError(self.target, holder) from None
-            if empty_reservation:
-                empty_waits += 1
-                if empty_waits >= 5:
+            if incomplete_reservation:
+                incomplete_waits += 1
+                if incomplete_waits >= 5:
                     pending = LockHolder(-1, "", self.target, time.time(), ambiguous=True)
                     raise TargetBusyError(self.target, pending, force_refused=force)
                 time.sleep(0.05)
@@ -533,7 +557,7 @@ class TargetLock:
                     self._unlink_if_same(evict_stat, evict_holder)
                 continue
         holder = self.read_holder() or LockHolder(-1, "unknown", self.target, time.time())
-        raise TargetBusyError(self.target, holder)
+        raise TargetBusyError(self.target, holder, force_refused=force)
 
     def _force_unlink(self) -> None:
         try:
@@ -541,24 +565,25 @@ class TargetLock:
         except OSError:
             pass
 
-    def release(self, *, _draining: bool = False, _guard_timeout: float = 5.0) -> None:
+    def release(self, *, _draining: bool = False, _guard_timeout: float | None = None) -> None:
         """Release the lock if this process holds it."""
         if not self._held:
             return
         if not _draining:
             drain_pending_releases(exclude=self.path)
         attempts = 1 if _draining else 3
-        guard_timeout = 0.0 if _draining else _guard_timeout
+        guard_timeout = (0.0 if _draining else 5.0) if _guard_timeout is None else _guard_timeout
         last_error: OSError | None = None
         for attempt in range(attempts):
             try:
                 with self._mutation_guard(timeout=guard_timeout):
                     if _draining:
                         with _PENDING_LOCK:
-                            if _PENDING_RELEASES.get(self.path) is not self:
+                            pending = _PENDING_RELEASES.get(self.path)
+                            if pending is None or pending.lock is not self:
                                 self._held = False
                                 return
-                    holder, holder_stat, _ = self._read_lock_state()
+                    holder, holder_stat, _ = self._read_lock_state(raise_on_error=True)
                     same_inode = (
                         holder_stat is not None
                         and (
@@ -570,8 +595,8 @@ class TargetLock:
                         )
                     )
                     if holder is not None and holder.pid == os.getpid() and same_inode:
-                        self._unlink_if_same(holder_stat, holder)
-                    remaining, remaining_stat, _ = self._read_lock_state()
+                        self._unlink_if_same(holder_stat, holder, raise_on_read_error=True)
+                    remaining, remaining_stat, _ = self._read_lock_state(raise_on_error=True)
                     still_owned = (
                         remaining is not None
                         and remaining.pid == os.getpid()
@@ -588,7 +613,8 @@ class TargetLock:
                         self._held = False
                         self._owned_stat = None
                         with _PENDING_LOCK:
-                            if _PENDING_RELEASES.get(self.path) is self:
+                            pending = _PENDING_RELEASES.get(self.path)
+                            if pending is not None and pending.lock is self:
                                 _PENDING_RELEASES.pop(self.path, None)
                         return
             except OSError as exc:
@@ -597,7 +623,7 @@ class TargetLock:
                 time.sleep(0.05)
         if not _draining:
             with _PENDING_LOCK:
-                _PENDING_RELEASES[self.path] = self
+                _PENDING_RELEASES[self.path] = _PendingRelease(self)
         if last_error is not None:
             raise last_error
 
@@ -608,18 +634,46 @@ class TargetLock:
         self.release()
 
 
-def drain_pending_releases(*, exclude: Path | None = None, guard_timeout: float = 0.0) -> None:
-    """Non-blocking retry for any previously failed guarded releases in this process."""
+def drain_pending_releases(
+    *,
+    exclude: Path | None = None,
+    guard_timeout: float = 0.0,
+    max_inline_budget: float = _DRAIN_INLINE_BUDGET,
+    ignore_backoff: bool = False,
+) -> None:
+    """Bounded, backed-off retry for previously failed guarded releases in this process."""
+    now = time.monotonic()
     with _PENDING_LOCK:
-        items = [
-            lock for path, lock in list(_PENDING_RELEASES.items())
-            if path != exclude
+        ready = [
+            (path, entry)
+            for path, entry in list(_PENDING_RELEASES.items())
+            if path != exclude and (ignore_backoff or now >= entry.next_attempt_at)
         ]
-    for lock in items:
+    if not ready:
+        return
+    deadline = now + max_inline_budget
+    for idx, (path, entry) in enumerate(ready):
+        remaining_budget = deadline - time.monotonic()
+        if idx > 0 and remaining_budget <= 0.0:
+            break
+        item_timeout = min(guard_timeout, max(0.0, remaining_budget)) if guard_timeout > 0.0 else 0.0
         try:
-            lock.release(_draining=True, _guard_timeout=guard_timeout)
+            entry.lock.release(_draining=True, _guard_timeout=item_timeout)
         except OSError:
             pass
+        with _PENDING_LOCK:
+            if _PENDING_RELEASES.get(path) is entry:
+                entry.failures += 1
+                delay = min(
+                    _DRAIN_BACKOFF_MAX,
+                    _DRAIN_BACKOFF_BASE * (2 ** min(entry.failures - 1, 7)),
+                )
+                entry.next_attempt_at = time.monotonic() + delay
 
 
-atexit.register(drain_pending_releases, guard_timeout=0.5)
+atexit.register(
+    drain_pending_releases,
+    guard_timeout=0.5,
+    max_inline_budget=0.5,
+    ignore_backoff=True,
+)
