@@ -30,7 +30,7 @@ _yaml_cache: collections.OrderedDict[
 ] = collections.OrderedDict()
 _json_cache_lock = threading.Lock()
 _json_cache: collections.OrderedDict[
-    str, tuple[tuple[int, int, int, int, int], dict[str, Any]]
+    tuple[str, bool], tuple[tuple[int, int, int, int, int], dict[str, Any]]
 ] = collections.OrderedDict()
 
 
@@ -68,8 +68,9 @@ def _load_json_object_with_stat(
     path: Path,
     *,
     max_bytes: int | None = None,
+    allow_utf8_bom: bool = False,
 ) -> tuple[ScanAuthority, dict[str, Any], list[Finding], os.stat_result | None]:
-    cache_key = os.path.normcase(os.path.abspath(str(path)))
+    cache_key = (os.path.normcase(os.path.abspath(str(path))), allow_utf8_bom)
     use_cache = _cache_enabled()
     stat_key: tuple[int, int, int, int, int] | None = None
     now_ns = time.time_ns() if use_cache else 0
@@ -104,8 +105,10 @@ def _load_json_object_with_stat(
         return ScanAuthority.ABSENT, {}, [], None
     try:
         _, data, st = (
-            read_json_object_with_stat(path) if max_bytes is None
-            else read_json_object_with_stat(path, max_bytes=max_bytes)
+            read_json_object_with_stat(path) if max_bytes is None and not allow_utf8_bom
+            else read_json_object_with_stat(
+                path, max_bytes=max_bytes, allow_utf8_bom=allow_utf8_bom,
+            )
         )
     except PluginStateError as exc:
         if use_cache:
@@ -155,9 +158,11 @@ def _load_json_object_with_stat(
 
 
 def _load_json_object(
-    path: Path, *, max_bytes: int | None = None,
+    path: Path, *, max_bytes: int | None = None, allow_utf8_bom: bool = False,
 ) -> tuple[ScanAuthority, dict[str, Any], list[Finding]]:
-    authority, data, findings, _st = _load_json_object_with_stat(path, max_bytes=max_bytes)
+    authority, data, findings, _st = _load_json_object_with_stat(
+        path, max_bytes=max_bytes, allow_utf8_bom=allow_utf8_bom,
+    )
     return authority, data, findings
 
 
@@ -178,7 +183,9 @@ def _read_settings(
 
     for rel in rels:
         path = base.joinpath(*rel)
-        authority, data, read_findings = _load_json_object(path, max_bytes=max_bytes)
+        authority, data, read_findings = _load_json_object(
+            path, max_bytes=max_bytes, allow_utf8_bom=True,
+        )
         authorities.append(authority)
         findings.extend(read_findings)
         if authority is not ScanAuthority.COMPLETE:

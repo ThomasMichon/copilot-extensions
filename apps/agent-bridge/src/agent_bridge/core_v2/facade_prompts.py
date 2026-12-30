@@ -416,6 +416,10 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is None:
+            from .legacy_inflight import phase_a_input_reject_reason
+
+            if (reject := phase_a_input_reject_reason(facade, session_id)) is not None:
+                raise ValueError(f"{reject}: Session {session_id} cannot accept prompts yet")
             return int(
                 await facade._legacy.submit_prompt(
                     session_id,
@@ -581,6 +585,10 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         record = facade._resolve_v2_record(session_id)
         if record is None:
+            from .legacy_inflight import phase_a_input_reject_reason
+
+            if (reject := phase_a_input_reject_reason(facade, session_id)) is not None:
+                raise ValueError(f"{reject}: Session {session_id} cannot accept prompts yet")
             return dict(
                 await facade._legacy.submit_or_queue_prompt(
                     session_id,

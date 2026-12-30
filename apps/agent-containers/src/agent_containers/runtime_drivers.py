@@ -856,11 +856,12 @@ def _docker_id_for_name(name: str) -> str | None:
     import re
 
     from . import lifecycle
+    from ._docker_availability import local_docker_daemon_unavailable
 
+    if local_docker_daemon_unavailable():
+        return None
     try:
-        result = lifecycle._docker(
-            ["inspect", "--type", "container", "--format", "{{.Id}}", name], timeout=10,
-        )
+        result = lifecycle._docker(["inspect", "--type", "container", "--format", "{{.Id}}", name], timeout=10)
     except RuntimeError:
         return None
     value = (result.stdout or "").strip() if result.returncode == 0 else ""
@@ -982,7 +983,7 @@ def require_ssh_transport(config: ContainersConfig, name: str, operation: str) -
     # Only the fleet whose namespace owns ``name`` is asked: a name outside every
     # driver namespace is never a driver member, and an unrelated hung driver
     # must not delay a healthy member's launch.
-    scoped, info = scoped_member(config, name)
+    scoped, info = scoped_member(config, name, inspect_exact=True)
     if not scoped or info is None or not getattr(info, "driver", None):
         return
     route = owner_of(name)
