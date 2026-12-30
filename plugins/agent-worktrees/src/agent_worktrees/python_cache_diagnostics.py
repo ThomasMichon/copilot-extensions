@@ -16,6 +16,7 @@ from . import config as cfg
 
 _REPARSE_POINT = 0x400
 _DIRECTORY_ATTR = 0x10
+_FILE_READ_ATTRIBUTES = 0x80
 _FILE_SHARE_PIN = 0x1 | 0x2
 _FILE_SHARE_ALL = 0x1 | 0x2 | 0x4
 _OPEN_EXISTING = 3
@@ -83,7 +84,9 @@ def _probe_windows_open(path: Path, *, pin_parent: bool) -> tuple[str, Any, Any]
 
     share = _FILE_SHARE_PIN if pin_parent else _FILE_SHARE_ALL
     flags = _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT
-    handle = create_file(str(path), 0, share, None, _OPEN_EXISTING, flags, None)
+    handle = create_file(
+        str(path), _FILE_READ_ATTRIBUTES, share, None, _OPEN_EXISTING, flags, None,
+    )
     invalid_handle = wintypes.HANDLE(-1).value
     if handle in (None, invalid_handle):
         error = native.get_last_error()

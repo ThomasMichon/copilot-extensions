@@ -269,7 +269,7 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
     # passes FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS with native
     # extended-length paths, and stops before any child probe on directory reparse points.
     if sys.platform == "win32":
-        seen_calls: list[tuple[str, int, int]] = []
+        seen_calls: list[tuple[str, int, int, int]] = []
         fake_root = tmp_path / "reparse-root"
         expected_native = str(python_cache_store.native(fake_root))
 
@@ -291,7 +291,7 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
             def _create_file(
                 self, path: str, access: int, share: int, sec: Any, disp: int, flags: int, tmpl: Any,
             ) -> int:
-                seen_calls.append((path, share, flags))
+                seen_calls.append((path, access, share, flags))
                 if path != expected_native:
                     pytest.fail(f"probed child beneath reparse point: {path}")
                 return 42
@@ -313,7 +313,12 @@ def test_legacy_cache_state_detects_linked_root_without_traversing(
             python_cache_diagnostics._FILE_FLAG_BACKUP_SEMANTICS
             | python_cache_diagnostics._FILE_FLAG_OPEN_REPARSE_POINT
         )
-        assert seen_calls == [(expected_native, python_cache_diagnostics._FILE_SHARE_PIN, expected_flags)]
+        assert seen_calls == [(
+            expected_native,
+            python_cache_diagnostics._FILE_READ_ATTRIBUTES,
+            python_cache_diagnostics._FILE_SHARE_PIN,
+            expected_flags,
+        )]
 
 
 def test_fake_install_policy_reuses_sealed_cache_and_never_mints_unsealed(
