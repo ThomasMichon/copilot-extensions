@@ -262,6 +262,9 @@ class ConnectRetryClient(httpx.Client):
     def _install_deadline_backends(self) -> None:
         transports: list[Any] = [self._transport, *self._mounts.values()]
         for transport in transports:
+            set_rem = getattr(transport, "set_remaining_deadline", None)
+            if callable(set_rem):
+                set_rem(self.remaining_deadline)
             pool = getattr(transport, "_pool", None)
             backend = getattr(pool, "_network_backend", None)
             if (
