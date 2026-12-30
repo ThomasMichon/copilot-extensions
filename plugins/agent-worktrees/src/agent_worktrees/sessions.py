@@ -1872,17 +1872,20 @@ def mux_new_session(
     bridge (Phase 1), which is how the spawn is later verified and viewed.
     """
     import subprocess
+    from . import windows_worktree_mux
 
     sess = mux_session_name(worktree_id)
     argv: list[str] = []
     try:
-        r = mux_creation.run_or_join(
+        r = windows_worktree_mux.create(
             argv, binary=_mux_bin(mux), session=sess,
             prepare=lambda: build_mux_new_session_argv(
                 worktree_id, mux_creation.pane_work_dir(work_dir), cmd, env, mux=mux,
             ),
         )
         if r is None:
+            if argv:
+                cleanup_mux_pane_args(argv)
             return {
                 "ok": True, "session": sess, "new_pane": None, "error": None, "created": False,
             }

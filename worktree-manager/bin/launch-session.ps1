@@ -2396,6 +2396,22 @@ function Enter-AwMuxCreation {
     }
 }
 function Resolve-AwMuxCore {
+    if ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY) {
+        $hostModule = 'agent_worktrees.windows_worktree_mux'
+        $hostReply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
+            '-I', '-X', 'utf8', '-m', $hostModule, '--describe-contract'
+        )
+        if ($hostReply.code -ne 0) {
+            throw 'Windows SSH cold launch requires a Worktrees runtime with host-side mux creation.'
+        }
+        $hostContract = ConvertFrom-Json -InputObject $hostReply.output -ErrorAction Stop
+        if (
+            $hostContract.contract -ne 'copilot-driver.mux-creation' -or
+            $hostContract.version -ne 1 -or
+            'windows-worktree-mux-create-v1' -notin $hostContract.operations
+        ) { throw 'Windows SSH cold launch requires host-side mux creation.' }
+        return @{ python = $VenvPython; entrypoint = @('-m', $hostModule) }
+    }
     $reply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
         '-I', '-X', 'utf8', '-m', 'agent_remote_driver.mux_creation', '--describe-contract'
     )
@@ -2440,9 +2456,8 @@ function Invoke-AwMuxCoreCreation {
         version = 1; binary = $script:AwPsmuxBin
         session = $Session; argv = @($CommandArgs)
     }
-    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments @(
-        '-I', '-X', 'utf8', [string]$Core.entrypoint, '--create'
-    ) -InputText $request
+    $coreArgs = @('-I', '-X', 'utf8') + @($Core.entrypoint) + @('--create')
+    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments $coreArgs -InputText $request
     $result = ConvertFrom-Json -InputObject $reply.output -ErrorAction Stop
     if (
         $result.contract -ne 'copilot-driver.mux-creation' -or $result.version -ne 1 -or
