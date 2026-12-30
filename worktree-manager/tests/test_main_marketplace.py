@@ -461,4 +461,74 @@ def test_footprint_migration_receiver_refreshes_promoted_overlays_post_switch(
     assert skip == {"status": "skipped", "reason": "launcher-missing", "side": "new"}
 
 
+def test_sync_main_marketplace_skips_unchanged_and_durably_writes_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo="https://example.invalid/repo.git")
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+
+    written: list[str] = []
+    real_write = main_marketplace._write_atomic
+
+    def traced_write(
+        path: Path, data: bytes, *, executable: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        written.append(path.name)
+        real_write(path, data, executable=executable, deadline=deadline)
+
+    monkeypatch.setattr(main_marketplace, "_write_atomic", traced_write)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    assert main_marketplace.IN_PROGRESS_MARKER_NAME in written
+    assert main_marketplace.MAIN_MARKETPLACE_STATE_NAME in written
+    # Unchanged files (like marketplace.json) are skipped without rewriting.
+    assert "marketplace.json" not in written
+    assert "release-pipeline-state.json" in written
+
+
+def test_sync_tree_in_place_cancels_remaining_files_on_worker_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    total = 80
+    for i in range(total):
+        (src / f"file_{i:03d}.txt").write_bytes(f"payload-{i}".encode("ascii"))
+
+    seen_lock = threading.Lock()
+    seen: list[str] = []
+
+    def failing_write(
+        path: Path, data: bytes, *, executable: bool = False,
+        deadline: float | None = None,
+    ) -> None:
+        with seen_lock:
+            seen.append(path.name)
+            first = len(seen) == 1
+        if first:
+            raise OSError("simulated disk write failure")
+        time.sleep(0.02)
+
+    monkeypatch.setattr(main_marketplace, "_write_atomic", failing_write)
+    with pytest.raises(OSError, match="simulated disk write failure"):
+        main_marketplace._sync_tree_in_place(src, dst)
+    assert len(seen) < total // 2
+
+    # Expired deadline fails before writing any file.
+    with pytest.raises(TimeoutError, match="Timed out syncing main-marketplace"):
+        main_marketplace._sync_tree_in_place(src, dst, deadline=time.monotonic() - 1.0)
+
+
+
 

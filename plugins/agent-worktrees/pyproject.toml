@@ -158,6 +158,11 @@ agent-process-telemetry = { path = "../../libs/process-telemetry", editable = tr
 [project.scripts]
 agent-worktrees = "agent_worktrees.current_roster_entry:console_entry"
 
+[tool.copilot-extensions.application]
+setup = ["__source-setup"]
+start = ["__source-start"]
+callback_timeout_seconds = { setup = 180, start = 360 }
+
 [project.optional-dependencies]
 fleet-ssh = ["fleet-manager[service-gateway,ssh-client]"]
 fleet-review = ["fleet-manager[auth]"]
