@@ -373,12 +373,15 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
     force = getattr(args, "force", False)
     forced = update_options.forced_runtimes(args)
     skip_modules = getattr(args, "skip_modules", None)
-    engine_step, module_plan, registered_plan = update_runtime_plan.plan_portfolio(
-        plugin_dir, plat, skip_modules, force=force,
-        targets=registered_targets, force_runtimes=forced, sources=sources,
-        selected_plugins=selected if selected else (),
-        isolated_engine=phase in {"preflight", "runtimes"},
-    )
+    from . import _update_parallel
+
+    with _update_parallel.phase_heartbeat("runtime_preflight", emit=output.info):
+        engine_step, module_plan, registered_plan = update_runtime_plan.plan_portfolio(
+            plugin_dir, plat, skip_modules, force=force,
+            targets=registered_targets, force_runtimes=forced, sources=sources,
+            selected_plugins=selected if selected else (),
+            isolated_engine=phase in {"preflight", "runtimes"},
+        )
     portfolio = tuple(
         step for step in (engine_step, *module_plan, *registered_plan) if step is not None
     )

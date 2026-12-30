@@ -746,3 +746,82 @@ def test_update_events_record_and_diagnostics_are_thread_safe(
 
     assert len(events_seen) == 8
     assert "other" in update_events._required_failures
+
+
+def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None:
+    import contextvars
+    import time
+    from agent_worktrees import _update_parallel
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="unset")
+    tok = marker.set("inherited")
+    barrier = threading.Barrier(3, timeout=5.0)
+    try:
+        def _make_task(idx: int):
+            def _run() -> tuple[int, str]:
+                barrier.wait()
+                return idx, marker.get()
+            return _run
+
+        results = _update_parallel.run_parallel_tasks(
+            [_make_task(i) for i in range(3)], max_workers=3,
+        )
+    finally:
+        marker.reset(tok)
+    assert results == [(0, "inherited"), (1, "inherited"), (2, "inherited")]
+
+    beats: list[str] = []
+    with _update_parallel.phase_heartbeat("runtime_preflight", emit=beats.append, interval_s=0.03):
+        time.sleep(0.11)
+    assert len(beats) >= 2
+    assert all("runtime_preflight: still working" in msg for msg in beats)
+
+
+def test_prepared_application_current_step_avoids_duplicate_deployed_version_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+    from agent_worktrees import reconcile
+
+    probe_calls = 0
+
+    def _deployed(root: Path, owner: Path) -> str:
+        nonlocal probe_calls
+        probe_calls += 1
+        return "1.0.0+source.aaa.profile.1234567890abcdef"
+
+    app = SimpleNamespace(
+        version="1.0.0+source.aaa.profile.1234567890abcdef",
+        payload=tmp_path / "payload",
+        deployed_version=_deployed,
+        validate=lambda *_a, **_kw: None,
+        resolved_runtime_scope=lambda *_a, **_kw: "universal",
+    )
+    source = SimpleNamespace(
+        payload=tmp_path / "payload",
+        identity='{"runtime_source":{"package_version":"1.0.0","plugin":"agent-demo"},"runtime_version":"1.0.0+source.aaa"}',
+        version="1.0.0+source.aaa.profile.1234567890abcdef",
+        application=app,
+        validate=lambda *_a, **_kw: None,
+        deployed_version=lambda root, owner, **_kw: _deployed(root, owner),
+    )
+    (tmp_path / "payload").mkdir()
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    for d in (owner, tmp_path / "payload"):
+        (d / "plugin.json").write_text(
+            '{"name":"agent-demo","version":"1.0.0","runtimeScope":"universal"}',
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(reconcile, "runtime_installer_environment", lambda _n, _p: ({}, tmp_path / "rt"))
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _n: owner)
+    monkeypatch.setattr(reconcile, "hook_shims_drifted", lambda _p: False)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda *_a: False)
+
+    step = update_runtime_plan.plan_module(
+        "agent-demo", owner, "linux", force=False, source=cast(Any, source),
+    )
+    assert step.status == "SKIPPED (current)"
+    assert probe_calls == 1
+

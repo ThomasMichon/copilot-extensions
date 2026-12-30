@@ -326,6 +326,38 @@ def test_windows_snapshot_denies_writes_and_replacement_but_allows_readers(tmp_p
         snapshot.verify()
 
 
+def test_readonly_snapshot_verifies_in_place_without_temp_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, hashes = inputs(tmp_path)
+    monkeypatch.setattr(
+        policy, "_temporary_inputs",
+        lambda *_a, **_kw: pytest.fail("read_only snapshot must not stage temporary copies"),
+    )
+    with snapshots.retain_wheel_inputs(
+        paths, hashes, max_wheels=4, max_archive_bytes=1024,
+        max_total_bytes=2048, max_snapshot_bytes=2048,
+        deadline=time.monotonic() + 30, read_only=True,
+    ) as snapshot:
+        assert {name: path.resolve() for name, path in snapshot.paths.items()} == {
+            name: path.resolve() for name, path in paths.items()
+        }
+        assert dict(snapshot.digests) == hashes
+        for name, stream in snapshot.archives.items():
+            assert stream.read() == paths[name].read_bytes()
+
+    bad = dict(hashes)
+    first_name = next(iter(bad))
+    bad[first_name] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="digest"):
+        with snapshots.retain_wheel_inputs(
+            paths, bad, max_wheels=4, max_archive_bytes=1024,
+            max_total_bytes=2048, max_snapshot_bytes=2048,
+            deadline=time.monotonic() + 30, read_only=True,
+        ):
+            pytest.fail("corrupted read_only snapshot admitted")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows access-time metadata")
 def test_windows_read_guard_does_not_treat_access_metadata_as_byte_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

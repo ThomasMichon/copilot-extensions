@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed as as_completed
+from contextlib import contextmanager
 import contextvars
 import os
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 from . import config as cfg
 from . import config_acquisition
@@ -196,6 +199,94 @@ def reconcile_max_workers() -> int:
         return DEFAULT_RECONCILE_WORKERS
     raw = machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))
     return config_acquisition.parse_update_parallelism(raw)
+
+
+@contextmanager
+def phase_heartbeat(
+    label: str, *, emit: Callable[[str], None], interval_s: float = 15.0,
+) -> Iterator[None]:
+    """Emit periodic progress lines so long read-only phases stay within log-liveness bounds."""
+    if interval_s <= 0:
+        yield
+        return
+    stop = threading.Event()
+    started = time.monotonic()
+
+    def _beat() -> None:
+        while not stop.wait(interval_s):
+            elapsed = time.monotonic() - started
+            try:
+                emit(f"{label}: still working ({elapsed:.0f}s elapsed)")
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=_beat, name=f"heartbeat-{label}", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
+def run_parallel_tasks(
+    tasks: Sequence[Callable[[], _T]], *, max_workers: int | None = None,
+) -> list[_T]:
+    """Execute independent read-only tasks in bounded parallel, preserving order."""
+    if not tasks:
+        return []
+    workers = reconcile_max_workers() if max_workers is None else max(1, int(max_workers))
+    if len(tasks) <= 1 or workers <= 1:
+        return [task() for task in tasks]
+
+    effective_workers = min(workers, len(tasks))
+    parent_cancel = current_cancel_event()
+    cancel_event = parent_cancel if parent_cancel is not None else threading.Event()
+    results: dict[int, _T] = {}
+    errors: list[BaseException] = []
+    futures: dict[Future[_T], int] = {}
+
+    def _run_with_cancel(task: Callable[[], _T]) -> _T:
+        if cancel_event.is_set():
+            raise _ParallelUpdateCancelled("parallel runtime preflight cancelled")
+        token = _CANCEL_EVENT.set(cancel_event)
+        try:
+            return task()
+        finally:
+            _CANCEL_EVENT.reset(token)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        for index, task in enumerate(tasks):
+            ctx = contextvars.copy_context()
+            futures[pool.submit(ctx.run, _run_with_cancel, task)] = index
+        try:
+            for future in as_completed(futures):
+                index = futures[future]
+                try:
+                    results[index] = future.result()
+                except BaseException as exc:
+                    cancel_event.set()
+                    for pending in futures:
+                        pending.cancel()
+                    errors.append(exc)
+        except BaseException as interrupt:
+            cancel_event.set()
+            for pending in futures:
+                pending.cancel()
+            errors.insert(0, interrupt)
+            for pending in futures:
+                if not pending.cancelled():
+                    try:
+                        pending.result()
+                    except _ParallelUpdateCancelled:
+                        pass
+                    except BaseException as exc:
+                        errors.append(exc)
+    if errors:
+        combined = _combine_errors(errors)
+        assert combined is not None
+        raise combined
+    return [results[index] for index in range(len(tasks))]
 
 
 def can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:

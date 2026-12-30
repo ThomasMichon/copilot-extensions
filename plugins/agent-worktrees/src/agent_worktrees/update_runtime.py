@@ -703,9 +703,13 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             if step.source is not None:
                 assert step.runtime_root is not None
                 assert step.project_root is not None
-                step.source.validate(step.name, step.payload, step.environment)
+                from . import _update_parallel
+
+                with _update_parallel.phase_heartbeat(f"validating {step.name}", emit=output.info):
+                    step.source.validate(step.name, step.payload, step.environment)
+                    if step.source.application is not None:
+                        step.source.application.validate(step.payload, step.runtime_root, step.environment, profile_owner=step.profile_owner)
                 if step.source.application is not None:
-                    step.source.application.validate(step.payload, step.runtime_root, step.environment, profile_owner=step.profile_owner)
                     if _is_application_footprint_step(step):
                         step.source.application.verify_global_commands(
                             step.runtime_root, step.environment,
