@@ -574,8 +574,124 @@ def test_managed_caller_probe_timeout_refuses_custody_without_admission(
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["--json", "send", UUID_A, "blocked on probe timeout", "--all-projects"])
-    assert exc.value.code == 2
-    assert "custody lookup failed" in capsys.readouterr().err
+    assert exc.value.code == 69
+    captured = capsys.readouterr()
+    err = captured.err.lower()
+    assert "timed out" in err
+    assert "not a binding mismatch" in err
+    assert "not admitted" in err
+    assert "rebind" not in err
+    payload = json.loads(captured.out)
+    assert payload["outcome"] == "refused_unavailable"
+    assert payload["reason"] == "custody_lookup_timeout"
+    assert payload["retryable"] is True
+    assert payload["target"] == UUID_A
+
+
+def test_managed_caller_slow_valid_lookup_admits_and_record_timeout_or_keyed_live_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    api: Any,
+    tmp_db: Any,
+) -> None:
+    from agent_bridge import agent_registry, provider_process
+
+    tmp_db.execute_write("DELETE FROM live_sessions")
+    tmp_db.execute_write("DELETE FROM live_messages")
+    api.post(
+        "/api/v1/live-sessions",
+        json={"session_id": UUID_A, "machine": "local-box", "worktree_id": "wt-a", "repo": "demo"},
+    )
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "active-head")
+    monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
+    monkeypatch.setattr(cli, "_worktrees_get", cli._ORIGINAL_WORKTREES_GET)
+    monkeypatch.setattr(cli, "_worktrees_get_probe", cli._ORIGINAL_WORKTREES_GET_PROBE)
+    monkeypatch.setattr(shutil, "which", lambda _name: "selected-worktrees")
+    monkeypatch.setattr(agent_registry, "_agent_worktrees_bin", lambda: "selected-worktrees")
+
+    # 1. Valid slow owner-ref (11.9s) and record (19.2s) succeed under bounded 30s custody budget.
+    def slow_healthy(argv: list[str], *, timeout: float, **_kw: Any) -> SimpleNamespace:
+        if argv[1:] == ["get", "owner-ref"]:
+            if timeout < 12.0:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            return SimpleNamespace(returncode=0, stdout="host/demo/wt-head#active-head\n", stderr="")
+        if argv[1:] == ["get", "worktree-dir"]:
+            return SimpleNamespace(returncode=0, stdout="/work/wt-head\n", stderr="")
+        if "record" in argv:
+            if timeout < 20.0:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "ok": True,
+                    "worktree": {"id": "wt-head", "repo": "demo", "last_session_id": "active-head"},
+                }),
+                stderr="",
+            )
+        raise AssertionError(f"unexpected argv {argv}")
+
+    monkeypatch.setattr(provider_process, "run_captured", slow_healthy)
+    client = BridgeClient("http://fixture", token="fixture")
+
+    def request(method: str, path: str, body: Any = None, **kwargs: Any) -> Any:
+        if path == "/health":
+            return {
+                "protocol_version": HTTP_PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "capabilities": {"bridge_uuid_resolution": 1, "live_exact_send": 1},
+            }
+        response = api.request(method, path, json=body)
+        if response.status_code >= 400:
+            raise BridgeClientError(response.status_code, response.json().get("detail"))
+        return response.json()
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(
+        client,
+        "resolve_uuid_bridge",
+        lambda _sid, **_kw: {
+            "version": 1,
+            "bridge": _row(UUID_A, machine="local-box", project="demo"),
+            "resolved_host": None,
+            "local": True,
+            "complete": True,
+            "complete_strict": True,
+        },
+    )
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
+    cli.main(["--json", "send", UUID_A, "slow healthy custody", "--notify", "--idempotency-key", "k-slow-ok"])
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["accepted"] is True
+    assert len(tmp_db.execute_read("SELECT * FROM live_messages WHERE session_id=?", (UUID_A,))) == 1
+
+    # 2. Record timeout on keyed qualified live notification refuses before admission with retryable 69.
+    def record_timeout(argv: list[str], *, timeout: float, **_kw: Any) -> SimpleNamespace:
+        if argv[1:] == ["get", "owner-ref"]:
+            return SimpleNamespace(returncode=0, stdout="host/demo/wt-head#active-head\n", stderr="")
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=timeout)
+
+    monkeypatch.setattr(provider_process, "run_captured", record_timeout)
+    monkeypatch.setattr(
+        cli,
+        "_get_client",
+        lambda **_kw: SimpleNamespace(
+            send_remote_live_message=lambda *_a, **_k: pytest.fail("record timeout must block admission"),
+            send_live_message=lambda *_a, **_k: pytest.fail("record timeout must block admission"),
+        ),
+    )
+    qualified = "live:remote-box:demo:peer-wt"
+    with pytest.raises(SystemExit) as live_exc:
+        cli.main(["--json", "send", qualified, "blocked notify", "--notify", "--key", "k-live-timeout"])
+    assert live_exc.value.code == 69
+    live_cap = capsys.readouterr()
+    assert "not a binding mismatch" in live_cap.err.lower()
+    assert "not admitted" in live_cap.err.lower()
+    assert "rebind" not in live_cap.err.lower()
+    live_payload = json.loads(live_cap.out)
+    assert live_payload["outcome"] == "refused_unavailable"
+    assert live_payload["reason"] == "custody_lookup_timeout"
+    assert live_payload["retryable"] is True
+    assert live_payload["target"] == qualified
 
 
 def test_fallback_sender_never_bypasses_server_auth_or_inbox_custody_refusal(

@@ -1,0 +1,9 @@
+{
+  "comment": "Accommodate slow Windows Worktrees reads in managed caller custody lookups and distinguish temporary lookup timeouts from binding mismatches (#17870)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
