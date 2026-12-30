@@ -383,8 +383,18 @@ def _push_via_daemon(
     root: Path | None = None,
     lock_data: dict[str, Any] | None = None,
     request_deadline_s: float = REQUEST_DEADLINE_S,
+    require_active_loopback: bool = False,
 ) -> dict[str, Any]:
-    endpoint = _manager_endpoint(root if root is not None else _default_root(), lock_data)
+    selected_root = root if root is not None else _default_root()
+    if require_active_loopback:
+        route = routing.read_active_endpoint(routing_dir(selected_root))
+        token = load_control_token(selected_root)
+        endpoint = (
+            (route.client_host, route.port, token)
+            if route is not None and route.client_host == "127.0.0.1" and token else None
+        )
+    else:
+        endpoint = _manager_endpoint(selected_root, lock_data)
     if endpoint is None:
         return {"applied": False, "reason": "daemon-unavailable"}
     host, port, token = endpoint

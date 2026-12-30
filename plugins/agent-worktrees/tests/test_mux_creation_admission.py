@@ -13,7 +13,7 @@ from typing import BinaryIO, cast
 
 import pytest
 
-from agent_worktrees import activity, embody_completion, sessions
+from agent_worktrees import activity, embody_completion, sessions, windows_worktree_mux
 from agent_remote_driver import mux_creation, windows_mux_version
 from agent_remote_driver.mux_observation_types import Observation
 from single_instance_lease import SingleInstance
@@ -93,6 +93,40 @@ def test_detached_join_does_not_build_a_second_pane_or_emit_creation(
     assert result == {
         "ok": True, "session": "wt-a", "new_pane": None, "error": None, "created": False,
     }
+
+
+def test_ssh_mux_lost_reply_keeps_manifest_and_never_uses_local_creation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    mux = windows_worktree_mux
+    monkeypatch.setattr(mux, "ssh_caller", lambda: True)
+    monkeypatch.setattr(sessions, "_mux_bin", lambda _mux: "psmux.exe")
+    monkeypatch.setattr(mux_creation, "has_session", lambda *_args: False)
+    monkeypatch.setattr(mux_creation, "run_or_join", lambda *a, **k: pytest.fail("SSH fallback"))
+    monkeypatch.setattr(sessions, "cleanup_mux_pane_args", lambda _args: pytest.fail("Lost receipt"))
+    monkeypatch.setattr(mux.mux_status_link, "_mux_selection", lambda: (tmp_path, None, ""))
+    monkeypatch.setattr(mux.mux_status_link, "_endpoint_available", lambda _root: True)
+    prepared = [
+        "psmux.exe", "new-session", "-d", "-s", "wt-a", "-P", "-F", "#{pane_id}",
+        "-c", r"C:\worktree", "pwsh.exe", "-NoProfile", "-NoLogo", "-File",
+        r"'C:\runtime\pane-launch.ps1'", "-Manifest", r"'C:\runtime\pane-args\aw-pane-abc012ab.json'",
+    ]
+    monkeypatch.setattr(sessions, "build_mux_new_session_argv", lambda *a, **k: prepared)
+    submissions: list[dict] = []
+
+    def request(kind: str, key: str, payload: dict, **kwargs: object) -> dict:
+        assert kind == "windows-worktree-mux-create-v1"
+        assert kwargs["require_active_loopback"] is True
+        submissions.append(payload)
+        return {"applied": False, "reason": "daemon-unavailable"}
+
+    monkeypatch.setattr(mux.mux_status_link, "_push_via_daemon", request)
+    result = sessions.mux_new_session("a", "checkout", ["copilot"])
+
+    assert result["ok"] is False
+    assert "No confirmed" in result["error"]
+    assert submissions == [{"session": "wt-a", "argv": prepared[1:]}]
+
 
 @pytest.mark.parametrize("failure", [
     "query", "nonzero-before-discovery", "nonzero-after-discovery",

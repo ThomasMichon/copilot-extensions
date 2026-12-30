@@ -110,6 +110,12 @@ An in-place remote launch exits the Picker before connecting over SSH. On POSIX,
 the Manager replaces its process with the interactive SSH client rather than
 retaining a Python parent for the session's lifetime. Windows retains its
 foreground child/wait behavior. Target-side launch admission remains unchanged.
+For a cold managed PSMux launch over Windows SSH, the target's active Manager
+mux resident starts the server. SSH attaches to the pane but does not own it.
+This keeps a new or resumed session alive when the SSH connection closes.
+An existing session can still attach without that launch capability. If the
+target cannot confirm a cold launch, the launcher reports the uncertainty
+instead of retrying locally or switching to a different launch path.
 
 ## Worktree steering cards
 
