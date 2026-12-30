@@ -421,22 +421,34 @@ def prepare_released_snapshots(
     return {name: Path(path) for name, path in snapshots.items()}
 
 
+_UNAVAILABLE_GH_MARKERS = (
+    "could not mint",
+    "using ambient auth",
+    "refusing ambient authentication",
+    "gh cli not found on path",
+    "repository-scoped github access requires a configured account",
+)
+
+
 def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
     def run(
         argv: list[str], *, timeout: float = 120, binary: bool = False, verification: bool = False,
     ) -> subprocess.CompletedProcess[Any]:
         environment = os.environ.copy()
         environment.pop("ARTIFACT_VERIFY_TOKEN", None)
-        result = subprocess.run(
-            [*command, *argv], capture_output=True, text=not binary,
-            env=environment, timeout=timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            result = subprocess.run(
+                [*command, *argv], capture_output=True, text=not binary,
+                env=environment, timeout=timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except FileNotFoundError as error:
+            raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from error
         streams = [result.stderr, *([result.stdout[:8192] if binary else result.stdout] if result.returncode else [])]
         for stream in streams:
             lowered = stream.lower()
-            if any((m.encode("ascii") if isinstance(lowered, bytes) else m) in lowered for m in ("could not mint", "using ambient auth")):
-                raise ValueError("Repository-scoped GitHub authentication is unavailable")
+            if any((m.encode("ascii") if isinstance(lowered, bytes) else m) in lowered for m in _UNAVAILABLE_GH_MARKERS):
+                raise ReleaseInputsUnavailable("Repository-scoped GitHub authentication is unavailable")
         return result
     return cast(discovery.ReleaseRunner, run)
 

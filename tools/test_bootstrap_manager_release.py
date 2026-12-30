@@ -966,3 +966,28 @@ def test_released_snapshots_cli_returns_3_only_on_typed_absence_and_fails_closed
     else:
         with pytest.raises(PromotionArtifactError, match="tampered"):
             release.main(argv)
+
+
+@pytest.mark.parametrize("failure_mode", [
+    "missing-gh-binary",
+    "gh-not-on-path",
+    "missing-configured-account",
+    "refusing-ambient",
+])
+def test_github_runner_maps_pre_verification_access_failures_to_release_unavailable(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    def fake_run(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        if failure_mode == "missing-gh-binary":
+            raise FileNotFoundError("gh")
+        stderr = {
+            "gh-not-on-path": "gh CLI not found on PATH\n",
+            "missing-configured-account": "Repository-scoped GitHub access requires a configured account\n",
+            "refusing-ambient": "refusing ambient authentication.\n",
+        }[failure_mode]
+        return subprocess.CompletedProcess(command, 1, "", stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    with pytest.raises(release.ReleaseInputsUnavailable):
+        runner(["api", "repos/example/repo/releases/tags/python-artifacts-" + "a" * 40])

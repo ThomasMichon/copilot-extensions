@@ -480,18 +480,24 @@ def test_ordinary_main_update_consumes_wheels_at_original_root(
     assert (root / "config.toml").read_bytes() == before
 
 
-@pytest.mark.parametrize("outcome", ["hit", "absent-fallback", "tamper-fail-closed", "dev-skip"])
+@pytest.mark.parametrize("outcome", [
+    "hit", "absent-fallback", "tamper-fail-closed", "dev-skip", "older-provider", "missing-gh",
+])
 def test_prepare_applications_prefers_released_wheels_on_main_and_fails_closed_on_tamper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     from worktree_manager import runtime_source_prepare as rsp
-    from worktree_manager import runtime_source_release_prepare as rsrp
 
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
     tool = tools_dir / "prepare_runtime_source.py"
     tool.write_text("", encoding="utf-8")
-    (tools_dir / "bootstrap_manager_release.py").write_text("", encoding="utf-8")
+    provider_text = (
+        "# older bootstrap without batch release support\n"
+        if outcome == "older-provider"
+        else "# --main-head prepare_released_snapshots\n"
+    )
+    (tools_dir / "bootstrap_manager_release.py").write_text(provider_text, encoding="utf-8")
     (tools_dir / "local_install_source.py").write_text("", encoding="utf-8")
 
     output = tmp_path / "out" / "apps"
@@ -531,7 +537,12 @@ def test_prepare_applications_prefers_released_wheels_on_main_and_fails_closed_o
         )
     )
     monkeypatch.setattr(rsp, "_runtime_installer", lambda: installer)
-    monkeypatch.setattr(rsrp, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
+    if outcome == "missing-gh":
+        monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["engine"])
+        monkeypatch.setattr(release, "_scoped_client", lambda client, repo: [*client, "repos", "gh", "--require-account", repo, "--"])
+        monkeypatch.setattr(shutil, "which", lambda name: None if name == "gh" else str(tmp_path / name))
+    else:
+        monkeypatch.setattr(release, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
     monkeypatch.setattr("worktree_manager.runtime_build_toolkit.release_preparer", lambda t, *_a, **_k: nullcontext(t))
 
     if outcome == "tamper-fail-closed":
@@ -552,22 +563,30 @@ def test_prepare_applications_prefers_released_wheels_on_main_and_fails_closed_o
             "hit": ["bootstrap_manager_release.py"],
             "absent-fallback": ["bootstrap_manager_release.py", "local_install_source.py"],
             "dev-skip": ["local_install_source.py"],
+            "older-provider": ["local_install_source.py"],
+            "missing-gh": ["local_install_source.py"],
         }[outcome]
         assert invoked == expected_calls
 
 
-@pytest.mark.parametrize("outcome", ["hit", "absent-fallback", "tamper-fail-closed"])
+@pytest.mark.parametrize("outcome", [
+    "hit", "absent-fallback", "tamper-fail-closed", "older-provider", "missing-gh",
+])
 def test_prepare_footprint_prefers_released_manager_wheel_on_main_and_fails_closed_on_tamper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     from worktree_manager import runtime_source_prepare as rsp
-    from worktree_manager import runtime_source_release_prepare as rsrp
 
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
     tool = tools_dir / "prepare_runtime_source.py"
     tool.write_text("", encoding="utf-8")
-    (tools_dir / "bootstrap_manager_release.py").write_text("", encoding="utf-8")
+    provider_text = (
+        "# older bootstrap without batch release support\n"
+        if outcome == "older-provider"
+        else "# --main-head prepare_released_snapshots\n"
+    )
+    (tools_dir / "bootstrap_manager_release.py").write_text(provider_text, encoding="utf-8")
     (tools_dir / "application_footprint.py").write_text("", encoding="utf-8")
 
     output = tmp_path / "out" / "fp"
@@ -598,8 +617,13 @@ def test_prepare_footprint_prefers_released_manager_wheel_on_main_and_fails_clos
         )
     )
     monkeypatch.setattr(rsp, "_runtime_installer", lambda: installer)
-    monkeypatch.setattr(rsrp, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
-    monkeypatch.setattr(shutil, "which", lambda _name: str(tmp_path / "uv"))
+    if outcome == "missing-gh":
+        monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["engine"])
+        monkeypatch.setattr(release, "_scoped_client", lambda client, repo: [*client, "repos", "gh", "--require-account", repo, "--"])
+        monkeypatch.setattr(shutil, "which", lambda name: None if name == "gh" else str(tmp_path / name))
+    else:
+        monkeypatch.setattr(release, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(tmp_path / "uv"))
     monkeypatch.setattr("worktree_manager.runtime_build_toolkit.release_preparer", lambda t, *_a, **_k: nullcontext(t))
 
     if outcome == "tamper-fail-closed":
@@ -610,7 +634,10 @@ def test_prepare_footprint_prefers_released_manager_wheel_on_main_and_fails_clos
     else:
         fp = rsp.prepare_footprint(tool, resolved, output, deadline=time.monotonic() + 60)
         assert fp == output / "footprint"
-        assert invoked == (
-            ["bootstrap_manager_release.py"] if outcome == "hit"
-            else ["bootstrap_manager_release.py", "application_footprint.py"]
-        )
+        expected_calls = {
+            "hit": ["bootstrap_manager_release.py"],
+            "absent-fallback": ["bootstrap_manager_release.py", "application_footprint.py"],
+            "older-provider": ["application_footprint.py"],
+            "missing-gh": ["application_footprint.py"],
+        }[outcome]
+        assert invoked == expected_calls

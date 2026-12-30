@@ -308,14 +308,15 @@ def _prepare_footprint(
     if not provider.is_file() or resolved.main_head is None or not output.is_absolute():
         raise ValueError("Manager application footprint preparation assets or Main seed are unavailable")
     engine = _runtime_installer().engine
-    from .runtime_source_release_prepare import try_prepare_released_footprint
+    if resolved.selection.branch == "main" and (tool.parent / "bootstrap_manager_release.py").is_file():
+        from .runtime_source_release import try_prepare_released_footprint
 
-    released_footprint = try_prepare_released_footprint(
-        tool, resolved, output, engine=engine, deadline=deadline,
-        environment=environment, applications=applications, extras=validated_extras,
-    )
-    if released_footprint is not None:
-        return released_footprint
+        released_footprint = try_prepare_released_footprint(
+            tool, resolved, output, engine=engine, deadline=deadline,
+            environment=environment, applications=applications, extras=validated_extras,
+        )
+        if released_footprint is not None:
+            return released_footprint
     native: Callable[[Path], str] = engine._native_retained_path
     command = [
         native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
@@ -737,14 +738,15 @@ def _prepare_applications(
     if selected_uv is None:
         raise ValueError("uv is required for complete-application preparation")
     selected_uv = installer.engine._select_uv_executable(selected_uv)
-    from .runtime_source_release_prepare import try_prepare_released_applications
+    if resolved.selection.branch == "main" and (tool.parent / "bootstrap_manager_release.py").is_file():
+        from .runtime_source_release import try_prepare_released_applications
 
-    released = try_prepare_released_applications(
-        tool, resolved, names, output, installer=installer, selected_uv=selected_uv,
-        deadline=deadline, environment=environment, extras=extras,
-    )
-    if released is not None:
-        return released
+        released = try_prepare_released_applications(
+            tool, resolved, names, output, installer=installer, selected_uv=selected_uv,
+            deadline=deadline, environment=environment, extras=extras,
+        )
+        if released is not None:
+            return released
     native: Callable[[Path], str] = installer.engine._native_retained_path
     command = [
         native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
