@@ -71,7 +71,12 @@ def resolve_control_source(
     )
 
     token_file = getattr(args, "control_token_file", None)
-    if isinstance(token_file, str) and token_file:
+    if token_file is not None:
+        if not isinstance(token_file, str) or not token_file.strip():
+            return ControlSourceProbe(
+                source="file", configured=True, present=False, token=None,
+                diagnostic="control token file path is empty",
+            )
         token, reason = read_control_token_file(token_file)
         if token is not None:
             return ControlSourceProbe(source="file", configured=True, present=True, token=token)
@@ -90,7 +95,12 @@ def resolve_control_source(
         )
 
     vault_ref = getattr(args, "control_token_vault_ref", None)
-    if isinstance(vault_ref, str) and vault_ref:
+    if vault_ref is not None:
+        if not isinstance(vault_ref, str) or not vault_ref.strip():
+            return ControlSourceProbe(
+                source="vault_ref", configured=True, present=False, token=None,
+                diagnostic="control token vault reference is empty",
+            )
         token, reason = resolve_control_token_vault_ref(vault_ref)
         if token is not None:
             return ControlSourceProbe(
@@ -102,7 +112,15 @@ def resolve_control_source(
         )
 
     explicit = getattr(args, "control_token", None)
-    if isinstance(explicit, str) and explicit:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit:
+            return ControlSourceProbe(
+                source="direct",
+                configured=True,
+                present=False,
+                token=None,
+                diagnostic="configured control token is empty",
+            )
         if not _is_valid_header_token(explicit):
             return ControlSourceProbe(
                 source="direct",

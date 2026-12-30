@@ -572,6 +572,9 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
             ["--token", "inert-data-tok", "control-readiness"],
             ["--task-token", "inert-task-tok", "list"],
             ["--task-token-file", str(token_file), "list"],
+            ["--control-token", "", "control-readiness"],
+            ["--control-token-file", "", "control-readiness"],
+            ["--control-token-vault-ref", "", "control-readiness"],
         ):
             parsed_tok = parser.parse_args(argv)
             assert (
@@ -580,6 +583,92 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
                 )
                 is None
             ), f"explicit credential argv {argv!r} unexpectedly selected local OS IPC"
+        # Empty explicit control flags also fail control_readiness & control_token_source
+        # instead of falling through to ambient environment variables.
+        from agent_dispatch.client_errors import DispatchError
+
+        mp.setenv("AGENT_DISPATCH_CONTROL_TOKEN", "should-not-fallback")
+        for empty_argv, expected_src in (
+            (["--control-token", "", "control-readiness"], "direct"),
+            (["--control-token-file", "", "control-readiness"], "file"),
+            (["--control-token-vault-ref", "", "control-readiness"], "vault_ref"),
+        ):
+            empty_args = parser.parse_args(empty_argv)
+            probe_empty = control_readiness.resolve_control_source(empty_args)
+            assert probe_empty.source == expected_src and probe_empty.present is False
+            with pytest.raises(DispatchError) as exc_info:
+                client_control.control_token_source(empty_args, lambda: "should-not-fallback")
+            assert exc_info.value.status_code == 400
+
+    # Pinned-URL preview_control_target() and standing_next_cli._control_target() honor
+    # --control-token-file, --control-token-stdin, and --control-token-vault-ref!
+    from agent_dispatch import standing_next_cli
+
+    pinned_file_args = parser.parse_args(
+        [
+            "--url",
+            "http://127.0.0.1:9999",
+            "--control-token-file",
+            str(token_file),
+            "next-advisory",
+            "t-1",
+            "--repo",
+            "example-org/example-repo",
+        ]
+    )
+    p_url, p_tok = client_control.preview_control_target(
+        pinned_file_args, shared_url=None, shared=lambda: None,
+    )
+    assert p_url == "http://127.0.0.1:9999" and p_tok == "inert-remote-ctrl"
+    sn_url, sn_tok = standing_next_cli._control_target(pinned_file_args)
+    assert sn_url == "http://127.0.0.1:9999" and sn_tok == "inert-remote-ctrl"
+
+    with monkeypatch.context() as mp_stdin:
+        mp_stdin.setattr(sys, "stdin", io.StringIO("inert-stdin-ctrl\n"))
+        pinned_stdin_args = parser.parse_args(
+            [
+                "--url",
+                "http://127.0.0.1:9999",
+                "--control-token-stdin",
+                "next-advisory",
+                "t-1",
+                "--repo",
+                "example-org/example-repo",
+            ]
+        )
+        p_url2, p_tok2 = client_control.preview_control_target(
+            pinned_stdin_args, shared_url=None, shared=lambda: None,
+        )
+        assert p_url2 == "http://127.0.0.1:9999" and p_tok2 == "inert-stdin-ctrl"
+        mp_stdin.setattr(sys, "stdin", io.StringIO("inert-stdin-ctrl\n"))
+        sn_url2, sn_tok2 = standing_next_cli._control_target(pinned_stdin_args)
+        assert sn_url2 == "http://127.0.0.1:9999" and sn_tok2 == "inert-stdin-ctrl"
+
+    with monkeypatch.context() as mp_vault:
+        mp_vault.setattr(
+            local_control_ipc,
+            "resolve_control_token_vault_ref",
+            lambda ref: ("inert-vault-ctrl", None) if ref == "Example/Vault" else (None, "bad"),
+        )
+        pinned_vault_args = parser.parse_args(
+            [
+                "--url",
+                "http://127.0.0.1:9999",
+                "--control-token-vault-ref",
+                "Example/Vault",
+                "next-advisory",
+                "t-1",
+                "--repo",
+                "example-org/example-repo",
+            ]
+        )
+        p_url3, p_tok3 = client_control.preview_control_target(
+            pinned_vault_args, shared_url=None, shared=lambda: None,
+        )
+        assert p_url3 == "http://127.0.0.1:9999"
+        assert callable(p_tok3) and p_tok3() == "inert-vault-ctrl"
+        sn_url3, sn_tok3 = standing_next_cli._control_target(pinned_vault_args)
+        assert sn_url3 == "http://127.0.0.1:9999" and sn_tok3 == "inert-vault-ctrl"
 
     # End-to-end control-readiness CLI probe against TCP remote endpoint with --control-token-file.
     with TestClient(app_remote) as tc3:
@@ -1579,5 +1668,40 @@ def test_windows_named_pipe_preserves_response_for_delayed_reader(tmp_path: Path
         finally:
             transport.close()
     finally:
+        srv.close()
+        q.close()
+
+
+def test_local_control_server_closes_promptly_with_idle_accepted_connections(
+    tmp_path: Path,
+) -> None:
+    """Shutdown aborts idle accepted connections instead of waiting on 30s per-worker reads."""
+    import time
+
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    run_dir = tmp_path / "idle-close-run"
+    run_dir.mkdir()
+    q = TaskQueue(str(tmp_path / "qidle.db"))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+    srv = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0", own_loop=True,
+    )
+    transport = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=5.0)
+    idle_streams: list[Any] = []
+    try:
+        for _ in range(4):
+            idle_streams.append(transport._open_stream(5.0))
+        # Give accept loop a moment to dispatch all 4 idle connections into worker threads.
+        time.sleep(0.15)
+        t0 = time.monotonic()
+        srv.close()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"shutdown blocked on idle connections ({elapsed:.2f}s)"
+    finally:
+        for st in idle_streams:
+            st.close()
+        transport.close()
         srv.close()
         q.close()

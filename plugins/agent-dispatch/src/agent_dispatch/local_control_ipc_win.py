@@ -500,6 +500,13 @@ class WinPipeStream:
             if not self.read(1, rem):
                 break
 
+    def shutdown(self) -> None:
+        """Abort any active I/O immediately during server shutdown without waiting on drain."""
+        self._peer_eof = True
+        if self._stop_event is not None:
+            with suppress(Exception):
+                self._api.native.k.SetEvent(self._stop_event)
+
     def close(self) -> None:
         handle = self._handle
         if handle is None:

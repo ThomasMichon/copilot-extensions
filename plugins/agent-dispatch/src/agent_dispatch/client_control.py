@@ -209,11 +209,18 @@ def register_control_token_flags(parser: argparse.ArgumentParser) -> None:
 
 def has_explicit_control_flag(args: object) -> bool:
     return bool(
-        getattr(args, "control_token", None)
-        or getattr(args, "control_token_file", None)
+        getattr(args, "control_token", None) is not None
+        or getattr(args, "control_token_file", None) is not None
         or getattr(args, "control_token_stdin", False)
-        or getattr(args, "control_token_vault_ref", None)
+        or getattr(args, "control_token_vault_ref", None) is not None
     )
+
+
+def explicit_control_token_source(args: object) -> ControlTokenSource:
+    """Resolve only an explicit CLI control credential flag (never ambient env)."""
+    if not has_explicit_control_flag(args):
+        return None
+    return control_token_source(args, lambda: None)
 
 
 def local_control_transport_for_args(
@@ -264,7 +271,9 @@ def control_token_source(
     )
 
     token_file = getattr(args, "control_token_file", None)
-    if token_file:
+    if token_file is not None:
+        if not isinstance(token_file, str) or not token_file.strip():
+            raise DispatchError(400, "invalid --control-token-file")
         token, err = read_control_token_file(token_file)
         if token is None:
             raise DispatchError(400, err or "invalid --control-token-file")
@@ -275,8 +284,10 @@ def control_token_source(
             raise DispatchError(400, err or "invalid --control-token-stdin")
         return token
     vault_ref = getattr(args, "control_token_vault_ref", None)
-    if vault_ref:
-        ref = str(vault_ref)
+    if vault_ref is not None:
+        ref = str(vault_ref).strip()
+        if not ref:
+            raise DispatchError(400, "invalid --control-token-vault-ref")
 
         def _fetch_vault_ref() -> str | None:
             tok, _err = resolve_control_token_vault_ref(ref)
@@ -284,7 +295,9 @@ def control_token_source(
 
         return _fetch_vault_ref
     explicit: str | None = getattr(args, "control_token", None)
-    if explicit:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit:
+            raise DispatchError(400, "invalid --control-token")
         return explicit
     direct_var = (
         "AGENT_DISPATCH_SHARED_CONTROL_TOKEN" if shared else "AGENT_DISPATCH_CONTROL_TOKEN"
@@ -321,8 +334,8 @@ def preview_control_target(
         raise DispatchError(400, "preview requires a valid HTTP coordinator URL") from None
     if shared_url and url.rstrip("/") == shared_url.rstrip("/"):
         return url, control_token_source(args, shared, shared=True)
-    explicit = getattr(args, "control_token", None)
-    if not isinstance(explicit, str) or not explicit:
+    explicit = explicit_control_token_source(args)
+    if explicit is None:
         raise DispatchError(403, "a pinned preview URL requires explicit control credentials")
     return url, explicit
 

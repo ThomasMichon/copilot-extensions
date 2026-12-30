@@ -14,6 +14,7 @@ from urllib.parse import quote
 import httpx
 
 from .client_authority import client_authority
+from .client_control import control_token_source, explicit_control_token_source
 from .client_errors import DispatchError
 from .config import client_control_token, routing_dir, shared_control_token, shared_url
 from .core_v2.bridge_adapter import (
@@ -223,21 +224,25 @@ def _ask(request: dict[str, Any]) -> object:
 
 def _control_target(args: argparse.Namespace) -> tuple[str, str]:
     authority = client_authority(args)
-    explicit = getattr(args, "control_token", None)
     if authority == "pinned_url":
-        url, token = args.url, explicit
+        url = args.url
+        source = explicit_control_token_source(args)
     elif authority == "central":
-        url, token = shared_url(), explicit or shared_control_token()
+        url = shared_url()
+        source = control_token_source(args, shared_control_token, shared=True)
     elif authority == "local":
         from zdd.routing import read_active_endpoint
 
         endpoint = read_active_endpoint(routing_dir(), verify_listener=False)
-        url, token = (
-            endpoint.base_url if endpoint is not None else None,
-            (explicit or client_control_token()) if endpoint is not None else None,
+        url = endpoint.base_url if endpoint is not None else None
+        source = (
+            control_token_source(args, client_control_token)
+            if endpoint is not None
+            else None
         )
     else:
         raise ValueError("the advisory requires a selected coordinator authority")
+    token = source() if callable(source) else source
     if not url or not token:
         raise ValueError("the coordinator's control credential is required")
     return url.rstrip("/"), token

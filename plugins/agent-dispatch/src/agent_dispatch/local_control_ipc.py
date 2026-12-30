@@ -179,6 +179,7 @@ class LocalControlEndpoint:
 class _ByteStream(Protocol):
     def read(self, size: int, timeout: float) -> bytes: ...
     def write_all(self, data: bytes, timeout: float) -> None: ...
+    def shutdown(self) -> None: ...
     def close(self) -> None: ...
 
 
@@ -402,11 +403,14 @@ class _UnixStream:
         self._sock.settimeout(max(0.05, timeout))
         self._sock.sendall(data)
 
+    def shutdown(self) -> None:
+        with suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
+        self.close()
+
     def close(self) -> None:
-        try:
+        with suppress(OSError):
             self._sock.close()
-        except OSError:
-            pass
 
 
 # -- ASGI bridge & HTTP/1.1 local control server -----------------------------
@@ -629,6 +633,8 @@ class LocalControlServer:
         self._stream_sem = threading.BoundedSemaphore(max(1, max_streams))
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
+        self._active_streams: set[_ByteStream] = set()
+        self._streams_lock = threading.Lock()
         self._active_disconnects: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
         self._disconnects_lock = threading.Lock()
         self._own_loop: asyncio.AbstractEventLoop | None = None
@@ -805,21 +811,37 @@ class LocalControlServer:
                 except OSError:
                     pass
 
+    def _register_stream(self, stream: _ByteStream) -> bool:
+        with self._streams_lock:
+            if self._stop.is_set():
+                return False
+            self._active_streams.add(stream)
+            return True
+
+    def _unregister_stream(self, stream: _ByteStream) -> None:
+        with self._streams_lock:
+            self._active_streams.discard(stream)
+
     def _handle_unix_client(self, conn: socket.socket, slot: _WorkerSlot) -> None:
         peer = _unix_peer_cred(conn)
         if peer is None or (self._verify_peer is not None and not self._verify_peer(peer)):
-            try:
+            with suppress(OSError):
                 conn.close()
-            except OSError:
-                pass
             return
-        _serve_h11_connection(
-            _UnixStream(conn),
-            initial_data=b"",
-            peer=peer,
-            slot=slot,
-            dispatch_stream=self._dispatch_stream,
-        )
+        stream = _UnixStream(conn)
+        if not self._register_stream(stream):
+            stream.shutdown()
+            return
+        try:
+            _serve_h11_connection(
+                stream,
+                initial_data=b"",
+                peer=peer,
+                slot=slot,
+                dispatch_stream=self._dispatch_stream,
+            )
+        finally:
+            self._unregister_stream(stream)
 
     def _accept_windows_loop(self, first_pipe: int, pipe_name: str) -> None:
         if self._win_api is None or self._win_stop_event is None:
@@ -862,61 +884,70 @@ class LocalControlServer:
         stream = WinPipeStream(
             self._win_api, pipe, server_side=True, stop_event=self._win_stop_event,
         )
-        try:
-            # Windows requires reading >= 1 byte from the pipe before ImpersonateNamedPipeClient.
-            first_chunk = stream.read(65536, 10.0)
-            if not first_chunk:
-                stream.close()
-                return
-            verified = self._win_api.verify_client_peer(pipe)
-            if verified is None:
-                stream.close()
-                return
-            peer = LocalOSPeer(
-                pid=verified[0], principal=verified[1], transport="pipe", authenticated=True,
-            )
-            if self._verify_peer is not None and not self._verify_peer(peer):
-                stream.close()
-                return
-        except (OSError, TimeoutError):
+        if not self._register_stream(stream):
+            stream.shutdown()
             stream.close()
             return
-        _serve_h11_connection(
-            stream,
-            initial_data=first_chunk,
-            peer=peer,
-            slot=slot,
-            dispatch_stream=self._dispatch_stream,
-        )
+        try:
+            try:
+                # Windows requires reading >= 1 byte before ImpersonateNamedPipeClient.
+                first_chunk = stream.read(65536, 10.0)
+                if not first_chunk:
+                    stream.close()
+                    return
+                verified = self._win_api.verify_client_peer(pipe)
+                if verified is None:
+                    stream.close()
+                    return
+                peer = LocalOSPeer(
+                    pid=verified[0], principal=verified[1], transport="pipe", authenticated=True,
+                )
+                if self._verify_peer is not None and not self._verify_peer(peer):
+                    stream.close()
+                    return
+            except (OSError, TimeoutError):
+                stream.close()
+                return
+            _serve_h11_connection(
+                stream,
+                initial_data=first_chunk,
+                peer=peer,
+                slot=slot,
+                dispatch_stream=self._dispatch_stream,
+            )
+        finally:
+            self._unregister_stream(stream)
 
     def close(self) -> None:
         if self._stop.is_set():
             return
         self._stop.set()
+        shutdown_deadline = time.monotonic() + 3.0
         with self._disconnects_lock:
             active_streams = list(self._active_disconnects)
         for loop, ev in active_streams:
-            try:
+            with suppress(RuntimeError):
                 if loop.is_running():
                     loop.call_soon_threadsafe(ev.set)
-            except RuntimeError:
-                pass
         clear_control_endpoint(
             self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint,
         )
         if self._win_api is not None and self._win_stop_event is not None:
             self._win_api.native.k.SetEvent(self._win_stop_event)
         if self._wake_w is not None:
-            try:
+            with suppress(OSError):
                 self._wake_w.send(b"x")
-            except OSError:
-                pass
+        with self._streams_lock:
+            open_streams = list(self._active_streams)
+        for active in open_streams:
+            with suppress(Exception):
+                active.shutdown()
         if self._accept_thread is not None:
-            self._accept_thread.join(timeout=3.0)
+            self._accept_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
         with self._workers_lock:
             workers = list(self._workers)
         for worker in workers:
-            worker.join(timeout=1.0)
+            worker.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
         if self._unix_sock is not None:
             try:
                 self._unix_sock.close()
