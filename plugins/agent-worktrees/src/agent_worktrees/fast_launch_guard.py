@@ -269,9 +269,13 @@ def probe_single_mux_session_o1(
     return "unknown", None
 
 
-def _status_refused(status: str, planned_status: str | None) -> bool:
+def _status_refused(
+    status: str, planned_status: str | None, *, kind: str | None = None,
+) -> bool:
     if status not in _TERMINAL_STATUSES:
         return False
+    if kind in tracking.MANAGED_KINDS:
+        return True
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
@@ -286,7 +290,7 @@ def check_fast_cold_admission(
     mux_timeout: float = 1.0,
 ) -> None:
     """Fast O(1) pre-spawn cold/resume guard failing closed on conflict or uncertainty."""
-    if _status_refused(record.status, planned_status):
+    if _status_refused(record.status, planned_status, kind=getattr(record, "kind", None)):
         raise FastLaunchRefusal("worktree-status-terminal")
     if (
         getattr(record, "execution_leg_opaque", False)

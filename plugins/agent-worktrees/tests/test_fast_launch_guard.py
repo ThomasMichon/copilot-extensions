@@ -98,11 +98,30 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
     assert exc_info.value.code == "session-liveness-unknown"
 
     # Terminal transition refuses, while planned resumable finalized status is allowed
+    # for ordinary worktrees but STILL refused for managed (system/bridge) worktrees.
     rec_final = _fake_record(tmp_path, status="finalized", head=head_sid, session_ids=(head_sid,))
     with pytest.raises(guard.FastLaunchRefusal) as exc_info:
         guard.check_fast_cold_admission(rec_final, planned_status="active")
     assert exc_info.value.code == "worktree-status-terminal"
     guard.check_fast_cold_admission(rec_final, planned_status="finalized", native_resume_session=head_sid)
+
+    for managed_kind in ("system", "bridge"):
+        rec_managed_final: Any = SimpleNamespace(
+            worktree_id=f"wt-{managed_kind}-final",
+            worktree_path=str(tmp_path / f"wt-{managed_kind}-final"),
+            kind=managed_kind,
+            status="finalized",
+            resolved_head_session=head_sid,
+            sessions=[SimpleNamespace(session_id=head_sid, state="active")],
+            pending_handoffs=[],
+            execution_leg_opaque=False,
+            session_backend_opaque=False,
+        )
+        with pytest.raises(guard.FastLaunchRefusal) as exc_info:
+            guard.check_fast_cold_admission(
+                rec_managed_final, planned_status="finalized", native_resume_session=head_sid,
+            )
+        assert exc_info.value.code == "worktree-status-terminal"
 
     # Pending handoff refuses
     rec_handoff = _fake_record(tmp_path, pending_handoffs=[{"id": "h1"}])
