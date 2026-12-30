@@ -811,6 +811,9 @@ def create_app(
                     waiter_maintenance.start()
                 yield
             finally:
+                local_ctrl = getattr(_app.state, "local_control_server", None)
+                if local_ctrl is not None:
+                    await local_ctrl.stop_and_drain()
                 _app.state.event_loop = None
                 from .telemetry import close_configured_retained_sink
 

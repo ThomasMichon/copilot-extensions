@@ -1705,3 +1705,84 @@ def test_local_control_server_closes_promptly_with_idle_accepted_connections(
         transport.close()
         srv.close()
         q.close()
+
+
+def test_coordinator_lifespan_waits_for_inflight_local_ipc_mutation_before_closing_queue(
+    tmp_path: Path,
+) -> None:
+    """App lifespan stops IPC admission and drains in-flight local mutations before queue.close."""
+    import asyncio
+    import threading
+
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    run_dir = tmp_path / "lifespan-drain-run"
+    run_dir.mkdir()
+    db_path = tmp_path / "qlifespan.db"
+    q = TaskQueue(str(db_path))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+
+    entered = threading.Event()
+    release_holder: dict[str, asyncio.Event] = {}
+
+    @app.post("/_test-blocked-local-mutation")
+    async def _blocked_mutation() -> dict[str, Any]:
+        entered.set()
+        await release_holder["ev"].wait()
+        created = cast(
+            Any, q.create("Committed during shutdown", repo="example-org/example-repo"),
+        )
+        return {"ok": True, "id": created.id}
+
+    srv = local_control_ipc.LocalControlServer(
+        None, run_directory=run_dir, version="0.1.0", own_loop=False,
+    )
+    srv.set_app(app)
+    srv.advertise()
+
+    client_result: dict[str, Any] = {}
+
+    def _run_client() -> None:
+        t = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=10.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=t, trust_env=False) as hc:
+                resp = hc.post("/_test-blocked-local-mutation")
+                client_result["status"] = resp.status_code
+                client_result["body"] = resp.json()
+        except BaseException as exc:
+            client_result["error"] = exc
+        finally:
+            t.close()
+
+    async def _drive_lifespan() -> None:
+        release_holder["ev"] = asyncio.Event()
+        client_thread = threading.Thread(target=_run_client, daemon=True)
+
+        async def _release_after_shutdown_starts() -> None:
+            await asyncio.sleep(0.25)
+            release_holder["ev"].set()
+
+        async with app.router.lifespan_context(app):
+            client_thread.start()
+            assert await asyncio.to_thread(entered.wait, 5.0), "mutation never entered handler"
+            releaser = asyncio.create_task(_release_after_shutdown_starts())
+        # Lifespan has exited: stop_and_drain() must have waited for the mutation BEFORE q.close()!
+        await releaser
+        await asyncio.to_thread(client_thread.join, 5.0)
+
+    try:
+        asyncio.run(_drive_lifespan())
+        assert "error" not in client_result, f"in-flight mutation failed: {client_result}"
+        assert client_result.get("status") == 200, client_result
+        assert client_result["body"]["ok"] is True
+        assert local_control_ipc.read_control_endpoint(run_dir) is None
+        verify_q = TaskQueue(str(db_path))
+        try:
+            task = verify_q.get(client_result["body"]["id"])
+            assert task is not None and task.title == "Committed during shutdown"
+        finally:
+            verify_q.close()
+    finally:
+        srv.close()
+        q.close()

@@ -501,11 +501,12 @@ class WinPipeStream:
                 break
 
     def shutdown(self) -> None:
-        """Abort any active I/O immediately during server shutdown without waiting on drain."""
+        """Cancel pending I/O on this handle only (never aborting unrelated busy streams)."""
         self._peer_eof = True
-        if self._stop_event is not None:
+        handle = self._handle
+        if handle is not None:
             with suppress(Exception):
-                self._api.native.k.SetEvent(self._stop_event)
+                self._api.native.k.CancelIoEx(handle, None)
 
     def close(self) -> None:
         handle = self._handle

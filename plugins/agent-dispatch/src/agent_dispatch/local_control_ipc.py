@@ -32,11 +32,11 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import unquote, urlsplit
 
 import h11
 
@@ -64,6 +64,11 @@ from .local_control_ipc_client import (
 from .local_control_ipc_client import (
     LocalControlIPCTransport as LocalControlIPCTransport,
 )
+from .local_control_ipc_http import (
+    _invoke_asgi_streaming,
+    _serve_h11_connection,
+    _WorkerSlot,
+)
 
 if TYPE_CHECKING:
     from .local_control_ipc_win import WinPipeAPI
@@ -72,87 +77,10 @@ LOCAL_OS_PEER_SCOPE_KEY = "dispatch_local_os_peer"
 CONTROL_ENDPOINT_FILENAME = "control-endpoint.json"
 
 _MAX_CONTROL_DESCRIPTOR_BYTES = 16 * 1024
-_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 _MAX_CONCURRENT_CONNECTIONS = 32
 _MAX_CONCURRENT_STREAMS = 64
 _UNIX_SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 _UNIX_CRED_STRUCT = struct.Struct("3i")
-
-
-class _WorkerSlot:
-    """Tracks whether an active IPC worker holds a control slot or a streaming slot."""
-
-    def __init__(
-        self,
-        control_sem: threading.BoundedSemaphore,
-        stream_sem: threading.BoundedSemaphore,
-    ) -> None:
-        self._control_sem = control_sem
-        self._stream_sem = stream_sem
-        self._lock = threading.Lock()
-        self._kind: str = "control"
-
-    def promote_to_stream(self) -> bool:
-        """Transfer slot ownership from the control pool to the streaming pool."""
-        with self._lock:
-            if self._kind == "stream":
-                return True
-            if self._kind != "control":
-                return False
-            if not self._stream_sem.acquire(blocking=False):
-                return False
-            self._kind = "stream"
-            self._control_sem.release()
-            return True
-
-    @property
-    def is_stream(self) -> bool:
-        with self._lock:
-            return self._kind == "stream"
-
-    def release(self) -> None:
-        with self._lock:
-            kind = self._kind
-            self._kind = "released"
-        if kind == "control":
-            self._control_sem.release()
-        elif kind == "stream":
-            self._stream_sem.release()
-
-
-def _is_streaming_request(
-    method: str, target: str, headers: list[tuple[bytes, bytes]],
-) -> bool:
-    if method.upper() != "GET":
-        return False
-    path = unquote(urlsplit(target).path or "/")
-    if path == "/events":
-        return True
-    return any(
-        k.lower() == b"accept" and b"text/event-stream" in v.lower()
-        for k, v in headers
-    )
-
-
-def _send_stream_capacity_exhausted(
-    conn: h11.Connection, stream: _ByteStream, timeout: float,
-) -> None:
-    payload = b'{"detail":"local control stream capacity exhausted"}'
-    wire = (
-        conn.send(
-            h11.Response(
-                status_code=503,
-                headers=[
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(payload)).encode("ascii")),
-                    (b"connection", b"close"),
-                ],
-            )
-        )
-        + conn.send(h11.Data(data=payload))
-        + conn.send(h11.EndOfMessage())
-    )
-    stream.write_all(wire, timeout)
 
 
 @dataclass(frozen=True)
@@ -413,198 +341,7 @@ class _UnixStream:
             self._sock.close()
 
 
-# -- ASGI bridge & HTTP/1.1 local control server -----------------------------
-
-
-async def _invoke_asgi_streaming(
-    app: Any,
-    *,
-    conn: h11.Connection,
-    stream: _ByteStream,
-    method: str,
-    target: str,
-    headers: list[tuple[bytes, bytes]],
-    body: bytes,
-    peer: LocalOSPeer,
-    write_timeout: float,
-    register_disconnect: Callable[[asyncio.Event], None],
-    unregister_disconnect: Callable[[asyncio.Event], None],
-    on_stream_response: Callable[[], bool] | None = None,
-) -> None:
-    parsed = urlsplit(target)
-    raw_path_str = parsed.path or "/"
-    decoded_path = unquote(raw_path_str)
-    scope: dict[str, Any] = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": method,
-        "scheme": "http",
-        "path": decoded_path,
-        "raw_path": raw_path_str.encode("latin-1"),
-        "query_string": parsed.query.encode("latin-1"),
-        "root_path": "",
-        "headers": headers,
-        "client": ("local-os-peer", 0),
-        "server": ("local-control", 0),
-        LOCAL_OS_PEER_SCOPE_KEY: peer,
-    }
-    delivered = False
-    disconnect_event = asyncio.Event()
-    register_disconnect(disconnect_event)
-
-    async def receive() -> dict[str, Any]:
-        nonlocal delivered
-        if not delivered:
-            delivered = True
-            return {"type": "http.request", "body": body, "more_body": False}
-        await disconnect_event.wait()
-        return {"type": "http.disconnect"}
-
-    started = False
-    finished = False
-
-    async def send(message: dict[str, Any]) -> None:
-        nonlocal started, finished
-        if disconnect_event.is_set():
-            return
-        mtype = message["type"]
-        if mtype == "http.response.start":
-            status_code = int(message["status"])
-            raw_headers = [(bytes(k), bytes(v)) for k, v in (message.get("headers") or ())]
-            is_sse = any(
-                k.lower() == b"content-type" and b"text/event-stream" in v.lower()
-                for k, v in raw_headers
-            )
-            if is_sse and on_stream_response is not None and not on_stream_response():
-                started = True
-                finished = True
-                try:
-                    await asyncio.to_thread(
-                        _send_stream_capacity_exhausted, conn, stream, write_timeout,
-                    )
-                except (OSError, TimeoutError):
-                    pass
-                disconnect_event.set()
-                return
-            out_headers = [
-                (k, v)
-                for k, v in raw_headers
-                if k.lower() not in (b"transfer-encoding", b"connection")
-            ]
-            has_len = any(k.lower() == b"content-length" for k, _ in out_headers)
-            if not has_len:
-                out_headers.append((b"transfer-encoding", b"chunked"))
-            wire = conn.send(h11.Response(status_code=status_code, headers=out_headers))
-            started = True
-            try:
-                await asyncio.to_thread(stream.write_all, wire, write_timeout)
-            except (OSError, TimeoutError):
-                disconnect_event.set()
-        elif mtype == "http.response.body":
-            if not started or finished:
-                return
-            chunk = bytes(message.get("body") or b"")
-            more_body = bool(message.get("more_body", False))
-            wire = b""
-            if chunk:
-                wire += conn.send(h11.Data(data=chunk))
-            if not more_body:
-                wire += conn.send(h11.EndOfMessage())
-                finished = True
-            if wire:
-                try:
-                    await asyncio.to_thread(stream.write_all, wire, write_timeout)
-                except (OSError, TimeoutError):
-                    disconnect_event.set()
-
-    try:
-        await app(scope, receive, send)
-    finally:
-        disconnect_event.set()
-        unregister_disconnect(disconnect_event)
-
-
-def _serve_h11_connection(
-    stream: _ByteStream,
-    *,
-    initial_data: bytes,
-    peer: LocalOSPeer,
-    slot: _WorkerSlot,
-    dispatch_stream: Callable[
-        [
-            h11.Connection,
-            _ByteStream,
-            str,
-            str,
-            list[tuple[bytes, bytes]],
-            bytes,
-            LocalOSPeer,
-            float,
-            _WorkerSlot,
-        ],
-        None,
-    ],
-    idle_timeout: float = 30.0,
-) -> None:
-    conn = h11.Connection(h11.SERVER)
-    if initial_data:
-        conn.receive_data(initial_data)
-    try:
-        while True:
-            req_event: h11.Request | None = None
-            body_parts: list[bytes] = []
-            body_size = 0
-            while True:
-                event = conn.next_event()
-                if event is h11.NEED_DATA:
-                    chunk = stream.read(65536, idle_timeout)
-                    if not chunk:
-                        return
-                    conn.receive_data(chunk)
-                    continue
-                if isinstance(event, h11.Request):
-                    req_event = event
-                elif isinstance(event, h11.Data):
-                    body_size += len(event.data)
-                    if body_size > _MAX_REQUEST_BODY_BYTES:
-                        return
-                    body_parts.append(bytes(event.data))
-                elif isinstance(event, h11.EndOfMessage):
-                    break
-                elif isinstance(event, h11.ConnectionClosed):
-                    return
-            if req_event is None:
-                return
-            method = req_event.method.decode("ascii", errors="replace")
-            target = req_event.target.decode("latin-1")
-            req_headers = [(bytes(k).lower(), bytes(v)) for k, v in req_event.headers]
-            if _is_streaming_request(method, target, req_headers):
-                if not slot.promote_to_stream():
-                    _send_stream_capacity_exhausted(conn, stream, idle_timeout)
-                    return
-            dispatch_stream(
-                conn,
-                stream,
-                method,
-                target,
-                req_headers,
-                b"".join(body_parts),
-                peer,
-                idle_timeout,
-                slot,
-            )
-            if (
-                slot.is_stream
-                or conn.our_state is h11.MUST_CLOSE
-                or conn.our_state is not h11.DONE
-            ):
-                return
-            conn.start_next_cycle()
-    except (OSError, TimeoutError, h11.ProtocolError):
-        return
-    finally:
-        stream.close()
+# -- Local control server ----------------------------------------------------
 
 
 class LocalControlServer:
@@ -629,13 +366,19 @@ class LocalControlServer:
         self._run_dir = run_directory
         self._verify_peer = verify_peer
         self._stop = threading.Event()
+        self._closed = threading.Event()
         self._sem = threading.BoundedSemaphore(max(1, max_connections))
         self._stream_sem = threading.BoundedSemaphore(max(1, max_streams))
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
         self._active_streams: set[_ByteStream] = set()
+        self._busy_streams: set[_ByteStream] = set()
+        self._busy_workers: set[threading.Thread] = set()
+        self._inflight_futures: set[Future[None]] = set()
         self._streams_lock = threading.Lock()
-        self._active_disconnects: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+        self._active_disconnects: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Event, _WorkerSlot]
+        ] = []
         self._disconnects_lock = threading.Lock()
         self._own_loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
@@ -645,6 +388,7 @@ class LocalControlServer:
         self._wake_r: socket.socket | None = None
         self._wake_w: socket.socket | None = None
         self._win_api: WinPipeAPI | None = None
+        self._win_accept_stop_event: int | None = None
         self._win_stop_event: int | None = None
         self._accept_thread: threading.Thread | None = None
 
@@ -670,6 +414,7 @@ class LocalControlServer:
             from .local_control_ipc_win import WinPipeAPI, win_pipe_name
 
             self._win_api = WinPipeAPI()
+            self._win_accept_stop_event = self._win_api.create_event(manual_reset=True)
             self._win_stop_event = self._win_api.create_event(manual_reset=True)
             pipe_name = win_pipe_name(run_directory)
             first_pipe = self._win_api.create_server_pipe(pipe_name, first_instance=True)
@@ -710,6 +455,8 @@ class LocalControlServer:
 
     def set_app(self, app: Any) -> None:
         self._app = app
+        if app is not None and hasattr(app, "state"):
+            app.state.local_control_server = self
 
     def advertise(self) -> Path | None:
         return write_control_endpoint(self._run_dir, self.endpoint)
@@ -743,7 +490,7 @@ class LocalControlServer:
 
         def _reg(ev: asyncio.Event) -> None:
             with self._disconnects_lock:
-                self._active_disconnects.append((loop, ev))
+                self._active_disconnects.append((loop, ev, slot))
 
         def _unreg(ev: asyncio.Event) -> None:
             with self._disconnects_lock:
@@ -751,24 +498,38 @@ class LocalControlServer:
                     item for item in self._active_disconnects if item[1] is not ev
                 ]
 
-        fut = asyncio.run_coroutine_threadsafe(
-            _invoke_asgi_streaming(
-                app,
-                conn=conn,
-                stream=stream,
-                method=method,
-                target=target,
-                headers=headers,
-                body=body,
-                peer=peer,
-                write_timeout=write_timeout,
-                register_disconnect=_reg,
-                unregister_disconnect=_unreg,
-                on_stream_response=slot.promote_to_stream,
-            ),
-            loop,
-        )
-        fut.result()
+        cur_thread = threading.current_thread()
+        with self._streams_lock:
+            if self._stop.is_set():
+                return
+            self._busy_streams.add(stream)
+            self._busy_workers.add(cur_thread)
+            fut = asyncio.run_coroutine_threadsafe(
+                _invoke_asgi_streaming(
+                    app,
+                    conn=conn,
+                    stream=stream,
+                    method=method,
+                    target=target,
+                    headers=headers,
+                    body=body,
+                    peer=peer,
+                    scope_key=LOCAL_OS_PEER_SCOPE_KEY,
+                    write_timeout=write_timeout,
+                    register_disconnect=_reg,
+                    unregister_disconnect=_unreg,
+                    on_stream_response=slot.promote_to_stream,
+                ),
+                loop,
+            )
+            self._inflight_futures.add(fut)
+        try:
+            fut.result()
+        finally:
+            with self._streams_lock:
+                self._inflight_futures.discard(fut)
+                self._busy_streams.discard(stream)
+                self._busy_workers.discard(cur_thread)
 
     def _spawn_worker(self, fn: Callable[[_WorkerSlot], None]) -> bool:
         if not self._sem.acquire(blocking=False):
@@ -844,7 +605,7 @@ class LocalControlServer:
             self._unregister_stream(stream)
 
     def _accept_windows_loop(self, first_pipe: int, pipe_name: str) -> None:
-        if self._win_api is None or self._win_stop_event is None:
+        if self._win_api is None or self._win_accept_stop_event is None:
             return
         pending: int | None = first_pipe
         while not self._stop.is_set():
@@ -856,7 +617,7 @@ class LocalControlServer:
                         break
                     time.sleep(0.05)
                     continue
-            connected = self._win_api.wait_connect(pending, self._win_stop_event)
+            connected = self._win_api.wait_connect(pending, self._win_accept_stop_event)
             pipe = pending
             pending = None
             if not connected or self._stop.is_set():
@@ -918,27 +679,73 @@ class LocalControlServer:
         finally:
             self._unregister_stream(stream)
 
+    async def stop_and_drain(self, *, timeout: float = 5.0) -> None:
+        """Stop new IPC admission and settle in-flight ASGI work before queue teardown."""
+        deadline = time.monotonic() + max(0.2, timeout)
+        with self._streams_lock:
+            self._stop.set()
+            idle = list(self._active_streams - self._busy_streams)
+            inflight = list(self._inflight_futures)
+            busy_workers = list(self._busy_workers)
+        clear_control_endpoint(
+            self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint,
+        )
+        with self._disconnects_lock:
+            active_disconnects = list(self._active_disconnects)
+        for loop, ev, slot in active_disconnects:
+            if not slot.is_stream:
+                continue
+            with suppress(RuntimeError):
+                if loop.is_running():
+                    loop.call_soon_threadsafe(ev.set)
+        if self._win_api is not None and self._win_accept_stop_event is not None:
+            self._win_api.native.k.SetEvent(self._win_accept_stop_event)
+        if self._wake_w is not None:
+            with suppress(OSError):
+                self._wake_w.send(b"x")
+        for stream in idle:
+            with suppress(Exception):
+                stream.shutdown()
+        if inflight:
+            wrapped = [asyncio.wrap_future(fut) for fut in inflight]
+            rem = max(0.05, deadline - time.monotonic())
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*wrapped, return_exceptions=True), timeout=rem,
+                )
+        if busy_workers:
+            def _join_busy() -> None:
+                for worker in busy_workers:
+                    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+
+            await asyncio.to_thread(_join_busy)
+        await asyncio.to_thread(self.close)
+
     def close(self) -> None:
-        if self._stop.is_set():
-            return
-        self._stop.set()
+        with self._streams_lock:
+            self._stop.set()
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            open_streams = list(self._active_streams)
         shutdown_deadline = time.monotonic() + 3.0
         with self._disconnects_lock:
             active_streams = list(self._active_disconnects)
-        for loop, ev in active_streams:
+        for loop, ev, _slot in active_streams:
             with suppress(RuntimeError):
                 if loop.is_running():
                     loop.call_soon_threadsafe(ev.set)
         clear_control_endpoint(
             self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint,
         )
-        if self._win_api is not None and self._win_stop_event is not None:
-            self._win_api.native.k.SetEvent(self._win_stop_event)
+        if self._win_api is not None:
+            if self._win_accept_stop_event is not None:
+                self._win_api.native.k.SetEvent(self._win_accept_stop_event)
+            if self._win_stop_event is not None:
+                self._win_api.native.k.SetEvent(self._win_stop_event)
         if self._wake_w is not None:
             with suppress(OSError):
                 self._wake_w.send(b"x")
-        with self._streams_lock:
-            open_streams = list(self._active_streams)
         for active in open_streams:
             with suppress(Exception):
                 active.shutdown()
@@ -949,27 +756,25 @@ class LocalControlServer:
         for worker in workers:
             worker.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
         if self._unix_sock is not None:
-            try:
+            with suppress(OSError):
                 self._unix_sock.close()
-            except OSError:
-                pass
             self._unix_sock = None
         if self._unix_path is not None and self._unix_inode is not None:
-            try:
+            with suppress(OSError):
                 cur = self._unix_path.lstat()
                 if (cur.st_dev, cur.st_ino) == self._unix_inode:
                     self._unix_path.unlink(missing_ok=True)
-            except OSError:
-                pass
         for s in (self._wake_r, self._wake_w):
             if s is not None:
-                try:
+                with suppress(OSError):
                     s.close()
-                except OSError:
-                    pass
-        if self._win_api is not None and self._win_stop_event is not None:
-            self._win_api.native.k.CloseHandle(self._win_stop_event)
-            self._win_stop_event = None
+        if self._win_api is not None:
+            if self._win_accept_stop_event is not None:
+                self._win_api.native.k.CloseHandle(self._win_accept_stop_event)
+                self._win_accept_stop_event = None
+            if self._win_stop_event is not None:
+                self._win_api.native.k.CloseHandle(self._win_stop_event)
+                self._win_stop_event = None
         if self._own_loop is not None:
             self._own_loop.call_soon_threadsafe(self._own_loop.stop)
             if self._loop_thread is not None:
