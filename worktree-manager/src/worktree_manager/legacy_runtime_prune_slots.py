@@ -161,8 +161,11 @@ def _protected_app_versions(
         return None
     if not current or not _VERSION_NAME_RE.fullmatch(current):
         return None
-    current_slot = _resolve_logical_slot_dir(app_root, current, runtime)
-    if current_slot is None or not runtime._complete_at(current_slot, current):
+    try:
+        current_slot = _resolve_logical_slot_dir(app_root, current, runtime)
+        if current_slot is None or not runtime._complete_at(current_slot, current):
+            return None
+    except (OSError, ValueError, RuntimeError):
         return None
     running_protected = _running_version_protected(app_root, state)
     if running_protected is None:

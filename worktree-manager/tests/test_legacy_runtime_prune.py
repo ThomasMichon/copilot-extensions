@@ -1929,7 +1929,7 @@ def test_two_slot_auto_retention_prefix_launcher_single_census_and_refreshed_age
 
     # Slot refreshed right before before_fp must be skipped when age is rechecked after before_fp.
     slot_refreshed = _write_complete_slot(app, "0.9.0", old)
-    real_fp = legacy_runtime_prune_slots._stat_fingerprint
+    real_fp = legacy_runtime_prune_io._stat_fingerprint
 
     def _refresh_before_fp(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
         if slot_refreshed in paths:
@@ -1961,8 +1961,8 @@ def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
     app = home / ".copilot-extensions" / "apps" / "agent-bridge"
 
     def _write_short_slot(logical: str, ts: float) -> Path:
-        phys = short_mod.short_runtime_name(logical)
-        slot = app / "versions" / phys
+        phys = str(short_mod.short_runtime_name(logical))
+        slot: Path = app / "versions" / phys
         py_dir = slot / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
         py_dir.mkdir(parents=True, exist_ok=True)
         (py_dir / ("python.exe" if sys.platform == "win32" else "python")).write_bytes(b"py")
