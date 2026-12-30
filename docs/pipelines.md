@@ -1023,6 +1023,8 @@ an installed source release. Clients still have to independently verify their
 selected source and the pinned artifact attestation; the prerelease's existence
 is not installation authority.
 
+If the read-only token cannot see a newly created release or tag yet, preparation checks again up to four times without creating another release. A tag pointing to a different commit or a read error other than HTTP 404 still fails immediately.
+
 The readiness gate pages through all remote assets, requires uploaded state
 and matching SHA-256 metadata, and downloads the index and every bundle using
 the **read-only** workflow token to verify their actual bytes. An upload result
