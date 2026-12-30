@@ -1,9 +1,0 @@
-{
-  "comment": "Skip unsupported Windows restart hosting evidence probes while preserving restart recovery fences.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

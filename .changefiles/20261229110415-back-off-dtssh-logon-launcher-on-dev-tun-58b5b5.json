@@ -1,9 +1,0 @@
-{
-  "comment": "Back off dtssh logon launcher on Dev Tunnels sign-in expiry, persist alias/port-scoped launcher status, keep foreground supervision alive while awaiting login, and report dtssh login remediation in install-host.ps1 status",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Accept a UTF-8 BOM in user Copilot settings during update discovery",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

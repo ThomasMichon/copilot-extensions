@@ -1,9 +1,0 @@
-{
-  "comment": "Deduplicate concurrent in-flight git fetch calls in classify_worktree across parallel workers (#17862)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

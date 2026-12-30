@@ -1,9 +1,0 @@
-{
-  "comment": "Authenticate local same-user control operations over OS-authenticated local IPC (Linux AF_UNIX SO_PEERCRED and Windows owner-DACL Named Pipe) instead of inter-process control-token environment variables, add non-env CLI capability flags (--control-token-file, --control-token-stdin, --control-token-vault-ref) for remote/TCP boundaries, and strip control credential env vars from registration and helper subprocesses",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

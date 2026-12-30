@@ -1,9 +1,0 @@
-{
-  "comment": "Add agent-bridge doctor --fix to safely prune verified stale schema-v1 drop-ins superseded by active plugin roots (#17793)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

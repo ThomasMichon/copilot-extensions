@@ -1,9 +1,0 @@
-{
-  "comment": "Avoid PowerShell fallback on Windows exec hooks and eliminate module discovery/autoload stalls in native PowerShell hooks",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

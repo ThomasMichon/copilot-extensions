@@ -1,9 +1,0 @@
-{
-  "comment": "Support Python-free slim container receiving-policy shell snapshots for driver-exec targets (#17851)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

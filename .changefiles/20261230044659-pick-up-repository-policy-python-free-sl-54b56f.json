@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up repository-policy Python-free slim guest receiving-policy snapshot support (#17851)",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

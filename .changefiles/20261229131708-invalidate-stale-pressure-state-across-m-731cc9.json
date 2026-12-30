@@ -1,9 +1,0 @@
-{
-  "comment": "Invalidate stale pressure state across model and context-tier switches, fence async usage commits, and keep handoff generation on one coherent revision snapshot",
-  "changes": [
-    {
-      "plugin": "context-handoff",
-      "type": "patch"
-    }
-  ]
-}

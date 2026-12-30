@@ -1,9 +1,0 @@
-{
-  "comment": "Execute independent planned runtime_reconcile and module_update steps concurrently with bounded parallelism (default 3 workers, clamped 1..4 via AGENT_WORKTREES_UPDATE_PARALLELISM), propagating contextvars per task, serializing duplicate targets/retirements, adding thread-safety locks in update_events, and supporting concurrent-app diagnostics attribution in parse_update_timings.py.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
