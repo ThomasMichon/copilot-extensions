@@ -191,6 +191,9 @@ class RepositoryResourceSnapshot:
         self._errors: dict[str, str]
         self._budget: float
         self._deadline: float
+        self._cache_owner: object | None = None
+        self._cache_generation: int | None = None
+        self._pointers_path: Path | None = None
         active = _ACTIVE_SNAPSHOT.get() if preloaded_roots is None and budget is None else None
         if active is not None:
             self._roots = active._roots
@@ -198,6 +201,9 @@ class RepositoryResourceSnapshot:
             self._errors = active._errors
             self._budget = active._budget
             self._deadline = active._deadline
+            self._cache_owner = active._cache_owner
+            self._cache_generation = active._cache_generation
+            self._pointers_path = active._pointers_path
             return
         self._roots = {}
         self._preloaded_names = set()
@@ -232,6 +238,9 @@ class RepositoryResourceSnapshot:
         view._preloaded_names = self._preloaded_names
         view._errors = self._errors
         view._deadline = self._deadline
+        view._cache_owner = self._cache_owner
+        view._cache_generation = self._cache_generation
+        view._pointers_path = self._pointers_path
         return view
 
     def root(
@@ -281,22 +290,29 @@ class RepoRootCache:
         self._lock = Lock()
         self._entries: dict[str, tuple[Path, str, float]] = {}
         self._sig: tuple[int, int] | None = None
+        self._generation: int = 0
+
+    @staticmethod
+    def _pointer_sig(pointers_path: Path) -> tuple[int, int] | None:
+        try:
+            st = pointers_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._generation += 1
 
     def build_snapshot(self, pointers_path: Path, *, now: float) -> RepositoryResourceSnapshot:
-        try:
-            st = pointers_path.stat()
-            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            sig = None
+        sig = self._pointer_sig(pointers_path)
         preloaded: dict[str, tuple[Path, str]] = {}
         with self._lock:
             if sig != self._sig:
                 self._entries.clear()
                 self._sig = sig
+                self._generation += 1
             expired: list[str] = []
             for name, (root, repo_class, expires_at) in self._entries.items():
                 if now < expires_at:
@@ -305,14 +321,33 @@ class RepoRootCache:
                     expired.append(name)
             for name in expired:
                 self._entries.pop(name, None)
-        return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
+            generation = self._generation
+        snap = RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
+        snap._cache_owner = self
+        snap._cache_generation = generation
+        snap._pointers_path = pointers_path
+        return snap
 
     def record_fresh(self, snapshot: RepositoryResourceSnapshot, *, now: float) -> None:
         fresh = snapshot.newly_resolved_roots()
         if not fresh:
             return
+        if snapshot._cache_owner is not self or snapshot._cache_generation is None:
+            return
+        cur_sig = (
+            self._pointer_sig(snapshot._pointers_path)
+            if snapshot._pointers_path is not None
+            else None
+        )
         fresh_expires_at = now + self._ttl
         with self._lock:
+            if snapshot._cache_generation != self._generation:
+                return
+            if snapshot._pointers_path is not None and cur_sig != self._sig:
+                self._entries.clear()
+                self._sig = cur_sig
+                self._generation += 1
+                return
             for name, (root, repo_class) in fresh.items():
                 self._entries[name] = (root, repo_class, fresh_expires_at)
 

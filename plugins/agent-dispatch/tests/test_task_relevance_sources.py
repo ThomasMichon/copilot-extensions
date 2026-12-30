@@ -241,7 +241,7 @@ def test_repo_root_cache_handles_concurrent_snapshot_and_record_fresh(tmp_path: 
     """Concurrent build_snapshot / record_fresh / clear calls never raise RuntimeError."""
     import threading
 
-    from agent_dispatch.repository_resources import RepoRootCache, RepositoryResourceSnapshot
+    from agent_dispatch.repository_resources import RepoRootCache
 
     pointers = tmp_path / "pointers.json"
     pointers.write_text("{}", encoding="utf-8")
@@ -260,7 +260,7 @@ def test_repo_root_cache_handles_concurrent_snapshot_and_record_fresh(tmp_path: 
     def _writer() -> None:
         try:
             for idx in range(200):
-                snap = RepositoryResourceSnapshot(execution=False)
+                snap = cache.build_snapshot(pointers, now=100.0 + (idx % 40))
                 snap._roots[f"repo-{idx % 10}"] = (root_dir, "worktree")
                 cache.record_fresh(snap, now=100.0 + (idx % 40))
                 if idx % 25 == 0:
@@ -279,3 +279,49 @@ def test_repo_root_cache_handles_concurrent_snapshot_and_record_fresh(tmp_path: 
     for th in threads:
         th.join(timeout=10.0)
     assert errors == []
+
+
+def test_repo_root_cache_rejects_stale_refresh_after_invalidation(tmp_path: Path) -> None:
+    """An older refresh cannot repopulate superseded roots after cache invalidation."""
+    from agent_dispatch.repository_resources import RepoRootCache
+
+    pointers = tmp_path / "pointers.json"
+    pointers.write_text('{"v": 1}', encoding="utf-8")
+    old_root = tmp_path / "repo-old"
+    old_root.mkdir()
+    new_root = tmp_path / "repo-new"
+    new_root.mkdir()
+    cache = RepoRootCache(ttl_seconds=30.0)
+
+    # 1. Refresh 1 starts on generation A and resolves the old root.
+    snap_old = cache.build_snapshot(pointers, now=100.0)
+    snap_old._roots["repo-a"] = (old_root, "worktree")
+
+    # 2. Pointers change and Refresh 2 starts on generation B (invalidating generation A).
+    pointers.write_text('{"v": 2, "changed": true}', encoding="utf-8")
+    snap_new = cache.build_snapshot(pointers, now=101.0)
+    snap_new._roots["repo-a"] = (new_root, "worktree")
+
+    # 3. Stale Refresh 1 finishes late -> MUST NOT repopulate old_root!
+    cache.record_fresh(snap_old, now=102.0)
+    check_after_stale = cache.build_snapshot(pointers, now=103.0)
+    assert check_after_stale.resolved_roots() == {}
+
+    # 4. Current Refresh 2 finishes -> publishes new_root cleanly.
+    cache.record_fresh(snap_new, now=104.0)
+    check_after_new = cache.build_snapshot(pointers, now=105.0)
+    assert check_after_new.resolved_roots() == {"repo-a": (new_root, "worktree")}
+
+    # 5. Explicit clear() also invalidates any in-flight snapshot from publishing.
+    snap_before_clear = cache.build_snapshot(pointers, now=106.0)
+    snap_before_clear._roots["repo-b"] = (old_root, "worktree")
+    cache.clear()
+    cache.record_fresh(snap_before_clear, now=107.0)
+    assert cache.build_snapshot(pointers, now=108.0).resolved_roots() == {}
+
+    # 6. Pointers mutating on disk before any second refresh also rejects stale publication.
+    snap_before_disk_change = cache.build_snapshot(pointers, now=110.0)
+    snap_before_disk_change._roots["repo-c"] = (old_root, "worktree")
+    pointers.write_text('{"v": 3, "updated": "again"}', encoding="utf-8")
+    cache.record_fresh(snap_before_disk_change, now=111.0)
+    assert cache.build_snapshot(pointers, now=112.0).resolved_roots() == {}
