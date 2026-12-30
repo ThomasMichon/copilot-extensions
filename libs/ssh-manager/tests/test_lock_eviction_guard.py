@@ -633,6 +633,44 @@ def test_aliased_directory_adoption_prevents_stale_drain_deletion(
     assert not adopted.path.exists()
 
 
+def test_normal_release_contention_uses_nonblocking_guard_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    lock = _make("cs-release-nonblocking", lock_dir, op="session-host")
+    lock.acquire()
+    seen_timeouts: list[float] = []
+    orig_guard = lock._mutation_guard
+
+    @contextmanager
+    def record_guard(*, timeout: float = 5.0) -> Any:
+        seen_timeouts.append(timeout)
+        with orig_guard(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(lock, "_mutation_guard", record_guard)
+    contender = _make("cs-release-nonblocking", lock_dir, op="remote-cmd")
+    started = time.monotonic()
+    with contender._mutation_guard(timeout=2.0):
+        with pytest.raises(OSError):
+            lock.release()
+    elapsed = time.monotonic() - started
+
+    assert seen_timeouts == [0.0, 0.0, 0.0]
+    assert elapsed < 1.0
+    assert lock.path.exists()
+    assert lock._held is True
+    assert lock.path in locks_mod._PENDING_RELEASES
+
+    locks_mod.drain_pending_releases(guard_timeout=0.0)
+    assert not lock.path.exists()
+    assert lock._held is False
+    assert lock.path not in locks_mod._PENDING_RELEASES
+
+
 def test_release_retries_under_guard_and_never_deletes_unguarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

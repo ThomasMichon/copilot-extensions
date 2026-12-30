@@ -597,7 +597,7 @@ class TargetLock:
         if not _draining:
             drain_pending_releases(exclude=self.path)
         attempts = 1 if _draining else 3
-        guard_timeout = (0.0 if _draining else 5.0) if _guard_timeout is None else _guard_timeout
+        guard_timeout = 0.0 if _guard_timeout is None else _guard_timeout
         last_error: OSError | None = None
         for attempt in range(attempts):
             try:
