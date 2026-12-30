@@ -485,6 +485,36 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
     args_shared = parser.parse_args(["--shared", "control-readiness"])
     assert client_control.local_control_transport_for_args(args_shared, use_shared_control=True) is None
 
+    # Explicit --token / --task-token / --task-token-file callers must never silently switch to
+    # tokenless local OS-peer IPC even when a live local control endpoint IS discoverable.
+    live_ep = local_control_ipc.LocalControlEndpoint(
+        transport="pipe" if sys.platform == "win32" else "unix",
+        endpoint="inert-live-local",
+        pid=os.getpid(),
+        process_start_time="inert-live-birth",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(local_control_ipc, "discover_local_control_endpoint", lambda *_a, **_kw: live_ep)
+        mp.delenv("AGENT_DISPATCH_URL", raising=False)
+        mp.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
+        plain_local = parser.parse_args(["list"])
+        assert (
+            client_control.local_control_transport_for_args(plain_local, use_shared_control=False)
+            is not None
+        )
+        for argv in (
+            ["--token", "wrong-bearer", "list"],
+            ["--token", "", "list"],
+            ["--token", "inert-data-tok", "control-readiness"],
+            ["--task-token", "inert-task-tok", "list"],
+            ["--task-token-file", str(token_file), "list"],
+        ):
+            parsed_tok = parser.parse_args(argv)
+            assert (
+                client_control.local_control_transport_for_args(parsed_tok, use_shared_control=False)
+                is None
+            ), f"explicit credential argv {argv!r} unexpectedly selected local OS IPC"
+
     # End-to-end control-readiness CLI probe against TCP remote endpoint with --control-token-file.
     with TestClient(app_remote) as tc3:
         mock_t = _tc_transport(tc3)

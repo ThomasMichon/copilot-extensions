@@ -220,6 +220,9 @@ def local_control_transport_for_args(
         use_shared_control
         or getattr(args, "url", None)
         or getattr(args, "shared", False)
+        or getattr(args, "token", None) is not None
+        or getattr(args, "task_token", None) is not None
+        or getattr(args, "task_token_file", None) is not None
         or has_explicit_control_flag(args)
     ):
         return None
