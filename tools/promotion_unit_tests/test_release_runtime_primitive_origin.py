@@ -7,6 +7,7 @@ import pytest
 from promotion_release_helpers import helper_closure
 from promotion_unit_contract import UnitEvidenceError
 from release_helper_loaders import dynamic_loads
+from release_native_paths import CONTEXT, SLOT_OWNERSHIP, _loader
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,16 +16,25 @@ RUNTIME = "libs/versioned-runtime/"
 
 def test_runtime_source_closure_includes_native_components() -> None:
     sources, decisions = helper_closure(ROOT, entrypoints=("versioned_runtime_source",))
+    slot_binding = CONTEXT + "_installation_slot_binding.py"
     assert {
         RUNTIME + "versioned_runtime.py",
         RUNTIME + "versioned_runtime_construction.py",
         RUNTIME + "versioned_runtime_leases.py",
         RUNTIME + "versioned_runtime_publication.py",
-        "libs/installation-context/installation_context.py",
-        "libs/installation-context/_installation_context_runtime_slot_ownership.py",
+        CONTEXT + "installation_context.py",
+        SLOT_OWNERSHIP,
+        slot_binding,
         "libs/installer-engine/installer_engine_footprint.py",
     } <= sources
-    assert RUNTIME + "versioned_runtime_leases.py" in decisions
+    assert {RUNTIME + "versioned_runtime_leases.py", slot_binding} <= decisions
+
+
+def test_native_loader_keeps_execution_on_the_qualified_read_path() -> None:
+    source = _loader('"component"', "source", "module", "ImportError()", read="native_path(source)")
+    namespace, execution = ast.parse(source).body[-2:]
+    assert ast.unparse(namespace) == "sys.modules[spec.name] = module"
+    assert ast.unparse(execution) == "exec(compile(native_path(source).read_bytes(), str(source), 'exec'), module.__dict__)"
 
 
 def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
@@ -43,12 +53,22 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
     (RUNTIME + "versioned_runtime.py", "def _runtime_component", "compile = None\n\n\ndef _runtime_component"),
     (RUNTIME + "versioned_runtime_construction.py", "source = Path(__file__).resolve().parent.parent /",
      'source = Path("/tmp") /'),
+    (RUNTIME + "versioned_runtime_construction.py", "runtime: ModuleType | None = None) -> Any:",
+     "runtime: ModuleType | None = None, native_path=None) -> Any:"),
     (RUNTIME + "versioned_runtime_publication.py", 'Path(__file__).with_name("versioned_runtime_leases.py")',
      'Path("/tmp/foreign.py")'),
-    ("libs/installation-context/installation_context.py", '"_installation_context_runtime_slot_ownership.py"',
+    (CONTEXT + "installation_context.py", '"_installation_context_runtime_slot_ownership.py"',
      '"../unqualified.py"'),
-    ("libs/installation-context/installation_context.py", "\n_load_fragments()\n",
+    (CONTEXT + "installation_context.py", "\n_load_fragments()\n",
      "\nif True:\n    _FRAGMENT_FILES = ()\n_load_fragments()\n"),
+    (CONTEXT + "installation_context.py", "def _load_fragments()",
+     'def _load_fragments(_FRAGMENT_FILES=("../unqualified.py",))'),
+    (CONTEXT + "installation_context.py", "def _load_fragments()",
+     "def _load_fragments(_fragment_directory=None)"),
+    (CONTEXT + "installation_context.py", "def _load_fragments()",
+     "def _load_fragments(_native_fragment=None)"),
+    (SLOT_OWNERSHIP, '"_installation_slot_binding.py"', '"/tmp/unqualified.py"'),
+    (SLOT_OWNERSHIP, "def _short_slot_reader()", "def _short_slot_reader(_native_fragment=None)"),
 ])
 def test_native_loader_rejects_unqualified_read_origin(relative: str, before: str, after: str) -> None:
     source = (ROOT / relative).read_text(encoding="utf-8")

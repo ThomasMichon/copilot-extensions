@@ -5,6 +5,8 @@ from textwrap import indent
 
 RUNTIME = "libs/versioned-runtime/"
 CONTEXT = "libs/installation-context/"
+CONTEXT_BASE = CONTEXT + "_installation_context_base.py"
+SLOT_OWNERSHIP = CONTEXT + "_installation_context_runtime_slot_ownership.py"
 _SOURCE = RUNTIME + "versioned_runtime_source.py"
 _PRIMITIVE = RUNTIME + "versioned_runtime.py"
 _CONSTRUCTION = RUNTIME + "versioned_runtime_construction.py"
@@ -122,6 +124,15 @@ if os.name != "nt" or value.startswith("\\\\?\\"):
     return path
 return Path("\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value)
 ''',),
+    (SLOT_OWNERSHIP, "_short_slot_reader"): ('''
+import runpy
+source = _native_fragment(_fragment_directory(Path(__file__)) / "_installation_slot_binding.py")
+if _is_link_or_junction(source):
+    _fail("Short runtime slot reader must not be a link.")
+if not source.is_file():
+    return None
+return cast(Callable[[Path, str], Path | None], runpy.run_path(str(source))["find_short_runtime_slot"])
+''',),
 }
 
 ORIGINS = {
@@ -131,4 +142,13 @@ ORIGINS = {
         "libs/installer-engine/installer_engine_footprint.py", _INSTALLATION,
     ),
     (_PUBLICATION, "lease_component"): (RUNTIME + "versioned_runtime_leases.py",),
+    (SLOT_OWNERSHIP, "_short_slot_reader"): (
+        _INSTALLATION, CONTEXT_BASE, CONTEXT + "_installation_slot_binding.py",
+    ),
+}
+
+READ_GLOBALS = {
+    (_CONSTRUCTION, "_identity_component"): ("native_path",),
+    (_INSTALLATION, "_load_fragments"): ("_FRAGMENT_FILES", "_fragment_directory", "_native_fragment"),
+    (SLOT_OWNERSHIP, "_short_slot_reader"): ("Path", "cast", "_fragment_directory", "_native_fragment"),
 }

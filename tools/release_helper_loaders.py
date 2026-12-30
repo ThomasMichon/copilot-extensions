@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
-from release_native_paths import CONTEXT, ORIGINS, REGIONS, RUNTIME
+from release_native_paths import CONTEXT, CONTEXT_BASE, ORIGINS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP
 from retained_actor_presentation import (
     legacy_guardian_projection,
     snapshot_guardian_projection,
@@ -415,6 +415,8 @@ class _Discovery:
         templates = REGIONS.get(key)
         if templates is None:
             return set()
+        if any(writes[name] for name in READ_GLOBALS.get(key, ())):
+            self.fail(scope, "canonical native read input is shadowed")
         region = {node for template in templates for node in self.native_region(scope, template)}
         files = ORIGINS.get(key, ())
         if scope.name == "_load_fragments":
@@ -436,7 +438,7 @@ class _Discovery:
             if any(node not in region for node in body):
                 self.fail(scope, "native path transformation changed")
         decorators = scope.decorator_list
-        if scope.name == "_runtime":
+        if scope.name in {"_runtime", "_short_slot_reader"}:
             if (
                 [ast.unparse(node) for node in decorators] != ["lru_cache(maxsize=1)"]
                 or aliases.get("lru_cache") != "functools.lru_cache"
@@ -444,7 +446,10 @@ class _Discovery:
                 self.fail(scope, "native runtime cache binding changed")
         elif decorators:
             self.fail(scope, "native loader decorator is unsupported")
-        imports = {"Path": "pathlib.Path", **{name: name for name in ("importlib", "os", "sys", "stat")}}
+        imports = {"Path": "pathlib.Path", **{name: name for name in ("importlib", "os", "runpy", "sys", "stat")}}
+        if self.relative == SLOT_OWNERSHIP:
+            # The composed SDK supplies Path; its fragment namespace is checked at module scope.
+            del imports["Path"]
         for node in region:
             if isinstance(node, ast.Name) and node.id in imports and aliases.get(node.id) != imports[node.id]:
                 self.fail(node, "native loader import is rebound")
@@ -657,7 +662,17 @@ class _Discovery:
             return
         native = self.native_loads(scope, writes, aliases)
         is_context = self.relative == CONTEXT + "installation_context.py"
-        if self.relative.startswith(RUNTIME) or is_context:
+        is_slot = self.relative == SLOT_OWNERSHIP
+        if (
+            scope is self.tree and self.relative.startswith(CONTEXT + "_installation_context_")
+            and not self.relative.endswith("_worker.py")
+        ):
+            for name, expected in (("Path", "pathlib.Path"), ("cast", "typing.cast")):
+                if (writes[name] or self.relative == CONTEXT_BASE) and aliases.get(name) != expected:
+                    self.fail(scope, "composed native context import is rebound")
+            if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
+                self.fail(scope, "composed native context origin helper is rebound")
+        if self.relative.startswith(RUNTIME) or is_context or is_slot:
             if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
                 self.fail(scope, "native loader builtin is rebound")
             if scope is self.tree:
@@ -668,6 +683,11 @@ class _Discovery:
                 if is_context and writes["_FRAGMENT_FILES"] != 1:
                     self.fail(scope, "native fragment origins are rebound")
             for node in nodes:
+                if (
+                    is_slot and self.resolve(node, aliases) in {"runpy", "runpy.run_path", "runpy.run_module"}
+                    and node not in native
+                ):
+                    self.fail(node, "native slot reader has no qualified file origin")
                 if (
                     isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
                     and node.id in {"compile", "exec"} and node not in native

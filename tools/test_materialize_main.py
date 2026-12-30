@@ -241,7 +241,8 @@ from agent_procutil._daemon_instance_identity import runtime_slot_paths
 assert runtime_slot_paths(output / "versions" / "1.0") == ("1.0", output / "versions" / "1.0", output)
 if sys.argv[4] == "scripts/runtime-source-tools":
     sys.path.insert(0, str(payload / sys.argv[4] / "tools"))
-    import local_runtime_promotion, promotion_versions
+    import local_runtime_promotion, promotion_versions, qualify_promotion_candidate
+    assert pathlib.Path(qualify_promotion_candidate.__file__).is_relative_to(bundle / "tools")
     repo = pathlib.Path(sys.argv[5])
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     seed = subprocess.check_output(
