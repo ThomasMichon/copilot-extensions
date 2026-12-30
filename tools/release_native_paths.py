@@ -200,7 +200,17 @@ PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
     "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
     "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
+    "isinstance", "issubclass",
 }
+_TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
+
+
+def native_initial_bindings(path: str) -> dict[str, str]:
+    if path.startswith(CONTEXT + "_installation_context_") and path not in (
+        CONTEXT_BASE, CONTEXT + "_installation_context_worker.py",
+    ):
+        return {**_TYPE_CHECKS, **COMPOSED_IMPORTS}
+    return dict(_TYPE_CHECKS)
 
 
 def native_binding_allowed(
@@ -208,6 +218,10 @@ def native_binding_allowed(
 ) -> bool:
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return PROTECTED_GLOBALS.isdisjoint(node.names)
+    if isinstance(node, ast.Attribute) and node.attr == "__class__" or (
+        isinstance(node, ast.Constant) and node.value == "__class__"
+    ):
+        return False
     if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
         return True
     if node in region:
@@ -236,6 +250,13 @@ def plain_type_reference(node: ast.Name | ast.Attribute, parent: ast.AST | None)
     )
 
 
+def ordinary_type_query(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    parent = parents.get(call)
+    return isinstance(parent, ast.Compare) or (
+        isinstance(parent, ast.Attribute) and parent.attr == "__name__" and isinstance(parent.ctx, ast.Load)
+    )
+
+
 def _ordinary_path_result(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
     parent = parents.get(call)
     if isinstance(parent, ast.Attribute):
@@ -249,7 +270,9 @@ def _ordinary_path_result(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bo
     )
 
 
-def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST], path: str) -> bool:
+def _path_type_use(
+    node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST], path: str, aliases: dict[str, str],
+) -> bool:
     parent = parents.get(node)
     if isinstance(parent, ast.Call) and parent.func is node:
         return _ordinary_path_result(parent, parents)
@@ -270,7 +293,8 @@ def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AS
     while isinstance(parent, (ast.Tuple, ast.List, ast.Subscript, ast.BinOp)):
         child, parent = parent, parents.get(parent)
     if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name):
-        index = {"cast": 0, "isinstance": 1, "issubclass": 1}.get(parent.func.id)
+        binding = aliases.get(parent.func.id, "")
+        index = {"typing.cast": 0, "builtins.isinstance": 1, "builtins.issubclass": 1}.get(binding)
         return index is not None and len(parent.args) > index and parent.args[index] is child
     if isinstance(parent, (ast.arg, ast.AnnAssign)):
         return parent.annotation is child
@@ -290,7 +314,7 @@ def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AS
 
 def native_namespace_allowed(
     node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST],
-    origins: dict[str, str], imports: dict[str, set[str]], path: str,
+    origins: dict[str, str], imports: dict[str, set[str]], path: str, aliases: dict[str, str],
 ) -> bool:
     root: ast.AST = node
     members = []
@@ -314,7 +338,7 @@ def native_namespace_allowed(
     if not isinstance(node.ctx, ast.Load):
         return isinstance(node, ast.Name) or not owned
     if "pathlib.Path" in targets:
-        return _path_type_use(node, parents, path)
+        return _path_type_use(node, parents, path, aliases)
     parent = parents.get(node)
     if any(target.startswith("os.path.") for target in owned):
         return (

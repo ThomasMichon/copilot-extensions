@@ -170,11 +170,27 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "import posixpath\nposixpath.abspath = replacement",
     "import ntpath as native_paths\nnative_paths.abspath = replacement",
     "from ntpath import abspath as rooted\ncandidate_abspath = rooted",
+    "def cast(kind, value):\n    return kind\npath_class = cast(Path, None)",
+    "def candidate(isinstance):\n    return isinstance(None, Path)",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
     source = (ROOT / relative).read_text(encoding="utf-8")
-    with pytest.raises(UnitEvidenceError, match="native loader namespace is mutated"):
+    with pytest.raises(
+        UnitEvidenceError, match="native loader namespace is mutated|native global namespace|executable alias",
+    ):
+        dynamic_loads(ast.parse(source + "\n" + body), relative)
+
+
+@pytest.mark.parametrize("body", [
+    "native_instance = Path()\npath_class = native_instance.__class__",
+    "native_instance = Path()\npath_class = type(native_instance)",
+    "from builtins import type as reflection\nnative_instance = Path()\npath_class = reflection(native_instance)",
+])
+def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> None:
+    relative = RUNTIME + "versioned_runtime_construction.py"
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="native global namespace|executable alias"):
         dynamic_loads(ast.parse(source + "\n" + body), relative)
 
 

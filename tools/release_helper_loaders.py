@@ -12,7 +12,8 @@ from typing import NoReturn, cast
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference, native_binding_allowed, native_namespace_allowed, plain_type_reference,
+    indirect_component_reference, native_binding_allowed, native_initial_bindings, native_namespace_allowed,
+    ordinary_type_query, plain_type_reference,
 )
 from retained_actor_presentation import (
     legacy_guardian_projection,
@@ -607,6 +608,7 @@ class _Discovery:
                 if (
                     native is not None and node.id in {"type", "getattr", "setattr", "delattr"}
                     and targets == {f"builtins.{node.id}"} and not writes[node.id]
+                    and (node.id != "type" or ordinary_type_query(parent, self.parents))
                 ):
                     continue
             if (
@@ -760,7 +762,7 @@ class _Discovery:
                     self.fail(node, "native slot reader has no qualified file origin")
                 if (
                     isinstance(node, (ast.Name, ast.Attribute)) and node not in native
-                    and not native_namespace_allowed(node, self.parents, inherited, import_targets, self.relative)
+                    and not native_namespace_allowed(node, self.parents, inherited, import_targets, self.relative, aliases)
                 ):
                     self.fail(node, "native loader namespace is mutated or escapes")
         if is_runtime:
@@ -976,7 +978,7 @@ class _Discovery:
             self.fail(self.tree, "self-file identity is rebound")
         self.runtime_boundary()
         self.installed_runtime_boundary()
-        self.scope(self.tree, {})
+        self.scope(self.tree, native_initial_bindings(self.relative))
         for node in self._sensitive_loads:
             parent = self.parents.get(node)
             if not isinstance(parent, ast.Call) or parent.func is not node or parent not in self.handled:
