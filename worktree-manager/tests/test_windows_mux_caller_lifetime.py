@@ -15,8 +15,9 @@ import pytest
 
 from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 from agent_remote_driver import mux_creation, worktree_mux_request
+from agent_remote_driver.mux_observation import observe_psmux
 from agent_remote_driver.session_host.osutil import pid_alive, process_start_time
-from worktree_manager import mux_daemon
+from worktree_manager import mux_daemon, mux_host_creation
 
 
 _CALLER = """
@@ -82,6 +83,45 @@ def test_host_creation_does_not_dispatch_without_an_active_resident(tmp_path: Pa
     dispatch = mux_daemon.build_compute(registry, runtime=runtime)
     result = dispatch(worktree_mux_request.KIND, {})
     assert result == {"contract": worktree_mux_request.KIND, "status": "rejected"}
+
+
+def _request(session: str) -> dict[str, object]:
+    return {"session": session, "argv": [
+        "new-session", "-d", "-s", session, "-c", r"C:\worktree",
+        "pwsh.exe", "-NoProfile", "-NoLogo", "-File", r"'C:\runtime\pane-launch.ps1'",
+        "-Manifest", r"'C:\runtime\pane-args\aw-pane-abc012ab.json'",
+    ]}
+
+
+def test_host_request_accepts_full_worktree_id_and_can_observe_it(tmp_path: Path) -> None:
+    session = "wt-" + "a" * 200
+    assert worktree_mux_request.parse(_request(session))[0] == session
+    assert observe_psmux(session, data_dir=tmp_path, _inventory=dict).status == "absent"
+    with pytest.raises(ValueError):
+        worktree_mux_request.parse(_request(session + "a"))
+    assert observe_psmux(session + "a", data_dir=tmp_path, _inventory=dict).status == "unsupported"
+
+
+@pytest.mark.parametrize(("phase", "status"), [
+    ("before", "rejected"), ("after", "unknown"), ("competing-session", "joined"),
+])
+def test_host_result_preserves_the_creation_boundary(
+    phase: str, status: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mux_host_creation, "supported", lambda: True)
+    monkeypatch.setattr(mux_host_creation, "Path", lambda _: tmp_path)
+
+    def create(*args: object, prepare: Callable[[], tuple[()]], **kwargs: object) -> None:
+        if phase == "before":
+            raise RuntimeError("before dispatch")
+        if phase == "after":
+            prepare()
+            raise mux_creation.CreationUncertain("after dispatch")
+
+    monkeypatch.setattr(mux_creation, "run_or_join", create)
+    assert mux_host_creation.create(_request("wt-example")) == {
+        "contract": worktree_mux_request.KIND, "status": status,
+    }
 
 
 @pytest.mark.parametrize("extra", [

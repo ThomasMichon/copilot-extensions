@@ -6,6 +6,12 @@ from typing import Any
 
 
 KIND = "windows-worktree-mux-create-v1"
+MAX_WORKTREE_ID = 200
+_WORKTREE_SESSION = re.compile(rf"wt-[A-Za-z0-9_-]{{1,{MAX_WORKTREE_ID}}}")
+
+
+def session_name_limit(session: str) -> int:
+    return MAX_WORKTREE_ID + len("wt-") if _WORKTREE_SESSION.fullmatch(session) else 200
 
 
 def _literal_path(token: str) -> PureWindowsPath:
@@ -23,7 +29,7 @@ def parse(payload: dict[str, Any]) -> tuple[str, list[str]]:
         raise ValueError("Invalid worktree mux request")
     session, argv = payload["session"], payload["argv"]
     if (
-        not isinstance(session, str) or re.fullmatch(r"wt-[A-Za-z0-9_-]{1,128}", session) is None
+        not isinstance(session, str) or _WORKTREE_SESSION.fullmatch(session) is None
         or not isinstance(argv, list) or not 7 <= len(argv) <= 512
         or any(not isinstance(part, str) or "\0" in part for part in argv)
         or sum(map(len, argv)) > 30000

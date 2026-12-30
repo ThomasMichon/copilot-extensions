@@ -9,6 +9,7 @@ import socket
 import time
 
 from .mux_observation import _data_dir, _namespace, _read, _remaining
+from .worktree_mux_request import session_name_limit
 
 _OPTIONS = frozenset({
     "@aw_ctx", "@aw_seg", "status", "status-interval", "status-left-length",
@@ -52,7 +53,7 @@ def apply_psmux_status(
     including partial publication; this never starts a provider or sends input.
     """
     if (
-        not isinstance(session, str) or not 0 < len(session) <= 200
+        not isinstance(session, str) or not 0 < len(session) <= session_name_limit(session)
         or any(
             not (char.isalnum() or char in "_-." or (
                 ord(char) > 127 and char.isprintable() and not char.isspace()

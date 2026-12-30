@@ -13,6 +13,7 @@ import socket
 import time
 
 from agent_remote_driver.mux_observation_types import Observation, ObservationUnavailable, Pane
+from agent_remote_driver.worktree_mux_request import session_name_limit
 
 CONTRACT = "copilot-driver.mux-observation"
 VERSION = 1
@@ -175,7 +176,7 @@ def observe_psmux(
     """
     if (
         not isinstance(session, str)
-        or not session or len(session) > 200 or session.startswith(".")
+        or not session or len(session) > session_name_limit(session) or session.startswith(".")
         or any(
             not (char.isalnum() or char in "_-." or (
                 ord(char) > 127 and char.isprintable() and not char.isspace()
