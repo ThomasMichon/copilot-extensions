@@ -1598,16 +1598,20 @@ panes or newer successor incarnations.
 Ordinary no-seed native setup uses its retained setup record for this same
 backend path when the selected provider advertises support; custom no-seed
 commands retain their original direct invocation.
-Native setup and callbacks allow ten seconds for the current runtime call. On
-Windows, `--describe-contract` discovery and JSON `--phase prepare` (both
-headed `headed-live-owner-v1` and non-headed) allow thirty seconds to cover
+Native callbacks allow ten seconds for the current runtime call. On Windows,
+`--describe-contract` discovery, JSON `--phase setup`, and JSON `--phase prepare`
+(both headed `headed-live-owner-v1` and non-headed) allow thirty seconds to cover
 Windows cold Python startup (such as ARM64 or Defender scanning) as well as
 headed preparation's copied coordinator build and separately bounded
-fifteen-second support probe. Only preparation options before the native argv
-delimiter (`--`) select this budget (and `--describe-contract` only as the sole
-argument). POSIX retains ten-second finite preparation because its headed
-construction belongs to foreground exec. Expiration or a stalled post-exit
-output drain still kills the finite provider's child tree and retains
+fifteen-second support probe. JSON `--phase setup` replies also include the
+version-1 contract descriptor so `native-seed-boundary.ps1` caches capability
+discovery for that exact runtime slot and avoids a second cold Python
+`--describe-contract` spawn (falling back to `--describe-contract` if absent,
+invalid, or if the active runtime slot changes). Only preparation options before
+the native argv delimiter (`--`) select this budget (and `--describe-contract`
+only as the sole argument). POSIX retains ten-second finite preparation because
+its headed construction belongs to foreground exec. Expiration or a stalled
+post-exit output drain still kills the finite provider's child tree and retains
 unconfirmed state without retry. Windows records structured timeout diagnostics
 and the timeout reason in the caller's diagnostics and existing setup log
 before returning no reply. A `--describe-contract` timeout (process wait or

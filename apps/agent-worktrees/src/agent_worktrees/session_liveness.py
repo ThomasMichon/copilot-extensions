@@ -749,11 +749,18 @@ def session_liveness(
     excluded = {pid for pid in exclude_pids if _positive_pid(pid)}
     unknown = False
     for lock in lock_files:
-        try:
-            pid = int(lock.stem.split(".")[1])
-        except (IndexError, ValueError):
+        parts = lock.name.split(".")
+        if not (
+            len(parts) == 3
+            and parts[0] == "inuse"
+            and parts[2] == "lock"
+            and parts[1].isascii()
+            and parts[1].isdigit()
+            and not parts[1].startswith("0")
+        ):
             unknown = True
             continue
+        pid = int(parts[1])
         if pid in excluded:
             continue
         birth = expected_births.get(pid) if expected_births else None
