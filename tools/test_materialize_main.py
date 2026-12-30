@@ -229,6 +229,7 @@ def test_packaged_manager_preparer_imports_in_isolated_python(tmp_path: Path, bu
                 ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                  "-c", f"core.hooksPath={composition / 'no-hooks'}", *args],
                 cwd=composition, capture_output=True, check=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
     script = """
 import pathlib, subprocess, sys
@@ -242,11 +243,14 @@ if sys.argv[4] == "scripts/runtime-source-tools":
     sys.path.insert(0, str(payload / sys.argv[4] / "tools"))
     import local_runtime_promotion, promotion_versions
     repo = pathlib.Path(sys.argv[5])
-    seed = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "main"], text=True).strip()
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    seed = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "main"], text=True, creationflags=no_window,
+    ).strip()
     composed = local_runtime_promotion.compose(repo, source_commit=seed, main_seed=seed)
     assert composed.source_commit == composed.main_seed == seed
     assert subprocess.check_output(
-        ["git", "-C", str(repo), "cat-file", "-t", composed.tree], text=True,
+        ["git", "-C", str(repo), "cat-file", "-t", composed.tree], text=True, creationflags=no_window,
     ).strip() == "tree"
     promote = local_runtime_promotion.promotion
     try:
