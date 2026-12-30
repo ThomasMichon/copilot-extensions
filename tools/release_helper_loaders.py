@@ -10,7 +10,10 @@ from pathlib import PurePosixPath
 from typing import NoReturn, cast
 
 from promotion_unit_contract import UnitEvidenceError, relative_file
-from release_native_paths import CONTEXT, CONTEXT_BASE, ORIGINS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP
+from release_native_paths import (
+    CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
+    native_binding_allowed,
+)
 from retained_actor_presentation import (
     legacy_guardian_projection,
     snapshot_guardian_projection,
@@ -455,7 +458,6 @@ class _Discovery:
             **{name: name for name in ("importlib", "os", "runpy", "sys", "stat")},
         }
         if self.relative == SLOT_OWNERSHIP:
-            # The composed SDK supplies these names; its fragment namespace is checked at module scope.
             del imports["Path"]
             del imports["cast"]
         for node in region:
@@ -464,8 +466,8 @@ class _Discovery:
         stores = Counter(node.id for node in region if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
         inputs = {node.id for node in region if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
         arguments = {node.arg for node in ast.walk(scope.args) if isinstance(node, ast.arg)}
-        if scope.name == "_runtime_component" and "name" not in arguments:
-            self.fail(scope, "native component name must be a parameter")
+        if scope.name in PATH_PARAMETERS and arguments != {PATH_PARAMETERS[scope.name]}:
+            self.fail(scope, "native path input must be the canonical parameter")
         stores.update(arguments & inputs)
         if any(writes[name] != count for name, count in stores.items()):
             self.fail(scope, "native read origin is rebound")
@@ -537,11 +539,9 @@ class _Discovery:
         """Reject escaped executable bindings outside the owned read regions."""
         if native is None and not self.relative.startswith("tools/"):
             return {}
-        namespaces = _DYNAMIC_NAMESPACES if native is None else {"builtins"}
-        operations = _DYNAMIC_OPERATIONS if native is None else {
-            "builtins.__import__", "builtins.eval", "builtins.exec", "builtins.compile",
+        operations = _DYNAMIC_OPERATIONS if native is None else _DYNAMIC_OPERATIONS | {
+            "builtins.compile", "builtins.globals", "builtins.locals", "builtins.vars",
         }
-        escapes = {target for target in _DYNAMIC_NAMESPACE_ESCAPES if target.split(".")[0] in namespaces}
         origins = {
             name: set(targets) for name, targets in (
                 inherited if inherited is not None else {
@@ -554,7 +554,7 @@ class _Discovery:
         if native is not None:
             origins.setdefault("compile", {"builtins.compile"})
         for name, targets in imports.items():
-            relevant = targets.intersection(namespaces | operations | escapes)
+            relevant = targets.intersection(_DYNAMIC_NAMESPACES | operations | _DYNAMIC_NAMESPACE_ESCAPES)
             if relevant:
                 origins.setdefault(name, set()).update(relevant)
         if writes["exec"] and _DIRECT_EXEC in origins.get("exec", set()):
@@ -563,11 +563,11 @@ class _Discovery:
         for node in nodes:
             if (
                 isinstance(node, ast.ImportFrom) and not node.level
-                and node.module in namespaces
+                and node.module in _DYNAMIC_NAMESPACES
                 and any(item.name == "*" for item in node.names)
             ):
                 self.fail(node, "wildcard dynamic module or executable import")
-            if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
+            if not isinstance(node, (ast.Name, ast.Attribute)):
                 continue
             spelling = _spelling(node)
             root, separator, suffix = spelling.partition(".")
@@ -576,6 +576,22 @@ class _Discovery:
                 for target in origins.get(root, ())
             }
             parent = self.parents.get(node)
+            if not isinstance(node.ctx, ast.Load):
+                if native is not None and isinstance(node, ast.Attribute) and (
+                    origins.get(root, set()) & _DYNAMIC_NAMESPACES
+                ):
+                    self.fail(node, "native executable namespace is mutated")
+                continue
+            if native is not None:
+                if node in native and targets in ({"runpy"}, {"runpy.run_path"}):
+                    continue
+                if (
+                    self.relative == RUNTIME + "versioned_runtime_source.py"
+                    and targets == {"importlib.import_module"} and not writes[root]
+                    and isinstance(parent, ast.Call) and parent.func is node
+                    and ast.unparse(parent) == "import_module('tomllib')"
+                ):
+                    continue
             if isinstance(node, ast.Name) and isinstance(parent, ast.Call) and parent.func is node:
                 direct_exec = node.id == "exec" and targets == {_DIRECT_EXEC}
                 direct_compile = node.id == "compile" and targets == {"builtins.compile"}
@@ -589,8 +605,8 @@ class _Discovery:
                 or spelling in operations
             ):
                 self.fail(node, "dynamic module loading or executable alias is not admitted")
-            if targets.intersection(escapes) or (
-                targets.intersection(namespaces)
+            if targets.intersection(_DYNAMIC_NAMESPACE_ESCAPES) or (
+                targets.intersection(_DYNAMIC_NAMESPACES)
                 and not (isinstance(parent, ast.Attribute) and parent.value is node)
             ):
                 self.fail(node, "dynamic module or executable namespace cannot escape")
@@ -724,6 +740,8 @@ class _Discovery:
                 if is_context and writes["_FRAGMENT_FILES"] != 1:
                     self.fail(scope, "native fragment origins are rebound")
             for node in nodes:
+                if not native_binding_allowed(node, native, self.parents, self.relative):
+                    self.fail(node, "native global namespace cannot escape or be rebound")
                 if (
                     is_slot and self.resolve(node, aliases) in {"runpy", "runpy.run_path", "runpy.run_module"}
                     and node not in native
@@ -742,6 +760,15 @@ class _Discovery:
             ):
                 self.fail(scope, "canonical native component owner is rebound")
             for node in nodes:
+                if (
+                    isinstance(node, ast.Attribute) and node.attr == "_runtime_component"
+                    and not isinstance(node.ctx, ast.Load)
+                ) or (
+                    isinstance(node, ast.Call) and _spelling(node.func) in {"setattr", "delattr"}
+                    and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == "_runtime_component"
+                ):
+                    self.fail(node, "native component loader attribute is mutated")
                 if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
                     continue
                 identifier = getattr(node, "id", getattr(node, "attr", ""))

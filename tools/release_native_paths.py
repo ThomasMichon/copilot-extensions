@@ -1,6 +1,7 @@
 """Structural read origins for native resources used by the release closure."""
 from __future__ import annotations
 
+import ast
 from textwrap import indent
 
 RUNTIME = "libs/versioned-runtime/"
@@ -156,3 +157,43 @@ READ_GLOBALS = {
     (_INSTALLATION, "_load_fragments"): ("_FRAGMENT_FILES", "_fragment_directory", "_native_fragment"),
     (SLOT_OWNERSHIP, "_short_slot_reader"): ("Path", "cast", "_fragment_directory", "_native_fragment"),
 }
+
+PATH_PARAMETERS = {"_runtime_component": "name", "native_path": "path",
+                   "_native_fragment": "path", "_fragment_directory": "script"}
+_AMBIENT_READS = {
+    _PRIMITIVE: (
+        'globals().get("_retained_runtime_components", {})',
+        '"_retained_runtime_component" not in globals()',
+        'globals().get("_retained_runtime_component")',
+    ),
+    _INSTALLATION: ('globals()["main"]()',),
+    CONTEXT + "_installation_context_mode_cli.py": ("vars(arguments).items()",),
+}
+
+AMBIENT_READS = {
+    path: {ast.dump(ast.parse(expr, mode="eval").body) for expr in expressions}
+    for path, expressions in _AMBIENT_READS.items()
+}
+
+PROTECTED_GLOBALS = {
+    "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
+    "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
+}
+
+
+def native_binding_allowed(
+    node: ast.AST, region: set[ast.AST], parents: dict[ast.AST, ast.AST], path: str,
+) -> bool:
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return PROTECTED_GLOBALS.isdisjoint(node.names)
+    if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
+        return True
+    if node in region:
+        return True
+    expression = parents.get(node)
+    allowed = AMBIENT_READS.get(path, set())
+    while isinstance(expression, ast.expr):
+        if ast.dump(expression) in allowed:
+            return True
+        expression = parents.get(expression)
+    return False
