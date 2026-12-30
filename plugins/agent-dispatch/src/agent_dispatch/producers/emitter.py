@@ -546,14 +546,16 @@ def run_side_load(
     command, cwd = resolve_execution_resources(
         _render_command(side_load["command"], change_ref=change_ref), spec.get("cwd"), bind_relative_executable=True,
     )
+    from ..local_control_ipc import strip_control_credential_env
+
     completed = runner(
         command,
         cwd=cwd,
-        env={
+        env=strip_control_credential_env({
             **os.environ,
             **(spec.get("env") or {}),
             RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-        },
+        }),
         timeout=spec.get("timeout_seconds"),
         check=False,
         capture_output=True,
@@ -602,11 +604,13 @@ def run_tick(
             "created": [],
         }
 
-    env = {
+    from ..local_control_ipc import strip_control_credential_env
+
+    env = strip_control_credential_env({
         **os.environ,
         **(spec.get("env") or {}),
         RECEIPTS_PATH_ENV: str(receipts_path(spec["id"])),
-    }
+    })
     started_at = clock()
     relevance = {}
     try:

@@ -209,9 +209,7 @@ def apply_service_env_overlay(
             env_file.lstat()
         except FileNotFoundError:
             return env
-        from .registrar_discovery import _parse_env_file
-
-        for key, value in _parse_env_file(env_file, strict=True).items():
+        for key, value in _parse_service_env_strict(env_file, windows=os.name == "nt").items():
             env[key.upper() if os.name == "nt" else key] = _expand_service_env_value(value, env)
         return env
     if env_file.is_file():
@@ -325,6 +323,24 @@ def clean_supervisor_base(env: Mapping[str, str] | None = None) -> dict[str, str
     return cleaned
 
 
+def _parse_service_env_strict(
+    env_file: Path, *, windows: bool,
+) -> dict[str, str]:
+    """Parse ``service.env`` strictly with Windows BOM stripping and Linux ``;`` comment parity."""
+    from .registrar_discovery import _parse_env_file
+
+    raw_bytes = env_file.read_bytes() if env_file.is_file() else None
+    parse_bytes = raw_bytes
+    if windows and parse_bytes is not None and parse_bytes.startswith(b"\xef\xbb\xbf"):
+        parse_bytes = parse_bytes[3:]
+    elif not windows and parse_bytes is not None:
+        parse_bytes = "\n".join(
+            line for line in parse_bytes.decode("utf-8").splitlines()
+            if not line.lstrip().startswith(";")
+        ).encode("utf-8")
+    return _parse_env_file(env_file, strict=True, content=parse_bytes)
+
+
 def scrub_leaked_coordinator_env(
     env: dict[str, str],
     root: Path,
@@ -337,9 +353,7 @@ def scrub_leaked_coordinator_env(
     removed: list[str] = []
     env_file = root / "service.env"
     if env_file.is_file():
-        from .registrar_discovery import _parse_env_file
-
-        raw_service = _parse_env_file(env_file, strict=True)
+        raw_service = _parse_service_env_strict(env_file, windows=os.name == "nt")
         expanded = coordinator_service_environment(dict(env), root, strict=True)
         preserved = {
             *(k.upper() for k in _COORDINATOR_SHARED_KEYS),

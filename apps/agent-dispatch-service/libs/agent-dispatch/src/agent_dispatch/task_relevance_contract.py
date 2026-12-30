@@ -25,14 +25,19 @@ def emitter_spec_revision(spec: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def relevance_contract(control_token: ControlTokenLike) -> dict[str, Any]:
+def relevance_contract(
+    control_token: ControlTokenLike, *, local_os_control: bool = False,
+) -> dict[str, Any]:
     return {
         "protocol": RELEVANCE_PROTOCOL, "supported_versions": [1],
         "registration_scopes": [RELEVANCE_SCOPE, RELEVANCE_EFFECTIVE_SCOPE],
         "bounded_batches": True,
         "source_candidate_pages": True,
         "periodic_evaluation": True,
-        "control_authority_configured": as_control_authority(control_token).configured,
+        "control_authority_configured": (
+            as_control_authority(control_token).configured or local_os_control
+        ),
+        "local_os_control": local_os_control,
         "owner_closeout": {
             "protocol": CLOSEOUT_PROTOCOL, "supported_versions": [1],
             "path": "/tasks/{task_id}/relevance-closeout",

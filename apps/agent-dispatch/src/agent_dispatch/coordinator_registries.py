@@ -149,30 +149,45 @@ def register_registry_routes(
         """Register (or upsert) a supervision unit; return its handle. 400 on a
         malformed kind/spec."""
         if body.kind == RegistrationKind.EVALUATOR:
-            control = current_control_or_503(as_control_authority(control_token))
-            if control is None:
-                raise HTTPException(
-                    status_code=503,
-                    detail={
-                        "code": "producer_control_unavailable",
-                        "operation": "register",
-                        "reason": "control_authority_not_configured",
-                        "message": "evaluator registrations require a configured control token",
-                        "retryable": False,
-                    },
-                )
-            credential = _bearer_credential(request.headers.get("authorization", ""))
-            if credential is None or not secrets.compare_digest(credential, control):
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "producer_control_forbidden",
-                        "operation": "register",
-                        "reason": "invalid_control_authority",
-                        "message": "invalid or missing control bearer for evaluator registration",
-                        "retryable": False,
-                    },
-                )
+            from .local_control_ipc import LOCAL_OS_PEER_SCOPE_KEY, LocalOSPeer
+            from .task_scope import TASK_SCOPE_HEADER
+
+            peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
+            local_peer_ok = (
+                isinstance(peer, LocalOSPeer)
+                and peer.authenticated
+                and "authorization" not in request.headers
+                and TASK_SCOPE_HEADER not in request.headers
+            )
+            if not local_peer_ok:
+                control = current_control_or_503(as_control_authority(control_token))
+                if control is None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "code": "producer_control_unavailable",
+                            "operation": "register",
+                            "reason": "control_authority_not_configured",
+                            "message": (
+                                "evaluator registrations require a configured control token"
+                            ),
+                            "retryable": False,
+                        },
+                    )
+                credential = _bearer_credential(request.headers.get("authorization", ""))
+                if credential is None or not secrets.compare_digest(credential, control):
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "producer_control_forbidden",
+                            "operation": "register",
+                            "reason": "invalid_control_authority",
+                            "message": (
+                                "invalid or missing control bearer for evaluator registration"
+                            ),
+                            "retryable": False,
+                        },
+                    )
         try:
             return asdict(
                 queue.register_registration(

@@ -644,6 +644,7 @@ class SubprocessLauncher:
 
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
         from .install_paths import install_dir
+        from .local_control_ipc import CONTROL_CREDENTIAL_ENV_KEYS, strip_control_credential_env
 
         root = Path(os.path.abspath(self.cwd or Path(__file__).parent))
         command = list(cmd)
@@ -663,6 +664,9 @@ class SubprocessLauncher:
                     "-X",
                     "agent_dispatch_install_dir=" + str(Path(os.path.abspath(install_dir()))),
                 ]
+        spawn_kwargs: dict[str, Any] = {}
+        if any(k.upper() in CONTROL_CREDENTIAL_ENV_KEYS for k in os.environ):
+            spawn_kwargs["env"] = strip_control_credential_env(os.environ)
         handle: ProcHandle = spawn_instance(
             command,
             instance=DaemonInstanceSpec(
@@ -671,6 +675,7 @@ class SubprocessLauncher:
             ),
             stdin=subprocess.DEVNULL,
             cwd=str(root) if self.cwd else self.cwd,
+            **spawn_kwargs,
             **no_window_kwargs(),
         )
         return handle
