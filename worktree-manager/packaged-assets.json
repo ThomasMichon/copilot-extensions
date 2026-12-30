@@ -179,11 +179,6 @@
       "files": ["setup.py"]
     },
     {
-      "canonicalDir": "worktree-manager/scripts",
-      "payloadDir": "scripts/runtime-input-provider/worktree-manager/scripts",
-      "files": ["install_source.py"]
-    },
-    {
       "canonicalDir": "fleet-manager/src/fleet_manager",
       "payloadDir": "scripts/runtime-source-tools/fleet_role_policy",
       "files": ["__init__.py", "planning.py", "role_bindings.py", "target_policy.py"]
@@ -495,8 +490,7 @@
       "canonicalDir": "worktree-manager",
       "payloadDir": "scripts/runtime-source-tools/worktree-manager",
       "files": [
-        "setup.py",
-        "scripts/install_source.py"
+        "setup.py"
       ]
     }
   ]

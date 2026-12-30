@@ -98,7 +98,7 @@ def compose(
     deadline = started + 600 if deadline is None else deadline
     preparation._remaining(deadline)
     if type(closed_wheel_source) is not bool or closed_wheel_source and (
-        projects is None or finalized_main or main_head is not None
+        projects is None or (not finalized_main and main_head is not None)
     ):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
     if type(published_applications) is not bool or published_applications and (

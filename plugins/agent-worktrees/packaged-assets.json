@@ -113,7 +113,7 @@
     {
       "canonicalDir": "worktree-manager",
       "payloadDir": "scripts/project-manager-release/worktree-manager",
-      "files": ["setup.py", "scripts/install_source.py"]
+      "files": ["setup.py"]
     }
   ]
 }
