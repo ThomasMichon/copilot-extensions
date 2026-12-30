@@ -421,15 +421,8 @@ Get-ChildItem Env:AGENT_WORKTREES_IDENTITY_VAULT_* -ErrorAction SilentlyContinue
     Remove-Item -ErrorAction SilentlyContinue
 
 # ── Environment ──────────────────────────────────────────────────────────
-# Resolve the project from CWD (git-like); fall back to the directory name if
-# the CLI is unavailable (e.g. recovery mode).
-$project = $null
-$agentWorktreesCmd = Get-Command agent-worktrees -ErrorAction SilentlyContinue
-if ($agentWorktreesCmd) {
-    $project = (& $agentWorktreesCmd.Source get project 2>$null |
-        Select-Object -First 1)
-}
-if (-not $project) { $project = Split-Path -Leaf $PWD }
+# Fast local project label without spawning a blocking CLI subprocess before Copilot.
+$project = Split-Path -Leaf $PWD
 $env:WORKTREE_MACHINE = $Machine
 
 # ── Repo setup hook (vault / MCP; repo-specific) ─────────────────────────
@@ -458,32 +451,47 @@ if ($SetupHook -and -not $Recovery) {
 }
 
 # ── Welcome banner ───────────────────────────────────────────────────────
+# Read HEAD directly (<1 ms) instead of spawning git branch / git status across large repos.
 $branch = '(detached)'
-$dirty = $null
-$gitCmd = Get-Command git -ErrorAction SilentlyContinue
-if ($gitCmd) {
-    $resolvedBranch = & $gitCmd.Source branch --show-current 2>$null
-    if ($resolvedBranch) { $branch = $resolvedBranch }
-    $dirty = & $gitCmd.Source status --porcelain 2>$null
-}
-$status = if ($dirty) { 'dirty' } else { 'clean' }
+$gitCmd = $null
+try {
+    $dotGit = Join-Path $PWD.ProviderPath '.git'
+    $gitDir = $null
+    if (Test-Path -LiteralPath $dotGit -PathType Container) {
+        $gitDir = $dotGit
+    } elseif (Test-Path -LiteralPath $dotGit -PathType Leaf) {
+        $gitPtr = [IO.File]::ReadAllText($dotGit).Trim()
+        if ($gitPtr -match '^gitdir:\s*(.+)$') {
+            $rawDir = $Matches[1].Trim()
+            $gitDir = if ([IO.Path]::IsPathRooted($rawDir)) { $rawDir } else { Join-Path $PWD.ProviderPath $rawDir }
+        }
+    }
+    if ($gitDir) {
+        $headFile = Join-Path $gitDir 'HEAD'
+        if (Test-Path -LiteralPath $headFile -PathType Leaf) {
+            $headText = [IO.File]::ReadAllText($headFile).Trim()
+            if ($headText -match '^ref:\s*refs/heads/(.+)$') { $branch = $Matches[1] }
+        }
+    }
+} catch {}
 
 Write-Host ''
 Write-Host "  Project:  $project" -ForegroundColor Cyan
-Write-Host "  Branch:   $branch ($status)"
+Write-Host "  Branch:   $branch"
 Write-Host "  Machine:  $Machine"
 Write-Host "  Path:     $PWD"
 Write-Host ''
 
 # ── Launch Copilot ───────────────────────────────────────────────────────
-# Stage 3 (copilot_invoked): fired right before Copilot actually starts, so a
-# setup failure earlier never falsely reports invocation. Best-effort and
-# detached, mirroring launch-session.ps1's Write-ActivityLog.
+# Stage 3 (copilot_invoked): fired right before Copilot actually starts, off the
+# critical path (no synchronous get worktree-id subprocess before Copilot).
 function Invoke-CopilotInvokedLog {
     $awPy = Get-SetupRuntimePython
     if (-not ($awPy -and (Test-Path -LiteralPath $awPy))) { return }
     try {
-        $wtId = & $awPy -I -m agent_worktrees get worktree-id 2>$null
+        $wtId = if ($LaunchSeedRecord) { [IO.Path]::GetFileNameWithoutExtension($LaunchSeedRecord) }
+                elseif ($nativeSetupRecord) { [IO.Path]::GetFileNameWithoutExtension($nativeSetupRecord) }
+                else { $null }
         if (-not $wtId) { return }
         Start-Process -FilePath 'conhost.exe' -ArgumentList (@('--headless', "`"$awPy`"",
             '-I', '-m', 'agent_worktrees', 'activity-log', 'copilot_invoked',
