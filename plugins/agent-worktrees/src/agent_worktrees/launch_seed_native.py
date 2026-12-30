@@ -23,6 +23,22 @@ _PREPARATION_ERRORS = (*_ERRORS, RuntimeError, ImportError, subprocess.Subproces
 NUL_REPLY_SCHEMA = "agent-worktrees.native-seed-reply.v1"
 
 
+def _contract_descriptor() -> dict[str, Any]:
+    return {
+        "contract": "agent-worktrees.native-seed", "version": 1,
+        "preparation_output_formats": ["json", "nul"], "nul_reply_schema": NUL_REPLY_SCHEMA,
+        "preparation_environment_modes": ["full", "execution-hint"],
+        "setup_process_start_time_sources": ["caller", "provider"],
+        "backend_execution_modes": [
+            "posix-exec-v1", "posix-exec-env-v1", "posix-headed-env-v1",
+        ] if os.name == "posix" else [],
+        "backend_process_receipts": ["direct-v1", "headed-native-child-v1"],
+        "backend_preparation_modes": ["direct-v1", "headed-live-owner-v1"],
+        "backend_preadmission_modes": ["preadmitted-manifest-v1"],
+        "setup_admission_modes": ["posix-live-owner-v1"] if os.name == "posix" else [],
+    }
+
+
 def nul_reply(prepared: dict[str, Any]) -> bytes:
     """Literal UTF-8 fields for a finite Bash reader, never shell source."""
     environment = prepared["environment"]
@@ -119,6 +135,10 @@ def prepare(
         and preadmit_parent_pid > 0
         and bool(preadmit_parent_birth)
     )
+    fast_admission = preadmitted_requested or (setup and os.name == "nt")
+    effective_own_pane = own_pane
+    if fast_admission and not effective_own_pane and setup:
+        effective_own_pane = os.environ.get("PSMUX_PANE") or os.environ.get("TMUX_PANE")
     try:
         # Admission-only preparation performs no seed mutation. Seeded preparation
         # uses the existing seed authority's own guards, never a nested lease.
@@ -129,8 +149,8 @@ def prepare(
                 native_resume_session=native_resume_session,
                 automatic_restore=automatic_restore, execution=execution,
                 planned_status=planned_status,
-                fast_admission=preadmitted_requested,
-                own_pane=own_pane,
+                fast_admission=fast_admission,
+                own_pane=effective_own_pane,
             )
         if execution.failed:
             raise ValueError("Backend handoff observation is unconfirmed")
@@ -161,7 +181,7 @@ def prepare(
         "resolution_id": execution.subject["resolution_id"],
         "operation_id": execution.subject["operation_id"],
         "parent_id": execution.subject["parent_id"],
-        **({"setup_seed_id": prepared.setup_seed_id} if setup else {}),
+        **({"setup_seed_id": prepared.setup_seed_id, "contract": _contract_descriptor()} if setup else {}),
     }
     try:
         if headed and (selected := _headed_command(prepared.argv)) is not None:
@@ -570,19 +590,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--describe-contract", action="version", version=json.dumps({
-        "contract": "agent-worktrees.native-seed", "version": 1,
-        "preparation_output_formats": ["json", "nul"], "nul_reply_schema": NUL_REPLY_SCHEMA,
-        "preparation_environment_modes": ["full", "execution-hint"],
-        "setup_process_start_time_sources": ["caller", "provider"],
-        "backend_execution_modes": [
-            "posix-exec-v1", "posix-exec-env-v1", "posix-headed-env-v1",
-        ] if os.name == "posix" else [],
-        "backend_process_receipts": ["direct-v1", "headed-native-child-v1"],
-        "backend_preparation_modes": ["direct-v1", "headed-live-owner-v1"],
-        "backend_preadmission_modes": ["preadmitted-manifest-v1"],
-        "setup_admission_modes": ["posix-live-owner-v1"] if os.name == "posix" else [],
-    }))
+    parser.add_argument("--describe-contract", action="version", version=json.dumps(_contract_descriptor()))
     parser.add_argument("--contract-version", type=int, choices=[1], required=True)
     parser.add_argument("--output-format", choices=["json", "nul"], default="json")
     parser.add_argument("--environment-reply", choices=["full", "execution-hint"], default="full")

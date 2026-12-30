@@ -165,10 +165,12 @@ def probe_session_liveness_o1(
     """O(1) single-session lock check without any process-table scan."""
     if not session_id or "/" in session_id or "\\" in session_id or session_id in {".", ".."}:
         return "unknown"
+    if not allow_absent:
+        return session_liveness.session_liveness(session_id)
     try:
         sdir = sessions._session_state_dir() / session_id
         if not sdir.exists():
-            return "absent" if allow_absent else "unknown"
+            return "absent"
         if not sdir.is_dir() or sessions._is_detached_session(sdir):
             return "unknown"
         with os.scandir(sdir) as entries:

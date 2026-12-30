@@ -536,3 +536,61 @@ def test_powershell_cross_language_fence_birth_and_spaced_path_scrubbing(tmp_pat
     )
     assert res2.returncode == 0, res2.stderr
     assert json.loads(res2.stdout)["owned"] is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows fast setup admission path")
+def test_setup_phase_native_resume_bypasses_heavy_verify_worktree_active_and_returns_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_worktrees import agent_policy, psmux_restore_store
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracking_dir = tmp_path / "worktrees"
+    sid = str(uuid4())
+    session_dir = tmp_path / "session-state" / sid
+    session_dir.mkdir(parents=True)
+    rec = tracking.create_new_record(
+        "wt-setup-fast", "worktree/wt-setup-fast", str(checkout), "demo", "test", "windows", tracking_dir,
+    )
+    rec.head_session = sid
+    rec.sessions = [tracking.SessionEntry(session_id=sid, started_at="2026-12-29T00:00:00")]
+    tracking.save_record(rec, rec.yaml_path)
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("PSMUX_PANE", "%3")
+    monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
+    monkeypatch.setattr(
+        sessions, "verify_worktree_active",
+        lambda *_a, **_k: pytest.fail("Windows --phase setup must not call verify_worktree_active"),
+    )
+    monkeypatch.setattr(
+        psmux_restore_store, "other_mux_live",
+        lambda *_a, **_k: pytest.fail("Windows --phase setup must not call legacy other_mux_live"),
+    )
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%3"))
+
+    birth = process_start_time(os.getpid())
+    assert birth is not None
+    with launch_seed_state.local_launch_custody():
+        reply = launch_seed_native.prepare(
+            rec.yaml_path,
+            ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+            seed_id=None,
+            setup=True,
+            admission_only=True,
+            native_resume_session=sid,
+            pid=os.getpid(),
+            process_start_time=birth,
+        )
+    assert reply["version"] == 1
+    assert reply["setup_seed_id"] is None
+    contract = reply["contract"]
+    assert contract["contract"] == "agent-worktrees.native-seed"
+    assert contract["version"] == 1
+    assert "headed-live-owner-v1" in contract["backend_preparation_modes"]
+    assert "preadmitted-manifest-v1" in contract["backend_preadmission_modes"]
+
