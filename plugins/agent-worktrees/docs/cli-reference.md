@@ -2201,11 +2201,8 @@ agent-worktrees python-cache prune --apply --allow-age-only   # Windows/macOS: a
 
 By default it inspects `cache/python` under each of this account's plugin runtime
 roots (`~/.agent-*`, `~/.worktree-manager`, `~/.budget-guidance`,
-`~/.copilot-extensions/*` excluding the reserved `apps` container, and
-`~/.copilot-extensions/apps/*`). `--root` (repeatable) names a runtime root
-instead. Linked `.copilot-extensions` or `apps` layout containers are excluded
-from default discovery and skipped without traversal if passed or swapped before
-pruning. It is conservative and fails closed:
+`~/.copilot-extensions/*`). `--root` (repeatable) names a runtime root instead.
+It is conservative and fails closed:
 
 - It is a dry run unless `--apply` is given.
 - It considers only `unsealed-*` directories directly under the cache root.
@@ -2214,9 +2211,8 @@ pruning. It is conservative and fails closed:
   only directories and `.pyc` files.
 - A candidate containing any symlink, junction or other reparse point is
   skipped (`reparse-point`). Links are never followed. A cache root whose
-  `cache/python`, `cache`, runtime-root, or `.copilot-extensions`/`apps`
-  layout container is itself a link is reported as
-  `cache-root-linked-or-not-directory` and not scanned.
+  `cache/python`, `cache` or runtime-root component is itself a link is
+  reported as `cache-root-linked-or-not-directory` and not scanned.
 - A candidate whose newest entry was modified within the grace period is
   skipped. A live process still writing bytecode keeps it fresh.
   `--min-age-hours` defaults to 1, must be a finite number, and must be at

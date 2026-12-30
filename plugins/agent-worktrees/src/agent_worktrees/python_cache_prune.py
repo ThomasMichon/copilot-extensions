@@ -19,7 +19,6 @@ explicitly accepts the age grace period as the liveness bound
 from __future__ import annotations
 
 import argparse
-import errno
 import json
 import math
 import os as os
@@ -83,47 +82,23 @@ def _ident(st: os.stat_result) -> tuple[int, int]:
     return (st.st_dev, st.st_ino)
 
 
-def _owned_layout_chain(cache_root: str) -> list[str]:
-    """Return runtime-owned directory chain top-down to *cache_root* (excluding home)."""
-    io_root = _io_path(cache_root)
-    cache_dir = os.path.dirname(io_root)
-    runtime_root = os.path.dirname(cache_dir)
-    chain = [runtime_root, cache_dir, io_root]
-    parent = os.path.dirname(runtime_root)
-    parent_name = os.path.basename(parent).lower()
-    if parent_name == ".copilot-extensions":
-        chain.insert(0, parent)
-    elif parent_name == "apps":
-        grandparent = os.path.dirname(parent)
-        if os.path.basename(grandparent).lower() == ".copilot-extensions":
-            chain = [grandparent, parent, *chain]
-    return chain
-
-
-def _inspect_layout_chain(cache_root: str) -> tuple[str | None, list[tuple[str, tuple[int, int]]] | None]:
-    """Inspect runtime-owned containers top-down without following links.
-
-    Returns ``(linked_display_path, chain_idents)``. Returns ``(None, None)``
-    when the cache root (or an owned container above it) does not exist.
-    Ancestors above the runtime root / ``.copilot-extensions`` container (such
-    as a redirected home or temp directory) are never inspected.
-    """
-    idents: list[tuple[str, tuple[int, int]]] = []
-    for path in _owned_layout_chain(cache_root):
-        try:
-            st = os.stat(path, follow_symlinks=False)
-        except (FileNotFoundError, NotADirectoryError):
-            return None, None
-        if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
-            return _display(path), None
-        idents.append((path, _ident(st)))
-    return None, idents
-
-
 def _linked_component(cache_root: str) -> str | None:
-    """Return the first linked runtime-owned component of *cache_root*, if any."""
-    linked, _ = _inspect_layout_chain(cache_root)
-    return linked
+    """Return the first linked runtime-owned component of *cache_root*, if any.
+
+    Checks ``<runtime-root>/cache/python``, ``<runtime-root>/cache`` and the
+    runtime root itself without following reparse points. Ancestors above the
+    runtime root (for example a system-provided temp or home redirection) are
+    the account's own layout and are not second-guessed.
+    """
+    current = _io_path(cache_root)
+    for _ in range(3):
+        if _is_reparse(os.stat(current, follow_symlinks=False)):
+            return _display(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
 
 
 def _inventory(directory: str) -> tuple[dict[str, _Node], int, int, float]:
@@ -162,11 +137,7 @@ def _inventory(directory: str) -> tuple[dict[str, _Node], int, int, float]:
     return tree, count, total, newest
 
 
-def _remove_posix(
-    directory: str,
-    tree: dict[str, _Node],
-    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
-) -> None:
+def _remove_posix(directory: str, tree: dict[str, _Node]) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
     def walk(fd: int, rel: str) -> None:
@@ -184,37 +155,7 @@ def _remove_posix(
         for name in node.files:
             os.unlink(name, dir_fd=fd)
 
-    def open_dir(target: str, *, dir_fd: int | None = None) -> int:
-        try:
-            return os.open(target, flags) if dir_fd is None else os.open(target, flags, dir_fd=dir_fd)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise _Unsafe("changed-during-removal") from None
-            raise
-
-    if layout_chain:
-        parent_fd = open_dir(layout_chain[0][0])
-        try:
-            if _ident(os.fstat(parent_fd)) != layout_chain[0][1]:
-                raise _Unsafe("changed-during-removal")
-            for next_path, expected_ident in layout_chain[1:]:
-                child_fd = open_dir(os.path.basename(next_path), dir_fd=parent_fd)
-                os.close(parent_fd)
-                parent_fd = child_fd
-                if _ident(os.fstat(parent_fd)) != expected_ident:
-                    raise _Unsafe("changed-during-removal")
-            candidate_name = os.path.basename(directory)
-            cand_fd = open_dir(candidate_name, dir_fd=parent_fd)
-            try:
-                walk(cand_fd, "")
-            finally:
-                os.close(cand_fd)
-            os.rmdir(candidate_name, dir_fd=parent_fd)
-        finally:
-            os.close(parent_fd)
-        return
-
-    fd = open_dir(directory)
+    fd = os.open(directory, flags)
     try:
         walk(fd, "")
     finally:
@@ -249,20 +190,9 @@ def _close_guard(handle: Any) -> None:
     close(handle)
 
 
-def _remove_windows(
-    directory: str,
-    tree: dict[str, _Node],
-    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
-) -> None:
-    container_guards: list[object] = []
+def _remove_windows(directory: str, tree: dict[str, _Node]) -> None:
     guards: list[tuple[str, object]] = []
     try:
-        if layout_chain:
-            for container_path, expected_ident in layout_chain:
-                container_guards.append(_open_guard(container_path))
-                st = os.stat(container_path, follow_symlinks=False)
-                if _is_reparse(st) or not stat.S_ISDIR(st.st_mode) or _ident(st) != expected_ident:
-                    raise _Unsafe("changed-during-removal")
         for rel in sorted(tree, key=lambda r: (r.count(os.sep) + bool(r), r)):
             path = os.path.join(directory, rel) if rel else directory
             guards.append((path, _open_guard(path)))
@@ -280,20 +210,13 @@ def _remove_windows(
     finally:
         for _path, handle in guards:
             _close_guard(handle)
-        for handle in container_guards:
-            _close_guard(handle)
 
 
-def _remove(
-    directory: str,
-    tree: dict[str, _Node],
-    *,
-    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
-) -> None:
+def _remove(directory: str, tree: dict[str, _Node]) -> None:
     if os.name == "nt":
-        _remove_windows(directory, tree, layout_chain=layout_chain)
+        _remove_windows(directory, tree)
     elif os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
-        _remove_posix(directory, tree, layout_chain=layout_chain)
+        _remove_posix(directory, tree)
     else:
         raise _Unsafe("no-anchored-removal")
 
@@ -370,14 +293,19 @@ def prune_unsealed(
     live_names = set(live) if live is not None else set()
     io_root = _io_path(root_text)
     try:
-        linked, layout_chain = _inspect_layout_chain(root_text)
+        root_stat = os.stat(io_root, follow_symlinks=False)
+    except FileNotFoundError:
+        return report
     except OSError as exc:
         report.candidates.append(Candidate(report.cache_root, "error", reason=_error(exc)))
         return report
-    if linked is not None:
-        report.candidates.append(Candidate(report.cache_root, "skipped", reason="cache-root-linked-or-not-directory"))
+    try:
+        linked = _linked_component(root_text)
+    except OSError as exc:
+        report.candidates.append(Candidate(report.cache_root, "error", reason=_error(exc)))
         return report
-    if layout_chain is None:
+    if linked is not None or _is_reparse(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
+        report.candidates.append(Candidate(report.cache_root, "skipped", reason="cache-root-linked-or-not-directory"))
         return report
     current_time = time.time() if now is None else now
     try:
@@ -416,7 +344,7 @@ def prune_unsealed(
             if _before_remove is not None:
                 _before_remove(candidate_path)
             try:
-                _remove(candidate_path, tree, layout_chain=layout_chain)
+                _remove(candidate_path, tree)
             except _Unsafe as exc:
                 item.status = "error"
                 item.reason = str(exc)
@@ -436,95 +364,25 @@ def _error(exc: OSError) -> str:
     return f"{type(exc).__name__}: {exc.strerror or exc}"
 
 
-def _inspect_container(path: Path) -> tuple[str, OSError | None]:
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except (FileNotFoundError, NotADirectoryError):
-        return "absent", None
-    except OSError as exc:
-        return "error", exc
-    if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
-        return "linked", None
-    return "dir", None
-
-
-def _list_container_children(path: Path) -> tuple[list[Path], OSError | None]:
-    try:
-        with os.scandir(path) as entries:
-            return sorted((Path(entry.path) for entry in entries), key=lambda p: p.name), None
-    except (FileNotFoundError, NotADirectoryError):
-        return [], None
-    except OSError as exc:
-        return [], exc
-
-
-def _probe_runtime_cache(runtime_root: Path) -> bool:
-    """Check ``runtime_root -> cache -> python`` top-down without following links."""
-    for step in (runtime_root, runtime_root / "cache", runtime_root / "cache" / "python"):
-        try:
-            st = os.stat(step, follow_symlinks=False)
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        except OSError:
-            return True
-        if _is_reparse(st):
-            return True
-        if not stat.S_ISDIR(st.st_mode):
-            return False
-    return True
-
-
-def _discover_default_cache_roots(
-    home: str | os.PathLike[str] | None = None,
-) -> tuple[list[Path], list[tuple[Path, OSError]]]:
-    base = Path(home) if home is not None else Path.home()
-    runtime_roots: list[Path] = []
-    container_errors: list[tuple[Path, OSError]] = []
-    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance"):
-        runtime_roots.extend(sorted(base.glob(pattern)))
-    ext_dir = base / ".copilot-extensions"
-    ext_state, ext_err = _inspect_container(ext_dir)
-    if ext_state == "error" and ext_err is not None:
-        container_errors.append((ext_dir, ext_err))
-    elif ext_state == "dir":
-        ext_children, list_err = _list_container_children(ext_dir)
-        if list_err is not None:
-            container_errors.append((ext_dir, list_err))
-        else:
-            runtime_roots.extend(
-                entry for entry in ext_children if entry.name.lower() != "apps"
-            )
-        apps_dir = ext_dir / "apps"
-        apps_state, apps_err = _inspect_container(apps_dir)
-        if apps_state == "error" and apps_err is not None:
-            container_errors.append((apps_dir, apps_err))
-        elif apps_state == "dir":
-            apps_children, apps_list_err = _list_container_children(apps_dir)
-            if apps_list_err is not None:
-                container_errors.append((apps_dir, apps_list_err))
-            else:
-                runtime_roots.extend(apps_children)
-    candidates: list[Path] = []
-    seen: set[str] = set()
-    for runtime_root in runtime_roots:
-        cache = runtime_root / "cache" / "python"
-        key = os.path.normcase(os.path.abspath(str(cache)))
-        if key in seen:
-            continue
-        if not _probe_runtime_cache(runtime_root):
-            continue
-        seen.add(key)
-        candidates.append(cache)
-    return candidates, container_errors
-
-
 def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path]:
     """Runtime-owned ``cache/python`` roots for this account's plugin runtimes.
 
     Linked runtime roots are still returned so ``prune_unsealed`` can report
     them as skipped instead of silently following or hiding them.
     """
-    candidates, _ = _discover_default_cache_roots(home)
+    base = Path(home) if home is not None else Path.home()
+    candidates: list[Path] = []
+    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance", ".copilot-extensions/*"):
+        for runtime_root in sorted(base.glob(pattern)):
+            cache = runtime_root / "cache" / "python"
+            try:
+                os.stat(cache, follow_symlinks=False)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                # Let the normal root inspection report inaccessible caches.
+                pass
+            candidates.append(cache)
     return candidates
 
 
@@ -591,11 +449,7 @@ def cmd_python_cache(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    container_errors: list[tuple[Path, OSError]] = []
-    if args.root:
-        roots = [Path(r) / "cache" / "python" for r in args.root]
-    else:
-        roots, container_errors = _discover_default_cache_roots()
+    roots = [Path(r) / "cache" / "python" for r in args.root] if args.root else default_cache_roots()
     liveness = live_unsealed_names()
     allow = bool(getattr(args, "allow_age_only", False))
     reports = [
@@ -605,13 +459,6 @@ def cmd_python_cache(args: argparse.Namespace) -> int:
         )
         for root in roots
     ]
-    for container, exc in container_errors:
-        display = _display(os.path.abspath(str(container)))
-        reports.append(PruneReport(
-            display, args.apply, min_age_hours * 3600,
-            liveness=liveness[0], age_only_allowed=allow,
-            candidates=[Candidate(display, "error", reason=_error(exc))],
-        ))
     failed = any(c.status == "error" for report in reports for c in report.candidates)
     if args.json:
         print(json.dumps({

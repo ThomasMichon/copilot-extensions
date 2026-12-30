@@ -46,7 +46,7 @@ def report() -> dict[str, Any]:
     if os.path.normcase(os.path.abspath(str(legacy))) != os.path.normcase(os.path.abspath(str(root))):
         legacy_value = _describe_root(legacy)
         cache_state = _legacy_cache_state(legacy)
-        if legacy_value.get("observation") != "not-measured" or cache_state != "absent":
+        if legacy_value.get("observation") == "cached" or cache_state != "absent":
             value["legacy_root"] = {
                 **legacy_value,
                 "root": str(legacy),

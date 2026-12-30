@@ -131,9 +131,23 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     monkeypatch.setattr(config, "legacy_install_dir", lambda: legacy_root)
     _patch_fixture_cache_base(monkeypatch, cache_base)
 
-    # 1. Absent legacy cache and no cached observation: legacy_root omitted cleanly.
+    # 1. Absent legacy cache with no cached observation (including unavailable OS metadata):
+    # legacy_root omitted cleanly.
     clean = python_cache_diagnostics.report()
     assert "legacy_root" not in clean
+
+    orig_describe = python_cache_diagnostics._describe_root
+    monkeypatch.setattr(
+        python_cache_diagnostics,
+        "_describe_root",
+        lambda root: (
+            {"observation": "unavailable", "inspect_command": "inspect"}
+            if root == legacy_root.absolute()
+            else orig_describe(root)
+        ),
+    )
+    assert "legacy_root" not in python_cache_diagnostics.report()
+    monkeypatch.setattr(python_cache_diagnostics, "_describe_root", orig_describe)
 
     # 2. Fake legacy unsealed bytecode backlog present (unmeasured): surfaced via lstat only,
     # never walking cache/python or mutating files.
