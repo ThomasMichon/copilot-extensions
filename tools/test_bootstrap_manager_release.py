@@ -1143,3 +1143,113 @@ def test_parallel_release_verification_prioritizes_verification_error_over_unava
             "--uv", str(tmp_path / "uv"), "--snapshots",
             "--component", "agent-worktrees", "--component", "agent-bridge",
         ])
+
+
+def test_github_runner_mints_scoped_token_once_and_reuses_direct_gh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scoped ``--require-account`` runners resolve a repo token once via the wrapper
+    and run direct ``gh`` for subsequent concurrent calls without ambient tokens."""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient-gh-tok")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "ambient-ghe-tok")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "ambient-ghe2-tok")
+    monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "ambient-verify-tok")
+    monkeypatch.setenv("GH_HTTP_UNIX_SOCKET", "/tmp/evil.sock")
+    monkeypatch.setenv("GH_REPO", "other/repo")
+    monkeypatch.setenv("GH_DEBUG", "api")
+    monkeypatch.setenv("GH_FORCE_TTY", "1")
+    monkeypatch.setenv("AGENT_WORKTREES_IDENTITY_VAULT_SECRET", "vault-secret")
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append((list(cmd), dict(kwargs["env"])))
+        if cmd[-2:] == ["auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, "ghp_scopedtoken123456\n", "")
+        if cmd[-1] == "fail":
+            return subprocess.CompletedProcess(cmd, 1, "", "leaked ghp_scopedtoken123456 here")
+        return subprocess.CompletedProcess(cmd, 0, b"ok" if not kwargs["text"] else "ok", b"" if not kwargs["text"] else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: runner(["api", f"item/{i}"]), range(6)))
+    assert all(r.returncode == 0 and r.stdout == "ok" for r in results)
+    auth_calls = [c for c, _e in seen if c[-2:] == ["auth", "token"]]
+    direct_calls = [(c, e) for c, e in seen if c[0] == "/usr/bin/gh"]
+    assert len(auth_calls) == 1
+    assert len(direct_calls) == 6
+    for _cmd, env in direct_calls:
+        assert env["GH_TOKEN"] == "ghp_scopedtoken123456"
+        assert env["GH_HOST"] == "github.com"
+        assert env["GH_PROMPT_DISABLED"] == "1"
+        assert env["GH_PAGER"] == "cat"
+        for blocked in (
+            "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "ARTIFACT_VERIFY_TOKEN", "GH_HTTP_UNIX_SOCKET", "GH_REPO",
+            "GH_DEBUG", "GH_FORCE_TTY", "AGENT_WORKTREES_IDENTITY_VAULT_SECRET",
+        ):
+            assert blocked not in env
+    err = runner(["api", "fail"])
+    assert err.returncode == 1
+    assert "ghp_scopedtoken123456" not in err.stderr
+    assert "[redacted]" in err.stderr
+
+
+def test_github_runner_falls_back_to_wrapper_when_token_probe_returns_non_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append(list(cmd))
+        if cmd[-2:] == ["auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "unsupported subcommand")
+        return subprocess.CompletedProcess(cmd, 0, "via-wrapper", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    assert runner(["api", "one"]).stdout == "via-wrapper"
+    assert runner(["api", "two"]).stdout == "via-wrapper"
+    assert seen == [
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "auth", "token"],
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "api", "one"],
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "api", "two"],
+    ]
+
+
+def test_agent_worktrees_declares_callback_timeout_seconds() -> None:
+    """agent-worktrees declares callback_timeout_seconds so install_timeout is not capped at 180s."""
+    import local_install_profile as profiles
+    import runtime_application_install as rai
+    import runtime_application_project as rap
+
+    meta = profiles.dependencies._toml(release.ROOT / "plugins/agent-worktrees/pyproject.toml")
+    app = meta["tool"]["copilot-extensions"]["application"]
+    setup, start = rap.install_callbacks("agent-worktrees", metadata=meta)
+    assert setup == ["__source-setup"]
+    assert start == ["__source-start"]
+    assert app["callback_timeout_seconds"] == {"setup": 180, "start": 360}
+    record = {"name": "agent-worktrees", "setup": setup, "start": start, "callback_timeout_seconds": app["callback_timeout_seconds"]}
+    assert rai.application_install_timeout(record) > 180
+
+
+def test_application_extras_rejects_unhashable_elements_with_parser_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "out"),
+            "--component", "agent-containers",
+            "--application-extras", '{"agent-containers":[{}]}',
+        ])
+    assert excinfo.value.code == 2
+    assert "Invalid --application-extras entry" in capsys.readouterr().err
+

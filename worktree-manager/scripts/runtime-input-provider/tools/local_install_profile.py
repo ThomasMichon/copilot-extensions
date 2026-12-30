@@ -65,6 +65,17 @@ else:
     _HEADLESS = 0
 
 
+def _retain_wheels(
+    archives: dict[str, Path], expected: dict[str, str], *,
+    deadline: float, read_only: bool = False,
+) -> Any:
+    return retain_wheel_inputs(
+        archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
+        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30,
+        deadline=deadline, read_only=read_only,
+    )
+
+
 def wheel_limits() -> WheelLimits:
     return WheelLimits(
         max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30,
@@ -157,10 +168,7 @@ def _associated_first_party(
         raise ProfileError("associated source wheel filenames collide")
     limits = wheel_limits()
     result: dict[str, dict[str, Any]] = {}
-    with retain_wheel_inputs(
-        archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-    ) as retained:
+    with _retain_wheels(archives, expected, deadline=deadline, read_only=True) as retained:
         expanded = 0
         for row in entries:
             facts = inspect_archive(retained.archives[row["filename"]], limits=limits, deadline=deadline)
@@ -191,7 +199,6 @@ def _associated_first_party(
             }
             if name == application:
                 result[name].update(source_project=project_key(manifest), application_sources=sources)
-        retained.verify()
     if result.keys() != declared.keys() - embedded.keys():
         raise ProfileError("associated wheels do not complete the declared first-party source set")
     if source_inputs.select_project(snapshot, component).identity != selected.identity:
@@ -417,17 +424,9 @@ def _write_snapshot(
             raise ProfileError("prepared snapshot source changed during readback")
         if profile_path.read_bytes() != profile.canonical:
             raise ProfileError("prepared snapshot profile changed during emission")
-        # The inspected scope owns private copies, not these emitted files.
         for directory, digests in emitted_wheel_directories:
-            with retain_wheel_inputs(
-                {
-                    name: source_inputs._member(prepared, directory + "/" + name)
-                    for name in digests
-                },
-                digests, max_wheels=256, max_archive_bytes=128 << 20,
-                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-            ) as emitted:
-                emitted.verify()
+            with _retain_wheels({n: source_inputs._member(prepared, directory + "/" + n) for n in digests}, dict(digests), deadline=deadline, read_only=True):
+                pass
         inputs.verify()
     if source_in_place:
         if (
