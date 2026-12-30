@@ -28,6 +28,17 @@ from .facade_event_logs import _FacadeEventLogsMixin
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .facade_resume import _FacadeResumeMixin
+from .legacy_inflight import (
+    DELEGATE_TO_LEGACY,
+    assert_not_starting_for_stop,
+    end_if_idle_in_flight_legacy_session,
+    end_in_flight_legacy_session,
+    get_in_flight_legacy_session,
+    has_in_flight_legacy_session,
+    list_in_flight_legacy_sessions,
+    resume_in_flight_legacy_session,
+    start_legacy_session,
+)
 from .session_view import (
     STATE_TO_STATUS,
     CoreV2SessionRecord,
@@ -452,69 +463,13 @@ class CoreV2SessionFacade(
             route_v2 = False
 
         if not route_v2:
-            from agent_bridge.session_manager import SessionConflictError, _workspace_key
-            from agent_bridge.session_status import SessionStatus
-
-            replace_session_id = kwargs.get("replace_session_id")
-            ws_key_leg = (
-                _workspace_key(agent_name, target, caller_id) if target is not None else None
+            return await start_legacy_session(
+                self, target, agent_name=agent_name, caller_id=caller_id,
+                caller_session_id=caller_session_id, permission_callback=permission_callback,
+                mcp_servers=mcp_servers, copilot_args=copilot_args, env_overrides=env_overrides,
+                caller_owner_ref=caller_owner_ref, model=model, effort=effort,
+                session_id=session_id, cwd=cwd, extra_kwargs=kwargs,
             )
-            reserved_leg_token: str | None = None
-            if ws_key_leg is not None:
-                conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
-                if conflict is not None:
-                    ex_sid, ex_status, ex_acp, in_flight = conflict
-                    if (
-                        not in_flight
-                        and ex_status == SessionStatus.STOPPED
-                        and not ex_acp
-                        and ex_sid != replace_session_id
-                    ):
-                        await self.end_session(ex_sid, force=True)
-                        conflict = self._find_active_ws_conflict(ws_key_leg, include_legacy=False)
-                if conflict is not None and conflict[0] != replace_session_id:
-                    raise SessionConflictError(
-                        agent_name=agent_name or "",
-                        existing_session_id=conflict[0],
-                    )
-                reserved_leg_token = session_id or f"legacy-{uuid.uuid4().hex[:12]}"
-                self._reserved_ws_keys[ws_key_leg] = reserved_leg_token
-            try:
-                legacy_kwargs: dict[str, Any] = dict(kwargs)
-                if agent_name is not None:
-                    legacy_kwargs["agent_name"] = agent_name
-                if caller_id is not None:
-                    legacy_kwargs["caller_id"] = caller_id
-                if caller_session_id is not None:
-                    legacy_kwargs["caller_session_id"] = caller_session_id
-                if permission_callback is not None:
-                    legacy_kwargs["permission_callback"] = permission_callback
-                if mcp_servers is not None:
-                    legacy_kwargs["mcp_servers"] = mcp_servers
-                if copilot_args is not None:
-                    legacy_kwargs["copilot_args"] = copilot_args
-                if env_overrides is not None:
-                    legacy_kwargs["env_overrides"] = env_overrides
-                if caller_owner_ref is not None:
-                    legacy_kwargs["caller_owner_ref"] = caller_owner_ref
-                if model is not None:
-                    legacy_kwargs["model"] = model
-                if effort is not None:
-                    legacy_kwargs["effort"] = effort
-                if session_id is not None:
-                    legacy_kwargs["session_id"] = session_id
-                if cwd is not None:
-                    legacy_kwargs["cwd"] = cwd
-                if target is not None:
-                    return await self._legacy.start_session(target, **legacy_kwargs)
-                return await self._legacy.start_session(**legacy_kwargs)
-            finally:
-                if (
-                    ws_key_leg is not None
-                    and reserved_leg_token is not None
-                    and self._reserved_ws_keys.get(ws_key_leg) == reserved_leg_token
-                ):
-                    self._reserved_ws_keys.pop(ws_key_leg, None)
 
         if self._is_draining():
             from agent_bridge.session_manager import DaemonDrainingError
@@ -603,6 +558,8 @@ class CoreV2SessionFacade(
                 sid = f"v2-{uuid.uuid4().hex[:12]}"
 
             meta.setdefault("name", sid)
+            if has_in_flight_legacy_session(self, sid):
+                raise ValueError(f"session_id {sid!r} is already owned by an in-flight legacy start")
             ws_key = _workspace_key(agent_name, effective_target, caller_id)
             record = self._registry.get(sid)
             if record is None and ws_key is not None:
@@ -618,12 +575,19 @@ class CoreV2SessionFacade(
                     ):
                         await self.end_session(ex_sid, force=True)
                         conflict = self._find_active_ws_conflict(ws_key, include_legacy=True)
-                if conflict is not None and conflict[0] != sid and conflict[0] != replace_session_id:
+                if conflict is not None and (
+                    (conflict[3] and (effective_key is None or conflict[0] != sid))
+                    or (conflict[0] != sid and conflict[0] != replace_session_id)
+                ):
                     raise SessionConflictError(
                         agent_name=agent_name or "",
                         existing_session_id=conflict[0],
                     )
+                ws_counts: dict[tuple[str, ...], int] = self.__dict__.setdefault(
+                    "_reserved_ws_refcounts", {}
+                )
                 self._reserved_ws_keys[ws_key] = sid
+                ws_counts[ws_key] = ws_counts.get(ws_key, 0) + 1
                 reserved_ws_key = ws_key
                 reserved_sid = sid
 
@@ -678,7 +642,15 @@ class CoreV2SessionFacade(
                 and reserved_sid is not None
                 and self._reserved_ws_keys.get(reserved_ws_key) == reserved_sid
             ):
-                self._reserved_ws_keys.pop(reserved_ws_key, None)
+                ws_counts_fin: dict[tuple[str, ...], int] = self.__dict__.setdefault(
+                    "_reserved_ws_refcounts", {}
+                )
+                rem_ws = ws_counts_fin.get(reserved_ws_key, 1) - 1
+                if rem_ws <= 0:
+                    ws_counts_fin.pop(reserved_ws_key, None)
+                    self._reserved_ws_keys.pop(reserved_ws_key, None)
+                else:
+                    ws_counts_fin[reserved_ws_key] = rem_ws
             self._active_v2_starts -= 1
 
     def get_session(self, session_id: str, *, exact: bool = False) -> Any:
@@ -686,11 +658,12 @@ class CoreV2SessionFacade(
         if record is not None:
             return self._view_from_record(record)
         legacy_get = self._legacy.get_session
-        if exact:
-            params = inspect.signature(legacy_get).parameters
-            if "exact" in params:
-                return legacy_get(session_id, exact=True)
-        return legacy_get(session_id)
+        found = (
+            legacy_get(session_id, exact=True)
+            if exact and "exact" in inspect.signature(legacy_get).parameters
+            else legacy_get(session_id)
+        )
+        return found if found is not None else get_in_flight_legacy_session(self, session_id)
 
     def list_sessions(self) -> list[Any]:
         v2_records = self._registry.list_all()
@@ -701,7 +674,10 @@ class CoreV2SessionFacade(
             for sess in self._legacy.list_sessions()
             if getattr(sess, "session_id", None) not in v2_ids
         ]
-        return [*v2_views, *legacy_sessions]
+        seen_ids = v2_ids | {
+            str(sid) for sess in legacy_sessions if (sid := getattr(sess, "session_id", None))
+        }
+        return [*v2_views, *legacy_sessions, *list_in_flight_legacy_sessions(self, seen_ids)]
 
     async def interrupt_turn(self, session_id: str) -> Any:
         record = self._resolve_v2_record(session_id)
@@ -743,6 +719,14 @@ class CoreV2SessionFacade(
         """Resume a stopped or disconnected ``core_v2`` session, or delegate legacy IDs."""
         record = self._resolve_v2_record(session_id)
         if record is None:
+            reconciled = await resume_in_flight_legacy_session(
+                self, session_id, permission_callback, drain=drain, allow_recreate=allow_recreate,
+                owner_native_resume=owner_native_resume, acquisition_launch=acquisition_launch,
+                recovery_operation=recovery_operation, worktree_writer=worktree_writer,
+                model=model, effort=effort,
+            )
+            if reconciled is not DELEGATE_TO_LEGACY:
+                return reconciled
             legacy_kwargs: dict[str, Any] = {
                 "drain": drain,
                 "allow_recreate": allow_recreate,
@@ -786,6 +770,7 @@ class CoreV2SessionFacade(
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
+            assert_not_starting_for_stop(self, session_id)
             leg_kw: dict[str, Any] = dict(
                 force=force, reap_host=reap_host, cancel_turn=cancel_turn,
                 allow_background_recovery=allow_background_recovery, _automatic_reap=_automatic_reap,
@@ -891,6 +876,8 @@ class CoreV2SessionFacade(
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
+            if await end_in_flight_legacy_session(self, session_id, force=force):
+                return None
             return await self._legacy.end_session(session_id, force=force)
         sid = record.session_id
         async with self._turn_lock_for(sid):
@@ -930,6 +917,10 @@ class CoreV2SessionFacade(
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
+            if await end_if_idle_in_flight_legacy_session(
+                self, session_id, force=force, extra_busy_check=extra_busy_check,
+            ):
+                return None
             return await self._legacy.end_session_if_idle(
                 session_id, force=force, extra_busy_check=extra_busy_check,
             )

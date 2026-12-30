@@ -216,6 +216,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
     ) -> CoreV2SessionRecord:
         """Prepare a transport before locking, then recheck registration under ``_register_lock``."""
         from agent_bridge.session_host import far_side_v2
+        from .legacy_inflight import has_in_flight_legacy_session
 
         facade = cast("CoreV2SessionFacade", self)
         existing = facade._registry.get(sid)
@@ -223,7 +224,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
             return existing
         if facade._registry.is_ended(sid):
             raise ValueError(f"Session {sid!r} has already ended")
-        if facade._legacy.get_session(sid) is not None:
+        if facade._legacy.get_session(sid) is not None or has_in_flight_legacy_session(facade, sid):
             raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
         from .mesh_profile import prepare_mesh_profile
         from .transport_builder import build_venue_transport
@@ -240,7 +241,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 return again
             if facade._registry.is_ended(sid):
                 raise ValueError(f"Session {sid!r} has already ended")
-            if facade._legacy.get_session(sid) is not None:
+            if facade._legacy.get_session(sid) is not None or has_in_flight_legacy_session(facade, sid):
                 raise ValueError(f"session_id {sid!r} is already owned by legacy manager")
             facade._transports[sid] = transport
             return facade._registry.upsert(

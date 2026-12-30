@@ -101,17 +101,28 @@ def require_exec_hosting(target: LiveExecTarget) -> bool:
             workspace_folder=effective_dir,
         )
 
+    from ._preflight_progress import PreflightTimer
+
+    timer = PreflightTimer(getattr(target, "name", None) or target.container_id, "exec-hosting")
     context = os.environ.get(AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV)
-    if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
-        require_portable_hosting(
-            effective_target,
-            context,
-            containment_root=containment_root,
-            allow_shell_snapshot=True,
-        )
-        return True
-    require_container_hosting(effective_target, containment_root=containment_root)
-    return False
+    try:
+        with timer.stage("hosting_policy"):
+            if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
+                require_portable_hosting(
+                    effective_target,
+                    context,
+                    containment_root=containment_root,
+                    allow_shell_snapshot=True,
+                )
+                portable = True
+            else:
+                require_container_hosting(effective_target, containment_root=containment_root)
+                portable = False
+    except BaseException:
+        timer.log_summary(result="error")
+        raise
+    timer.log_summary(result="ok")
+    return portable
 
 
 def guarded_launch(
