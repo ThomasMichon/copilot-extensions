@@ -740,12 +740,24 @@ selected CLI or report the unsupported requirement, including after rollback.
 They must not silently use positional routing or replay an effectful failure
 with older syntax. No ordinary automated caller is migrated by this expansion.
 
-The status contract declares CLI transport only. `--json status` preserves every
+The status contract declares CLI transport only. Passive read and inspection
+verbs (`status`, `inspect`, `service status`, `list`, `show`,
+`potential-targets`, `sessions`, `targets`, `agents` without `--stream`,
+`agent-show`, `machines`, `live-sessions` read modes, `peek`, `presence`,
+`usage`, `session-usage`, `read`, `wait`, `result`, `feed`, `attention`,
+`pending-queue` without `--reconcile`, and `remote status`/`live-session`/
+`events`) do not auto-start or self-provision a daemon by default. When the
+service or runtime is absent, they fail fast with structured unavailable status
+(`{"status": "unavailable", "reason": "not_running|not_provisioned|unreachable|runtime_not_provisioned", "service": "agent-bridge", "ensured": false, ...}`
+under `--json`, or `[UNAVAILABLE]` on stderr in text mode) and exit 1. Pass
+`--ensure` to opt in to starting the daemon on a passive read, or `--no-ensure`
+to suppress implicit startup on an active verb; `AGENT_BRIDGE_NO_ENSURE=1`
+remains supported as a hard no-start override. `--json status` preserves every
 field of the daemon `/health` response verbatim and attaches a CLI-owned
 `serving_identity` (`schema: "agent-bridge.serving-identity"`, `version: 1`)
 block without mutating `/health` on the wire; a successful read is not a
-readiness permit. `--json service status` emits the same single JSON document
-passively (without ensuring or starting the daemon).
+readiness permit. `--json service status` (and `service status --json`) emits
+the same single JSON document passively.
 
 **`serving_identity` fields (`status --json` and `status` text):**
 

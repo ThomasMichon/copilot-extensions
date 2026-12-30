@@ -567,6 +567,7 @@ def test_remote_cli_observation_pins_host_owner_and_rechecks_registration(
     monkeypatch.setitem(sys.modules, "_observe_cli.client", SimpleNamespace(
         BridgeClientError=ValueError, BridgeConnectionError=ConnectionError,
     ))
+    load(monkeypatch, "_observe_cli.cli_ensure", BRIDGE + "cli_ensure.py")
     monkeypatch.setitem(sys.modules, "_observe_cli.bridge_listing_cli", SimpleNamespace(
         _scope=lambda _args: {"project": "demo"},
     ))
@@ -603,7 +604,7 @@ def test_remote_cli_observation_pins_host_owner_and_rechecks_registration(
     results: list[dict[str, Any]] = []
 
     def get_client(**kwargs: Any) -> Any:
-        assert kwargs == {}
+        assert kwargs == {"ensure": False}
         return client
 
     core = SimpleNamespace(

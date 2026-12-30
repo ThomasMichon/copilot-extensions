@@ -253,7 +253,9 @@ def _cmd_wait(args: argparse.Namespace) -> None:
     if bridge_observation_cli.selected(args):
         bridge_observation_cli.wait(args)
         return
-    client = core._get_client()
+    from .cli_ensure import resolve_ensure
+
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     caller_id = core._caller_id_for(args)
     selected = list(getattr(args, "attention", None) or [])
     if getattr(args, "all_attention", False):
@@ -496,12 +498,15 @@ def _cmd_read(args: argparse.Namespace) -> None:
     from . import bridge_observation_cli
     from .client import BridgeClientError, BridgeConnectionError
 
+    from .cli_ensure import resolve_ensure
+
     core = _core()
+    ensure = resolve_ensure(args, default=False)
     bridge_mode = bridge_observation_cli.selected(args)
     if bridge_mode:
-        bridge_observation_cli.read(core._get_client(), args)
+        bridge_observation_cli.read(core._get_client(ensure=ensure), args)
         return
-    client = core._get_client(ensure=False)
+    client = core._get_client(ensure=ensure)
     target = args.session_id
     from .protocol import REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION
 
@@ -540,7 +545,7 @@ def _cmd_read(args: argparse.Namespace) -> None:
         _read_retained_message(client, args, target)
         return
     caller_id = core._caller_id_for(args)
-    client = core._get_client()
+    client = core._get_client(ensure=ensure)
     renderer = core._make_renderer(args)
     session_id, follow_handle = core._resolve_read_target(client, target)
     if follow_handle and session_id is None:
@@ -623,11 +628,12 @@ def _cmd_read(args: argparse.Namespace) -> None:
 
 
 def _cmd_result(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
     from .protocol import REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION
 
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     try:
         represented = (
             client.daemon_supports(REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION)
@@ -775,11 +781,14 @@ def register_session_streaming_commands(sub: argparse._SubParsersAction[Any]) ->
     bridge_observation_cli.register(read_p)
     read_p.set_defaults(func=_cmd_read)
 
+    from .cli_ensure import add_ensure_arguments
+
     result_p = sub.add_parser("result", help="Read a bounded delegated-result snapshot without moving a cursor")
+    add_ensure_arguments(result_p, suppress_default=True)
     result_p.add_argument("session_ref", help="Session ID, ACP session ID, or authoritative worktree handle")
     result_p.add_argument("--position", help="Opaque position returned by a prior result read (incremental mode)")
     result_p.add_argument("--max-items", type=int, default=None, help="Maximum projected work items (server default: 20, maximum: 100)")
     result_p.add_argument("--max-text-chars", type=int, default=None, help="Maximum caller-content characters (server default: 6000)")
     result_p.add_argument("--expand", metavar="REF", help="Resolve an opaque event or turn detail reference")
-    result_p.add_argument("--json", action="store_true", help="Emit JSON")
+    result_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON")
     result_p.set_defaults(func=_cmd_result)

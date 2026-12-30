@@ -50,6 +50,7 @@ def _scope(args: argparse.Namespace) -> dict[str, Any]:
 
 def command(args: argparse.Namespace) -> None:
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope: dict[str, Any] = {
         **_scope(args),
@@ -67,7 +68,7 @@ def command(args: argparse.Namespace) -> None:
         scope["excluded_hosts"] = args.excluded_hosts
     if getattr(args, "archived", False):
         scope["archived"] = True
-    result = core._get_client().list_bridges(**scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
         result = {
@@ -164,11 +165,12 @@ def command(args: argparse.Namespace) -> None:
 def show(args: argparse.Namespace) -> None:
     """Inspect one conversation through the same inventory and project scope as list."""
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope = _scope(args)
     if getattr(args, "hosts", None):
         scope["hosts"] = args.hosts
-    result = core._get_client().resolve_bridge(args.target, **scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).resolve_bridge(args.target, **scope)
     if args.json:
         core._json_out(result)
         return
@@ -191,9 +193,10 @@ def show(args: argparse.Namespace) -> None:
 def potential_targets(args: argparse.Namespace) -> None:
     """Potential placements are not conversation handles or allocation permission."""
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope = _scope(args)
-    result = core._get_client().list_potential_targets(**scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).list_potential_targets(**scope)
     if args.json:
         core._json_out(result)
         return
@@ -228,8 +231,11 @@ result cannot establish absence.
 
 
 def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    from .cli_ensure import add_ensure_arguments
+
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="Output in JSON format")
+    add_ensure_arguments(parser, suppress_default=True)
     parser.add_argument(
         "--project", "-p", dest="project", metavar="REPO", default=argparse.SUPPRESS,
         help="Scope to project REPO instead of the current directory's project",
