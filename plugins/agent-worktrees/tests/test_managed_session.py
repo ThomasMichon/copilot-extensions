@@ -326,7 +326,7 @@ def qualify_complete_native_entry(
     instrumented["post-tool-hook.ps1"] = instrument_native_transport(instrumented["post-tool-hook.ps1"])
     for filename, name, parameters, phase in (
         ("managed-session.ps1", "Test-PreparedManagedWorktreesSession",
-         "[Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts",
+         "[Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts, [object]$DecodedEvent",
          "admission"),
         ("pre-tool-hook.ps1", "Test-NativePreToolRead",
          "[object]$Payload, [bool]$PreparedMembership = $false", "read-proof"),
@@ -2781,7 +2781,7 @@ def qualify_registered_file_local_write(
         admission.write_text(
             admission.read_text(encoding="utf-8")
             + "\nfunction Test-PreparedManagedWorktreesSession {\n"
-            "    param([string]$Raw, [ref]$Facts)\n"
+            "    param([string]$Raw, [ref]$Facts, [object]$DecodedEvent)\n"
             "    return $false\n}\n",
             encoding="utf-8",
         )
