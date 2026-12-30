@@ -8,7 +8,6 @@ import os
 import select
 import stat
 import sys
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -18,11 +17,10 @@ log = logging.getLogger("agent-containers")
 
 _PROGRESS_ENV = "AGENT_CONTAINERS_PREFLIGHT_PROGRESS"
 _DEFAULT_SLOW_STAGE_S = 2.0
-_PIPE_WRITE_BUDGET_S = 0.05
 
 
 def _write_progress_bounded(stream: TextIO, line: str) -> None:
-    """Write one progress line without blocking indefinitely on an unread pipe."""
+    """Write one progress line without ever blocking on an unread pipe or spawning threads."""
     fd: int | None = None
     try:
         fd = stream.fileno()
@@ -36,27 +34,28 @@ def _write_progress_bounded(stream: TextIO, line: str) -> None:
         except OSError:
             is_pipe = False
 
-    if is_pipe and fd is not None and sys.platform != "win32":
+    if is_pipe:
+        if sys.platform == "win32" or fd is None:
+            # Windows lacks non-blocking anonymous-pipe readiness probes; skip unread
+            # pipes rather than risking a blocked thread holding stderr's lock.
+            return
         try:
             _, writable, _ = select.select([], [fd], [], 0.0)
         except (OSError, ValueError):
             return
         if not writable:
             return
-
-    def _do_write() -> None:
         try:
-            stream.write(line)
-            stream.flush()
+            os.write(fd, line.encode("utf-8", errors="replace"))
         except OSError:
             pass
-
-    if is_pipe:
-        worker = threading.Thread(target=_do_write, daemon=True)
-        worker.start()
-        worker.join(_PIPE_WRITE_BUDGET_S)
         return
-    _do_write()
+
+    try:
+        stream.write(line)
+        stream.flush()
+    except OSError:
+        pass
 
 
 class PreflightTimer:

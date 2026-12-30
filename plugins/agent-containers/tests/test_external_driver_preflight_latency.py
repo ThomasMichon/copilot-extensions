@@ -268,34 +268,31 @@ def test_preflight_timer_emits_bounded_stderr_progress_without_touching_stdout(
     assert any("Container preflight timing: op=exec target=example-1" in rec.message for rec in caplog.records)
 
 
+@pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_preflight_timer_does_not_block_on_stalled_pipe_stderr(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, platform: str,
 ) -> None:
+    import os as os_mod
     import stat as stat_mod
-    import threading
 
-    from agent_containers import _preflight_progress
-
-    unblock = threading.Event()
+    writes: list[str] = []
 
     class _StalledPipeStream:
         def fileno(self) -> int:
             return 99
 
-        def write(self, _data: str) -> int:
-            unblock.wait(timeout=5.0)
-            return len(_data)
+        def write(self, data: str) -> int:
+            writes.append(data)
+            raise AssertionError("must not issue blocking write to unread/full pipe")
 
         def flush(self) -> None:
             return None
 
-    import os as os_mod
-
     orig_fstat = os_mod.fstat
     fake_stat = type("_Stat", (), {"st_mode": stat_mod.S_IFIFO | 0o600})()
+    monkeypatch.setattr("sys.platform", platform)
     monkeypatch.setattr("os.fstat", lambda fd: fake_stat if fd == 99 else orig_fstat(fd))
     monkeypatch.setattr("select.select", lambda _r, _w, _x, _t: ([], [], []))
-    monkeypatch.setattr(_preflight_progress, "_PIPE_WRITE_BUDGET_S", 0.05)
 
     timer = PreflightTimer(
         "example-1",
@@ -304,10 +301,7 @@ def test_preflight_timer_does_not_block_on_stalled_pipe_stderr(
         slow_stage_s=0.0,
         stream=_StalledPipeStream(),  # type: ignore[arg-type]
     )
-    t0 = time.monotonic()
     with timer.stage("lookup"):
         pass
-    elapsed = time.monotonic() - t0
-    unblock.set()
-    assert elapsed < 1.0
+    assert writes == []
 
