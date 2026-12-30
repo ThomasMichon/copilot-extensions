@@ -87,18 +87,8 @@ def _selected_runtime_root(home: Path) -> Path | None:
 def _lock_matches_context(lock: Payload, home: Path) -> bool:
     context = _selected_registry_context(home)
     if context is None:
-        return not (
-            str(lock.get("installReceipt") or "").strip()
-            or str(lock.get("marketplaceId") or "").strip()
-        )
-    return (
-        str(lock.get("installReceipt") or "").strip()
-        == str(context.get("installReceipt") or "").strip()
-        and str(lock.get("marketplaceId") or "").strip()
-        == str(context.get("marketplaceId") or "").strip()
-        and str(lock.get("pluginRoot") or "").strip()
-        == str(context.get("pluginRoot") or "").strip()
-    )
+        return not (str(lock.get("installReceipt") or "").strip() or str(lock.get("marketplaceId") or "").strip())
+    return all(str(lock.get(k) or "").strip() == str(context.get(k) or "").strip() for k in ("installReceipt", "marketplaceId", "pluginRoot"))
 
 
 _NATIVE_TOOL_CAPABILITY = "native-tool-policy-v1"
@@ -160,50 +150,25 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
     address = str(endpoint.get("hook_endpoint") or "")
     host, sep, port_text = address.rpartition(":")
     token = endpoint.get("hook_token")
-    if not sep or host != "127.0.0.1" or not port_text.isdigit():
+    if not sep or host != "127.0.0.1" or not port_text.isdigit() or not isinstance(token, str) or not token:
         return None
-    if not isinstance(token, str) or not token:
-        return None
-    timeout = (
-        _SESSION_START_TIMEOUT_S
-        if kind == "sessionStart"
-        else _SESSION_END_TIMEOUT_S
-        if kind == "sessionEnd"
-        else _CONNECT_TIMEOUT_S
-    )
-    decision_timeout = (
-        _SESSION_START_DECISION_S
-        if kind == "sessionStart"
-        else timeout
-    )
-    fields: Payload = {
-        "version": 1,
-        "token": token,
-        "kind": kind,
-        "payload": payload,
-        "deadline": time.time() + decision_timeout,
-    }
+    timeout = _SESSION_START_TIMEOUT_S if kind == "sessionStart" else (_SESSION_END_TIMEOUT_S if kind == "sessionEnd" else _CONNECT_TIMEOUT_S)
+    decision_timeout = _SESSION_START_DECISION_S if kind == "sessionStart" else timeout
+    fields: Payload = {"version": 1, "token": token, "kind": kind, "payload": payload, "deadline": time.time() + decision_timeout}
     native = _native_tool_transport() and kind in {"preToolUse", "postToolUse"}
     if native:
-        generation = endpoint.get("hook_generation")
-        capabilities = endpoint.get("hook_capabilities")
-        if (
-            not isinstance(generation, str) or not generation
-            or not isinstance(capabilities, list) or _NATIVE_TOOL_CAPABILITY not in capabilities
-        ):
+        generation, capabilities = endpoint.get("hook_generation"), endpoint.get("hook_capabilities")
+        if not isinstance(generation, str) or not generation or not isinstance(capabilities, list) or _NATIVE_TOOL_CAPABILITY not in capabilities:
             return None
         fields["hook_generation"] = generation
         fields["payload"] = _native_tool_payload(kind, payload)
     request = json.dumps(fields, separators=(",", ":")).encode("utf-8") + b"\n"
     if native and len(request) > (2 * 1024 * 1024 if kind == "preToolUse" else _MAX_RESPONSE):
         return None
-    # Only an unanswered post event can have applied an effect a fallback would repeat.
     import socket
     sent = False
     try:
-        with socket.create_connection(
-            (host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)
-        ) as conn:
+        with socket.create_connection((host, int(port_text)), timeout=min(_CONNECT_TIMEOUT_S, timeout)) as conn:
             conn.settimeout(timeout)
             conn.sendall(request)
             sent = kind == "postToolUse"
@@ -229,32 +194,23 @@ def _request(kind: str, payload: Payload, home: Path) -> Payload | None:
             raise _DeliveryUnconfirmed from None
         return None
     if isinstance(value, dict) and value.get("version") == 1 and value.get("fallback") is True:
-        # An explicit refusal proves the resident did not evaluate the event.
         return None
     if not isinstance(value, dict) or value.get("version") != 1 or (native and (
-        not isinstance(value.get("capabilities"), list)
-        or _NATIVE_TOOL_CAPABILITY not in value["capabilities"]
+        not isinstance(value.get("capabilities"), list) or _NATIVE_TOOL_CAPABILITY not in value["capabilities"]
         or not isinstance(value.get("result"), dict)
-        or kind == "postToolUse"
-        and not isinstance(value["result"].get("additionalContext", ""), str)
+        or (kind == "postToolUse" and not isinstance(value["result"].get("additionalContext", ""), str))
     )):
         if sent:
             raise _DeliveryUnconfirmed
         return None
-    if lifecycle and not lifecycle.admitted(
-        kind, source_aware, value.get("capabilities"), preflight=False,
-    ):
+    if lifecycle and not lifecycle.admitted(kind, source_aware, value.get("capabilities"), preflight=False):
         return cast(Payload, lifecycle.unavailable(kind)) if source_aware or kind == "sessionEnd" else None
     result = value.get("result")
     return result if isinstance(result, dict) else {}
 
 def _plugin_version() -> str:
     try:
-        value = json.loads(
-            (Path(__file__).resolve().parents[1] / "plugin.json").read_text(
-                encoding="utf-8"
-            )
-        )
+        value = json.loads((Path(__file__).resolve().parents[1] / "plugin.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError, TypeError):
         runtime = _selected_runtime_root(Path.home())
         if runtime is None:
@@ -305,24 +261,12 @@ _POST_TOOL_ENV_KEYS = ("AGENT_WORKTREES_NUDGE", "AGENT_WORKTREES_AGENDA_NUDGE",
 
 
 def _enrich_post_tool_payload(payload: Payload) -> Payload:
-    """Forward this session's nudge switches; the resident's env is not ours."""
-    env = {key: os.environ[key] for key in _POST_TOOL_ENV_KEYS if key in os.environ}
-    return {**payload, "_agentWorktrees": {"environment": env}}
+    return {**payload, "_agentWorktrees": {"environment": {k: os.environ[k] for k in _POST_TOOL_ENV_KEYS if k in os.environ}}}
 
 
 def _enrich_session_end_payload(payload: Payload) -> Payload:
-    return {
-        **payload,
-        "_agentWorktrees": {
-            "nativeSource": _capture_native_source(),
-            "environment": {
-                key: os.environ[key] for key in (
-                    "AGENT_WORKTREES_BIND_PROJECT", "AGENT_WORKTREES_BIND_WORKTREE_ID",
-                    "AGENT_WORKTREES_BIND_SESSION_ID",
-                ) if key in os.environ
-            },
-        },
-    }
+    keys = ("AGENT_WORKTREES_BIND_PROJECT", "AGENT_WORKTREES_BIND_WORKTREE_ID", "AGENT_WORKTREES_BIND_SESSION_ID")
+    return {**payload, "_agentWorktrees": {"nativeSource": _capture_native_source(), "environment": {k: os.environ[k] for k in keys if k in os.environ}}}
 
 
 def _source_aware_lifecycle(payload: Payload) -> bool:
@@ -331,7 +275,6 @@ def _source_aware_lifecycle(payload: Payload) -> bool:
 
 
 def _probe_terminal() -> Payload:
-    """Best-effort terminal facts from the deployed probe; never raises."""
     try:
         probe = _load_sibling("terminal_probe.py")
         return cast(Payload, probe.probe()) if probe is not None else {}
@@ -347,39 +290,24 @@ def _read_bounded_text(path: Path, limit: int = _MAX_RESPONSE) -> str | None:
     return cast(str | None, _rt().read_bounded_text(path, limit=limit))
 
 
-def _snapshot_context(
-    payload: Payload, home: Path, *, snapshot_name: str,
-) -> str:
+def _snapshot_context(payload: Payload, home: Path, *, snapshot_name: str) -> str:
     launch_key = _session_launch_key(payload)
-    if not launch_key:
-        return ""
-    runtime = _selected_runtime_root(home)
+    runtime = _selected_runtime_root(home) if launch_key else None
     if runtime is None:
         return ""
     root = runtime / ".session-context"
-    json_path = root / f"{snapshot_name}-{launch_key}.json"
     try:
-        raw = _read_bounded_text(json_path)
+        raw = _read_bounded_text(root / f"{snapshot_name}-{launch_key}.json")
         state = json.loads(raw) if raw is not None else None
-        if (
-            isinstance(state, dict)
-            and state.get("launchKey") == launch_key
-            and isinstance(state.get("output"), str)
-        ):
+        if isinstance(state, dict) and state.get("launchKey") == launch_key and isinstance(state.get("output"), str):
             return cast(str, _rt().additional_context(state["output"]))
     except (OSError, UnicodeError, ValueError, TypeError):
         pass
-
-    legacy_path = root / f"{snapshot_name}-{launch_key}"
-    raw = _read_bounded_text(legacy_path)
+    raw = _read_bounded_text(root / f"{snapshot_name}-{launch_key}")
     if raw is None:
         return ""
     stored_key, separator, output = raw.partition("\n")
-    return (
-        cast(str, _rt().additional_context(output))
-        if separator and stored_key == launch_key
-        else ""
-    )
+    return cast(str, _rt().additional_context(output)) if separator and stored_key == launch_key else ""
 
 
 def _registration_context(payload: Payload, home: Path) -> str:
@@ -770,11 +698,8 @@ def _fallback_pre(
 
 def _fallback_post(payload: Payload, home: Path) -> Payload:
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
-        return {"_stderr": (
-            "agent-worktrees postToolUse: selected installation resident unavailable; "
-            "completion is unconfirmed; no legacy fallback was run\n"
-        )}
-    contexts = []
+        return {"_stderr": "agent-worktrees postToolUse: selected installation resident unavailable; completion is unconfirmed; no legacy fallback was run\n"}
+    contexts: list[str] = []
     nudge = _load_sibling("nudge_status.py")
     tracking_lookup = None
     find_tracking = getattr(nudge, "_find_tracking_yaml", None)
@@ -792,31 +717,19 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
             if key not in records:
                 found = session_bound(payload, raw_cwd, home, state_home=state_home) if callable(session_bound) else None
                 match = cast(tuple[str, Path] | None, found if found is not None else find_tracking(cwd, state_home))
-                # A miss can hide a transient resolution failure; let the other reminder retry.
                 if match is None:
                     return None
                 records[key] = match
             return records[key]
 
-    if nudge is not None:
-        try:
-            text = nudge.decide(payload, home=home, tracking_lookup=tracking_lookup)
-            if text:
-                contexts.append(text)
-        except Exception:
-            pass
-    binding = _load_sibling("bind_nudge.py")
-    if binding is not None:
-        try:
-            text = binding.decide(payload, home=home, tracking_lookup=tracking_lookup)
-            if text:
-                contexts.append(text)
-        except Exception:
-            pass
-    return (
-        {"additionalContext": "\n\n".join(contexts)}
-        if contexts else {}
-    )
+    for mod in (nudge, _load_sibling("bind_nudge.py")):
+        if mod is not None:
+            try:
+                if text := mod.decide(payload, home=home, tracking_lookup=tracking_lookup):
+                    contexts.append(text)
+            except Exception:
+                pass
+    return {"additionalContext": "\n\n".join(contexts)} if contexts else {}
 
 
 def _managed_session_admitted(payload: object, home: Path | None = None) -> bool:
