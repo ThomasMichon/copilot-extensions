@@ -33,7 +33,7 @@ from typing import Any
 import yaml
 
 from . import _peer_launch
-from ._invoke import fleet_repository
+from ._invoke import fleet_repository, runtime_root
 from .inference import NativeInferenceConfig
 from .private_state import ensure_private_dir
 
@@ -41,11 +41,7 @@ log = logging.getLogger("agent-containers")
 
 
 def _runtime_home() -> Path:
-    override = os.environ.get("AGENT_CONTAINERS_HOME", "").strip()
-    if override:
-        return Path(os.path.abspath(Path(override).expanduser()))
-    _legacy = ".agent-containers"  # marketplace-isolation: allow legacy compatibility root
-    return Path(os.path.abspath(Path.home() / _legacy))
+    return runtime_root()
 
 
 # Canonical runtime paths.
