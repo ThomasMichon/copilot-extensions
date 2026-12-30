@@ -80,6 +80,8 @@ def _ordinary(path: Path) -> None:
 
 
 def _win_lock_op(fd: int, unlock: bool) -> bool:
+    if sys.platform != "win32":
+        raise OSError("Windows lock operation requires win32")
     import ctypes
     import msvcrt
     from ctypes import wintypes

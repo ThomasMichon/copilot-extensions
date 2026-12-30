@@ -253,8 +253,8 @@ def extract_application(
             except (*compatibility_errors, RuntimeError):
                 pass
         preparation._remaining(deadline)
+        unchanged()
         if exported is None:
-            unchanged()
             # Closed-wheel Source retains legacy development metadata without building it.
             preparation._extract_archive(archive, destination, deadline=deadline)
             unchanged()
