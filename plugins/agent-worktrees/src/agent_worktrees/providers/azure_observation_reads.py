@@ -164,7 +164,10 @@ def _validate_no_content_response(response: Any) -> None:
         else ([headers.get("Content-Length")] if headers.get("Content-Length") is not None else [])
     )
     for raw_length in raw_lengths:
-        if not isinstance(raw_length, str) or not raw_length.strip().isdigit() or int(raw_length.strip()) != 0:
+        if not isinstance(raw_length, str):
+            raise ProviderError("ADO observation returned unexpected content for HTTP 204")
+        stripped = raw_length.strip()
+        if not stripped or not all(ch == "0" for ch in stripped):
             raise ProviderError("ADO observation returned unexpected content for HTTP 204")
     if response.read(1):
         raise ProviderError("ADO observation returned unexpected content for HTTP 204")

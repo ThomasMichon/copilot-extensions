@@ -258,6 +258,7 @@ def test_http_204_absent_timeline_retains_evidence_surfaces_validation_errors_an
 @pytest.mark.parametrize(("body", "headers"), [
     (b"", {"Content-Length": "4"}),
     (b"", {"Content-Length": "not-a-number"}),
+    (b"", {"Content-Length": "\u00b2"}),
     (b"", {"Transfer-Encoding": "chunked"}),
     (b"", {"x-ms-continuationtoken": "next-page"}),
     (b" ", {}),
