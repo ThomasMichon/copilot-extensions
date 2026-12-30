@@ -311,7 +311,6 @@ def validate_wheel_sources(
         if {name for name in payload - installed_data.keys() if name.endswith(".py")} != required_python:
             raise PromotionArtifactError("wheel Python member set differs from candidate source")
         ok_parents: dict[tuple[Path, Path], bool] = {}
-        to_hash: list[tuple[str, Path]] = []
         for name in payload:
             path = installed_data.get(name, injected.get(name, base / name))
             if os.name == "nt":
@@ -324,16 +323,8 @@ def validate_wheel_sources(
             pkey = (path.parent, bound)
             if pkey not in ok_parents:
                 ok_parents[pkey] = path.parent.resolve().is_relative_to(bound)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey]:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey] or _digest(path) != hashes[name]:
                 raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
-            to_hash.append((name, path))
-        from contextlib import closing
-        from installer_wheel_inputs import _inspect_row_list
-
-        with closing(_inspect_row_list(to_hash, lambda item: _digest(item[1]))) as hashed:
-            for (name, _path), dig in hashed:
-                if dig != hashes[name]:
-                    raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
         package_data = settings.get("package-data", {})
         if not isinstance(package_data, dict) or settings.get("exclude-package-data"):
             raise PromotionArtifactError("invalid wheel package-data configuration")

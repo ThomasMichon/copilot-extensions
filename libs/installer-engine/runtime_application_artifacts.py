@@ -139,10 +139,11 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
                 rel = path.relative_to(slot).as_posix()
                 if entry.is_dir(follow_symlinks=False):
                     value = _state(path, deadline, _parent_verified=True)
+                    if value["kind"] != "directory":
+                        raise RuntimeError("application artifact changed type during inspection")
                     entries[rel] = value
-                    if value["kind"] == "directory":
-                        dir_ids[path] = (value["device"], value["inode"])
-                        walk(path)
+                    dir_ids[path] = (value["device"], value["inode"])
+                    walk(path)
                 else:
                     pending.append((rel, path))
 
@@ -155,6 +156,8 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
     )
     with closing(rows):
         for (rel, _path), value in rows:
+            if value["kind"] == "directory":
+                raise RuntimeError("application artifact changed type during inspection")
             entries[rel] = value
             total += value["size"]
             if total > _MAX_TREE_BYTES:

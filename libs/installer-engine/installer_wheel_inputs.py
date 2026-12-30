@@ -17,7 +17,7 @@ import stat
 import struct
 import time
 from types import MappingProxyType
-from typing import Any, BinaryIO, Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Generator, Iterator, Mapping
 import zipfile
 import zlib
 
@@ -83,7 +83,7 @@ class InspectedWheel:
         return getattr(self.facts, name)
 
 
-def _inspect_row_list(rows: list[Any], fn: Callable[[Any], Any]) -> Iterator[tuple[Any, Any]]:
+def _inspect_row_list(rows: list[Any], fn: Callable[[Any], Any]) -> Generator[tuple[Any, Any], None, None]:
     if len(rows) <= 1:
         for r in rows:
             yield r, fn(r)
