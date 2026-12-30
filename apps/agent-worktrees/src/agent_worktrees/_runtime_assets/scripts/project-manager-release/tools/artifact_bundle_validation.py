@@ -148,7 +148,7 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
                 validate_source_binding(manifest, candidate_root)
             for wheel in wheels:
                 digest = hashlib.sha256()
-                with tempfile.TemporaryFile() as archive:
+                with tempfile.SpooledTemporaryFile(max_size=32 << 20) as archive:
                     with bundle.open(wheel["filename"]) as stream:
                         for chunk in iter(lambda: stream.read(1 << 20), b""):
                             digest.update(chunk)
@@ -156,12 +156,8 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
                     if f"sha256:{digest.hexdigest()}" != wheel["sha256"]:
                         raise PromotionArtifactError(f"{path.name}: wheel digest mismatch")
                     archive.seek(0)
-                    if sys.platform == "win32":
-                        wheel_archive = cast(BinaryIO, archive)
-                    else:
-                        wheel_archive = archive
                     validate_wheel(
-                        wheel_archive, wheel,
+                        cast(BinaryIO, archive), wheel,
                         source_dir=candidate_root / wheel["source"] if candidate_root is not None else None,
                         component=(
                             next((key for key, source in COMPONENTS.items() if source == wheel["source"]), None)
@@ -281,31 +277,27 @@ def validate_wheel_sources(
             ) for value in includes)
         ) or where == ["."] and includes is None:
             raise PromotionArtifactError("unsupported wheel source discovery configuration")
+        r_src, r_cand = source_dir.resolve(), candidate_root.resolve() if candidate_root is not None else None
         if modules is not None:
             if not isinstance(modules, list) or any(
                 not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
                 for name in modules
             ) or packages:
                 raise PromotionArtifactError("unsupported wheel source module layout")
-            base = source_dir
-            required_python = {name + ".py" for name in modules}
+            base, required_python = source_dir, {name + ".py" for name in modules}
         else:
             base = source_dir / where[0]
-            if not base.resolve().is_relative_to(source_dir.resolve()) or base.is_symlink():
+            if not base.resolve().is_relative_to(r_src) or base.is_symlink():
                 raise PromotionArtifactError("wheel source root escapes candidate")
-            required_python = {
-                path.relative_to(base).as_posix() for path in base.rglob("*.py")
-                if not any(
-                    part in ("__pycache__", "build", "dist") or part.endswith(".egg-info")
-                    for part in path.relative_to(base).parts
-                )
-                and (includes is None or (
-                    path.relative_to(base).parent.parts
-                    and any(fnmatchcase(
-                        ".".join(path.relative_to(base).parent.parts), pattern,
-                    ) for pattern in includes)
-                ))
-            }
+            required_python, base_str = set(), os.fspath(base)
+            for dp, dn, fns in os.walk(base_str, followlinks=False):
+                dn[:] = [d for d in dn if d not in ("__pycache__", "build", "dist") and not d.endswith(".egg-info")]
+                rd = "" if dp == base_str else os.path.relpath(dp, base_str).replace("\\", "/")
+                if includes is not None and (not rd or not any(fnmatchcase(rd.replace("/", "."), p) for p in includes)):
+                    continue
+                for fn in fns:
+                    if fn.endswith(".py"):
+                        required_python.add(f"{rd}/{fn}" if rd else fn)
             required_python.update(name for name in injected if name.endswith(".py"))
         if settings.get("package-dir", {"": str(base.relative_to(source_dir))}) != {
             "": str(base.relative_to(source_dir)),
@@ -318,18 +310,20 @@ def validate_wheel_sources(
         payload = {name for name in hashes if not name.startswith(prefix)}
         if {name for name in payload - installed_data.keys() if name.endswith(".py")} != required_python:
             raise PromotionArtifactError("wheel Python member set differs from candidate source")
+        ok_parents: dict[tuple[Path, Path], bool] = {}
         for name in payload:
             path = installed_data.get(name, injected.get(name, base / name))
             if os.name == "nt":
-                # Extended-length (\\?\) roots disable Win32's lexical ".." folding.
                 path = Path(os.path.normpath(path))
-            if (
-                not path.resolve().is_relative_to(
-                    candidate_root.resolve()
-                    if name in injected and candidate_root is not None else source_dir.resolve()
-                )
-                or not path.is_file() or path.is_symlink() or _digest(path) != hashes[name]
-            ):
+            bound = r_cand if name in injected and r_cand is not None else r_src
+            try:
+                info = path.lstat()
+            except OSError:
+                raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
+            pkey = (path.parent, bound)
+            if pkey not in ok_parents:
+                ok_parents[pkey] = path.parent.resolve().is_relative_to(bound)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey] or _digest(path) != hashes[name]:
                 raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
         package_data = settings.get("package-data", {})
         if not isinstance(package_data, dict) or settings.get("exclude-package-data"):

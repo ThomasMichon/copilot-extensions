@@ -28,7 +28,7 @@ sys.path[:0] = [
 
 import _local_promoted_footprint_fs as _local_fs
 import artifact_release_discovery as discovery
-from artifact_attestation import verify_attestation_subject
+from artifact_attestation import _run_win_serialized, verify_attestation_subject
 import local_install_profile as profiles
 import local_install_source as source
 from promotion_source_history import PIPELINE_STATE_PATH
@@ -469,7 +469,7 @@ _STRIP_GH_ENV = frozenset(
 
 
 def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
-    lock, resolved, direct = threading.Lock(), [False], ["", ""]
+    lock, attest_lock, resolved, direct = threading.Lock(), threading.Lock(), [False], ["", ""]
     scoped = len(command) >= 6 and command[-5:-2] == ["repos", "gh", "--require-account"] and command[-1] == "--"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -504,7 +504,11 @@ def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
             env = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
             cmd = [*command, *argv]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)
+            res = (
+                _run_win_serialized(attest_lock, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+                if os.name == "nt" and argv[:1] == ["attestation"]
+                else subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)
+            )
         except FileNotFoundError as e:
             raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from e
         if tok and res.returncode:

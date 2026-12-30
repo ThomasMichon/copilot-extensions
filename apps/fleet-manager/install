@@ -11,6 +11,7 @@ if [ -z "${UV_CACHE_DIR:-}" ]; then
 fi
 _slot_posix="$slot"
 _compile_arg=--compile-bytecode
+if [ -f "$_slot_posix/.venv/pyvenv.cfg" ]; then _compile_arg=""; fi
 _pycache=""
 _slot_parent=$(basename -- "$(dirname -- "$_slot_posix")")
 case "$_slot_parent" in

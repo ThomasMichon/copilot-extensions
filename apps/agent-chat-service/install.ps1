@@ -93,7 +93,7 @@ try {
     }
 } catch { $pycache = '' }
 if ($pycache) { $env:PYTHONPYCACHEPREFIX = $pycache }
-$compileArgs = @(if ([IO.Path]::DirectorySeparatorChar -ne [char]'\' -or $slot.Length -lt 220) { '--compile-bytecode' })
+$compileArgs = @(if (([IO.Path]::DirectorySeparatorChar -ne [char]'\' -or $slot.Length -lt 220) -and -not (Test-Path (Join-Path $slot '.venv\pyvenv.cfg'))) { '--compile-bytecode' })
 $ErrorActionPreference = 'Continue'
 # launcher-capability: pipeline-input/v1
 if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {

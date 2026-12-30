@@ -239,8 +239,20 @@ def _git_archive(checkout: Path, commit: str, *, deadline: float | None = None) 
     return bytes(result.stdout)
 
 
-def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
-    resolved_dest = dest.resolve()
+def _parse_tar_entries(archive_bytes: bytes) -> tuple[set[Path], dict[Path, tuple[bytes, bool]]]:
+    """Validate and extract regular files and directories from a tar archive in memory."""
+    dirs: set[Path] = set()
+    files: dict[Path, tuple[bytes, bool]] = {}
+    dir_keys: set[str] = set()
+    file_keys: set[str] = set()
+
+    def _add_dir(rel_dir: Path, raw: str) -> None:
+        key = rel_dir.as_posix().casefold()
+        if key in file_keys:
+            raise ValueError(f"Conflicting tar member path in main-marketplace archive: {raw!r}")
+        dir_keys.add(key)
+        dirs.add(rel_dir)
+
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
         for member in tf.getmembers():
             if member.pax_headers and member.type == tarfile.XGLTYPE:
@@ -250,28 +262,132 @@ def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
                 raw_name = raw_name[2:]
             if not raw_name or raw_name == ".":
                 continue
-            posix = PurePosixPath(raw_name)
-            if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
+            if "\\" in raw_name or "\0" in raw_name:
                 raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
-            out_path = resolved_dest.joinpath(*posix.parts)
-            if not Path(os.path.normpath(out_path)).is_relative_to(resolved_dest):
-                raise ValueError(f"Tar member escapes staging directory: {member.name!r}")
+            posix = PurePosixPath(raw_name)
+            if (
+                posix.is_absolute()
+                or any(part in {"", ".", ".."} or ":" in part for part in posix.parts)
+            ):
+                raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
+            rel = Path(*posix.parts)
             if member.isdir():
-                out_path.mkdir(parents=True, exist_ok=True)
+                _add_dir(rel, member.name)
+                for parent in rel.parents:
+                    if parent != Path("."):
+                        _add_dir(parent, member.name)
             elif member.isfile():
-                out_path.parent.mkdir(parents=True, exist_ok=True)
+                for parent in rel.parents:
+                    if parent != Path("."):
+                        _add_dir(parent, member.name)
+                fkey = rel.as_posix().casefold()
+                if fkey in dir_keys or fkey in file_keys:
+                    raise ValueError(f"Conflicting tar member path in main-marketplace archive: {member.name!r}")
+                file_keys.add(fkey)
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise ValueError(f"Unreadable tar member: {member.name!r}")
                 with extracted:
                     data = extracted.read()
-                out_path.write_bytes(data)
-                if os.name != "nt" and (member.mode & 0o111):
-                    out_path.chmod(0o755)
+                files[rel] = (data, os.name != "nt" and bool(member.mode & 0o111))
             else:
                 raise ValueError(
                     f"Unsupported non-regular tar member in main-marketplace archive: {member.name!r}"
                 )
+    return dirs, files
+
+
+def _validate_marketplace_entries(
+    dirs: set[Path], files: dict[Path, tuple[bytes, bool]],
+) -> None:
+    """Validate extracted marketplace tar entries in memory using the same rules as _validate_marketplace_directory."""
+    if Path(".changefiles") in dirs or Path(".changefiles") in files or any(
+        p.parts and p.parts[0] == ".changefiles" for p in (*dirs, *files)
+    ):
+        raise promoted_footprint.PromotedFootprintError(
+            "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
+        )
+    manifest_key = next(
+        (Path(*PurePosixPath(rel).parts) for rel in promoted_footprint._MARKETPLACE_JSON_CANDIDATES
+         if Path(*PurePosixPath(rel).parts) in files or Path(*PurePosixPath(rel).parts) in dirs),
+        None,
+    )
+    if manifest_key is None:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace directory is missing marketplace.json"
+        )
+    if manifest_key not in files:
+        raise promoted_footprint.PromotedFootprintError(
+            f"marketplace.json must be an ordinary regular file: {manifest_key}"
+        )
+    raw_manifest = files[manifest_key][0]
+    if len(raw_manifest) > promoted_footprint.MAX_METADATA_BYTES:
+        raise promoted_footprint.PromotedFootprintError(
+            "marketplace.json exceeds its 1 MiB metadata budget"
+        )
+    try:
+        parsed = json.loads(
+            raw_manifest.decode("utf-8"),
+            object_pairs_hook=promoted_footprint._unique_object_pairs,
+        )
+    except (UnicodeError, ValueError) as exc:
+        raise promoted_footprint.PromotedFootprintError(
+            f"Promoted-footprint marketplace.json is invalid JSON: {exc}"
+        ) from exc
+    plugins = parsed.get("plugins") if isinstance(parsed, dict) else None
+    if not isinstance(plugins, list) or not plugins:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace.json must declare a non-empty plugins list"
+        )
+    for index, entry in enumerate(plugins):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugins[{index}] is malformed"
+            )
+        raw_source = entry.get("source")
+        if (
+            not isinstance(raw_source, str) or not raw_source or raw_source != raw_source.strip()
+            or raw_source.startswith(("/", "\\")) or "\\" in raw_source or ":" in raw_source
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} lacks a valid relative source"
+            )
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} escapes marketplace root"
+            )
+        plugin_rel = Path(*parts)
+        if plugin_rel not in dirs:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace is missing plugin directory for {entry['name']!r}"
+            )
+        if not any(
+            plugin_rel.joinpath(*PurePosixPath(rel).parts) in files
+            for rel in promoted_footprint._PLUGIN_JSON_CANDIDATES
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace plugin {entry['name']!r} is missing plugin.json"
+            )
+
+
+def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
+    resolved_dest = dest.resolve()
+    dirs, files = _parse_tar_entries(archive_bytes)
+    for rel_dir in sorted(dirs):
+        out_dir = resolved_dest / rel_dir
+        if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dest):
+            raise ValueError(f"Tar member escapes staging directory: {rel_dir!r}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+    for rel_file, (data, executable) in files.items():
+        out_path = resolved_dest / rel_file
+        if not Path(os.path.normpath(out_path)).is_relative_to(resolved_dest):
+            raise ValueError(f"Tar member escapes staging directory: {rel_file!r}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(data)
+        if executable and os.name != "nt":
+            out_path.chmod(0o755)
 
 
 def _retry_win_op(op: Any, *, deadline: float | None = None) -> None:
@@ -351,16 +467,14 @@ def _raise_walk_error(error: OSError) -> None:
 _SYNC_WORKERS = 8
 
 
-def _sync_one_file(
-    src_file: Path, dst_file: Path, *, deadline: float | None = None,
+def _sync_one_bytes(
+    data: bytes, executable: bool, dst_file: Path, *, deadline: float | None = None,
     cancel: threading.Event | None = None,
 ) -> None:
     if cancel is not None and cancel.is_set():
         return
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError(f"Timed out syncing main-marketplace file: {dst_file.name}")
-    data = src_file.read_bytes()
-    executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
     try:
         dst_info = dst_file.lstat()
     except FileNotFoundError:
@@ -382,52 +496,53 @@ def _sync_one_file(
     _write_atomic(dst_file, data, executable=executable, deadline=deadline)
 
 
-def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) -> None:
-    """Mirror ``src`` over ``dst`` atomically and durably per file with zero missing-directory window."""
-    src_files: set[Path] = set()
-    src_dirs: set[Path] = set()
-    pairs: list[tuple[Path, Path]] = []
-    for root_str, dirs, files in os.walk(src, followlinks=False, onerror=_raise_walk_error):
-        rel_dir = Path(root_str).relative_to(src)
-        target_dir = dst / rel_dir
-        _ensure_directory(target_dir, deadline=deadline)
-        for dirname in dirs:
-            src_dirs.add(rel_dir / dirname)
-            _ensure_directory(target_dir / dirname, deadline=deadline)
-        for filename in files:
-            rel_file = rel_dir / filename
-            src_files.add(rel_file)
-            pairs.append((Path(root_str) / filename, dst / rel_file))
+def _sync_one_file(
+    src_file: Path, dst_file: Path, *, deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> None:
+    if cancel is not None and cancel.is_set():
+        return
+    data = src_file.read_bytes()
+    executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
+    _sync_one_bytes(data, executable, dst_file, deadline=deadline, cancel=cancel)
 
-    if len(pairs) <= 1:
-        for src_file, dst_file in pairs:
-            _sync_one_file(src_file, dst_file, deadline=deadline)
-    else:
-        cancel = threading.Event()
-        workers = min(_SYNC_WORKERS, len(pairs))
-        max_in_flight = workers * 2
-        pool = ThreadPoolExecutor(max_workers=workers)
-        in_flight: set[Future[None]] = set()
-        it = iter(pairs)
-        try:
-            while True:
-                while len(in_flight) < max_in_flight:
-                    nxt = next(it, None)
-                    if nxt is None:
-                        break
-                    in_flight.add(pool.submit(_sync_one_file, nxt[0], nxt[1], deadline=deadline, cancel=cancel))
-                if not in_flight:
+
+def _run_bounded_sync(
+    items: list[Any], worker: Any, *, deadline: float | None = None,
+) -> None:
+    if len(items) <= 1:
+        for item in items:
+            worker(item, None)
+        return
+    cancel = threading.Event()
+    workers = min(_SYNC_WORKERS, len(items))
+    max_in_flight = workers * 2
+    pool = ThreadPoolExecutor(max_workers=workers)
+    in_flight: set[Future[None]] = set()
+    it = iter(items)
+    try:
+        while True:
+            while len(in_flight) < max_in_flight:
+                nxt = next(it, None)
+                if nxt is None:
                     break
-                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    fut.result()
-        except BaseException:
-            cancel.set()
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
-        else:
-            pool.shutdown(wait=True)
+                in_flight.add(pool.submit(worker, nxt, cancel))
+            if not in_flight:
+                break
+            done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                fut.result()
+    except BaseException:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
+
+def _prune_stale_target(
+    dst: Path, src_dirs: set[Path], src_files: set[Path], *, deadline: float | None = None,
+) -> None:
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
         for filename in files:
@@ -442,6 +557,55 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
             rel_sub = rel_dir / dirname
             if rel_sub not in src_dirs:
                 _rmtree_with_retry(Path(root_str) / dirname, deadline=deadline)
+
+
+def _sync_tree_in_place(
+    src: Path | tuple[set[Path], dict[Path, tuple[bytes, bool]]],
+    dst: Path, *, deadline: float | None = None,
+) -> None:
+    """Mirror ``src`` (directory or in-memory tar entries) over ``dst`` atomically and durably."""
+    if isinstance(src, tuple):
+        src_dirs, files = src
+        _ensure_directory(dst, deadline=deadline)
+        resolved_dst = dst.resolve()
+        for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
+            out_dir = resolved_dst / rel_dir
+            if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
+            _ensure_directory(out_dir, deadline=deadline)
+        items: list[tuple[bytes, bool, Path]] = []
+        for rel_file, (data, executable) in files.items():
+            out_file = resolved_dst / rel_file
+            if not Path(os.path.normpath(out_file)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
+            items.append((data, executable, out_file))
+        _run_bounded_sync(
+            items,
+            lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),
+            deadline=deadline,
+        )
+        _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
+        return
+    src_files: set[Path] = set()
+    src_dirs = set()
+    pairs: list[tuple[Path, Path]] = []
+    for root_str, dirs, filenames in os.walk(src, followlinks=False, onerror=_raise_walk_error):
+        rel_dir = Path(root_str).relative_to(src)
+        target_dir = dst / rel_dir
+        _ensure_directory(target_dir, deadline=deadline)
+        for dirname in dirs:
+            src_dirs.add(rel_dir / dirname)
+            _ensure_directory(target_dir / dirname, deadline=deadline)
+        for filename in filenames:
+            rel_file = rel_dir / filename
+            src_files.add(rel_file)
+            pairs.append((Path(root_str) / filename, dst / rel_file))
+    _run_bounded_sync(
+        pairs,
+        lambda pair, cancel: _sync_one_file(pair[0], pair[1], deadline=deadline, cancel=cancel),
+        deadline=deadline,
+    )
+    _prune_stale_target(dst, src_dirs, src_files, deadline=deadline)
 
 
 def _git_tree(checkout: Path, commit: str, *, deadline: float | None = None) -> str:
@@ -489,22 +653,21 @@ def _sync_main_marketplace_commit(
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
     root.mkdir(parents=True, exist_ok=True)
-    staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
-    staging.mkdir(parents=True, exist_ok=False)
+    archive = _git_archive(checkout, commit, deadline=deadline)
+    src_dirs, src_files = _parse_tar_entries(archive)
+    _validate_marketplace_entries(src_dirs, src_files)
+    staging: Path | None = None
     try:
-        archive = _git_archive(checkout, commit, deadline=deadline)
-        _safe_extract_tar(archive, staging)
-        if os.path.lexists(staging / ".changefiles"):
-            raise promoted_footprint.PromotedFootprintError(
-                "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
-            )
-        promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
         with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
             if _is_current(target, state_path, commit, tree):
                 return target
             marker_path = target / IN_PROGRESS_MARKER_NAME
             in_place = os.path.lexists(target)
             if not in_place:
+                staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
+                staging.mkdir(parents=True, exist_ok=False)
+                _safe_extract_tar(archive, staging)
+                promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
                 staging.rename(target)
             else:
                 if not target.is_dir() or target.is_symlink():
@@ -524,7 +687,7 @@ def _sync_main_marketplace_commit(
                     (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                     deadline=deadline,
                 )
-                _sync_tree_in_place(staging, target, deadline=deadline)
+                _sync_tree_in_place((src_dirs, src_files), target, deadline=deadline)
             state_doc = {
                 "schema": MAIN_MARKETPLACE_SCHEMA,
                 "version": MAIN_MARKETPLACE_VERSION,
@@ -542,7 +705,7 @@ def _sync_main_marketplace_commit(
             if in_place:
                 _unlink_with_retry(marker_path, deadline=deadline)
     finally:
-        if staging.exists():
+        if staging is not None and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return target
 

@@ -286,7 +286,11 @@ def _application_export_paths(
     for key in projects:
         if key == "composition:core":
             continue
-        if not (canonical_application(source, key) / "pyproject.toml").is_file():
+        proj_dir = (
+            (source / COMPONENTS[key[11:]] if key[11:] in COMPONENTS else None)
+            if key.startswith("standalone:") else canonical_application(source, key)
+        )
+        if proj_dir is None or not (proj_dir / "pyproject.toml").is_file():
             raise ValueError("local source requires unique declared Python projects")
     builder_view = cast("_Builder", _load_module(Path(builder.__file__), "_local_install_export_builder"))
     builder_view.REPO, builder_view.PLUGINS_DIR, builder_view.LIBS_DIR = source, source / "plugins", source / "libs"

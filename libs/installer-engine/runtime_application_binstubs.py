@@ -251,7 +251,7 @@ def slot_binstubs(
         + ps_install_prepare
         + _PS_SLOT_PYCACHE
         + "if ($pycache) { $env:PYTHONPYCACHEPREFIX = $pycache }\n"
-        + "$compileArgs = @(if ([IO.Path]::DirectorySeparatorChar -ne [char]'\\' -or $slot.Length -lt 220) { '--compile-bytecode' })\n"
+        + "$compileArgs = @(if (([IO.Path]::DirectorySeparatorChar -ne [char]'\\' -or $slot.Length -lt 220) -and -not (Test-Path (Join-Path $slot '.venv\\pyvenv.cfg'))) { '--compile-bytecode' })\n"
         + "$ErrorActionPreference = 'Continue'\n"
         + PIPELINE_INPUT_CAPABILITY + "\n"
         "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
@@ -271,7 +271,7 @@ def slot_binstubs(
         + 'if defined _PYCACHE set "PYTHONPYCACHEPREFIX=%_PYCACHE%"\r\n'
         'set "_PYCACHE="\r\n'
         'set "_COMPILE_ARG="\r\n'
-        'if "%SLOT:~219,1%"=="" set "_COMPILE_ARG=--compile-bytecode"\r\n'
+        'if "%SLOT:~219,1%"=="" if not exist "%SLOT%\\.venv\\pyvenv.cfg" set "_COMPILE_ARG=--compile-bytecode"\r\n'
         + cmd_install_prepare
         + f'uv {install_flags} %_COMPILE_ARG% --project "%SLOT%" python -I -X utf8 -B "%SLOT%\\install.py" %*\r\n'
         + "exit /b %errorlevel%\r\n"
@@ -290,6 +290,7 @@ def slot_binstubs(
         "fi\n"
         '_slot_posix="$slot"\n'
         '_compile_arg=--compile-bytecode\n'
+        'if [ -f "$_slot_posix/.venv/pyvenv.cfg" ]; then _compile_arg=""; fi\n'
         + _SH_SLOT_PYCACHE +
         "if command -v cygpath >/dev/null 2>&1; then\n"
         '    slot=$(cygpath -w "$slot") || exit\n'
