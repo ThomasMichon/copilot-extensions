@@ -1,9 +1,0 @@
-{
-  "comment": "Surface legacy runtime root (~/.agent-worktrees) cache/python presence and dry-run collect command from app-footprint status/doctor/python-cache status via metadata-only probes without scanning or opening legacy snapshot files",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Resolve agent-containers runtime home via install-footprint so versioned/payload launches find new-footprint containers.yaml (including fleet copilot_cli_account), and treat an absent Docker daemon as empty Docker inventory when no explicit Docker fleets are configured so Docker-less/Podman hosts do not trip the container: namespace circuit breaker.",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    }
-  ]
-}

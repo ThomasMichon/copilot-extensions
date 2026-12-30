@@ -1,9 +1,0 @@
-{
-  "comment": "Make in-flight legacy workspace reservations observable and reconcile same-session resume across slow or cancelled container creates (#17850)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}
