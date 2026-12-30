@@ -10,13 +10,13 @@ from zdd.native_passive_unit import REFUSED_EXIT
 from zdd.native_passive_unit import NativePreparationError
 
 from . import __version__, config
-from .install_paths import install_dir, installation_suffix
+from .install_paths import install_dir, native_systemd_suffix
 from .source_start import require_selected_generation
 
 
 def run_if_pending() -> bool:
     root = install_dir()
-    suffix = installation_suffix(root)
+    suffix = native_systemd_suffix(root)
     name = f"agent-dispatch-{suffix}.service" if suffix else "agent-dispatch.service"
     try:
         if not preparation_pending(root):

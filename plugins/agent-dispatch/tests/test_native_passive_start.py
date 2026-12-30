@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
 import shutil
 import sys
 from argparse import Namespace
@@ -15,7 +17,6 @@ from zdd.native_passive_runtime import probe_runtime
 from zdd.native_passive_unit import NativePreparationError
 
 from agent_dispatch import __version__, config, coordinator_cli, native_passive_start
-from agent_dispatch.install_paths import installation_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
@@ -24,11 +25,13 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-
 def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool,
 ) -> None:
-    (tmp_path / ".native-passive").mkdir(mode=0o700)
+    root = tmp_path / "MiXeDRoot"
+    root.mkdir()
+    (root / ".native-passive").mkdir(mode=0o700)
     monkeypatch.delenv("INVOCATION_ID", raising=False)
-    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
-    monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
-    monkeypatch.setattr(native_passive_start, "require_selected_generation", lambda: tmp_path)
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: root)
+    monkeypatch.setattr(config, "routing_dir", lambda: root)
+    monkeypatch.setattr(native_passive_start, "require_selected_generation", lambda: root)
     prepare = Mock(
         return_value=True, side_effect=NativePreparationError("fixture refusal") if refusal else None,
     )
@@ -43,8 +46,9 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     else:
         assert serve_entry(Namespace()) == 0
     serve.assert_not_called()
+    expected_suffix = hashlib.sha256(os.fsencode(root).lower()).hexdigest()[:12]
     prepare.assert_called_once_with(SelectedService(
-        tmp_path, tmp_path, f"agent-dispatch-{installation_suffix(tmp_path)}.service",
+        root, root, f"agent-dispatch-{expected_suffix}.service",
         __version__,
     ))
 

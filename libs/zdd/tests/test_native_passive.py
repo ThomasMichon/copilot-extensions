@@ -21,7 +21,7 @@ from zdd import diagnostics, native_passive, routing
 from zdd.cutover_lock import CutoverLock
 from zdd.native_passive_runtime import RuntimeSupport, _signature
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
-from zdd.private_protocol import PeerIdentity
+from zdd.private_protocol import Deadline, PeerIdentity
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux passive preparation")
 
@@ -348,3 +348,35 @@ def test_changes_during_second_runtime_probe_never_start_the_unit(
             start_selected=start, timeout=5, read_unit=inspect,
         )
     assert probes == 2
+
+
+def test_unchanged_stop_post_uses_capped_poll_backoff(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = short_root
+    name = "agent-dispatch.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    started = NativeUnit(name, "active", "running", 123, "/" + name, "1" * 32, root / name, root, True)
+    intermediate = replace(
+        started, active_state="deactivating", sub_state="stop-post", main_pid=0,
+        exec_main_pid=started.main_pid, exec_code=1, result="success",
+    )
+    settled = replace(intermediate, active_state="inactive", sub_state="dead", invocation="")
+    snapshots = iter([intermediate] * 5 + [settled])
+    observed: list[NativeUnit] = []
+    waits: list[float] = []
+
+    def inspect(unit: str, timeout: float) -> NativeUnit:
+        assert unit == name and timeout > 0
+        snapshot = next(snapshots)
+        observed.append(snapshot)
+        return snapshot
+
+    monkeypatch.setattr(time, "sleep", waits.append)
+    executable = Path(sys.executable)
+    native_passive._wait_for_clean_exit(
+        selected, started, RuntimeSupport(executable, _signature(executable)), _interpreter,
+        inspect, Deadline(10),
+    )
+    assert len(observed) == 6 and observed[-1] == settled
+    assert waits == [0.25, 0.5, 1.0, 2.0, 2.0]

@@ -178,6 +178,17 @@ def installation_suffix(path: Path | None = None) -> str:
     ]
 
 
+def native_systemd_suffix(root: str | Path) -> str:
+    """Keep the original POSIX installer's bytewise unit naming."""
+    def spelling(path: str | Path) -> bytes:
+        return os.fsencode(path).replace(b"\\", b"/").lower()
+
+    identity = spelling(root)
+    if identity == spelling(legacy_install_dir()):
+        return ""
+    return hashlib.sha256(identity).hexdigest()[:SCOPED_SERVICE_HASH_LENGTH]
+
+
 def apply_service_env_overlay(
     env: dict[str, str], install_dir_path: Path, *, strict: bool = False,
 ) -> dict[str, str]:

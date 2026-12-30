@@ -19,7 +19,7 @@ from pathlib import Path
 from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
-from .native_passive_runtime import probe_runtime
+from .native_passive_runtime import RuntimeSupport, probe_runtime
 from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
@@ -293,6 +293,23 @@ def serve_requested_preparation(
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None
 
 
+def _wait_for_clean_exit(
+    selected: SelectedService, started: NativeUnit, runtime: RuntimeSupport,
+    verify_definition: Callable[[NativeUnit], Path], inspect: ReadUnit, deadline: Deadline,
+) -> None:
+    delay = 0.25
+    while True:
+        settled = inspect(selected.unit, deadline.remaining())
+        selected.verify_unit(settled)
+        runtime.verify_unchanged(verify_definition(settled))
+        if settled.clean_exit_of(started):
+            return
+        if settled != started and not settled.clean_stop_post_of(started):
+            raise NativePreparationError("native preparation exit or pending restart is unconfirmed")
+        time.sleep(min(delay, deadline.remaining()))
+        delay = min(delay * 2, 2.0)
+
+
 def prepare_native_unit(
     selected: SelectedService, predecessor: routing.Endpoint, port: int, *,
     lease: CutoverLock, verify_definition: Callable[[NativeUnit], Path],
@@ -386,15 +403,7 @@ def prepare_native_unit(
                     raise NativePreparationError("native preparation release is unconfirmed")
             while not process.wait(min(deadline.remaining(), 30.0)):
                 pass
-        while True:
-            settled = inspect(selected.unit, deadline.remaining())
-            selected.verify_unit(settled)
-            runtime.verify_unchanged(verify_definition(settled))
-            if settled.clean_exit_of(unit):
-                break
-            if settled != unit and not settled.clean_stop_post_of(unit):
-                raise NativePreparationError("native preparation exit or pending restart is unconfirmed")
-            time.sleep(deadline.wait_slice())
+        _wait_for_clean_exit(selected, unit, runtime, verify_definition, inspect, deadline)
         lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit.invocation)
