@@ -413,6 +413,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Probe3: C:/Work/private/f\\n')\n"
         "sys.stderr.write('Probe4: //server-private/share-private/slot\\n')\n"
         "sys.stderr.write('Probe5: path:/operator-private/slot\\n')\n"
+        "sys.stderr.write(\"Relative slash 'private-project/config.json'\\n\")\n"
+        "sys.stderr.write(\"Relative backslash 'private-project\\\\config.json'\\n\")\n"
         "sys.stderr.write(\"Ambiguous apostrophe '/home/example/O'Neil/private'\\n\")\n"
         "sys.stderr.write(\"Ambiguous apostrophe2 '/home/example/O'Neil'\\n\")\n"
         "sys.stderr.write('Ambiguous final-component path C:\\\\Users\\\\Alice\\\\My Secret File\\n')\n"
@@ -482,6 +484,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "private" not in diagnostic
     assert "Users" not in diagnostic
     assert "Ambiguous" not in diagnostic
+    assert "Relative" not in diagnostic
     assert "Traceback" not in diagnostic
     assert "install_source.py" not in diagnostic
     assert "engine._child" not in diagnostic
@@ -560,8 +563,8 @@ def test_diagnostic_excerpt_respects_event_budget_and_omits_unsafe_only_stderr(
     run_log = ut.Run(run_id="budget-run", events_path=events_path, proc="engine", owner="owner", is_owner=True, enabled=True)
     monkeypatch.setattr(update_events, "_run", run_log)
 
-    # Worst-case JSON expansion: control bytes, backslashes, quotes, and long lines.
-    noisy = (b"\x01\x02\\\"\x07failure-detail " * 200) + b"\n"
+    # Worst-case JSON expansion: control bytes, quotes, unicode, and long lines.
+    noisy = (b"\x01\x02\"\x07\xc3\xa9failure-detail " * 150) + b"\n"
     with (tmp_path / "out-noisy").open("wb") as stream:
         noisy_res = installer_run.run_installer(
             [sys.executable, "-I", "-B", "-c",

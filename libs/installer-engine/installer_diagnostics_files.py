@@ -309,7 +309,7 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
         safe = _UPATH.sub("<path>", q)
-        if "<path>" in safe and _LEAK_PATH.search(safe):
+        if _LEAK_PATH.search(safe):
             continue
         for ui, u in enumerate(urls):
             safe = safe.replace(f"\x01{ui}\x01", u)
