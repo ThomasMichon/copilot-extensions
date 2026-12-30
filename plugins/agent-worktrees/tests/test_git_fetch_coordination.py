@@ -705,3 +705,253 @@ def test_already_satisfied_sweep_sibling_skips_fetch_context_io_when_reuse_enabl
             assert context_calls == calls_after_first
     finally:
         git_classification_memo.clear()
+
+
+def test_concurrent_try_settle_is_serialized_without_double_close() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    active = 0
+    max_active = 0
+    close_calls = 0
+    guard = threading.Lock()
+
+    class _FakeStream:
+        def close(self) -> None:
+            nonlocal close_calls
+            with guard:
+                close_calls += 1
+
+    class _FakeJob:
+        def try_terminate_and_confirm_empty(self) -> bool:
+            nonlocal active, max_active
+            with guard:
+                active += 1
+                max_active = max(max_active, active)
+            entered.set()
+            assert release.wait(timeout=5.0)
+            with guard:
+                active -= 1
+            return True
+
+    class _FakeProcess:
+        native = object()
+        stdin = _FakeStream()
+        stdout = _FakeStream()
+        stderr = _FakeStream()
+
+        def communicate(self, *, timeout: float) -> tuple[str, str]:
+            return ("", "")
+
+        def wait(self, *, timeout: float) -> int:
+            return 0
+
+    err = push_timeout.ObservationCleanupError("pending")
+    err.job = _FakeJob()
+    err.process = _FakeProcess()
+    err.cleanup_resources = ()
+    err._job_empty_confirmed = False
+    err._settled = False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(err.try_settle)
+        assert entered.wait(timeout=5.0)
+        # Concurrent caller must return False immediately instead of racing native handles.
+        assert err.try_settle() is False
+        release.set()
+        assert f1.result(timeout=5.0) is True
+    assert max_active == 1
+    assert close_calls == 3
+
+
+def test_forced_refresh_serializes_through_write_key_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    common, wts, wt_gits = _make_linked_worktrees(tmp_path, ("wt-a", "wt-b"))
+    (wt_gits["wt-b"] / "config.worktree").write_text(
+        '[remote "origin"]\n\turl = https://example.invalid/custom.git\n',
+        encoding="utf-8",
+    )
+    remote_ref = common / "refs" / "remotes" / "origin" / "dev"
+    commit_a, commit_b = "a" * 40, "b" * 40
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    order: list[str] = []
+    leader_entered = threading.Event()
+    release_leader = threading.Event()
+
+    def fake_git(*args: str, cwd: Any = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal active, max_active
+        if args and args[0] == "fetch":
+            label = "b" if Path(cwd) == wts["wt-b"] else "a"
+            with lock:
+                order.append(label)
+                active += 1
+                max_active = max(max_active, active)
+            if label == "a":
+                leader_entered.set()
+                assert release_leader.wait(timeout=5.0)
+            remote_ref.write_text(f"{commit_b if label == 'b' else commit_a}\n", encoding="utf-8")
+            with lock:
+                active -= 1
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    git_classification_memo.clear()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            def _scoped_a() -> WorktreeStateInfo:
+                with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+                    return go.classify_worktree(
+                        str(wts["wt-a"]), "worktree/x", fetch=True,
+                        remote="origin", default_branch="dev", active_paths=set(),
+                    )
+
+            f_scoped = pool.submit(_scoped_a)
+            assert leader_entered.wait(timeout=5.0)
+            # Forced fetch (outside fetch_backoff_scope) on conflicting sibling B must wait
+            # until A releases WriteKey, then run its own fetch and invalidate A's reuse.
+            f_forced = pool.submit(
+                go.classify_worktree, str(wts["wt-b"]), "worktree/x",
+                fetch=True, remote="origin", default_branch="dev", active_paths=set(),
+            )
+            time.sleep(0.05)
+            assert order == ["a"]
+            release_leader.set()
+            res_a = f_scoped.result(timeout=5.0)
+            res_b = f_forced.result(timeout=5.0)
+
+        assert max_active == 1
+        assert order == ["a", "b"]
+        assert not res_a.fetch_failed and not res_b.fetch_failed
+        assert remote_ref.read_text(encoding="utf-8").strip() == commit_b
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            assert not git_classification_memo.fetch_satisfied_in_scope(
+                git_classification_memo.fetch_scope_key(wts["wt-a"], "origin", "dev"),
+                worktree_path=str(wts["wt-a"]),
+            )
+    finally:
+        release_leader.set()
+        git_classification_memo.clear()
+
+
+def test_interrupted_config_snapshot_releases_reservation_for_waiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, wts, _ = _make_linked_worktrees(tmp_path, ("wt-a", "wt-b"))
+    entered = threading.Event()
+    release = threading.Event()
+    real_snap = git_fetch_coordination._fetch_config_snapshot
+    snap_calls = 0
+
+    def flaky_snap(worktree_path: str | None) -> Any:
+        nonlocal snap_calls
+        snap_calls += 1
+        if snap_calls == 1:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            raise OSError("transient stat failure")
+        return real_snap(worktree_path)
+
+    monkeypatch.setattr(git_fetch_coordination, "_fetch_config_snapshot", flaky_snap)
+    git_classification_memo.clear()
+    fetch_calls = 0
+
+    def ok_fetch() -> subprocess.CompletedProcess[str]:
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return subprocess.CompletedProcess(["git", "fetch"], 0, "", "")
+
+    try:
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                import contextvars
+
+                c1, c2 = contextvars.copy_context(), contextvars.copy_context()
+                f1 = pool.submit(
+                    c1.run, git_fetch_coordination.run_scoped_fetch,
+                    wts["wt-a"], "origin", "dev",
+                    run_fetch=ok_fetch, fetch_started=lambda: False,
+                )
+                assert entered.wait(timeout=5.0)
+                f2 = pool.submit(
+                    c2.run, git_fetch_coordination.run_scoped_fetch,
+                    wts["wt-b"], "origin", "dev",
+                    run_fetch=ok_fetch, fetch_started=lambda: True,
+                )
+                time.sleep(0.05)
+                release.set()
+                with pytest.raises(OSError, match="transient stat failure"):
+                    f1.result(timeout=5.0)
+                out2 = f2.result(timeout=5.0)
+                assert out2.fetch_failed is False and fetch_calls == 1
+    finally:
+        release.set()
+        git_classification_memo.clear()
+
+
+def test_reftable_repository_shares_joined_reusable_flight_without_include_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    common, wts, wt_gits = _make_linked_worktrees(tmp_path, ("wt-a", "wt-b"))
+    (common / "reftable").mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    fetch_calls = 0
+
+    def fake_git(*args: str, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal fetch_calls
+        if args and args[0] == "fetch":
+            fetch_calls += 1
+            if fetch_calls == 1:
+                entered.set()
+                assert release.wait(timeout=5.0)
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+        if args and args[0] == "rev-list":
+            return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    monkeypatch.setattr(go, "git", fake_git)
+    git_classification_memo.clear()
+    try:
+        def _run_reusable(path: Path) -> WorktreeStateInfo:
+            with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+                return go.classify_worktree(
+                    str(path), "worktree/x", fetch=True,
+                    remote="origin", default_branch="dev", active_paths=set(),
+                )
+
+        # 1. Reftable repo: concurrent reuse_seconds>0 scopes share the single flight.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_reusable, wts["wt-a"])
+            assert entered.wait(timeout=5.0)
+            f2 = pool.submit(_run_reusable, wts["wt-b"])
+            time.sleep(0.05)
+            release.set()
+            r1, r2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+        assert fetch_calls == 1
+        assert not r1.fetch_failed and not r2.fetch_failed
+
+        # 2. Untracked [include] config still refuses cross-scope wave reuse.
+        included = wt_gits["wt-a"] / "extra.conf"
+        included.write_text('[remote "origin"]\n\turl = https://example.invalid/a.git\n', encoding="utf-8")
+        (common / "config").write_text(f"[include]\n\tpath = {included}\n", encoding="utf-8")
+        git_classification_memo.clear()
+        fetch_calls = 0
+        entered.clear()
+        release.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_reusable, wts["wt-a"])
+            assert entered.wait(timeout=5.0)
+            f2 = pool.submit(_run_reusable, wts["wt-b"])
+            time.sleep(0.05)
+            release.set()
+            r1, r2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+        assert fetch_calls == 2
+        assert not r1.fetch_failed and not r2.fetch_failed
+    finally:
+        release.set()
+        git_classification_memo.clear()

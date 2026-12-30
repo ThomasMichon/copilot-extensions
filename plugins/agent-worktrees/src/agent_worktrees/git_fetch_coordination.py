@@ -59,6 +59,9 @@ class _InflightFetch:
     write_key: WriteKey
     sweep_bucket: _SweepBucket | None
     outcome: str = "aborted"
+    reusable_wave: bool = False
+    config_snapshot: Key | None = None
+    completed_seq: int = 0
 
 
 _fetch_lock = threading.Lock()
@@ -67,6 +70,8 @@ _fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDi
 _recent_fetches: collections.OrderedDict[FetchKey, tuple[float, str, Key]] = collections.OrderedDict()
 _inflight_fetches: dict[WriteKey, _InflightFetch] = {}
 _pending_cleanup: dict[WriteKey, push_timeout.ObservationCleanupError] = {}
+_settling_cleanup: set[int] = set()
+_write_seq: dict[WriteKey, int] = {}
 _active_sweep_buckets: set[_SweepBucket] = set()
 _recent_generation: int = 0
 
@@ -223,8 +228,8 @@ def _inherited_has_include(inherited: tuple[tuple[str, str], ...]) -> bool:
     return False
 
 
-def _fetch_config_snapshot(worktree_path: str | None) -> Key | None:
-    """Snapshot config stamps and inherited config independent of ``upstream_ref``."""
+def _fetch_config_snapshot(worktree_path: str | None) -> tuple[Key, bool] | None:
+    """Return ``(config_snapshot, has_untracked_include)`` independent of ``upstream_ref``."""
     if not worktree_path:
         return None
     memo = _memo()
@@ -246,7 +251,12 @@ def _fetch_config_snapshot(worktree_path: str | None) -> Key | None:
         xdg / "config",
         Path(os.environ.get("GIT_CONFIG_GLOBAL") or home / ".gitconfig"),
     )
-    return (inherited, tuple(memo._stamp(target) for target in config_files))
+    stamps = tuple(memo._stamp(target) for target in config_files)
+    has_include = _inherited_has_include(inherited) or any(
+        _config_has_untracked_include(target, stamp)
+        for target, stamp in zip(config_files, stamps, strict=True)
+    )
+    return (inherited, stamps), has_include
 
 
 def _fetch_context(
@@ -413,6 +423,10 @@ def note_fetch_succeeded(
             _fetch_backoff.pop(fetch_key, None)
             if common_key_opt is not None:
                 _evict_conflicting_locked(fetch_key, common_key_opt)
+                wk: WriteKey = (common_key_opt, fetch_key[1], fetch_key[2])
+                _write_seq[wk] = _write_seq.get(wk, 0) + 1
+            else:
+                _write_seq[fetch_key] = _write_seq.get(fetch_key, 0) + 1
             if publish_reusable:
                 if bucket is not None:
                     bucket.entries[fetch_key] = common_key_opt
@@ -472,26 +486,34 @@ def clear_fetch_backoff(worktree_path: str | None = None) -> None:
 def _try_clear_pending_cleanup(
     write_key: WriteKey,
 ) -> push_timeout.ObservationCleanupError | None:
-    """Return an unsettled cleanup error for ``write_key``, or ``None`` once settled."""
+    """Return an unsettled cleanup error for ``write_key``, or ``None`` once settled.
+
+    Uses a per-error non-blocking guard (complementing ``ObservationCleanupError
+    .try_settle()``'s own lock) so concurrent callers never invoke ``try_settle()``
+    simultaneously on the same error and native cleanup runs outside ``_fetch_lock``.
+    """
     with _fetch_lock:
         pending = _pending_cleanup.get(write_key)
-    if pending is None:
-        return None
-    if getattr(pending, "_settled", False):
-        with _fetch_lock:
-            if _pending_cleanup.get(write_key) is pending:
-                del _pending_cleanup[write_key]
-        return None
+        if pending is None:
+            return None
+        if getattr(pending, "_settled", False):
+            del _pending_cleanup[write_key]
+            return None
+        err_id = id(pending)
+        if err_id in _settling_cleanup:
+            return pending
+        _settling_cleanup.add(err_id)
+    settled = False
     try:
         settled = pending.try_settle() is True
     except Exception:
         settled = False
-    if settled:
+    finally:
         with _fetch_lock:
-            if _pending_cleanup.get(write_key) is pending:
+            _settling_cleanup.discard(err_id)
+            if settled and _pending_cleanup.get(write_key) is pending:
                 del _pending_cleanup[write_key]
-        return None
-    return pending
+    return None if settled else pending
 
 
 def clear() -> None:
@@ -509,6 +531,78 @@ def clear() -> None:
         _recent_generation += 1
 
 
+def _run_leader_fetch(
+    flight: _InflightFetch,
+    path: Path,
+    remote: str,
+    default_branch: str,
+    *,
+    run_fetch: Callable[[], subprocess.CompletedProcess[str]],
+    fetch_started: Callable[[], bool],
+    in_backoff_scope: bool,
+) -> ScopedFetchOutcome:
+    """Execute one reserved ``git fetch`` while keeping the ``WriteKey`` protected."""
+    worktree_path = str(path)
+    fetch_key = flight.fetch_key
+    write_key = flight.write_key
+    leader_outcome = "aborted"
+    cleanup_error: push_timeout.ObservationCleanupError | None = None
+    reusable_wave = False
+    wave_config: Key | None = None
+    try:
+        pre_snap = _fetch_config_snapshot(worktree_path)
+        fetch_r = run_fetch()
+        if fetch_r.returncode == 0:
+            post_key = fetch_scope_key(path, remote, default_branch)
+            post_snap = _fetch_config_snapshot(worktree_path)
+            config_stable = (
+                post_key == fetch_key
+                and pre_snap is not None
+                and post_snap is not None
+                and post_snap[0] == pre_snap[0]
+            )
+            note_fetch_succeeded(
+                post_key,
+                worktree_path=worktree_path,
+                publish_reusable=config_stable or not in_backoff_scope,
+            )
+            leader_outcome = "succeeded"
+            if config_stable and post_snap is not None and not post_snap[1]:
+                reusable_wave = True
+                wave_config = post_snap[0]
+            return ScopedFetchOutcome(fetch_failed=False, shared_attempt=False)
+        leader_outcome = "failed"
+        return ScopedFetchOutcome(fetch_failed=True, shared_attempt=False)
+    except subprocess.TimeoutExpired:
+        if fetch_started():
+            if in_backoff_scope:
+                note_fetch_timeout(fetch_key)
+            leader_outcome = "timeout"
+        else:
+            leader_outcome = "aborted"
+        raise
+    except BaseException as exc:
+        if isinstance(exc, push_timeout.ObservationCleanupError):
+            leader_outcome = "cleanup_pending"
+            cleanup_error = exc
+        elif fetch_started():
+            leader_outcome = "failed"
+        else:
+            leader_outcome = "aborted"
+        raise
+    finally:
+        with _fetch_lock:
+            flight.outcome = leader_outcome
+            flight.reusable_wave = reusable_wave
+            flight.config_snapshot = wave_config
+            flight.completed_seq = _write_seq.get(write_key, 0)
+            if cleanup_error is not None and not getattr(cleanup_error, "_settled", False):
+                _pending_cleanup[write_key] = cleanup_error
+            if _inflight_fetches.get(write_key) is flight:
+                del _inflight_fetches[write_key]
+        flight.event.set()
+
+
 def run_scoped_fetch(
     path: Path,
     remote: str,
@@ -519,26 +613,58 @@ def run_scoped_fetch(
     wait_deadline: float | None = None,
     default_wait_timeout: float = 15.0,
 ) -> ScopedFetchOutcome:
-    """Run ``git fetch`` with single-flight coordination inside ``fetch_backoff_scope``.
+    """Run ``git fetch`` with single-flight coordination and shared ``WriteKey`` serialization.
 
-    Outside ``fetch_backoff_scope`` (explicit / forced refreshes), runs
-    ``run_fetch`` directly and still invalidates conflicting sibling reuse
-    entries on success. Inside ``fetch_backoff_scope``, serializes concurrent
-    writers by canonical shared common dir while keeping reuse/backoff keyed
-    by ``FetchKey`` and bounding waiter waits by ``wait_deadline``.
+    Outside ``fetch_backoff_scope`` (explicit / forced refreshes), still
+    serializes on ``WriteKey`` and respects unsettled cleanup reservations so a
+    forced refresh cannot race a scoped leader writing the same shared ref,
+    while always performing its own real ``git fetch`` (never reusing backoff,
+    sweep, or recent-fetch cache entries).
     """
     worktree_path = str(path)
-    if not fetch_backoff_active():
-        fetch_key = fetch_scope_key(path, remote, default_branch)
-        fetch_r = run_fetch()
-        if fetch_r.returncode == 0:
-            note_fetch_succeeded(fetch_key, worktree_path=worktree_path)
-            return ScopedFetchOutcome(fetch_failed=False, shared_attempt=False)
-        return ScopedFetchOutcome(fetch_failed=True, shared_attempt=False)
-
     deadline_at = (
         wait_deadline if wait_deadline is not None else time.monotonic() + default_wait_timeout
     )
+    if not fetch_backoff_active():
+        while True:
+            fetch_key = fetch_scope_key(path, remote, default_branch)
+            write_key = fetch_write_key(path, remote, default_branch)
+            if _try_clear_pending_cleanup(write_key) is not None:
+                return ScopedFetchOutcome(fetch_failed=True, shared_attempt=False)
+            is_leader = False
+            flight: _InflightFetch | None = None
+            retry_check = False
+            with _fetch_lock:
+                if write_key in _pending_cleanup:
+                    retry_check = True
+                else:
+                    existing = _inflight_fetches.get(write_key)
+                    if existing is None:
+                        flight = _InflightFetch(
+                            event=threading.Event(),
+                            fetch_key=fetch_key,
+                            write_key=write_key,
+                            sweep_bucket=None,
+                        )
+                        _inflight_fetches[write_key] = flight
+                        is_leader = True
+                    else:
+                        flight = existing
+            if retry_check:
+                continue
+            assert flight is not None
+            if not is_leader:
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0.0 or not flight.event.wait(timeout=remaining):
+                    return ScopedFetchOutcome(
+                        fetch_failed=True, shared_attempt=False, wait_expired=True,
+                    )
+                continue
+            return _run_leader_fetch(
+                flight, path, remote, default_branch,
+                run_fetch=run_fetch, fetch_started=fetch_started, in_backoff_scope=False,
+            )
+
     bucket = _SWEEP_FETCHED.get()
     reuse_seconds = _FETCH_REUSE_SECONDS.get()
 
@@ -569,14 +695,14 @@ def run_scoped_fetch(
 
         now = time.monotonic()
         is_leader = False
-        flight: _InflightFetch | None = None
+        flight = None
         retry_check = False
         with _fetch_lock:
             if _fetch_backed_off_locked(fetch_key, now):
                 return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
-            if bucket is not None and fetch_key in bucket.entries:
+            if bucket is not None and fetch_key in bucket.entries and write_key not in _pending_cleanup:
                 return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
-            if reuse_seconds > 0.0 and fetch_key in _recent_fetches:
+            if reuse_seconds > 0.0 and fetch_key in _recent_fetches and write_key not in _pending_cleanup:
                 if sampled_gen == -1:
                     retry_check = True
                 else:
@@ -620,6 +746,9 @@ def run_scoped_fetch(
                 )
             with _fetch_lock:
                 outcome = flight.outcome
+                reusable_wave = flight.reusable_wave
+                wave_config = flight.config_snapshot
+                wave_seq = flight.completed_seq
             if outcome == "aborted":
                 continue
             if outcome == "cleanup_pending":
@@ -632,52 +761,21 @@ def run_scoped_fetch(
             if outcome == "succeeded":
                 if bucket is not None and bucket is flight.sweep_bucket:
                     with _fetch_lock:
-                        if after_key in bucket.entries:
+                        if after_key in bucket.entries and write_key not in _pending_cleanup:
                             return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
+                elif reuse_seconds > 0.0 and reusable_wave and wave_config is not None:
+                    waiter_snap = _fetch_config_snapshot(worktree_path)
+                    if waiter_snap is not None and not waiter_snap[1] and waiter_snap[0] == wave_config:
+                        with _fetch_lock:
+                            if (
+                                write_key not in _pending_cleanup
+                                and _write_seq.get(write_key, 0) == wave_seq
+                            ):
+                                return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
                 continue
             continue
 
-        pre_config = _fetch_config_snapshot(worktree_path)
-        leader_outcome = "aborted"
-        cleanup_error: push_timeout.ObservationCleanupError | None = None
-        try:
-            fetch_r = run_fetch()
-            if fetch_r.returncode == 0:
-                post_key = fetch_scope_key(path, remote, default_branch)
-                post_config = _fetch_config_snapshot(worktree_path)
-                config_stable = (
-                    post_key == fetch_key
-                    and pre_config is not None
-                    and post_config == pre_config
-                )
-                note_fetch_succeeded(
-                    post_key, worktree_path=worktree_path, publish_reusable=config_stable,
-                )
-                leader_outcome = "succeeded"
-                return ScopedFetchOutcome(fetch_failed=False, shared_attempt=False)
-            leader_outcome = "failed"
-            return ScopedFetchOutcome(fetch_failed=True, shared_attempt=False)
-        except subprocess.TimeoutExpired:
-            if fetch_started():
-                note_fetch_timeout(fetch_key)
-                leader_outcome = "timeout"
-            else:
-                leader_outcome = "aborted"
-            raise
-        except BaseException as exc:
-            if isinstance(exc, push_timeout.ObservationCleanupError):
-                leader_outcome = "cleanup_pending"
-                cleanup_error = exc
-            elif fetch_started():
-                leader_outcome = "failed"
-            else:
-                leader_outcome = "aborted"
-            raise
-        finally:
-            with _fetch_lock:
-                flight.outcome = leader_outcome
-                if cleanup_error is not None and not getattr(cleanup_error, "_settled", False):
-                    _pending_cleanup[write_key] = cleanup_error
-                if _inflight_fetches.get(write_key) is flight:
-                    del _inflight_fetches[write_key]
-            flight.event.set()
+        return _run_leader_fetch(
+            flight, path, remote, default_branch,
+            run_fetch=run_fetch, fetch_started=fetch_started, in_backoff_scope=True,
+        )
