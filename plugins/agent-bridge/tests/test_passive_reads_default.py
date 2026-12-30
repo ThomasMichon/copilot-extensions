@@ -64,6 +64,8 @@ def _make_empty_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_
         ["--json", "remote", "status", "host-a", "sess-1", "--caller-id", "c1"],
         ["--json", "live-sessions", "cli-mode", "status", "--worktree-id", "wt-1"],
         ["--json", "agent-show", "demo-agent"],
+        ["--json", "acquisition-inspect", "deliv-1"],
+        ["--json", "acquisition-readiness"],
     ],
 )
 def test_passive_reads_never_start_daemon_and_emit_structured_unavailable_json_when_absent(
@@ -125,23 +127,32 @@ def test_passive_read_against_stale_or_explicit_route_fails_fast_as_unreachable(
     ensure_calls: list[str] = []
     monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
 
-    def _refused_request(self: BridgeClient, method: str, path: str, *a: Any, **k: Any) -> Any:
-        assert self._connect_grace == 0.0, "passive cold read must not sleep for 30s restart grace"
-        raise BridgeConnectionError("connection refused")
+    # Both status and generic passive reads (e.g. list) preserve endpoint context -> unreachable,
+    # bound the initial health probe timeout, and translate TimeoutError to structured JSON.
+    for exc_factory in (
+        lambda: BridgeConnectionError("connection refused"),
+        lambda: TimeoutError("timed out waiting for headers"),
+    ):
+        def _failing_request(
+            self: BridgeClient, method: str, path: str, *a: Any, **k: Any,
+        ) -> Any:
+            assert self._connect_grace == 0.0, "passive cold read must not sleep for 30s restart grace"
+            if path == "/health":
+                req_timeout = k.get("request_timeout")
+                assert isinstance(req_timeout, (int, float)) and 0 < req_timeout <= 5.0
+            raise exc_factory()
 
-    monkeypatch.setattr(BridgeClient, "_request", _refused_request)
+        monkeypatch.setattr(BridgeClient, "_request", _failing_request)
+        for argv in (["--json", "status"], ["--json", "list", "--all-projects"]):
+            with pytest.raises(SystemExit) as raised:
+                cli.main(argv)
 
-    # Both status and generic passive reads (e.g. list) preserve endpoint context -> unreachable.
-    for argv in (["--json", "status"], ["--json", "list", "--all-projects"]):
-        with pytest.raises(SystemExit) as raised:
-            cli.main(argv)
-
-        assert raised.value.code == 1
-        assert ensure_calls == []
-        doc = json.loads(capsys.readouterr().out)
-        assert doc["status"] == "unavailable"
-        assert doc["reason"] == "unreachable"
-        assert doc["ensured"] is False
+            assert raised.value.code == 1
+            assert ensure_calls == []
+            doc = json.loads(capsys.readouterr().out)
+            assert doc["status"] == "unavailable"
+            assert doc["reason"] == "unreachable"
+            assert doc["ensured"] is False
 
 
 @pytest.mark.parametrize(
@@ -246,6 +257,12 @@ def test_explicit_ensure_opt_in_and_no_ensure_overrides_and_contradiction_reject
         def get_result_snapshot(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
             return {"identity": {}, "state": {}}
 
+        def live_questions(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"questions": []}
+
+        def _request(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"relationship": None}
+
         def gc(self) -> dict[str, Any]:
             return {"enabled": True, "pruned_count": 0}
 
@@ -271,6 +288,14 @@ def test_explicit_ensure_opt_in_and_no_ensure_overrides_and_contradiction_reject
     assert seen[-1]["ensure"] is True
     cli.main(["result", "sess-1", "--ensure", "--json"])
     assert seen[-1]["ensure"] is True
+    cli.main(["--ensure", "--json", "questions", "sess-1"])
+    assert seen[-1]["ensure"] is True
+    cli.main(["--ensure", "--json", "relationship-inspect", "sess-1"])
+    assert seen[-1]["ensure"] is True
+    cli.main(["--json", "questions", "sess-1"])
+    assert seen[-1]["ensure"] is False
+    cli.main(["--json", "relationship-inspect", "sess-1"])
+    assert seen[-1]["ensure"] is False
 
     # 3. Active lifecycle verb defaults to ensure=True, and --no-ensure opts out.
     cli.main(["--json", "gc"])
@@ -463,6 +488,62 @@ def test_shipped_runtime_gate_never_provisions_on_passive_reads_and_emits_json(
         assert pq_doc["version"] == 1
         assert pq_doc["status"] == "unavailable"
         assert pq_doc["reason"] == "runtime_not_provisioned"
+
+    # Abbreviated --no-ens stays passive even on an active verb (never provisions).
+    calls.write_text("", encoding="utf-8")
+    no_ens_send = subprocess.run(
+        [*base_cmd, "--no-ens", "send", "fixture-session", "fixture-prompt"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        **no_window_kwargs(),
+    )
+    assert no_ens_send.returncode == 1
+    assert not installer_marker.exists()
+    assert "PUBLICATION_SPY" not in no_ens_send.stderr
+
+    # Abbreviated --ens on a passive read opts into the provisioning-capable path.
+    calls.write_text("", encoding="utf-8")
+    ens_status = subprocess.run(
+        [*base_cmd, "--ens", "status"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        **no_window_kwargs(),
+    )
+    assert ens_status.returncode in {3, 53}
+    assert "PUBLICATION_SPY" in ens_status.stderr
+
+    # On PowerShell, two successive invocations in ONE process must not leak
+    # AGENT_BRIDGE_NO_ENSURE=1 from a passive call into a subsequent --ensure call.
+    if shell == "pwsh":
+        script_path = payload / "bin/agent-bridge.ps1"
+        two_calls = subprocess.run(
+            [
+                host,
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"& '{script_path}' --json status | Out-Null; "
+                "Write-Output ('LEAK=' + ($env:AGENT_BRIDGE_NO_ENSURE ?? 'unset')); "
+                f"& '{script_path}' --ensure status",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            **no_window_kwargs(),
+        )
+        assert "LEAK=unset" in two_calls.stdout
+        assert "PUBLICATION_SPY" in two_calls.stderr
 
     # Active lifecycle opt-out (--no-ensure service start) exits 2 before runtime lookup.
     bad_lifecycle = subprocess.run(

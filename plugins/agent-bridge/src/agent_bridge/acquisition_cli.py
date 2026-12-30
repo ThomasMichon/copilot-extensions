@@ -108,7 +108,11 @@ def register(subparsers: Any) -> None:
 
 def readiness_command(args: argparse.Namespace) -> None:
     from . import __main__ as core
-    supported = core._get_client().daemon_supports(PLUGIN_READINESS_PROTOCOL_VERSION)
+    from .cli_ensure import resolve_ensure
+
+    supported = core._get_client(ensure=resolve_ensure(args, default=False)).daemon_supports(
+        PLUGIN_READINESS_PROTOCOL_VERSION
+    )
     print(json.dumps({"supported": supported, "required_protocol": PLUGIN_READINESS_PROTOCOL_VERSION}))
     if not supported:
         raise SystemExit(1)
@@ -116,7 +120,9 @@ def readiness_command(args: argparse.Namespace) -> None:
 
 def inspect_command(args: argparse.Namespace) -> None:
     from . import __main__ as core
-    client = core._get_client()
+    from .cli_ensure import resolve_ensure
+
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     if not client.daemon_supports(ACQUISITION_PROTOCOL_VERSION):
         raise BridgeClientError(426, "acquisition inspection unsupported")
     from urllib.parse import quote

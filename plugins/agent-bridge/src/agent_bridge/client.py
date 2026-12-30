@@ -274,7 +274,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             )
             timeout = 120
 
-        from .cli_ensure import load_client_auth_token
+        from .cli_ensure import configure_passive_client, load_client_auth_token
 
         token, passive = load_client_auth_token(
             config_dir() / "auth.yaml", _read_yaml_mapping_fast,
@@ -284,6 +284,8 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             connect_grace=0.0 if passive else DEFAULT_RESTART_GRACE,
             reresolve=reresolve, forwarded_endpoint=initial_forwarded,
         )
+        if passive:
+            configure_passive_client(instance, timeout=timeout)
         client_ref.append(instance)
         return instance
 
@@ -588,8 +590,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
     def health(self) -> dict[str, Any]:
         """GET /health"""
-        # Health endpoint is public (no auth needed), but we send it anyway
-        return self._request("GET", "/health") or {}
+        from .cli_ensure import passive_health_probe
+
+        return passive_health_probe(self)
 
     def daemon_protocol(self, *, refresh: bool = False) -> tuple[int, int]:
         """The ``(protocol_version, min_protocol_version)`` the daemon advertises.

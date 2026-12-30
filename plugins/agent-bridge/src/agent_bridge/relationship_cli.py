@@ -9,11 +9,12 @@ from .relationship_authority import NAMESPACE
 
 def claim_status(args) -> None:
     from .__main__ import _get_client
+    from .cli_ensure import resolve_ensure
 
     subject = NAMESPACE + ":" + args.ref
     if not args.ref.startswith("l1.") or len(subject) > 4096:
         raise ValueError("Invalid retained relationship callback ref")
-    result = _get_client(ensure=False)._request(
+    result = _get_client(ensure=resolve_ensure(args, default=False))._request(
         "GET", "/api/v1/sessions/relationship-verification", params={"subject": subject},
     )
     print(json.dumps(result))
@@ -31,8 +32,9 @@ def register(sub) -> None:
 def inspect_relationship(args) -> None:
     from urllib.parse import quote
     from .__main__ import _get_client
+    from .cli_ensure import resolve_ensure
 
-    result = _get_client(ensure=False)._request(
+    result = _get_client(ensure=resolve_ensure(args, default=False))._request(
         "GET", f"/api/v1/sessions/{quote(args.session_id, safe='')}/relationship",
     )
     print(json.dumps(result))

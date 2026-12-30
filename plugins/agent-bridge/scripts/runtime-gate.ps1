@@ -82,10 +82,10 @@ foreach ($argument in $forwardArgs) {
             continue
         } elseif ($argument -clike '--format=*') {
             continue
-        } elseif ($argument -ceq '--ensure') {
+        } elseif ($argument -cin @('--e', '--en', '--ens', '--ensu', '--ensur', '--ensure')) {
             $ensureOptIn = $true
             continue
-        } elseif ($argument -ceq '--no-ensure') {
+        } elseif ($argument -cin @('--n', '--no', '--no-', '--no-e', '--no-en', '--no-ens', '--no-ensu', '--no-ensur', '--no-ensure')) {
             $ensureOptOut = $true
             continue
         } elseif ($argument -ceq '--stream') {
@@ -118,7 +118,7 @@ if ($ensureOptOut -and (
     [Console]::Error.WriteLine("[FAIL] --no-ensure cannot be combined with explicit lifecycle command '$verb'")
     exit 2
 }
-if ($verb -cin @('observe-session', 'session-observation-history', 'observe-owner')) {
+if ($verb -cin @('observe-session', 'session-observation-history', 'observe-owner', 'receiving-support')) {
     $passiveObservation = $true
     $strictPassiveObservation = $true
 } elseif ($verb -ceq 'carrier') {
@@ -364,9 +364,6 @@ function Set-RuntimeEnvironment {
     } else {
         Remove-Item Env:COPILOT_EXTENSIONS_CONTEXT -ErrorAction SilentlyContinue
     }
-    if ($passiveObservation -and -not $carrierMode) {
-        $env:AGENT_BRIDGE_NO_ENSURE = '1'
-    }
 }
 
 function Get-AdmittedRuntimePython([string]$Interpreter) {
@@ -442,9 +439,13 @@ function Invoke-Runtime {
     # a terminating exception here (copilot-extensions#5494).
     $previousEap = $ErrorActionPreference
     $previousRoot = $env:AGENT_RT_ROOT
+    $previousNoEnsure = [Environment]::GetEnvironmentVariable('AGENT_BRIDGE_NO_ENSURE', 'Process')
     $ErrorActionPreference = 'Continue'
     try {
         $env:AGENT_RT_ROOT = $runtimeRoot
+        if ($passiveObservation -and -not $carrierMode) {
+            $env:AGENT_BRIDGE_NO_ENSURE = '1'
+        }
         if ($hasPipelineInput) {
             $pipelineInput | & $Python @pythonOptions @nativeArgs
         } else {
@@ -452,6 +453,11 @@ function Invoke-Runtime {
         }
     } finally {
         $env:AGENT_RT_ROOT = $previousRoot
+        if ($null -eq $previousNoEnsure) {
+            Remove-Item Env:AGENT_BRIDGE_NO_ENSURE -ErrorAction SilentlyContinue
+        } else {
+            $env:AGENT_BRIDGE_NO_ENSURE = $previousNoEnsure
+        }
         $ErrorActionPreference = $previousEap
     }
     Exit-BridgeEntry $LASTEXITCODE native-command-failed

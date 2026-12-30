@@ -230,6 +230,32 @@ def load_client_auth_token(auth_path: Any, reader: Any) -> tuple[str, bool]:
     return str(token), passive
 
 
+PASSIVE_HEALTH_PROBE_TIMEOUT_S = 5.0
+
+
+def configure_passive_client(client: Any, *, timeout: int | float) -> Any:
+    """Attach a bounded initial health-probe timeout without shortening stream lifetimes."""
+    client._passive_probe_timeout = min(float(timeout), PASSIVE_HEALTH_PROBE_TIMEOUT_S)
+    return client
+
+
+def passive_health_probe(client: Any) -> dict[str, Any]:
+    """Run ``GET /health`` with bounded passive timeout and typed timeout translation."""
+    probe_timeout = getattr(client, "_passive_probe_timeout", None)
+    if probe_timeout is None:
+        return client._request("GET", "/health") or {}
+    try:
+        return client._request("GET", "/health", request_timeout=probe_timeout) or {}
+    except BridgeConnectionError:
+        raise
+    except (TimeoutError, OSError) as exc:
+        base = getattr(client, "_base", "") or "agent-bridge"
+        raise BridgeUnavailableError(
+            f"Health probe timed out at {base}: {exc}",
+            reason="unreachable",
+        ) from exc
+
+
 def emit_unavailable(
     exc: BaseException,
     *,

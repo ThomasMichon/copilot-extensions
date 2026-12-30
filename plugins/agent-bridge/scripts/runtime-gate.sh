@@ -67,8 +67,8 @@ for ARGUMENT in "$@"; do
             --format) EXPECT_FORMAT=1; continue ;;
             --format=json|--format=jsonl) JSON_OUTPUT=1; continue ;;
             --format=*) continue ;;
-            --ensure) ENSURE_OPT_IN=1; continue ;;
-            --no-ensure) ENSURE_OPT_OUT=1; continue ;;
+            --e|--en|--ens|--ensu|--ensur|--ensure) ENSURE_OPT_IN=1; continue ;;
+            --n|--no|--no-|--no-e|--no-en|--no-ens|--no-ensu|--no-ensur|--no-ensure) ENSURE_OPT_OUT=1; continue ;;
             --stream) HAS_STREAM=1; continue ;;
             --reconcile) HAS_RECONCILE=1; continue ;;
             -*) continue ;;
@@ -97,7 +97,7 @@ if [[ "$ENSURE_OPT_OUT" == 1 ]]; then
 fi
 
 case "$VERB" in
-    observe-session|session-observation-history|observe-owner)
+    observe-session|session-observation-history|observe-owner|receiving-support)
         PASSIVE_OBSERVATION=1
         STRICT_PASSIVE_OBSERVATION=1
         ;;
