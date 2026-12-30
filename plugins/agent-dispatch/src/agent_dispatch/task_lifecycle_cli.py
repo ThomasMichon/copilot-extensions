@@ -102,14 +102,14 @@ def _cmd_claim_status(args: argparse.Namespace) -> int:
     quickly, not spend most of its budget trying to boot.
     """
     from .client import DispatchError
-    from .client_authority import client_authority, default_authority, require_explicit_claim_authority
+    from .client_authority import client_authority, require_explicit_claim_authority
 
     require_explicit_claim_authority(args)
     waiter_generation = getattr(args, "waiter_generation", None)
     restart_policy = bool(getattr(args, "native_restart_policy", False))
     if waiter_generation is not None:
         from . import waiter_claim_status
-        from .config import default_db_path, has_live_local_coordinator, shared_url
+        from .config import shared_url
 
         if restart_policy or args.task_id.startswith("l1."):
             print(
@@ -123,15 +123,16 @@ def _cmd_claim_status(args: argparse.Namespace) -> int:
             print(f"agent-dispatch: {exc}", file=sys.stderr)
             return 1
         authority = client_authority(args)
+        if authority == "legacy":
+            print(
+                "agent-dispatch: --waiter-generation requires an explicit task authority (--local, --shared, or --url)",
+                file=sys.stderr,
+            )
+            return 1
         if authority == "central" and not shared_url():
             snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="central")
             return _core()._emit({"exists": False, "waiter_claim_status": snap})
-        if (
-            authority == "local"
-            and default_authority() == "central"
-            and not default_db_path().exists()
-            and not has_live_local_coordinator()
-        ):
+        if authority == "local" and waiter_claim_status.local_authority_positively_unconfigured():
             snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="local")
             return _core()._emit({"exists": False, "waiter_claim_status": snap})
         try:

@@ -186,6 +186,38 @@ def _valid_waiter_snapshot(value: object, *, task_id: str, generation: int) -> b
     return True
 
 
+def _expected_source_hosts(
+    *,
+    source_worktree: str,
+    project: str | None,
+    config: cfg.Config,
+) -> set[str]:
+    """Derive trusted local host identities without consulting the untrusted snapshot."""
+    hosts: set[str] = set()
+    config_machine = getattr(config, "machine", None)
+    if isinstance(config_machine, str) and config_machine.strip():
+        hosts.add(config_machine.strip())
+    proj = project or getattr(config, "repo_name", None)
+    if isinstance(proj, str) and proj.strip():
+        try:
+            from . import orphan_receiving, tracking
+
+            path = orphan_receiving._source_path(
+                {"project": proj, "source_worktree": source_worktree},
+                config,
+            )
+            if path is not None and path.is_file():
+                record = tracking.load_record_by_id(path.stem, tracking_path=path.parent)
+                if record is not None and record.worktree_id == source_worktree:
+                    for attr in ("machine", "execution_machine"):
+                        val = getattr(record, attr, None)
+                        if isinstance(val, str) and val.strip():
+                            hosts.add(val.strip())
+        except Exception:
+            pass
+    return hosts
+
+
 def _waiter_matches_source(
     snapshot: dict[str, Any],
     *,
@@ -198,18 +230,29 @@ def _waiter_matches_source(
     resume_worktree = snapshot.get("resume_worktree")
     if not isinstance(resume_worktree, str) or not resume_worktree.strip():
         return False
-    candidates = {source_worktree}
-    hosts = {
-        value
-        for value in (snapshot.get("host"), getattr(config, "machine", None))
-        if isinstance(value, str) and value.strip()
-    }
+    expected_hosts = _expected_source_hosts(
+        source_worktree=source_worktree, project=project, config=config,
+    )
+    if not expected_hosts:
+        return False
+    expected_hosts_cf = {h.casefold() for h in expected_hosts}
+    snapshot_host = snapshot.get("host")
+    if isinstance(snapshot_host, str) and snapshot_host.strip():
+        if snapshot_host.strip().casefold() not in expected_hosts_cf:
+            return False
+    if resume_worktree == source_worktree:
+        return True
+    parts = resume_worktree.split("/")
     proj = project or getattr(config, "repo_name", None)
-    for host in hosts:
-        candidates.add(f"{host}/{source_worktree}")
-        if isinstance(proj, str) and proj.strip():
-            candidates.add(f"{host}/{proj}/{source_worktree}")
-    return resume_worktree in candidates
+    if len(parts) == 2:
+        return parts[0].casefold() in expected_hosts_cf and parts[1] == source_worktree
+    if len(parts) == 3 and isinstance(proj, str) and proj.strip():
+        return (
+            parts[0].casefold() in expected_hosts_cf
+            and parts[1] == proj
+            and parts[2] == source_worktree
+        )
+    return False
 
 
 def _probe_waiter_generation(
@@ -282,17 +325,12 @@ def _reconcile_waiter_generation(
     if providers is None:
         return _result("failed", error or "agent-dispatch claim provider unavailable")
     explicit_present = [ns for ns in _EXPLICIT_TASK_NAMESPACES if ns in providers]
-    if explicit_present:
-        if len(explicit_present) != len(_EXPLICIT_TASK_NAMESPACES):
-            return _result(
-                "failed",
-                "incomplete explicit agent-dispatch authority providers; entry retained",
-            )
-        namespaces = list(_EXPLICIT_TASK_NAMESPACES)
-    elif "dispatch-task" in providers:
-        namespaces = ["dispatch-task"]
-    else:
-        return _result("failed", "agent-dispatch claim provider is unavailable")
+    if len(explicit_present) != len(_EXPLICIT_TASK_NAMESPACES):
+        return _result(
+            "failed",
+            "wait-generation reconciliation requires explicit agent-dispatch authority providers; entry retained",
+        )
+    namespaces = list(_EXPLICIT_TASK_NAMESPACES)
 
     verdicts = [
         _probe_waiter_generation(

@@ -229,9 +229,14 @@ def test_cli_claim_status_waiter_generation_authorities_and_fail_closed(
     assert out_shared["waiter_claim_status"]["authority_configured"] is False
     assert out_shared["waiter_claim_status"]["authority"] == "central"
 
-    # 2. Central-only host: --local with central default authority and no local DB -> authority_configured=False.
+    # 2. Central-only host: --local with central default authority and no local config/artifacts -> authority_configured=False.
     monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+    for env_name in waiter_claim_status._LOCAL_CONFIG_ENV_VARS:
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setattr(cfg, "shared_url", lambda: "https://example.com/dispatch")
     monkeypatch.setattr(cfg, "default_db_path", lambda: tmp_path / "absent.db")
+    monkeypatch.setattr(cfg, "run_dir", lambda: tmp_path / "empty-run")
+    monkeypatch.setattr(cfg, "routing_dir", lambda: tmp_path / "empty-routing")
     monkeypatch.setattr(cfg, "has_live_local_coordinator", lambda **_kw: False)
     args_local = argparse.Namespace(
         task_id=task_id,
@@ -246,6 +251,48 @@ def test_cli_claim_status_waiter_generation_authorities_and_fail_closed(
     out_local = json.loads(capsys.readouterr().out)
     assert out_local["waiter_claim_status"]["authority_configured"] is False
     assert out_local["waiter_claim_status"]["authority"] == "local"
+
+    # 2b. Central-default host WITH custom AGENT_DISPATCH_DB or existing endpoint.json -> NOT unconfigured!
+    class _UnreachableClient:
+        def waiter_claim_status(self, _tid: str, _gen: int) -> dict[str, Any]:
+            raise RuntimeError("connection refused")
+
+    @contextmanager
+    def unreachable_client(_args: Any, **_kwargs: Any) -> Iterator[_UnreachableClient]:
+        yield _UnreachableClient()
+
+    monkeypatch.setattr(cli, "_client", unreachable_client)
+    monkeypatch.setenv("AGENT_DISPATCH_DB", str(tmp_path / "custom.db"))
+    assert task_lifecycle_cli._cmd_claim_status(args_local) == 1
+    assert "unreachable" in capsys.readouterr().err.lower()
+    monkeypatch.delenv("AGENT_DISPATCH_DB", raising=False)
+
+    run_path = tmp_path / "configured-run"
+    run_path.mkdir()
+    (run_path / "endpoint.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cfg, "run_dir", lambda: run_path)
+    assert task_lifecycle_cli._cmd_claim_status(args_local) == 1
+    assert "unreachable" in capsys.readouterr().err.lower()
+    monkeypatch.setattr(cfg, "run_dir", lambda: tmp_path / "empty-run")
+
+    # 2c. Legacy authority (--waiter-generation without --local/--shared/--url) is refused before client open.
+    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)
+    monkeypatch.setattr(
+        cli,
+        "_client",
+        lambda *_a, **_kw: pytest.fail("legacy authority must be rejected before opening client"),
+    )
+    args_legacy = argparse.Namespace(
+        task_id=task_id,
+        waiter_generation=1,
+        native_restart_policy=False,
+        local=False,
+        shared=False,
+        url=None,
+        token=None,
+    )
+    assert task_lifecycle_cli._cmd_claim_status(args_legacy) == 1
+    assert "explicit task authority" in capsys.readouterr().err.lower()
 
     # 3. Older coordinator returning HTTP 404 (no versioned snapshot) -> exit 1 (unavailable).
     monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)

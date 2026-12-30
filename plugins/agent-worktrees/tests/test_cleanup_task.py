@@ -233,15 +233,32 @@ def test_canonical_task_waiter_ref_unwraps_and_removes_original_journal_key(
         config=config,
         project="sample",
     )
-    providers = {"dispatch-task": _dispatch_provider("dispatch-task")}
+    providers = {
+        "dispatch-local-task": _dispatch_provider("dispatch-local-task", "--local"),
+        "dispatch-central-task": _dispatch_provider("dispatch-central-task", "--shared"),
+    }
     monkeypatch.setattr(claim_providers, "discover_claim_providers", lambda *_a, **_kw: (providers, ()))
-    monkeypatch.setattr(
-        claim_providers,
-        "resolve_claim_status",
-        lambda ref, *, waiter_generation=None, **_kw: _waiter_snapshot(
+
+    def fake_canonical(ref: str, *, waiter_generation: int | None = None, **_kw: Any) -> dict[str, Any]:
+        if ref.startswith("dispatch-central-task:"):
+            return _waiter_snapshot(
+                TASK_A,
+                int(waiter_generation or 0),
+                released=False,
+                authority_configured=False,
+                task_exists=False,
+                waiter_exists=False,
+                waiter_state=None,
+                task_state=None,
+                resume_worktree=None,
+                host=None,
+                reason="authority-not-configured",
+            )
+        return _waiter_snapshot(
             TASK_A, int(waiter_generation or 0), released=True, resume_worktree="host-a/sample/wt-src",
-        ),
-    )
+        )
+
+    monkeypatch.setattr(claim_providers, "resolve_claim_status", fake_canonical)
     rows = cleanup.cleanup_orphanage(config, apply=True, project="sample")
     assert rows[0]["status"] == "reclaimed"
     assert rows[0]["ref"] == raw_ref
@@ -257,6 +274,9 @@ def test_canonical_task_waiter_ref_unwraps_and_removes_original_journal_key(
     ("missing-generation", {"released": False, "waiter_exists": False, "waiter_state": None, "reason": "waiter-generation-not-found"}, "skipped"),
     ("missing-task", {"released": False, "task_exists": False, "waiter_exists": False, "waiter_state": None, "task_state": None, "reason": "task-not-found"}, "skipped"),
     ("wrong-worktree", {"released": True, "resume_worktree": "other-worktree"}, "skipped"),
+    ("cross-host-qualified", {"released": True, "host": "host-b", "resume_worktree": "host-b/sample/wt-src"}, "skipped"),
+    ("cross-host-bare", {"released": True, "host": "host-b", "resume_worktree": "wt-src"}, "skipped"),
+    ("cross-host-path-only", {"released": True, "host": "host-a", "resume_worktree": "host-b/sample/wt-src"}, "skipped"),
 ])
 def test_live_unknown_unsettled_and_mismatched_waiter_entries_preserved(
     tmp_path: Path,
@@ -274,18 +294,49 @@ def test_live_unknown_unsettled_and_mismatched_waiter_entries_preserved(
         config=config,
         project="sample",
     )
+    providers = {
+        "dispatch-local-task": _dispatch_provider("dispatch-local-task", "--local"),
+        "dispatch-central-task": _dispatch_provider("dispatch-central-task", "--shared"),
+    }
+    monkeypatch.setattr(claim_providers, "discover_claim_providers", lambda *_a, **_kw: (providers, ()))
+
+    def fake_probe(target: str, *, waiter_generation: int | None = None, **_kw: Any) -> dict[str, Any]:
+        if target.startswith("dispatch-central-task:"):
+            return _waiter_snapshot(
+                TASK_A,
+                int(waiter_generation or 0),
+                released=False,
+                authority_configured=False,
+                task_exists=False,
+                waiter_exists=False,
+                waiter_state=None,
+                task_state=None,
+                resume_worktree=None,
+                host=None,
+                reason="authority-not-configured",
+            )
+        return _waiter_snapshot(TASK_A, int(waiter_generation or 0), **snapshot_kwargs)
+
+    monkeypatch.setattr(claim_providers, "resolve_claim_status", fake_probe)
+    rows = cleanup.cleanup_orphanage(config, apply=True, project="sample")
+    assert rows[0]["status"] == expected_status, f"case={case}: {rows}"
+    assert [e["ref"] for e in tracking.load_orphaned_obligations("sample")] == [ref]
+
+
+def test_waiter_generation_refuses_legacy_only_dispatch_task_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     providers = {"dispatch-task": _dispatch_provider("dispatch-task")}
     monkeypatch.setattr(claim_providers, "discover_claim_providers", lambda *_a, **_kw: (providers, ()))
     monkeypatch.setattr(
         claim_providers,
         "resolve_claim_status",
-        lambda _ref, *, waiter_generation=None, **_kw: _waiter_snapshot(
-            TASK_A, int(waiter_generation or 0), **snapshot_kwargs,
-        ),
+        lambda *_a, **_kw: pytest.fail("legacy dispatch-task provider must not be used for wait-generation cleanup"),
     )
-    rows = cleanup.cleanup_orphanage(config, apply=True, project="sample")
-    assert rows[0]["status"] == expected_status, f"case={case}: {rows}"
-    assert [e["ref"] for e in tracking.load_orphaned_obligations("sample")] == [ref]
+    res = cleanup_task.reclaim_task(
+        f"{TASK_A}:1", _config(), apply=True, source_worktree="wt-src", project="sample",
+    )
+    assert res.status == "failed"
 
 
 def test_unavailable_backend_and_dual_authority_outage_preserve_entry(

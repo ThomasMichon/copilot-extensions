@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,44 @@ if TYPE_CHECKING:
 SCHEMA = "dispatch-waiter-claim-status"
 VERSION = 1
 _TASK_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+_LOCAL_CONFIG_ENV_VARS: tuple[str, ...] = (
+    "AGENT_DISPATCH_DB",
+    "AGENT_DISPATCH_ENDPOINT",
+    "AGENT_DISPATCH_PORT",
+    "AGENT_DISPATCH_HOST",
+    "AGENT_DISPATCH_RUN_DIR",
+    "AGENT_DISPATCH_ROUTING_DIR",
+    "AGENT_DISPATCH_URL",
+    "AGENT_DISPATCH_WSL_WINDOWS_CLIENT",
+    "AGENT_DISPATCH_WINDOWS_RUN_DIR",
+)
+
+
+def local_authority_positively_unconfigured() -> bool:
+    """Return True only when this host is a clean central-only client with no local config or artifacts."""
+    from .client_authority import default_authority
+    from .config import default_db_path, has_live_local_coordinator, routing_dir, run_dir, shared_url
+
+    if default_authority() != "central" or not shared_url():
+        return False
+    if any(os.environ.get(name, "").strip() for name in _LOCAL_CONFIG_ENV_VARS):
+        return False
+    try:
+        artifacts = (
+            default_db_path(),
+            run_dir() / "endpoint.json",
+            routing_dir() / "active.json",
+        )
+        if any(path.exists() for path in artifacts):
+            return False
+    except OSError:
+        return False
+    try:
+        if has_live_local_coordinator():
+            return False
+    except Exception:
+        return False
+    return True
 _SETTLED_WAITER_STATES = frozenset({"retired", "superseded"})
 _REQUIRED_FIELDS = frozenset({
     "schema",
