@@ -260,7 +260,7 @@ def diagnostic_policy_bootstrap(source: str, *, enabled: bool) -> str:
     assert "Add-NativeWriteFixturePhase 'pretool-" not in source
     membership = (
         "        $preparedMembership = Test-PreparedManagedWorktreesSession "
-        "-Raw $raw -Facts ([ref]$membershipFacts)"
+        "-Raw $raw -Facts ([ref]$membershipFacts) -DecodedEvent $payload"
     )
     for phase, statement, after in (
         (

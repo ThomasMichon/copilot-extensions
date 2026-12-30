@@ -2842,12 +2842,12 @@ def qualify_registered_file_local_write(
             ("script-entry", "$ErrorActionPreference = 'Stop'", False),
             (
                 "membership-start",
-                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)",
+                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts) -DecodedEvent $payload",
                 False,
             ),
             (
                 "membership-complete",
-                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts)",
+                "        $preparedMembership = Test-PreparedManagedWorktreesSession -Raw $raw -Facts ([ref]$membershipFacts) -DecodedEvent $payload",
                 True,
             ),
             ("native-proof-start", "function Test-NativePreToolWrite([object]$Payload, [object]$Facts) {", True),
