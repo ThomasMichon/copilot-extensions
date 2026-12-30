@@ -35,17 +35,15 @@ import install_source as install_source
 source_inputs = install_source
 from installer_wheel_inputs import WheelLimits, _check_deadline, inspect_archive
 from installer_wheel_snapshot import WheelInstallInputs, WheelSnapshot, retain_wheel_inputs as retain_wheel_inputs
-from installer_source_build import frozen_procutil
 
 from build_toolchain_lock import _query_marker_environment
 from application_sources import application_sources
-from local_install_adopter import application_callbacks, producer_procutil
+from local_install_adopter import application_callbacks
 from promotion_python_artifacts import validate_manifest, validate_wheel_sources
 from artifact_source_build import PromotionArtifactError as PromotionArtifactError
 from standalone_python_artifacts import project_key as project_key
 from runtime_profile import SCHEMA, ProfileError as ProfileError, _reachable, _requirement, validate_profile
 from runtime_profile_wheels import profile_wheel_inputs
-from runtime_source_lock import _wheel_pins
 from standalone_build import embedded_projects as _embedded_projects
 import installer_dependency_policy as installer_dependency_policy
 import installer_engine as installer_engine
@@ -203,9 +201,12 @@ def _associated_first_party(
 
 def first_party(
     snapshot: Path, *, deadline: float, component: str = "worktree-manager",
+    _associated_loader: Callable[[str], tuple[source_inputs.ProjectSource, dict[str, dict[str, Any]]]] | None = None,
 ) -> tuple[source_inputs.ProjectSource, dict[str, dict[str, Any]]]:
     """Follow application dependencies through this snapshot's associated wheels."""
-    selected, result = _associated_first_party(snapshot, deadline=deadline, component=component)
+    load = _associated_loader or (lambda name: _associated_first_party(snapshot, deadline=deadline, component=name))
+    selected, base = load(component)
+    result = {k: dict(v) for k, v in base.items()}
     applications: dict[str, str] = {}
     for key, project in selected.record["projects"].items():
         _check_deadline(deadline)
@@ -225,9 +226,7 @@ def first_party(
             name = canonicalize_name(_requirement(text, deadline).name)
             if name in result or name not in applications:
                 continue
-            dependency_source, associated = _associated_first_party(
-                snapshot, deadline=deadline, component=applications[name],
-            )
+            dependency_source, associated = load(applications[name])
             for dependency, row in associated.items():
                 previous = result.get(dependency)
                 if previous is not None:
@@ -236,8 +235,9 @@ def first_party(
                     )):
                         raise ProfileError("associated first-party dependency declarations differ")
                     continue
-                result[dependency] = row
-                pending.append(row)
+                row_copy = dict(row)
+                result[dependency] = row_copy
+                pending.append(row_copy)
     return selected, result
 
 
@@ -563,69 +563,27 @@ def _prepare_profile(
     projections: Sequence[str], *,
     uv: str, download_origins: tuple[str, ...], deadline: float,
 ) -> Path:
-    from installer_wheel_acquisition import AcquisitionLimits, acquire_wheel_inputs
+    import local_install_closed_wheels as batch
+    from installer_wheel_acquisition import acquire_wheel_inputs
 
     policy, feed = _profile_feed(
         selected, transaction, projections, uv=uv, download_origins=download_origins,
         wheels=record["files"], deadline=deadline,
     )
-    limits = AcquisitionLimits(
-        max_packages=256, max_requests=2048, max_redirects=128,
-        max_candidates_per_project=100_000, max_index_bytes=16 << 20,
-        max_total_metadata_bytes=128 << 20, max_wheel_bytes=128 << 20,
-        max_closure_bytes=512 << 20, max_temporary_bytes=1 << 30,
-    )
     with ExitStack() as owner:
-        packages = set(engine._package_roots(selected.payload))
-        associated = {row.get("wheel_directory") for row in wheels.values()}
-        for project in selected.record["projects"].values():
-            if project.get("wheels") in associated:
-                packages.update(engine._package_roots(
-                    source_inputs._member(snapshot, project["payload"]),
-                ))
-        procutil = producer_procutil(selected.record) if record["files"] else None
-        packages.update(_embedded_procutil(owner, snapshot, selected, packages) if procutil is None else ())
         acquisition = acquire_wheel_inputs(
             record["files"], feeds=feed.feeds, download_origins=feed.download_origins,
-            cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=limits, deadline=deadline,
+            cutoffs=feed.cutoffs, policy_id=feed.policy_id, limits=batch._acquisition_limits(), deadline=deadline,
             ssl_context=feed.context, proxies=feed.proxies,
-            procutil=procutil or frozen_procutil(engine.FrozenInputs(
-                selected.payload, tuple(sorted(packages)),
-                selected.identity.assembly_hash,
-            )),
+            procutil=batch._acquisition_procutil(owner, snapshot, selected, wheels),
         ) if record["files"] else nullcontext(None)
         with acquisition as acquired:
-            project = selected.project
-            archives = dict(acquired.snapshot.paths) if acquired is not None else {}
-            archives.update({
-                wheel["filename"]: source_inputs._member(
-                    snapshot, wheel.get("wheel_directory", project["wheels"]) + "/" + wheel["filename"],
-                )
-                for wheel in wheels.values()
-            })
-            expected = {item["filename"]: item["sha256"] for item in record["files"]}
-            expected.update({item["filename"]: item["sha256"] for item in wheels.values()})
-            if len(archives) != len(record["files"]) + len(wheels):
-                raise ProfileError("registry and associated first-party wheel filenames collide")
-            with retain_wheel_inputs(
-                archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-            ) as retained:
-                profile = complete_profile(
-                    selected, record["target"], record["roots"], retained,
-                    policy_id=policy["policyId"], acquisition_id=feed.policy_id, deadline=deadline,
-                )
-                runtime = retained.subset(tuple(item["filename"] for item in profile.record()["wheels"]))
-                inputs = profile_wheel_inputs(
-                    profile, runtime, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
-                    max_metadata_bytes=4 << 20, limits=wheel_limits(), deadline=deadline,
-                )
-                inputs.verify()
-                prepared = _write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
-                inputs.verify()
-                if acquired is not None:
-                    (output / "acquisition.json").write_bytes(acquired.evidence_json)
-                return prepared
+            return batch._assemble_profile_snapshot(
+                snapshot, selected, wheels, record, output,
+                acquired_paths=dict(acquired.snapshot.paths) if acquired is not None else {},
+                acquisition_bytes=acquired.evidence_json if acquired is not None else None,
+                policy_id=policy["policyId"], acquisition_id=feed.policy_id, uv=uv, deadline=deadline,
+            )
 
 
 _BATCH_MARKER_ENVIRONMENT: dict[str, str] | None = None
@@ -637,66 +595,19 @@ def prepare_registry_lock(
     component: str = "worktree-manager", extras: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Use the existing native compiler; never modify source or wheel metadata."""
-    selected, wheels = first_party(snapshot, deadline=deadline, component=component)
-    extras = engine._selected_extras(selected.payload, extras)
-    environment = _BATCH_MARKER_ENVIRONMENT if _BATCH_MARKER_ENVIRONMENT is not None else _query_marker_environment(Path(sys.executable), deadline=deadline)
-    from packaging.tags import sys_tags
+    import local_install_closed_wheels as batch
 
-    target: dict[str, Any] = {"environment": environment, "tags": [str(tag) for tag in sys_tags()], "device": "cpu"}
-    name = engine._package_name(selected.payload)
-    if name not in wheels:
-        raise ProfileError("associated closure has no selected project wheel")
-    extra_selection = "[" + ",".join(extras) + "]" if extras else ""
-    root = f"{name}{extra_selection}=={wheels[name]['version']}"
-    requirements = registry_roots(wheels, root, environment, deadline=deadline)
-    output.mkdir(parents=True, exist_ok=False)
-    requirements_file = output / "registry.in"
-    requirements_file.write_text("\n".join(requirements) + "\n", encoding="utf-8")
-    native = output / "pylock.toml"
-    projections: list[str] = []
-    with dependencies.retain_uv_compile(
-        uv, [
-            str(requirements_file), "--python", sys.executable,
-            "--python-version", environment["python_full_version"],
-            "--only-binary", ":all:", "--no-python-downloads",
-            "--format", "pylock.toml", "--output-file", str(native),
-            *(["--system-certs"] if prepare_profile else []),
-        ], cwd=output, env=dict(os.environ), deadline=deadline, native_target=True,
-        _projection=projections,
-    ) as transaction:
-        if prepare_profile:
-            _profile_feed(
-                selected, transaction, projections, uv=uv, download_origins=download_origins,
-                wheels=None, deadline=deadline,
-            )
-        result = subprocess.run(
-            list(transaction.argv), cwd=transaction.cwd, env=transaction.environment,
-            capture_output=True, text=True, timeout=deadline - time.monotonic(),
-            creationflags=_HEADLESS,
-        )
-        if result.returncode:
-            raise ProfileError(f"native registry resolution failed: {result.stderr.strip()}")
-        _check_deadline(deadline)
-        with native.open("rb") as stream:
-            content = stream.read((4 << 20) + 1)
-        if len(content) > 4 << 20:
-            raise ProfileError("native registry lock exceeds its document budget")
-        files = _wheel_pins(content, target, deadline, prefer_target_tags=True)
-        record: dict[str, Any] = {
-            "phase": "registry-locked", "install_ready": False,
-            "source": selected.identity.document(), "target": target,
-            "roots": [root], "registry_roots": requirements, "files": files,
-            "first_party": wheels,
-        }
+    selected, wheels = first_party(snapshot, deadline=deadline, component=component)
+    with batch._compile_registry_lock(
+        selected, wheels, output, uv=uv, deadline=deadline,
+        prepare_profile=prepare_profile, download_origins=download_origins, extras=extras,
+    ) as (record, transaction, projections):
         if prepare_profile:
             prepared = _prepare_profile(
                 snapshot, selected, wheels, record, output, transaction, projections,
                 uv=uv, download_origins=download_origins, deadline=deadline,
             )
-            record.update({
-                "phase": "profile-prepared", "install_ready": True,
-                "snapshot": str(prepared),
-            })
+            record.update({"phase": "profile-prepared", "install_ready": True, "snapshot": str(prepared)})
     if source_inputs.select_project(snapshot, component).identity != selected.identity:
         raise ProfileError("selected source changed during native resolution")
     (output / "registry-lock.json").write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
@@ -776,20 +687,22 @@ def prepare_applications(
         else "standalone:" + name if name in COMPONENTS else name
         for name in components
     }
+    if len(components) > 1 and prepare_registry_lock is _DEFAULT_PREPARE_REGISTRY_LOCK:
+        import local_install_closed_wheels as batch
+        snapshots = batch.prepare_applications_batch(
+            snapshot, output, components, extras=extras, projects=projects, record=record, uv=uv, deadline=deadline,
+        )
+        verify_record()
+        preparation._remaining(deadline)
+        return snapshots
     snapshots = {}
     for index, component in enumerate(components, start=1):
         preparation._remaining(deadline)
         print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
-        prepared = prepare_registry_lock(
-            snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True,
-            component=component, extras=tuple(extras.get(component, ())),
-        )
+        prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())))
         path = profile_output / "snapshot"
-        if (
-            prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True
-            or prepared.get("snapshot") != str(path)
-        ):
+        if prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True or prepared.get("snapshot") != str(path):
             raise ProfileError("application profile did not complete its selected snapshot")
         if prepared.get("source") != record["projects"][projects[component]]["source"]:
             raise ProfileError("prepared application differs from the selected source")
@@ -803,6 +716,7 @@ def prepare_applications(
     verify_record()
     preparation._remaining(deadline)
     return snapshots
+_DEFAULT_PREPARE_REGISTRY_LOCK = prepare_registry_lock
 
 
 @contextmanager
@@ -941,10 +855,7 @@ def main(argv: list[str] | None = None) -> int:
     deadline = args.deadline if args.deadline is not None else time.monotonic() + args.timeout
     _check_deadline(deadline)
     if args.application_components is not None:
-        if (
-            args.prepare_profile or args.extra or args.download_origin
-            or args.target_environment is None or args.source_record_sha256 is None
-        ):
+        if args.prepare_profile or args.extra or args.download_origin or args.target_environment is None or args.source_record_sha256 is None:
             parser.error("application batch requires an explicit target and no single-profile options")
         observed_environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
         if observed_environment != args.target_environment:
@@ -955,7 +866,6 @@ def main(argv: list[str] | None = None) -> int:
         with redirect_stdout(sys.stderr):
             if args.reuse_applications is not None:
                 from runtime_profile import ProfileUnavailable
-
                 if not isinstance(args.toolchain_record, dict):
                     parser.error("application reuse requires its retained toolchain record")
                 try:

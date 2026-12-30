@@ -134,11 +134,11 @@ def test_invocation_promotion_rebuilds_canonical_helpers_and_toolkit(tmp_path: P
     canonical, candidate = _invocation_candidate(tmp_path)
     plugin = candidate / "plugins/agent-worktrees"
     if stale:
-        for name in ("scripts/command_binding.py", "scripts/_runtime_admission/tools/promotion_unit_contract.py"):
+        for name in ("scripts/command_binding.py", "_runtime_admission/tools/promotion_unit_contract.py"):
             target = plugin / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"obsolete derived copy\n")
-        (plugin / "scripts/_runtime_admission/toolkit.json").write_bytes(b"obsolete inventory\n")
+        (plugin / "_runtime_admission/toolkit.json").write_bytes(b"obsolete inventory\n")
     unrelated = plugin / "unrelated.txt"
     unrelated.write_bytes(b"preserve")
     before = {p.relative_to(canonical): p.read_bytes() for p in canonical.rglob("*") if p.is_file()}
@@ -147,10 +147,10 @@ def test_invocation_promotion_rebuilds_canonical_helpers_and_toolkit(tmp_path: P
     assert (plugin / "scripts/command_binding.py").read_bytes() == (
         canonical / "libs/payload-invocation/command_binding.py"
     ).read_bytes()
-    assert (plugin / "scripts/_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
+    assert (plugin / "_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
         canonical / "tools/promotion_unit_contract.py"
     ).read_bytes()
-    kit = plugin / "scripts/_runtime_admission"
+    kit = plugin / "_runtime_admission"
     assert (kit / "libs/support/caller.pyz").read_bytes() == b"PK\x00\xffcanonical binary\n"
     assert "tools/promotion_unit_contract.py" in json.loads((kit / "toolkit.json").read_text())["files"]
     assert unrelated.read_bytes() == b"preserve"
@@ -284,7 +284,7 @@ def test_copied_invocation_toolkit_prepares_source_with_pinned_generators(tmp_pa
     assert spec and spec.loader
     packager = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(packager)
-    toolkit = tmp_path / "payload/scripts/_runtime_admission"
+    toolkit = tmp_path / "payload/_runtime_admission"
     for relative, content in packager.expected_files(repo).items():
         path = toolkit / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,7 +312,7 @@ copied = output.parent / "copied/agent-worktrees"
 shutil.copytree(consumer, copied)
 log = materialize_payload_invocation.materialize(copied, canonical_root=source, source_consumer=consumer)
 assert log and not any(line.startswith("SKIP") for line in log), log
-assert (copied / "scripts/_runtime_admission/libs/payload-invocation/runtime_admission.py").is_file()
+assert (copied / "_runtime_admission/libs/payload-invocation/runtime_admission.py").is_file()
 print("copied-toolkit-preparation-ok")
 """
     result = subprocess.run(
@@ -332,7 +332,7 @@ def test_invocation_promotion_uses_the_version_stamped_candidate_root(tmp_path: 
     log = mpiv.materialize(canonical, canonical_root=canonical)
     assert log and not any(line.startswith("SKIP") for line in log), log
     assert all((canonical / name).read_bytes() == raw for name, raw in before.items())
-    assert (canonical / "plugins/agent-worktrees/scripts/_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
+    assert (canonical / "plugins/agent-worktrees/_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
         canonical / "tools/promotion_unit_contract.py"
     ).read_bytes()
 
@@ -411,7 +411,7 @@ def test_invocation_materialized_equality_refuses_byte_drift(tmp_path: Path, kin
     generator = _invocation_generator(canonical)
     manifest = candidate / "plugins/agent-worktrees/payload-invocation.json"
     name = "tools/promotion_unit_contract.py" if kind == "text" else "libs/support/caller.pyz"
-    target = manifest.parent / "scripts/_runtime_admission" / name
+    target = manifest.parent / "_runtime_admission" / name
     expected = generator.expected_files(manifest, canonical_root=canonical)[target]
     raw = target.read_bytes()
     target.write_bytes(raw.replace(b"\n", b"\r\n") if kind == "text" else raw + b"\x00")
@@ -481,7 +481,7 @@ def test_invocation_materializer_never_executes_candidate_tooling(tmp_path: Path
     log = mpiv.materialize(candidate, canonical_root=canonical)
     assert log and not any(line.startswith("SKIP") for line in log), log
     assert not marker.exists()
-    assert (candidate / "plugins/agent-worktrees/scripts/_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
+    assert (candidate / "plugins/agent-worktrees/_runtime_admission/tools/promotion_unit_contract.py").read_bytes() == (
         canonical / "tools/promotion_unit_contract.py"
     ).read_bytes()
 

@@ -866,7 +866,7 @@ def expected_files(manifest: Path, *, canonical_root: Path | None = None) -> dic
                 generated[asset] = source.read_text(encoding="utf-8")
     if data["runtimeAdmissionToolkit"]:
         for relative, content in toolkit.expected_files(root).items():
-            path = manifest.parent / "scripts" / "_runtime_admission" / relative
+            path = manifest.parent / "_runtime_admission" / relative
             if path in generated or path in protected_paths:
                 raise ValueError(f"{manifest}: generated path collision: {path}")
             generated[path] = content

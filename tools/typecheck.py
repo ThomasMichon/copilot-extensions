@@ -37,7 +37,7 @@ from tools.typecheck_bootstrap_views import (  # noqa: E402
     INPUTS as BOOTSTRAP_INPUTS, bootstrap_view, require_bootstrap_version,
     SELECTOR_INPUTS, powershell_selector_view, posix_selector_view,
 )
-from tools.typecheck_new_code import select_new_code  # noqa: E402
+from tools.typecheck_new_code import select_new_code, unchanged_cold_toolkit_moves  # noqa: E402
 from tools.typecheck_programs import (  # noqa: E402
     Program, ProgramError, _import_suffix as _import_suffix, _run as _run,
     InstallerOverlay, check_independent_project, check_ordinary_program,
@@ -487,7 +487,7 @@ def new_code_changes(root: Path, base: str, head: str | None = None) -> tuple[st
     if result.returncode:
         raise TypecheckError(result.stderr.strip() or "Git untracked inventory failed")
     changes.update(_relative(path) for path in result.stdout.split("\0") if path)
-    return tuple(sorted(changes))
+    return tuple(sorted(changes - unchanged_cold_toolkit_moves(root, base, head, changes)))
 
 
 def python_paths(root: Path = ROOT) -> tuple[str, ...]:

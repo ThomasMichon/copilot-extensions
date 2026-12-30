@@ -406,7 +406,7 @@ def _candidate_snapshot(
         )
         for name in manifest.files
     }
-    inventory = "plugins/agent-worktrees/scripts/_runtime_admission/toolkit.json"
+    inventory = "plugins/agent-worktrees/_runtime_admission/toolkit.json"
     toolkit = json.loads(_run(
         ["git", "show", f"{actual}:{inventory}"], env, REPO, diagnostics, "candidate-toolkit",
     ))
@@ -1762,7 +1762,7 @@ def test_sparse_candidate_materializes_invocation_admission_toolkit(tmp_path: Pa
         source_consumer_dir=consumer, dest_consumer_dir=consumer, canonical_root=snapshot,
     )
     assert log and not any(entry.startswith("SKIP ") for entry in log), log
-    toolkit = consumer / "scripts" / "_runtime_admission"
+    toolkit = consumer / "_runtime_admission"
     inventory = json.loads((toolkit / "toolkit.json").read_text(encoding="utf-8"))
     assert inventory["files"]
     assert all((toolkit / relative).is_file() for relative in inventory["files"])
