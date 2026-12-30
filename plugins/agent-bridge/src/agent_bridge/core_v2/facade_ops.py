@@ -10,7 +10,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionActor, SessionState
-from .legacy_inflight import in_flight_legacy_session_ids
+from .legacy_inflight import in_flight_legacy_session_ids, refresh_legacy_drain_result
 from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
@@ -784,29 +784,27 @@ class _FacadeOpsMixin:
 
         legacy_drain = getattr(facade._legacy, "drain", None)
         if callable(legacy_drain):
-            try:
-                raw_res = await legacy_drain(
-                    timeout=timeout,
-                    poll=poll,
-                    force=force,
-                    reason=reason,
-                    source=source,
-                    exclude_session_id=exclude_session_id,
-                )
-                if isinstance(raw_res, dict):
-                    legacy_result = dict(raw_res)
-            except Exception as exc:
-                legacy_error = exc
+            legacy_result, legacy_error = await refresh_legacy_drain_result(
+                legacy_drain, legacy_result, remaining_timeout=timeout,
+                poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+            )
 
         sleep_step = max(0.01, min(float(poll), 0.25))
+        waited_legacy = bool(in_flight_legacy_session_ids(facade))
         while time.monotonic() < deadline:
             v2_busy_now = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
             if not v2_busy_now and facade._active_v2_starts <= 0 and facade._active_v2_admissions <= 0 and not in_flight_legacy_session_ids(facade):
                 break
             await asyncio.sleep(sleep_step)
 
-        v2_still_busy = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
         legacy_in_flight = in_flight_legacy_session_ids(facade)
+        if waited_legacy and not legacy_in_flight and callable(legacy_drain):
+            legacy_result, refresh_err = await refresh_legacy_drain_result(
+                legacy_drain, legacy_result, remaining_timeout=deadline - time.monotonic(),
+                poll=poll, force=force, reason=reason, source=source, exclude_session_id=exclude_session_id,
+            )
+            legacy_error = refresh_err if refresh_err is not None else legacy_error
+        v2_still_busy = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
         if v2_still_busy or facade._active_v2_starts > 0 or facade._active_v2_admissions > 0 or legacy_in_flight:
             legacy_result["drained"] = bool(force)
             if "clean" in legacy_result:

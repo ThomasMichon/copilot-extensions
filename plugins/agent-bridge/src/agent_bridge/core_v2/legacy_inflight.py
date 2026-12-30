@@ -358,6 +358,34 @@ def in_flight_legacy_session_ids(facade: CoreV2SessionFacade) -> list[str]:
     return active
 
 
+async def refresh_legacy_drain_result(
+    legacy_drain: Any,
+    legacy_result: dict[str, Any],
+    *,
+    remaining_timeout: float,
+    poll: float,
+    force: bool,
+    reason: str | None,
+    source: str,
+    exclude_session_id: str | None,
+) -> tuple[dict[str, Any], Exception | None]:
+    """Re-run legacy ``drain`` after an in-flight legacy start settles during the wait."""
+    try:
+        raw_res = await legacy_drain(
+            timeout=max(0.0, remaining_timeout),
+            poll=poll,
+            force=force,
+            reason=reason,
+            source=source,
+            exclude_session_id=exclude_session_id,
+        )
+        if isinstance(raw_res, dict):
+            return dict(raw_res), None
+    except Exception as exc:
+        return legacy_result, exc
+    return legacy_result, None
+
+
 def phase_a_input_reject_reason(facade: CoreV2SessionFacade, session_id: str) -> str | None:
     """Return a structured rejection code when an in-flight legacy start cannot accept input yet."""
     entry = _in_flight_map(facade).get(session_id)
@@ -493,46 +521,67 @@ async def _reconcile_live_legacy_session(
     ):
         return DELEGATE_TO_LEGACY
 
+    import contextlib
+
     db = facade._legacy_db()
     hosting_fence: Any | None = None
+    admission_ctx: Any = contextlib.nullcontext()
     if db is not None:
-        from agent_bridge.acquisition_gates import assert_resume_allowed
-        from agent_bridge.acquisition_launch_owner import require_resume_owner
-        from agent_bridge.hosting_policy import require_session_hosting
-        from agent_bridge.retained_session_recovery import require_resume
+        from agent_bridge.cold_outages import recovery_admission
 
-        require_resume(facade._legacy, sess)
-        require_resume_owner(
-            facade._legacy, sess, None, drain=drain, allow_recreate=allow_recreate,
-        )
-        assert_resume_allowed(db, sess)
-        hosting_fence = await require_session_hosting(
-            facade._legacy, sess, operation="resume", activate=True,
-        )
+        admission_ctx = recovery_admission(facade._legacy, session_id)
 
-    lifecycle_lock = getattr(sess, "_lifecycle_lock", None)
+    with admission_ctx:
+        if db is not None:
+            from agent_bridge.acquisition_gates import assert_resume_allowed
+            from agent_bridge.acquisition_launch_owner import require_resume_owner
+            from agent_bridge.hosting_policy import require_session_hosting
+            from agent_bridge.retained_session_recovery import require_resume
 
-    def _verify_live() -> bool:
-        if facade._is_draining():
-            from agent_bridge.session_manager import DaemonDrainingError
+            require_resume(facade._legacy, sess)
+            require_resume_owner(
+                facade._legacy, sess, None, drain=drain, allow_recreate=allow_recreate,
+            )
+            assert_resume_allowed(db, sess)
+            hosting_fence = await require_session_hosting(
+                facade._legacy, sess, operation="resume", activate=True,
+            )
 
-            raise DaemonDrainingError("session")
-        if is_session_stopping(sess):
-            return False
-        entry_now = _in_flight_map(facade).get(session_id)
-        if entry_now is not None and entry_now.cancel_requested:
-            raise ValueError(f"Session {session_id} is being ended; cannot resume")
-        current_sess = facade._legacy.get_session(session_id)
-        if current_sess is not sess:
-            return False
-        cur_client = getattr(sess, "client", None)
-        return getattr(sess, "status", None) in (
-            SessionStatus.IDLE,
-            SessionStatus.RUNNING,
-        ) and bool(cur_client is not None and getattr(cur_client, "is_running", False))
+        lifecycle_lock = getattr(sess, "_lifecycle_lock", None)
 
-    if lifecycle_lock is not None:
-        async with lifecycle_lock:
+        def _verify_live() -> bool:
+            if facade._is_draining():
+                from agent_bridge.session_manager import DaemonDrainingError
+
+                raise DaemonDrainingError("session")
+            if is_session_stopping(sess):
+                return False
+            entry_now = _in_flight_map(facade).get(session_id)
+            if entry_now is not None and entry_now.cancel_requested:
+                raise ValueError(f"Session {session_id} is being ended; cannot resume")
+            current_sess = facade._legacy.get_session(session_id)
+            if current_sess is not sess:
+                return False
+            cur_client = getattr(sess, "client", None)
+            return getattr(sess, "status", None) in (
+                SessionStatus.IDLE,
+                SessionStatus.RUNNING,
+            ) and bool(cur_client is not None and getattr(cur_client, "is_running", False))
+
+        if lifecycle_lock is not None:
+            async with lifecycle_lock:
+                if not _verify_live():
+                    return DELEGATE_TO_LEGACY
+                if hosting_fence is not None:
+                    from agent_bridge.hosting_policy import require_session_hosting
+
+                    await require_session_hosting(
+                        facade._legacy, sess, operation="resume", fence=hosting_fence,
+                    )
+                if permission_callback is not None and sess.client is not None:
+                    sess.client._on_permission = permission_callback
+                    sess.client.auto_approve = False
+        else:
             if not _verify_live():
                 return DELEGATE_TO_LEGACY
             if hosting_fence is not None:
@@ -544,29 +593,17 @@ async def _reconcile_live_legacy_session(
             if permission_callback is not None and sess.client is not None:
                 sess.client._on_permission = permission_callback
                 sess.client.auto_approve = False
-    else:
-        if not _verify_live():
-            return DELEGATE_TO_LEGACY
-        if hosting_fence is not None:
-            from agent_bridge.hosting_policy import require_session_hosting
 
-            await require_session_hosting(
-                facade._legacy, sess, operation="resume", fence=hosting_fence,
-            )
-        if permission_callback is not None and sess.client is not None:
-            sess.client._on_permission = permission_callback
-            sess.client.auto_approve = False
-
-    if (
-        drain
-        and getattr(sess, "status", None) == SessionStatus.IDLE
-        and db is not None
-        and db.count_pending_prompts(session_id) > 0
-    ):
-        drain_fn = getattr(facade._legacy, "_drain_pending_prompts", None)
-        if callable(drain_fn):
-            await drain_fn(sess)
-    return sess
+        if (
+            drain
+            and getattr(sess, "status", None) == SessionStatus.IDLE
+            and db is not None
+            and db.count_pending_prompts(session_id) > 0
+        ):
+            drain_fn = getattr(facade._legacy, "_drain_pending_prompts", None)
+            if callable(drain_fn):
+                await drain_fn(sess)
+        return sess
 
 
 async def resume_in_flight_legacy_session(

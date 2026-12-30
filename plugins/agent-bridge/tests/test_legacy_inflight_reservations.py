@@ -1243,3 +1243,72 @@ async def test_settled_container_start_releases_reservation_and_supports_same_ta
     assert sess2.session_id not in _in_flight_map(facade)
 
 
+@pytest.mark.asyncio
+async def test_drain_refreshes_legacy_accounting_when_inflight_start_settles_mid_drain(
+    tmp_path: Path,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _DrainingLegacy:
+        def __init__(self) -> None:
+            self.is_draining = False
+            self._sessions: dict[str, Any] = {}
+            self.drain_calls = 0
+
+        def set_draining(self, value: bool, **_kw: Any) -> None:
+            self.is_draining = bool(value)
+
+        def get_session(self, sid: str, **_kw: Any) -> Any:
+            return self._sessions.get(sid)
+
+        def list_sessions(self) -> list[Any]:
+            return list(self._sessions.values())
+
+        def busy_sessions(self) -> list[str]:
+            return []
+
+        @property
+        def live_host_count(self) -> int:
+            return len(self._sessions)
+
+        async def start_session(
+            self, target: SpawnTarget, *, creation_session_id: str | None = None, **kw: Any
+        ) -> Any:
+            sid = creation_session_id or "unexpected"
+            entered.set()
+            await release.wait()
+            sess = Session(sid, "calm-forge", target, kw.get("agent_name"), preserve_target=True)
+            sess.status = SessionStatus.RUNNING
+            self._sessions[sid] = sess
+            return sess
+
+        async def drain(self, **_kw: Any) -> dict[str, Any]:
+            self.drain_calls += 1
+            if not self._sessions:
+                return {"drained": True, "clean": True, "busy": []}
+            return {"drained": False, "clean": False, "busy": list(self._sessions)}
+
+    legacy = _DrainingLegacy()
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+    start_task = asyncio.create_task(
+        facade.start_session(_driver_exec_target(), agent_name="container:box-drain")
+    )
+    await entered.wait()
+
+    async def _release_soon() -> None:
+        await asyncio.sleep(0.03)
+        release.set()
+
+    rel_task = asyncio.create_task(_release_soon())
+    result = await facade.drain(timeout=1.0, poll=0.01, force=False)
+    await rel_task
+    started = await start_task
+
+    assert legacy.drain_calls == 2
+    assert result["drained"] is False
+    assert result["clean"] is False
+    assert started.session_id in result["busy"]
+
+
+
