@@ -270,6 +270,8 @@ class _WorktreesLifecycleMixin:
                 declared_pair = True
                 candidate = self._pair_map.get(cache_key)
                 if candidate is None:
+                    if "pair_ref" not in found_entry and "local_pair" not in found_entry:
+                        return "legacy_pair_unexported", None
                     return "unverified_pair", None
             elif not has_pair_metadata or found_entry.get("pair_kind") == "anchor" or found_entry.get("pair_role") == "knowledge":
                 # Older agent-worktrees list --all --json emits pair_id/pair_role/pair_kind for
@@ -320,14 +322,15 @@ class _WorktreesLifecycleMixin:
         )
         return pair if status == "paired" else None
 
-    def _run_rehydrate(
+    def _run_rehydrate_status(
         self,
         project: str,
         worktree_id: str,
         *,
         paired: bool = False,
         timeout_budget_s: float | None = None,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
+        """Return ``(ok, restored_from_dehydrated)`` for one ``rehydrate`` invocation."""
         from .worktree_adapter import _extract_last_json_object
 
         argv = [*self._prefix(), "-p", project, "rehydrate", worktree_id]
@@ -342,11 +345,27 @@ class _WorktreesLifecycleMixin:
         try:
             res = self._runner(argv, eff_timeout)
         except Exception:
-            return False
+            return False, False
         payload = _extract_last_json_object(res.stdout or "")
         if res.returncode == 0:
-            return True
-        return isinstance(payload, dict) and payload.get("code") == "not-dehydrated"
+            already = isinstance(payload, dict) and payload.get("already") is True
+            return True, not already
+        if isinstance(payload, dict) and payload.get("code") == "not-dehydrated":
+            return True, False
+        return False, False
+
+    def _run_rehydrate(
+        self,
+        project: str,
+        worktree_id: str,
+        *,
+        paired: bool = False,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        ok, _restored = self._run_rehydrate_status(
+            project, worktree_id, paired=paired, timeout_budget_s=timeout_budget_s,
+        )
+        return ok
 
     def rehydrate_workspace(
         self,
@@ -376,11 +395,15 @@ class _WorktreesLifecycleMixin:
                 return False
             return self._run_rehydrate(project, worktree_id, paired=True, timeout_budget_s=rem_run)
         # Fallback for older runtimes without ``rehydrate --paired``: restore primary + verified
-        # sibling, and fail closed if pair discovery failed or a declared pair cannot be verified.
+        # sibling, preserve resume for already-hydrated paired workspaces on legacy runtimes
+        # that omit pair_ref/local_pair, and fail closed whenever hydration is unresolved.
         rem_main = _remaining()
         if rem_main is not None and rem_main <= 0.0:
             return False
-        if not self._run_rehydrate(project, worktree_id, paired=False, timeout_budget_s=rem_main):
+        main_ok, restored_primary = self._run_rehydrate_status(
+            project, worktree_id, paired=False, timeout_budget_s=rem_main,
+        )
+        if not main_ok:
             return False
         rem_pair = _remaining()
         if rem_pair is not None and rem_pair <= 0.0:
@@ -389,6 +412,12 @@ class _WorktreesLifecycleMixin:
             project, worktree_id, timeout_budget_s=rem_pair,
         )
         if pair_status == "unpaired":
+            return True
+        if (
+            pair_status == "legacy_pair_unexported"
+            and not restored_primary
+            and not caps.get("automatic_paired_dehydrate")
+        ):
             return True
         if pair_status != "paired" or sibling is None:
             return False
@@ -564,7 +593,7 @@ class _WorktreesLifecycleMixin:
         pair_status, sibling = self._lookup_paired_knowledge_sibling_status(
             project, worktree_id, timeout_budget_s=rem_pair,
         )
-        if pair_status == "unverified_pair":
+        if pair_status in {"unverified_pair", "legacy_pair_unexported"}:
             return False
         if pair_status == "paired" and sibling is not None:
             pair_project, pair_wt_id = sibling

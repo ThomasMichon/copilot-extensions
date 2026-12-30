@@ -235,3 +235,47 @@ def test_relevance_source_prepare_wakes_waiters_on_unexpected_exception(
             waiter_result[0](conn, RelevanceRegistration("reg-1", "host", "default"))
     finally:
         conn.close()
+
+
+def test_repo_root_cache_handles_concurrent_snapshot_and_record_fresh(tmp_path: Path) -> None:
+    """Concurrent build_snapshot / record_fresh / clear calls never raise RuntimeError."""
+    import threading
+
+    from agent_dispatch.repository_resources import RepoRootCache, RepositoryResourceSnapshot
+
+    pointers = tmp_path / "pointers.json"
+    pointers.write_text("{}", encoding="utf-8")
+    root_dir = tmp_path / "repo-a"
+    root_dir.mkdir()
+    cache = RepoRootCache(ttl_seconds=30.0)
+    errors: list[BaseException] = []
+
+    def _reader() -> None:
+        try:
+            for idx in range(200):
+                cache.build_snapshot(pointers, now=100.0 + (idx % 40))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _writer() -> None:
+        try:
+            for idx in range(200):
+                snap = RepositoryResourceSnapshot(execution=False)
+                snap._roots[f"repo-{idx % 10}"] = (root_dir, "worktree")
+                cache.record_fresh(snap, now=100.0 + (idx % 40))
+                if idx % 25 == 0:
+                    cache.clear()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_reader),
+        threading.Thread(target=_reader),
+        threading.Thread(target=_writer),
+        threading.Thread(target=_writer),
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=10.0)
+    assert errors == []

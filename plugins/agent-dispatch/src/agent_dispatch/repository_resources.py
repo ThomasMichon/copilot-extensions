@@ -11,6 +11,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import Lock
 from time import monotonic
 from typing import TypeGuard
 
@@ -273,15 +274,17 @@ class RepositoryResourceSnapshot:
 
 
 class RepoRootCache:
-    """Short-TTL per-instance cache of resolved registered repository roots."""
+    """Thread-safe short-TTL per-instance cache of resolved registered repository roots."""
 
     def __init__(self, *, ttl_seconds: float = 30.0) -> None:
         self._ttl = ttl_seconds
+        self._lock = Lock()
         self._entries: dict[str, tuple[Path, str, float]] = {}
         self._sig: tuple[int, int] | None = None
 
     def clear(self) -> None:
-        self._entries.clear()
+        with self._lock:
+            self._entries.clear()
 
     def build_snapshot(self, pointers_path: Path, *, now: float) -> RepositoryResourceSnapshot:
         try:
@@ -289,24 +292,29 @@ class RepoRootCache:
             sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
         except OSError:
             sig = None
-        if sig != self._sig:
-            self._entries.clear()
-            self._sig = sig
         preloaded: dict[str, tuple[Path, str]] = {}
-        expired: list[str] = []
-        for name, (root, repo_class, expires_at) in self._entries.items():
-            if now < expires_at:
-                preloaded[name] = (root, repo_class)
-            else:
-                expired.append(name)
-        for name in expired:
-            self._entries.pop(name, None)
+        with self._lock:
+            if sig != self._sig:
+                self._entries.clear()
+                self._sig = sig
+            expired: list[str] = []
+            for name, (root, repo_class, expires_at) in self._entries.items():
+                if now < expires_at:
+                    preloaded[name] = (root, repo_class)
+                else:
+                    expired.append(name)
+            for name in expired:
+                self._entries.pop(name, None)
         return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
 
     def record_fresh(self, snapshot: RepositoryResourceSnapshot, *, now: float) -> None:
+        fresh = snapshot.newly_resolved_roots()
+        if not fresh:
+            return
         fresh_expires_at = now + self._ttl
-        for name, (root, repo_class) in snapshot.newly_resolved_roots().items():
-            self._entries[name] = (root, repo_class, fresh_expires_at)
+        with self._lock:
+            for name, (root, repo_class) in fresh.items():
+                self._entries[name] = (root, repo_class, fresh_expires_at)
 
 
 def execution_root(

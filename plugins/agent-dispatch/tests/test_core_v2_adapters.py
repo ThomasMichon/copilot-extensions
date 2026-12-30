@@ -2002,6 +2002,7 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
     bin_path = tmp_path / "fake-aw.bin"
     bin_path.write_text("v1", encoding="utf-8")
     runtime_upgraded = [False]
+    wt_upg_dehydrated = [False]
     finalized: list[tuple[str, str]] = []
 
     def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
@@ -2093,9 +2094,16 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
                 cmd, 0, json.dumps({"ok": True, "removed": True, "worktree_id": wt_id}), "",
             )
         if "rehydrate" in cmd:
+            wt_id = cmd[cmd.index("rehydrate") + 1]
+            if wt_id == "wt-upg" and not wt_upg_dehydrated[0]:
+                return subprocess.CompletedProcess(
+                    cmd, 1, json.dumps({"code": "not-dehydrated", "complete": False}), "",
+                )
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"complete": True, "state": "hydrated"}), "")
         if "dehydrate" in cmd and "--capabilities" in cmd:
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"paired_rehydrate": False}), "")
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"paired_rehydrate": False, "automatic_paired_dehydrate": False}), "",
+            )
         if "finalize" in cmd:
             proj = cmd[cmd.index("-p") + 1]
             wt_id = cmd[cmd.index("--worktree-id") + 1]
@@ -2106,11 +2114,16 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
         return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
 
     auth = WorktreesWorkspaceAuthority(launch_prefix=[str(bin_path)], runner=_runner)
-    # 1. Older runtime omits pair_ref on a declared pair -> cleanup returns False, AND fallback
-    #    rehydrate_workspace defers resume (returns False); meanwhile legacy unpaired worktrees
-    #    (no pair_* keys in list) and --no-pair workspaces rehydrate cleanly (returns True)!
+    # 1. Older runtime omits pair_ref/local_pair:
+    #    - release_workspace retains cleanup obligation (False) until upgraded;
+    #    - rehydrate_workspace ALLOWS resuming an already-hydrated paired workspace (not-dehydrated)
+    #      so Dispatch-only upgrades never block existing tasks, while STILL REFUSING (False) if
+    #      the harness was actually dehydrated and its sibling cannot be resolved!
     assert auth.release_workspace("wt-upg", task_id="t1", repo="my-project") is False
     assert finalized == []
+    wt_upg_dehydrated[0] = False
+    assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is True
+    wt_upg_dehydrated[0] = True
     assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is False
     assert auth.rehydrate_workspace("wt-legacy-unpaired", task_id="t-unp", repo="my-project") is True
     no_pair_auth = WorktreesWorkspaceAuthority(
