@@ -1,0 +1,13 @@
+{
+  "comment": "Remove three unused nested copies of daemon_instance_runtime.pyz (915.7 KB each) from runtime-input-provider, runtime-source-tools, and project-manager-release packaged-assets manifests while retaining canonical scripts/daemon_instance_runtime.pyz, and ratchet installer-performance-budget.json downward.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
