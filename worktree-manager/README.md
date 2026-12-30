@@ -115,8 +115,10 @@ mux resident starts the server. SSH attaches to the pane but does not own it.
 This keeps a new or resumed session alive when the SSH connection closes.
 An existing session can still attach without that launch capability. A cold
 launch is refused before submission if the active Manager does not advertise
-support. If a submitted launch cannot be confirmed, the launcher reports the
-uncertainty instead of retrying locally or switching to a different launch path.
+support. Host-side creation requires the same PSMux data directory on both
+sides and the default namespace. If a submitted launch cannot be confirmed,
+the launcher reports the uncertainty instead of retrying locally or switching
+to a different launch path.
 
 ## Worktree steering cards
 

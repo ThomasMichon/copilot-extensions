@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from uuid import uuid4
 
 from agent_remote_driver import mux_creation, worktree_mux_request
+from agent_remote_driver.mux_observation import worktree_launch_data_dir
 
 from . import mux_status_link
 
@@ -34,8 +35,8 @@ def create(
 
 
 def _submit(argv: list[str], session: str) -> subprocess.CompletedProcess[str] | None:
-    payload = {"session": session, "argv": argv[1:]}
     try:
+        payload = {"session": session, "argv": argv[1:], "data_dir": worktree_launch_data_dir()}
         worktree_mux_request.parse(payload)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
@@ -74,6 +75,8 @@ def _submit(argv: list[str], session: str) -> subprocess.CompletedProcess[str] |
         if isinstance(pane, str):
             return subprocess.CompletedProcess(argv, 0, pane, "")
     if status == "rejected":
+        if result.get("reason") == "psmux-data-scope-mismatch":
+            raise RuntimeError("The SSH caller and target Manager use different PSMux registries")
         raise RuntimeError("Manager refused host-side mux creation before dispatch")
     raise mux_creation.CreationUncertain("Host-side mux creation is unconfirmed")
 

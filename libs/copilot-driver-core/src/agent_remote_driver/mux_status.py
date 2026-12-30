@@ -9,7 +9,7 @@ import socket
 import time
 
 from .mux_observation import _data_dir, _namespace, _read, _remaining
-from .worktree_mux_request import session_name_limit
+from .mux_observation_types import session_name_limit
 
 _OPTIONS = frozenset({
     "@aw_ctx", "@aw_seg", "status", "status-interval", "status-left-length",

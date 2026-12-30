@@ -101,6 +101,7 @@ def test_ssh_mux_checks_the_running_manager_and_never_falls_back(
 ) -> None:
     mux = windows_worktree_mux
     monkeypatch.setattr(mux, "ssh_caller", lambda: True)
+    monkeypatch.setattr(mux, "worktree_launch_data_dir", lambda: r"C:\runtime\psmux")
     monkeypatch.setattr(sessions, "_mux_bin", lambda _mux: "psmux.exe")
     monkeypatch.setattr(mux_creation, "has_session", lambda *_args: False)
     monkeypatch.setattr(mux_creation, "run_or_join", lambda *a, **k: pytest.fail("SSH fallback"))
@@ -136,7 +137,7 @@ def test_ssh_mux_checks_the_running_manager_and_never_falls_back(
     assert result["ok"] is False
     if supports_host_launch:
         assert "No confirmed" in result["error"]
-        assert submissions == [{"session": "wt-a", "argv": prepared[1:]}]
+        assert submissions == [{"session": "wt-a", "argv": prepared[1:], "data_dir": r"C:\runtime\psmux"}]
         assert cleanup == []
     else:
         assert "does not support" in result["error"]

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_remote_driver import mux_creation, worktree_mux_request
+from agent_remote_driver.mux_observation import worktree_launch_data_dir
 
 
 def supported() -> bool:
@@ -29,6 +30,8 @@ def create(payload: dict[str, Any]) -> dict[str, str]:
         if not supported():
             raise ValueError("Host-side PSMux creation requires a local Windows resident")
         session, command = worktree_mux_request.parse(payload)
+        if os.path.normcase(payload["data_dir"]) != worktree_launch_data_dir():
+            return {"contract": contract, "status": "rejected", "reason": "psmux-data-scope-mismatch"}
         i = command.index("-c", 4)
         if not Path(command[i + 1]).is_dir():
             raise ValueError("Worktree launch directory is unavailable")

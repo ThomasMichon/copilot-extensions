@@ -4,14 +4,9 @@ import re
 from pathlib import PureWindowsPath
 from typing import Any
 
+from .mux_observation_types import WORKTREE_SESSION
 
 KIND = "windows-worktree-mux-create-v1"
-MAX_WORKTREE_ID = 200
-_WORKTREE_SESSION = re.compile(rf"wt-[A-Za-z0-9_-]{{1,{MAX_WORKTREE_ID}}}")
-
-
-def session_name_limit(session: str) -> int:
-    return MAX_WORKTREE_ID + len("wt-") if _WORKTREE_SESSION.fullmatch(session) else 200
 
 
 def _literal_path(token: str) -> PureWindowsPath:
@@ -25,11 +20,13 @@ def _literal_path(token: str) -> PureWindowsPath:
 
 def parse(payload: dict[str, Any]) -> tuple[str, list[str]]:
     """Keep arbitrary mux operations and transport-only variables off the launch lane."""
-    if set(payload) != {"session", "argv"}:
+    if set(payload) != {"session", "argv", "data_dir"}:
         raise ValueError("Invalid worktree mux request")
     session, argv = payload["session"], payload["argv"]
     if (
-        not isinstance(session, str) or _WORKTREE_SESSION.fullmatch(session) is None
+        not isinstance(payload["data_dir"], str) or "\0" in payload["data_dir"]
+        or not PureWindowsPath(payload["data_dir"]).is_absolute()
+        or not isinstance(session, str) or WORKTREE_SESSION.fullmatch(session) is None
         or not isinstance(argv, list) or not 7 <= len(argv) <= 512
         or any(not isinstance(part, str) or "\0" in part for part in argv)
         or sum(map(len, argv)) > 30000
