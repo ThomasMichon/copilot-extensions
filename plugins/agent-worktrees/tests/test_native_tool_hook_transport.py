@@ -361,3 +361,22 @@ def test_native_connect_does_not_use_expected_socket_exceptions(
         assert seen == ([] if case == "refused" else ["preToolUse"])
     finally:
         server.close()
+
+
+def test_native_powershell_hot_path_avoids_module_discovery_and_cmdlet_autoload() -> None:
+    """PowerShell tool-hook hot paths must not trigger module discovery or Get-Item autoload."""
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    post_source = (scripts / "post-tool-hook.ps1").read_text(encoding="utf-8")
+    assert "InvokeCommand.GetCommand(" not in post_source
+    assert "-not ${function:Get-PostToolRuntimeRoot}" in post_source
+    assert "-not ${function:Invoke-PreparedPostToolRead}" in post_source
+
+    facts_source = (scripts / "hook-facts.ps1").read_text(encoding="utf-8")
+    start = facts_source.index("function Get-SelectedWorktreesRuntime")
+    end = facts_source.index("function Get-PostToolRuntimeRoot", start)
+    assert "Get-Item" not in facts_source[start:end]
+    assert "[IO.FileInfo]::new(" in facts_source[start:end]
+
+    pre_source = (scripts / "pre-tool-hook.ps1").read_text(encoding="utf-8")
+    assert "-DecodedEvent $payload" in pre_source
+
