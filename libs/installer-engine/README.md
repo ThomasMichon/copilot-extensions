@@ -134,7 +134,10 @@ the staged slot `.venv` interpreter, then execute that interpreter directly
 with `-I -X utf8 -X pycache_prefix=...` (no per-call `uv run`; PowerShell
 retains a `uv run --no-sync` fallback only for Windows executable paths of 250+
 characters). Ambient Python/UV variables including `PYTHONPYCACHEPREFIX` and
-`__PYVENV_LAUNCHER__` are cleared before dispatch.
+`__PYVENV_LAUNCHER__` are cleared before dispatch. Direct slot launchers do not
+prepend the slot's versioned `.venv/Scripts` or `.venv/bin` directory onto
+`PATH`, so long-lived child processes continue to resolve bare CLI commands
+through the stable global shims across version updates.
 
 Applications may opt in with a Python `remove` entry point in their existing
 application declaration. Only their primary slot launcher routes `uninstall`
