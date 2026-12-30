@@ -83,13 +83,33 @@ class InspectedWheel:
         return getattr(self.facts, name)
 
 
-def _inspect_row_list(rows: list[Any], fn: Callable[[Any], Any]) -> list[tuple[Any, Any]]:
-    if len(rows) > 1:
-        from concurrent.futures import ThreadPoolExecutor
+def _inspect_row_list(rows: list[Any], fn: Callable[[Any], Any]) -> Iterator[tuple[Any, Any]]:
+    if len(rows) <= 1:
+        for r in rows:
+            yield r, fn(r)
+        return
+    from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=min(4, len(rows))) as pool:
-            return list(pool.map(lambda r: (r, fn(r)), rows))
-    return [(r, fn(r)) for r in rows]
+    workers = min(4, len(rows))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    it = iter(rows)
+    queue: list[tuple[Any, Any]] = []
+    try:
+        for _ in range(workers):
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            queue.append((nxt, pool.submit(fn, nxt)))
+        while queue:
+            row, fut = queue.pop(0)
+            nxt = next(it, None)
+            if nxt is not None:
+                queue.append((nxt, pool.submit(fn, nxt)))
+            yield row, fut.result()
+    finally:
+        for _r, fut in queue:
+            fut.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _check_deadline(deadline: float) -> None:

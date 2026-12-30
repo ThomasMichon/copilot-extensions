@@ -5,8 +5,6 @@ custody. These callbacks neither acquire that authority nor stop any process.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext as _nullctx
 import hashlib
 import json
 import math
@@ -19,6 +17,7 @@ import time
 from typing import Any
 
 from installer_dependency_config import native_retained_path
+from installer_wheel_inputs import _inspect_row_list
 
 INVENTORY = ".application-artifacts.json"
 _CONTROLS = (INVENTORY, ".install-complete.json", "install-success.json")
@@ -124,6 +123,8 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
     entries: dict[str, Any] = {}
     pending: list[tuple[str, Path]] = []
     _plain(slot)
+    slot_st = _native(slot).lstat()
+    dir_ids: dict[Path, tuple[int, int]] = {slot: (slot_st.st_dev, slot_st.st_ino)}
 
     def walk(directory: Path) -> None:
         with os.scandir(_native(directory)) as children:
@@ -139,21 +140,34 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
                     value = _state(path, deadline, _parent_verified=True)
                     entries[rel] = value
                     if value["kind"] == "directory":
+                        dir_ids[path] = (value["device"], value["inode"])
                         walk(path)
                 else:
                     pending.append((rel, path))
 
     walk(slot)
-    def _one(it: tuple[str, Path]) -> tuple[str, dict[str, Any]]:
-        return it[0], _state(it[1], deadline, _parent_verified=True)
-
     total = 0
-    with ThreadPoolExecutor(max_workers=4) if len(pending) >= 16 else _nullctx() as pool:
-        for rel, value in (pool.map(_one, pending) if pool is not None else map(_one, pending)):
-            entries[rel] = value
-            total += value["size"]
-            if total > _MAX_TREE_BYTES:
-                raise ValueError("application artifact inventory exceeds its byte bound")
+    rows = (
+        _inspect_row_list(pending, lambda it: _state(it[1], deadline, _parent_verified=True))
+        if len(pending) >= 16
+        else ((it, _state(it[1], deadline, _parent_verified=True)) for it in pending)
+    )
+    for (rel, _path), value in rows:
+        entries[rel] = value
+        total += value["size"]
+        if total > _MAX_TREE_BYTES:
+            raise ValueError("application artifact inventory exceeds its byte bound")
+
+    _plain(slot)
+    for dpath, expected_id in dir_ids.items():
+        _deadline(deadline)
+        st = _native(dpath).lstat()
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or getattr(st, "st_file_attributes", 0) & 0x400
+            or (st.st_dev, st.st_ino) != expected_id
+        ):
+            raise RuntimeError("application artifact directory changed during inspection")
     return entries
 
 

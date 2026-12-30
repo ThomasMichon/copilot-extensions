@@ -331,12 +331,14 @@ def validate_wheel_sources(
             pkey = (path.parent, bound)
             if pkey not in ok_parents:
                 ok_parents[pkey] = path.parent.resolve().is_relative_to(bound)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey]:
+                raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
             hit = _file_digests.get(os.path.normcase(os.path.normpath(path))) if _file_digests is not None else None
             dig = (
                 hit[1] if hit is not None and hit[0] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
                 else _digest(path)
             )
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey] or dig != hashes[name]:
+            if dig != hashes[name]:
                 raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
         package_data = settings.get("package-data", {})
         if not isinstance(package_data, dict) or settings.get("exclude-package-data"):

@@ -402,6 +402,49 @@ def test_sync_main_marketplace_in_place_avoids_staging_directory(
     assert not list(suite_root.glob(".main-marketplace-staging-*"))
 
 
+def test_sync_main_marketplace_in_place_rejects_windows_escaping_members_and_duplicate_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import tarfile
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2), suite_root=suite_root,
+    )
+
+    def _tar_with(member_name: str, payload: bytes) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:") as tf:
+            info = tarfile.TarInfo(member_name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        return buf.getvalue()
+
+    for bad_name in (r"..\outside.txt", r"C:\outside\escaped.txt", "plugins/bad:name.txt"):
+        monkeypatch.setattr(
+            main_marketplace, "_git_archive",
+            lambda _co, _cm, *, deadline=None, _n=bad_name: _tar_with(_n, b"escape"),
+        )
+        with pytest.raises(ValueError, match="Unsafe tar member path"):
+            main_marketplace.sync_main_marketplace(
+                ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+            )
+    assert not (suite_root / "outside.txt").exists()
+
+    dup_json = b'{"plugins": [], "plugins": [{"name": "agent-roles", "source": "./plugins/agent-roles"}]}'
+    monkeypatch.setattr(
+        main_marketplace, "_git_archive",
+        lambda _co, _cm, *, deadline=None: _tar_with(".github/plugin/marketplace.json", dup_json),
+    )
+    with pytest.raises(promoted_footprint.PromotedFootprintError, match="Duplicate"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+        )
+
+
 def test_sync_main_marketplace_from_checkout_resolves_tree_and_validates(
     tmp_path: Path,
 ) -> None:

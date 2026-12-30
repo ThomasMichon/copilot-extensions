@@ -252,8 +252,13 @@ def _parse_tar_entries(archive_bytes: bytes) -> tuple[set[Path], dict[Path, tupl
                 raw_name = raw_name[2:]
             if not raw_name or raw_name == ".":
                 continue
+            if "\\" in raw_name or "\0" in raw_name:
+                raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
             posix = PurePosixPath(raw_name)
-            if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
+            if (
+                posix.is_absolute()
+                or any(part in {"", ".", ".."} or ":" in part for part in posix.parts)
+            ):
                 raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
             rel = Path(*posix.parts)
             if member.isdir():
@@ -297,8 +302,16 @@ def _validate_marketplace_entries(
         raise promoted_footprint.PromotedFootprintError(
             "Promoted-footprint marketplace directory is missing marketplace.json"
         )
+    raw_manifest = files[manifest_key][0]
+    if len(raw_manifest) > promoted_footprint.MAX_METADATA_BYTES:
+        raise promoted_footprint.PromotedFootprintError(
+            "marketplace.json exceeds its 1 MiB metadata budget"
+        )
     try:
-        parsed = json.loads(files[manifest_key][0].decode("utf-8"))
+        parsed = json.loads(
+            raw_manifest.decode("utf-8"),
+            object_pairs_hook=promoted_footprint._unique_object_pairs,
+        )
     except (UnicodeError, ValueError) as exc:
         raise promoted_footprint.PromotedFootprintError(
             f"Promoted-footprint marketplace.json is invalid JSON: {exc}"
@@ -536,9 +549,18 @@ def _sync_tree_in_place(
     if isinstance(src, tuple):
         src_dirs, files = src
         _ensure_directory(dst, deadline=deadline)
+        resolved_dst = dst.resolve()
         for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
-            _ensure_directory(dst / rel_dir, deadline=deadline)
-        items = [(data, executable, dst / rel_file) for rel_file, (data, executable) in files.items()]
+            out_dir = dst / rel_dir
+            if not Path(os.path.normpath(out_dir.resolve(strict=False))).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
+            _ensure_directory(out_dir, deadline=deadline)
+        items: list[tuple[bytes, bool, Path]] = []
+        for rel_file, (data, executable) in files.items():
+            out_file = dst / rel_file
+            if not Path(os.path.normpath(out_file.resolve(strict=False))).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
+            items.append((data, executable, out_file))
         _run_bounded_sync(
             items,
             lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),

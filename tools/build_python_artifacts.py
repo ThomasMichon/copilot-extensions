@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile as tempfile
@@ -371,18 +372,23 @@ def directory_content_hash(
         with os.scandir(directory) as children:
             for e in children:
                 n = e.name
-                if n in _PAYLOAD_IGNORE_DIR_NAMES or n.endswith(".egg-info"):
+                if n == ".test-runs" or n.endswith(".egg-info"):
                     continue
                 if e.is_dir(follow_symlinks=False):
-                    _walk(e.path, f"{prefix}{n}/")
+                    if n not in _PAYLOAD_IGNORE_DIR_NAMES:
+                        _walk(e.path, f"{prefix}{n}/")
                 elif not n.endswith(_PAYLOAD_IGNORE_SUFFIXES) and e.is_file(follow_symlinks=True):
                     with open(e.path, "rb") as s:
+                        st0 = os.fstat(s.fileno()) if local is not None else None
                         h = hashlib.sha256(s.read()).hexdigest()
-                        if local is not None:
-                            st = os.fstat(s.fileno())
-                            local[os.path.normcase(os.path.normpath(e.path))] = (
-                                (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), h,
-                            )
+                    if local is not None and st0 is not None:
+                        st1 = os.lstat(e.path)
+                        sig = (st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns)
+                        if (
+                            not stat.S_ISLNK(st1.st_mode)
+                            and sig == (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+                        ):
+                            local[os.path.normcase(os.path.normpath(e.path))] = (sig, h)
                     entries.append((f"{prefix}{n}", h))
 
     _walk(os.fspath(d), "")

@@ -108,22 +108,13 @@ def _validate_application(_installer: ModuleType, record: dict[str, Any]) -> dic
             record["module"],
         )
         or any(
-            (
-                not isinstance(record[key], list)
-                or any(
-                    (
-                        not isinstance(argument, str) or "\x00" in argument
-                        for argument in record[key]
-                    )
-                )
-                for key in ("setup", "start")
-            )
+            not isinstance(record[k], list) or any(not isinstance(a, str) or "\x00" in a for a in record[k])
+            for k in ("setup", "start")
         )
-        or (not isinstance(record["commands"], list))
-        or (not record["commands"])
-        or any((not isinstance(name, str) for name in record["commands"]))
-        or (len(set(record["commands"])) != len(record["commands"]))
-        or (record["name"] not in record["commands"])
+        or not isinstance(record["commands"], list) or not record["commands"]
+        or any(not isinstance(n, str) for n in record["commands"])
+        or len(set(record["commands"])) != len(record["commands"])
+        or record["name"] not in record["commands"]
     ):
         raise ValueError("invalid application command declaration")
     return record
@@ -134,40 +125,24 @@ def removal_callback(_installer: ModuleType, value: Any) -> str:
     if (
         not isinstance(value, str)
         or _installer.re.fullmatch(
-            "[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*:[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*",
-            value,
-        )
-        is None
+            "[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*:[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*", value,
+        ) is None
     ):
-        raise ValueError(
-            "application removal callback must be an explicit Python entry point"
-        )
+        raise ValueError("application removal callback must be an explicit Python entry point")
     return value
 
 
 def _construction_metadata(
-    _installer: ModuleType,
-    record: dict[str, Any],
-    runtime: ModuleType,
-    engine: ModuleType,
-    deadline: float,
+    _installer: ModuleType, record: dict[str, Any], runtime: ModuleType, engine: ModuleType, deadline: float,
 ) -> SimpleNamespace:
     """Validate claimed Source/profile facts without reading or qualifying a slot."""
     inputs = record["construction"]
     fields = {
-        "identity",
-        "runtime_version",
-        "payload_hash",
-        "source_hash",
-        "wheel_inputs",
-        "extras",
-        "local_packages",
-        "excluded_packages",
+        "identity", "runtime_version", "payload_hash", "source_hash",
+        "wheel_inputs", "extras", "local_packages", "excluded_packages",
     }
     if not isinstance(inputs, dict) or set(inputs) != fields:
-        raise ValueError(
-            "regular install requires the actual Source/profile construction inputs"
-        )
+        raise ValueError("regular install requires the actual Source/profile construction inputs")
     if not isinstance(inputs["identity"], dict):
         raise ValueError("application construction identity must be an object")
     source = inputs["identity"].get("runtime_source")
@@ -177,36 +152,20 @@ def _construction_metadata(
     if (
         inputs["identity"].get("runtime_version") != source["runtime_version"]
         or any(
-            (
-                not isinstance(inputs[key], str)
-                or _installer.re.fullmatch("[0-9a-f]{64}", inputs[key]) is None
-                for key in ("source_hash", "payload_hash")
-            )
+            not isinstance(inputs[k], str) or _installer.re.fullmatch("[0-9a-f]{64}", inputs[k]) is None
+            for k in ("source_hash", "payload_hash")
         )
         or any(
-            (
-                not isinstance(inputs[key], list)
-                or any(
-                    (
-                        not isinstance(name, str)
-                        or _installer.re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", name)
-                        is None
-                        for name in inputs[key]
-                    )
-                )
-                or len(set(inputs[key])) != len(inputs[key])
-                for key in ("extras", "local_packages", "excluded_packages")
-            )
+            not isinstance(inputs[k], list)
+            or any(not isinstance(n, str) or _installer.re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", n) is None for n in inputs[k])
+            or len(set(inputs[k])) != len(inputs[k])
+            for k in ("extras", "local_packages", "excluded_packages")
         )
     ):
-        raise ValueError(
-            "application construction inputs differ from their Source identity"
-        )
+        raise ValueError("application construction inputs differ from their Source identity")
     wheels = engine.WheelReuseInputs(
         inputs["runtime_version"],
-        _installer.json.dumps(
-            inputs["wheel_inputs"], sort_keys=True, separators=(",", ":")
-        ),
+        _installer.json.dumps(inputs["wheel_inputs"], sort_keys=True, separators=(",", ":")),
         deadline,
     )
     wheels.verify()
@@ -214,20 +173,16 @@ def _construction_metadata(
     generation = source["runtime_version"] + ".profile." + receipt["lock_id"][7:23]
     if (
         inputs["runtime_version"] != generation
-        or engine._wheel_construction_hash(inputs["source_hash"], wheels)
-        != inputs["payload_hash"]
-        or receipt["binding"].get("release")
-        != {
+        or engine._wheel_construction_hash(inputs["source_hash"], wheels) != inputs["payload_hash"]
+        or receipt["binding"].get("release") != {
             "identity": "source:" + source["source_commit"],
             "sha256": "sha256:" + source["assembly_hash"],
         }
-        or (receipt["binding"].get("component") != source["plugin"])
-        or (not set(inputs["local_packages"]) <= receipt["distributions"].keys())
+        or receipt["binding"].get("component") != source["plugin"]
+        or not set(inputs["local_packages"]) <= receipt["distributions"].keys()
         or set(inputs["excluded_packages"]) & receipt["distributions"].keys()
     ):
-        raise ValueError(
-            "application Source/profile construction metadata is inconsistent"
-        )
+        raise ValueError("application Source/profile construction metadata is inconsistent")
     return SimpleNamespace(
         inputs=inputs, identity=identity, source=source, wheels=wheels, receipt=receipt
     )
@@ -319,59 +274,38 @@ def _inspect_application_wheels(
 
 
 def qualify_installed_application(
-    _installer: ModuleType,
-    slot: Path,
-    *,
-    component: str,
-    command: str,
-    entry_point: str,
-    deadline: float | None = None,
+    _installer: ModuleType, slot: Path, *, component: str, command: str,
+    entry_point: str, deadline: float | None = None,
 ) -> InstalledApplicationSource:
-    """Read selected completed Source/profile evidence without lifecycle effects.
-
-    Use the existing isolated, no-bytecode startup context. This neither imports
-    application code nor replaces installed health, root or provider admission.
-    """
+    """Read selected completed Source/profile evidence without lifecycle effects."""
     if not _installer.sys.flags.isolated:
-        raise ValueError(
-            "application Source reading requires isolated no-bytecode Python"
-        )
+        raise ValueError("application Source reading requires isolated no-bytecode Python")
     if not slot.is_absolute():
-        raise ValueError(
-            "application Source reading requires an absolute physical slot"
-        )
+        raise ValueError("application Source reading requires an absolute physical slot")
     slot = slot.resolve(strict=True)
     root = slot.parent.parent
     if slot.parent.name != "versions" or slot.name == "dev":
         raise ValueError("application Source reading requires a numbered version slot")
     if not _installer.sys.dont_write_bytecode:
-        prefix = _installer.sys.pycache_prefix
-        expected_cache = root / "cache" / "python" / slot.name
+        prefix, expected_cache = _installer.sys.pycache_prefix, root / "cache" / "python" / slot.name
 
         def _plain_prefix(value: str) -> str:
             if value.startswith("\\\\?\\UNC\\"):
                 return "\\\\" + value[8:]
-            if value.startswith("\\\\?\\"):
-                return value[4:]
-            return value
+            return value[4:] if value.startswith("\\\\?\\") else value
 
+        norm = _installer.os.path
         if (
-            not prefix
-            or not Path(prefix).is_absolute()
-            or _installer.os.path.normcase(_installer.os.path.normpath(_plain_prefix(prefix)))
-            != _installer.os.path.normcase(
-                _installer.os.path.normpath(_plain_prefix(str(expected_cache)))
-            )
+            not prefix or not Path(prefix).is_absolute()
+            or norm.normcase(norm.normpath(_plain_prefix(prefix)))
+            != norm.normcase(norm.normpath(_plain_prefix(str(expected_cache))))
         ):
-            raise ValueError(
-                "application Source reading requires isolated no-bytecode Python"
-            )
+            raise ValueError("application Source reading requires isolated no-bytecode Python")
     for directory in (root, slot.parent, slot, slot / ".venv"):
         state = directory.lstat()
         if (
             not _installer.stat.S_ISDIR(state.st_mode)
-            or directory.is_symlink()
-            or getattr(state, "st_file_attributes", 0) & 1024
+            or directory.is_symlink() or getattr(state, "st_file_attributes", 0) & 1024
         ):
             raise ValueError("application Source slot must be an ordinary directory")
     record = _installer._application(slot)
@@ -381,53 +315,31 @@ def qualify_installed_application(
     python = runtime.slot_python(root, slot.name)
 
     def normalized(path: Path | str) -> str:
-        return cast(
-            str,
-            _installer.os.path.normcase(
-                runtime._normalize_windows_extended_path(
-                    _installer.os.path.abspath(path)
-                ),
-            ),
-        )
+        return cast(str, _installer.os.path.normcase(
+            runtime._normalize_windows_extended_path(_installer.os.path.abspath(path)),
+        ))
 
     if (
-        python is None
-        or normalized(_installer.sys.executable) != normalized(python)
-        or (not Path(_installer.sys.prefix).samefile(slot / ".venv"))
+        python is None or normalized(_installer.sys.executable) != normalized(python)
+        or not Path(_installer.sys.prefix).samefile(slot / ".venv")
     ):
-        raise ValueError(
-            "application Source interpreter differs from the physical slot"
-        )
+        raise ValueError("application Source interpreter differs from the physical slot")
     deadline = deadline if deadline is not None else _installer.time.monotonic() + 600
-    association = _installer._construction_inputs(
-        slot, record, runtime, engine, deadline
-    )
+    association = _installer._construction_inputs(slot, record, runtime, engine, deadline)
     if association.identity.plugin != component:
-        raise ValueError(
-            "application Source component differs from the expected component"
-        )
+        raise ValueError("application Source component differs from the expected component")
     selected = (slot.name + "\n").encode("utf-8")
-    if _installer._read(
-        root / "current-version"
-    ) != selected or not runtime.is_complete(
-        root, slot.name, expect_hash=association.inputs["payload_hash"]
-    ):
+    p_hash = association.inputs["payload_hash"]
+    if _installer._read(root / "current-version") != selected or not runtime.is_complete(root, slot.name, expect_hash=p_hash):
         raise ValueError("application Source slot is not selected and complete")
     _installer._inspect_application_wheels(slot, association, engine, deadline)
     runtime.require_immutable_environment(slot)
     _installer._unchanged_application(slot, association, engine)
-    if _installer._read(
-        root / "current-version"
-    ) != selected or not runtime.is_complete(
-        root, slot.name, expect_hash=association.inputs["payload_hash"]
-    ):
+    if _installer._read(root / "current-version") != selected or not runtime.is_complete(root, slot.name, expect_hash=p_hash):
         raise RuntimeError("application Source selection changed while reading")
     return cast(
         "InstalledApplicationSource",
-        _installer.InstalledApplicationSource(
-            slot,
-            root,
-            python,
+        _installer.InstalledApplicationSource(slot, root, python,
             association.identity,
             association.inputs["payload_hash"],
             association.receipt["lock_id"],
