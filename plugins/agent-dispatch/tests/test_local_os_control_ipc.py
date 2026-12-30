@@ -2313,3 +2313,62 @@ def test_win_pipe_write_all_enforces_single_monotonic_deadline_across_slices() -
     assert len(observed_timeouts) >= 2
     assert observed_timeouts[1] < observed_timeouts[0]
     stream._handle = None
+
+
+def test_stalled_event_stream_writes_do_not_starve_control_response_io(
+    tmp_path: Path,
+) -> None:
+    """Saturating streaming I/O workers must never block ordinary control responses."""
+    import threading
+    import time
+
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    run_dir = tmp_path / "stream-io-iso-run"
+    run_dir.mkdir()
+    q = TaskQueue(str(tmp_path / "qioiso.db"))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+    srv = local_control_ipc.LocalControlServer(
+        app,
+        run_directory=run_dir,
+        version="0.1.0",
+        own_loop=True,
+        max_connections=2,
+        max_streams=2,
+    )
+    release_stalled = threading.Event()
+    entered_stalled = [threading.Event() for _ in range(2)]
+
+    def _stall_stream_io(idx: int) -> None:
+        entered_stalled[idx].set()
+        release_stalled.wait(timeout=10.0)
+
+    try:
+        # Completely saturate _stream_io_executor (simulating stalled /events readers).
+        futs = [srv._stream_io_executor.submit(_stall_stream_io, i) for i in range(2)]
+        for ev in entered_stalled:
+            assert ev.wait(timeout=5.0)
+
+        t0 = time.monotonic()
+        ctrl_t = local_control_ipc.LocalControlIPCTransport(
+            srv.endpoint, timeout=5.0, run_directory=run_dir,
+        )
+        try:
+            with httpx.Client(base_url=ctrl_t.base_url, transport=ctrl_t, trust_env=False) as hc:
+                r_ready = hc.get("/control-readiness")
+                assert r_ready.status_code == 200, r_ready.text
+                r_create = hc.post(
+                    "/tasks",
+                    json={"title": "Control under stalled stream IO", "repo": "example-org/repo"},
+                )
+                assert r_create.status_code == 200, r_create.text
+        finally:
+            ctrl_t.close()
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        release_stalled.set()
+        for f in futs:
+            f.result(timeout=5.0)
+        srv.close()
+        q.close()

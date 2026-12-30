@@ -6,6 +6,7 @@ import asyncio
 import tempfile
 import threading
 from collections.abc import Callable
+from concurrent.futures import Executor
 from typing import IO, TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
@@ -100,7 +101,14 @@ async def _invoke_asgi_streaming(
     unregister_disconnect: Callable[[asyncio.Event], None],
     on_stream_response: Callable[[], bool] | None = None,
     done_event: threading.Event | None = None,
+    io_executor: Callable[[], Executor | None] | None = None,
 ) -> None:
+    running_loop = asyncio.get_running_loop()
+
+    async def _run_io(fn: Callable[..., Any], *args: Any) -> Any:
+        ex = io_executor() if io_executor is not None else None
+        return await running_loop.run_in_executor(ex, fn, *args)
+
     parsed = urlsplit(target)
     raw_path_str = parsed.path or "/"
     decoded_path = unquote(raw_path_str)
@@ -126,7 +134,7 @@ async def _invoke_asgi_streaming(
     async def receive() -> dict[str, Any]:
         nonlocal body_done
         if not body_done:
-            chunk = await asyncio.to_thread(body.read, _BODY_READ_CHUNK_BYTES)
+            chunk = await _run_io(body.read, _BODY_READ_CHUNK_BYTES)
             if not chunk:
                 body_done = True
                 return {"type": "http.request", "body": b"", "more_body": False}
@@ -153,7 +161,7 @@ async def _invoke_asgi_streaming(
                 started = True
                 finished = True
                 try:
-                    await asyncio.to_thread(
+                    await _run_io(
                         _send_stream_capacity_exhausted, conn, stream, write_timeout,
                     )
                 except (OSError, TimeoutError):
@@ -171,7 +179,7 @@ async def _invoke_asgi_streaming(
             wire = conn.send(h11.Response(status_code=status_code, headers=out_headers))
             started = True
             try:
-                await asyncio.to_thread(stream.write_all, wire, write_timeout)
+                await _run_io(stream.write_all, wire, write_timeout)
             except (OSError, TimeoutError):
                 disconnect_event.set()
         elif mtype == "http.response.body":
@@ -187,7 +195,7 @@ async def _invoke_asgi_streaming(
                 finished = True
             if wire:
                 try:
-                    await asyncio.to_thread(stream.write_all, wire, write_timeout)
+                    await _run_io(stream.write_all, wire, write_timeout)
                 except (OSError, TimeoutError):
                     disconnect_event.set()
 

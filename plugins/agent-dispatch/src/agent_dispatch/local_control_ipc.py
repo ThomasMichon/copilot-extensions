@@ -33,7 +33,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -381,6 +381,14 @@ class LocalControlServer:
         self._closed = threading.Event()
         self._sem = threading.BoundedSemaphore(max(1, max_connections))
         self._stream_sem = threading.BoundedSemaphore(max(1, max_streams))
+        self._control_io_executor = ThreadPoolExecutor(
+            max_workers=max(2, max_connections),
+            thread_name_prefix="dispatch-ipc-ctrl-io",
+        )
+        self._stream_io_executor = ThreadPoolExecutor(
+            max_workers=max(2, max_streams),
+            thread_name_prefix="dispatch-ipc-stream-io",
+        )
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
         self._active_streams: set[_ByteStream] = set()
@@ -533,6 +541,11 @@ class LocalControlServer:
                     unregister_disconnect=_unreg,
                     on_stream_response=slot.promote_to_stream,
                     done_event=done_event,
+                    io_executor=lambda: (
+                        self._stream_io_executor
+                        if slot.is_stream
+                        else self._control_io_executor
+                    ),
                 ),
                 loop,
             )
@@ -819,4 +832,6 @@ class LocalControlServer:
                 self._loop_thread.join(timeout=2.0)
             self._own_loop.close()
             self._own_loop = None
+        self._control_io_executor.shutdown(wait=False)
+        self._stream_io_executor.shutdown(wait=False)
 
