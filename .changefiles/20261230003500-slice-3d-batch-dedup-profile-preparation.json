@@ -1,0 +1,13 @@
+{
+  "comment": "Accelerate multi-application profile preparation by parallelizing native uv lock resolution and snapshot emission across components, deduplicating shared third-party wheel acquisition across the batch into conflict-free chunks, and caching first-party wheel inspection.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
