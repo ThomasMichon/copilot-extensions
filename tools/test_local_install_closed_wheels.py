@@ -318,6 +318,224 @@ def test_closed_application_lock_survives_configuration_discovery_changes(
     assert not (emitted / ".venv").exists()
 
 
+def test_pack_acquisition_chunks_deduplicates_uses_strictest_cutoff_and_splits_version_conflicts(
+    tmp_path: Path,
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    t1 = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc)
+    shared = {"name": "pydantic", "filename": "pydantic-2.10.0-py3-none-any.whl", "sha256": "sha256:" + "a" * 64}
+    foo_v1 = {"name": "foo", "filename": "foo-1.0.0-py3-none-any.whl", "sha256": "sha256:" + "b" * 64}
+    foo_v2 = {"name": "foo", "filename": "foo-2.0.0-py3-none-any.whl", "sha256": "sha256:" + "c" * 64}
+
+    item_a = closed._LockedComponent(
+        1, "app-a", tmp_path / "a", SimpleNamespace(), {},
+        {"files": [shared, foo_v1]}, {},
+        SimpleNamespace(cutoffs={"pydantic": t1, "foo": t1}),
+    )
+    item_b = closed._LockedComponent(
+        2, "app-b", tmp_path / "b", SimpleNamespace(), {},
+        {"files": [shared, foo_v2]}, {},
+        SimpleNamespace(cutoffs={"pydantic": t2, "foo": t2}),
+    )
+    chunks = closed._pack_acquisition_chunks([item_a, item_b])
+    assert len(chunks) == 2
+    all_filenames = sorted(row["filename"] for rows, _cutoffs in chunks for row in rows)
+    assert all_filenames == [
+        "foo-1.0.0-py3-none-any.whl",
+        "foo-2.0.0-py3-none-any.whl",
+        "pydantic-2.10.0-py3-none-any.whl",
+    ]
+    pydantic_chunk = next(cutoffs for rows, cutoffs in chunks if any(r["name"] == "pydantic" for r in rows))
+    assert pydantic_chunk["pydantic"] == t2  # strictest (earliest) cutoff preserved
+
+
+def test_prepare_applications_batch_deduplicates_acquisition_and_runs_concurrently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    import ssl
+    import subprocess
+    import threading
+    from types import SimpleNamespace
+    import installer_wheel_acquisition as acquisition_mod
+
+    snapshot = tmp_path / "inputs"
+    output = tmp_path / "profiles"
+    output.mkdir()
+    (snapshot / "source").mkdir(parents=True)
+
+    shared_whl_name = "shared_dep-1.0.0-py3-none-any.whl"
+    shared_whl_bytes = wheel_bytes(
+        name="shared-dep", prefix="shared_dep-1.0.0.dist-info/",
+        metadata=b"Metadata-Version: 2.3\nName: shared-dep\nVersion: 1.0.0\nRequires-Python: >=3.10\n\n",
+    )
+    shared_sha = "sha256:" + hashlib.sha256(shared_whl_bytes).hexdigest()
+    downloaded_dir = tmp_path / "downloaded"
+    downloaded_dir.mkdir()
+    (downloaded_dir / shared_whl_name).write_bytes(shared_whl_bytes)
+
+    first_party_files: dict[str, tuple[str, str]] = {}
+    record: dict[str, Any] = {"schema": "copilot-extensions.install-source", "version": 1, "projects": {}}
+    for comp in ("app-a", "app-b", "app-c"):
+        wdir = snapshot / "wheels" / comp
+        wdir.mkdir(parents=True)
+        fname = f"{comp.replace('-', '_')}-1.0.0-py3-none-any.whl"
+        wbytes = wheel_bytes(
+            name=comp, prefix=f"{comp.replace('-', '_')}-1.0.0.dist-info/",
+            metadata=f"Metadata-Version: 2.3\nName: {comp}\nVersion: 1.0.0\nRequires-Python: >=3.10\nRequires-Dist: shared-dep>=1\n\n".encode(),
+        )
+        (wdir / fname).write_bytes(wbytes)
+        wsha = "sha256:" + hashlib.sha256(wbytes).hexdigest()
+        first_party_files[comp] = (fname, wsha)
+        pdir = snapshot / "source" / comp
+        pdir.mkdir(parents=True)
+        (pdir / "pyproject.toml").write_text(f'[project]\nname="{comp}"\nversion="1.0.0"\n', encoding="utf-8")
+        record["projects"][comp] = {
+            "payload": f"source/{comp}",
+            "wheels": f"wheels/{comp}",
+            "source": {"plugin": comp, "package_version": "1.0.0"},
+        }
+    (snapshot / profiles.source_inputs.MANIFEST).write_text(json.dumps(record), encoding="utf-8")
+
+    assoc_calls: list[str] = []
+    identities: dict[str, Any] = {
+        comp: SimpleNamespace(
+            plugin=comp, package_version="1.0.0", source_commit="a" * 40,
+            assembly_hash="b" * 64, document=(lambda c=comp: {"plugin": c, "package_version": "1.0.0"}),
+        )
+        for comp in ("app-a", "app-b", "app-c")
+    }
+
+    def _fake_associated(_snap: Path, *, deadline: float, component: str) -> tuple[Any, dict[str, dict[str, Any]]]:
+        assoc_calls.append(component)
+        fname, wsha = first_party_files[component]
+        selected = SimpleNamespace(
+            payload=snapshot / "source" / component,
+            identity=identities[component],
+            record=record,
+            project=record["projects"][component],
+            project_key=component,
+        )
+        wheels = {
+            component: {
+                "name": component, "version": "1.0.0", "filename": fname, "sha256": wsha,
+                "wheel_directory": f"wheels/{component}", "requires_python": ">=3.10",
+                "requires_dist": ["shared-dep>=1"], "provides_extras": [],
+            }
+        }
+        return selected, wheels
+
+    compile_barrier = threading.Barrier(3, timeout=5.0)
+    emit_barrier = threading.Barrier(3, timeout=5.0)
+    cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    fake_feed_ctx = ssl.create_default_context()
+
+    @contextmanager
+    def _fake_retain_uv_compile(_uv: str, args: list[str], **kw: Any) -> Iterator[Any]:
+        out_idx = args.index("--output-file") + 1
+        out_file = Path(args[out_idx])
+        kw["_projection"].extend(["orig", "proj"])
+        yield SimpleNamespace(argv=["fake-uv", str(out_file)], cwd=kw["cwd"], environment={})
+
+    def _fake_subprocess_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        compile_barrier.wait()
+        Path(argv[1]).write_bytes(b"# fake pylock\n")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def _fake_profile_feed(selected: Any, *_a: Any, **_kw: Any) -> tuple[dict[str, Any], Any]:
+        comp = selected.identity.plugin
+        policy_id = "sha256:" + hashlib.sha256(comp.encode()).hexdigest()
+        feed = SimpleNamespace(
+            feeds=(acquisition_mod.WheelFeed("sha256:" + "1" * 64, "https://example.invalid/simple"),),
+            download_origins=(),
+            cutoffs={"shared-dep": cutoff},
+            policy_id=policy_id,
+            context=fake_feed_ctx,
+            proxies={},
+        )
+        return {"policyId": policy_id}, feed
+
+    acquire_calls: list[list[str]] = []
+
+    @contextmanager
+    def _fake_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
+        acquire_calls.append([item["filename"] for item in expected])
+        ev = {
+            "schema": "copilot-extensions.wheel-acquisition",
+            "version": 1,
+            "files": [
+                {"filename": item["filename"], "sha256": item["sha256"], "size": len(shared_whl_bytes)}
+                for item in expected
+            ],
+        }
+        yield SimpleNamespace(
+            snapshot=SimpleNamespace(paths={item["filename"]: downloaded_dir / item["filename"] for item in expected}),
+            evidence=lambda: ev,
+        )
+
+    def _fake_write_snapshot(selected: Any, out_dir: Path, *_a: Any, **_kw: Any) -> Path:
+        emit_barrier.wait()
+        snap_dir = out_dir / "snapshot"
+        snap_dir.mkdir(parents=True)
+        return snap_dir
+
+    @contextmanager
+    def _fake_project_inputs(_snap: Path, comp: str, **_kw: Any) -> Iterator[tuple[Any, Any]]:
+        yield SimpleNamespace(identity=SimpleNamespace(plugin=comp)), SimpleNamespace(verify=lambda: None)
+
+    import local_install_adopter as adopter_mod
+    import runtime_source_lock as lock_mod
+
+    marker_env = default_environment()
+    monkeypatch.setattr(profiles, "_associated_first_party", _fake_associated)
+    monkeypatch.setattr(profiles.engine, "_selected_extras", lambda _p, e: e)
+    monkeypatch.setattr(profiles.engine, "_package_name", lambda p: p.name)
+    monkeypatch.setattr(profiles.engine, "_package_roots", lambda p: (p,))
+    monkeypatch.setattr(profiles.dependencies, "retain_uv_compile", _fake_retain_uv_compile)
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+    monkeypatch.setattr(lock_mod, "_wheel_pins", lambda *_a, **_kw: [
+        {"name": "shared-dep", "filename": shared_whl_name, "sha256": shared_sha}
+    ])
+    monkeypatch.setattr(profiles, "_profile_feed", _fake_profile_feed)
+    monkeypatch.setattr(adopter_mod, "producer_procutil", lambda _r: SimpleNamespace())
+    monkeypatch.setattr(acquisition_mod, "acquire_wheel_inputs", _fake_acquire)
+    monkeypatch.setattr(profiles, "complete_profile", lambda *_a, **_kw: SimpleNamespace(
+        record=lambda: {"wheels": [{"filename": shared_whl_name}]}
+    ))
+    monkeypatch.setattr(closed, "profile_wheel_inputs", lambda *_a, **_kw: SimpleNamespace(verify=lambda: None))
+    monkeypatch.setattr(profiles, "_write_snapshot", _fake_write_snapshot)
+    monkeypatch.setattr(profiles.source_inputs, "select_project", lambda _s, c: _fake_associated(_s, deadline=0, component=c)[0])
+    monkeypatch.setattr(profiles.source_inputs, "project_inputs", _fake_project_inputs)
+    monkeypatch.setattr(profiles, "_verify_application", lambda *_a, **_kw: None)
+    monkeypatch.setattr(profiles, "_BATCH_MARKER_ENVIRONMENT", marker_env)
+
+    result = profiles.prepare_applications(
+        snapshot,
+        output,
+        ["app-a", "app-b", "app-c"],
+        extras={},
+        uv="uv",
+        deadline=time.monotonic() + 30,
+        source_record_sha256=hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest(),
+    )
+    assert list(result) == ["app-a", "app-b", "app-c"]
+    # Single deduplicated acquisition for all 3 apps sharing shared-dep!
+    assert acquire_calls == [[shared_whl_name]]
+    # Distinct per-component policy_id stamped in each component's acquisition.json.
+    policy_ids = {
+        json.loads((output / comp / "acquisition.json").read_text(encoding="utf-8"))["policy_id"]
+        for comp in ("app-a", "app-b", "app-c")
+    }
+    assert len(policy_ids) == 3
+    for comp in ("app-a", "app-b", "app-c"):
+        lock_doc = json.loads((output / comp / "registry-lock.json").read_text(encoding="utf-8"))
+        assert lock_doc["phase"] == "profile-prepared"
+        assert lock_doc["install_ready"] is True
+
+
 @pytest.mark.parametrize("fault", [
     "digest", "missing", "extra", "metadata", "payload", "target", "environment", "unselected-extra",
 ])

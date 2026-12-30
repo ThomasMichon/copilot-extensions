@@ -203,9 +203,12 @@ def _associated_first_party(
 
 def first_party(
     snapshot: Path, *, deadline: float, component: str = "worktree-manager",
+    _associated_loader: Callable[[str], tuple[source_inputs.ProjectSource, dict[str, dict[str, Any]]]] | None = None,
 ) -> tuple[source_inputs.ProjectSource, dict[str, dict[str, Any]]]:
     """Follow application dependencies through this snapshot's associated wheels."""
-    selected, result = _associated_first_party(snapshot, deadline=deadline, component=component)
+    load = _associated_loader or (lambda name: _associated_first_party(snapshot, deadline=deadline, component=name))
+    selected, base = load(component)
+    result = {k: dict(v) for k, v in base.items()}
     applications: dict[str, str] = {}
     for key, project in selected.record["projects"].items():
         _check_deadline(deadline)
@@ -225,9 +228,7 @@ def first_party(
             name = canonicalize_name(_requirement(text, deadline).name)
             if name in result or name not in applications:
                 continue
-            dependency_source, associated = _associated_first_party(
-                snapshot, deadline=deadline, component=applications[name],
-            )
+            dependency_source, associated = load(applications[name])
             for dependency, row in associated.items():
                 previous = result.get(dependency)
                 if previous is not None:
@@ -236,8 +237,9 @@ def first_party(
                     )):
                         raise ProfileError("associated first-party dependency declarations differ")
                     continue
-                result[dependency] = row
-                pending.append(row)
+                row_copy = dict(row)
+                result[dependency] = row_copy
+                pending.append(row_copy)
     return selected, result
 
 
@@ -776,20 +778,22 @@ def prepare_applications(
         else "standalone:" + name if name in COMPONENTS else name
         for name in components
     }
+    if len(components) > 1 and prepare_registry_lock is _DEFAULT_PREPARE_REGISTRY_LOCK:
+        import local_install_closed_wheels as batch
+        snapshots = batch.prepare_applications_batch(
+            snapshot, output, components, extras=extras, projects=projects, record=record, uv=uv, deadline=deadline,
+        )
+        verify_record()
+        preparation._remaining(deadline)
+        return snapshots
     snapshots = {}
     for index, component in enumerate(components, start=1):
         preparation._remaining(deadline)
         print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
-        prepared = prepare_registry_lock(
-            snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True,
-            component=component, extras=tuple(extras.get(component, ())),
-        )
+        prepared = prepare_registry_lock(snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True, component=component, extras=tuple(extras.get(component, ())))
         path = profile_output / "snapshot"
-        if (
-            prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True
-            or prepared.get("snapshot") != str(path)
-        ):
+        if prepared.get("phase") != "profile-prepared" or prepared.get("install_ready") is not True or prepared.get("snapshot") != str(path):
             raise ProfileError("application profile did not complete its selected snapshot")
         if prepared.get("source") != record["projects"][projects[component]]["source"]:
             raise ProfileError("prepared application differs from the selected source")
@@ -803,6 +807,7 @@ def prepare_applications(
     verify_record()
     preparation._remaining(deadline)
     return snapshots
+_DEFAULT_PREPARE_REGISTRY_LOCK = prepare_registry_lock
 
 
 @contextmanager
@@ -941,10 +946,7 @@ def main(argv: list[str] | None = None) -> int:
     deadline = args.deadline if args.deadline is not None else time.monotonic() + args.timeout
     _check_deadline(deadline)
     if args.application_components is not None:
-        if (
-            args.prepare_profile or args.extra or args.download_origin
-            or args.target_environment is None or args.source_record_sha256 is None
-        ):
+        if args.prepare_profile or args.extra or args.download_origin or args.target_environment is None or args.source_record_sha256 is None:
             parser.error("application batch requires an explicit target and no single-profile options")
         observed_environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
         if observed_environment != args.target_environment:
@@ -955,7 +957,6 @@ def main(argv: list[str] | None = None) -> int:
         with redirect_stdout(sys.stderr):
             if args.reuse_applications is not None:
                 from runtime_profile import ProfileUnavailable
-
                 if not isinstance(args.toolchain_record, dict):
                     parser.error("application reuse requires its retained toolchain record")
                 try:
