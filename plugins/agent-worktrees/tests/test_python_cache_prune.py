@@ -255,6 +255,29 @@ def test_linked_runtime_cache_root_is_skipped(tmp_path: Path) -> None:
     assert target.is_dir()
 
 
+def test_default_cache_roots_discovers_app_footprint_and_legacy_roots(tmp_path: Path) -> None:
+    legacy_cache = tmp_path / ".agent-worktrees" / "cache" / "python"
+    app_cache = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees" / "cache" / "python"
+    legacy_cache.mkdir(parents=True)
+    app_cache.mkdir(parents=True)
+
+    discovered = prune.default_cache_roots(tmp_path)
+    assert legacy_cache in discovered
+    assert app_cache in discovered
+
+
+def test_default_cache_roots_does_not_traverse_linked_apps_container(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside_cache = outside / "agent-worktrees" / "cache" / "python"
+    outside_cache.mkdir(parents=True)
+    ext_dir = tmp_path / ".copilot-extensions"
+    ext_dir.mkdir()
+    _link_directory(ext_dir / "apps", outside)
+
+    discovered = prune.default_cache_roots(tmp_path)
+    assert all("apps" not in path.parts for path in discovered)
+
+
 def test_replacement_during_removal_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cache = tmp_path / "cache"
     cache.mkdir()

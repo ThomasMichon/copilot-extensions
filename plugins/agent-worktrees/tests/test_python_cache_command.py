@@ -95,3 +95,148 @@ def test_unknown_inventory_is_rendered_as_unknown(capsys: pytest.CaptureFixture[
     text = capsys.readouterr().out
     assert "unknown unmeasured prefixes" in text
     assert "None" not in text
+
+
+def _patch_fixture_cache_base(
+    monkeypatch: pytest.MonkeyPatch, cache_base: Path,
+) -> None:
+    from agent_procutil import python_cache, python_cache_permissions, python_cache_store
+
+    normalized_base = Path(python_cache_store.normalized(cache_base))
+    real_check = python_cache_permissions.check
+
+    def check_within_fixture(
+        path: Path, *, private: bool = False, ancestor: bool = False,
+    ) -> None:
+        if ancestor and not Path(python_cache_store.normalized(path)).is_relative_to(normalized_base):
+            return
+        real_check(path, private=private, ancestor=ancestor)
+
+    monkeypatch.setattr(python_cache_store, "user_cache", lambda: cache_base)
+    monkeypatch.setattr(python_cache, "_store", lambda: python_cache_store)
+    monkeypatch.setattr(python_cache_permissions, "check", check_within_fixture)
+
+
+def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    from agent_procutil import python_cache_status
+    from agent_worktrees import config, python_cache_diagnostics
+
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+    legacy_root = tmp_path / ".agent-worktrees"
+    cache_base = tmp_path / "os-cache"
+    monkeypatch.setattr(config, "install_dir", lambda: app_root)
+    monkeypatch.setattr(config, "legacy_install_dir", lambda: legacy_root)
+    _patch_fixture_cache_base(monkeypatch, cache_base)
+
+    # 1. Absent legacy cache and no cached observation: legacy_root omitted cleanly.
+    clean = python_cache_diagnostics.report()
+    assert "legacy_root" not in clean
+
+    # 2. Fake legacy unsealed bytecode backlog present (unmeasured): surfaced via lstat only,
+    # never walking cache/python or mutating files.
+    unsealed = legacy_root / "cache" / "python" / ("unsealed-" + "a" * 32)
+    unsealed.mkdir(parents=True)
+    pyc = unsealed / "sample.pyc"
+    pyc.write_bytes(b"\x00" * 32)
+
+    def forbid_scandir(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("python_cache_diagnostics.report() must not scan cache directories")
+
+    monkeypatch.setattr(os, "scandir", forbid_scandir)
+    unmeasured = python_cache_diagnostics.report()
+    assert "legacy_root" in unmeasured
+    legacy_entry = unmeasured["legacy_root"]
+    assert legacy_entry["root"] == str(legacy_root.absolute())
+    assert legacy_entry["observation"] == "not-measured"
+    assert legacy_entry["cache_dir_state"] == "present"
+    assert str(legacy_root.absolute()) in legacy_entry["inspect_command"]
+    assert "--apply" not in legacy_entry["inspect_command"]
+    assert pyc.exists()
+
+    python_cache_diagnostics.render(unmeasured)
+    rendered = capsys.readouterr().out
+    assert "Legacy runtime root" in rendered
+    assert "cache/python present" in rendered
+    assert str(legacy_root.absolute()) in rendered
+
+    # 3. Cached observation recorded for legacy root is also surfaced alongside app_root.
+    python_cache_status.write(legacy_root, {
+        "schema": "agent-procutil.python-cache-reclamation",
+        "version": 1,
+        "inventory_complete": True,
+        "scan_complete": True,
+        "summary": {
+            "measured_bytes": 4096,
+            "eligible_bytes": 2048,
+            "held_bytes": 2048,
+            "unmeasured_prefixes": 0,
+        },
+        "reasons": {"referenced-by-live-process": 1},
+    })
+    measured = python_cache_diagnostics.report()
+    assert measured["legacy_root"]["observation"] == "cached"
+    assert measured["legacy_root"]["summary"]["measured_bytes"] == 4096
+    python_cache_diagnostics.render(measured)
+    rendered_cached = capsys.readouterr().out
+    assert "4096 measured bytes" in rendered_cached
+    assert "referenced-by-live-process: 1" in rendered_cached
+
+    # 4. Inaccessible legacy cache/python fails closed and surfaces without traversal.
+    orig_lstat = os.lstat
+
+    def deny_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == legacy_root / "cache" / "python":
+            raise PermissionError("access denied")
+        return orig_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_lstat)
+    inaccessible = python_cache_diagnostics.report()
+    assert inaccessible["legacy_root"]["cache_dir_state"] == "inaccessible"
+
+
+def test_legacy_cache_state_detects_linked_root_without_traversing(tmp_path: Path) -> None:
+    from agent_worktrees import python_cache_diagnostics
+
+    target = tmp_path / "elsewhere"
+    (target / "cache" / "python").mkdir(parents=True)
+    legacy = tmp_path / ".agent-worktrees"
+    try:
+        legacy.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks require developer mode or elevated privilege")
+    assert python_cache_diagnostics._legacy_cache_state(legacy) == "linked"
+
+
+def test_fake_install_policy_reuses_sealed_cache_and_never_mints_unsealed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_procutil import python_cache
+
+    root = tmp_path / "runtime"
+    os_cache = tmp_path / "os-cache"
+    _patch_fixture_cache_base(monkeypatch, os_cache)
+
+    # Valid completed fake slot reuses one sealed OS-cache namespace (no <root>/cache/python).
+    slot = root / "versions" / "1.0.0"
+    record = slot / "Lib" / "site-packages" / "fixture.dist-info" / "RECORD"
+    record.parent.mkdir(parents=True)
+    record.write_text("fixture.py,sha256=" + "A" * 43 + ",12\n", encoding="utf-8")
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": "1.0.0", "completed_at": "2026-12-30T00:00:00Z", "pid": 1,
+        "payload_hash": "a" * 64,
+    }), encoding="utf-8")
+
+    first = python_cache.policy_arguments(root, runtime=slot)
+    second = python_cache.policy_arguments(root, runtime=slot)
+    assert first == second and first[0] == "-X" and "unsealed-" not in first[1]
+    assert not (root / "cache").exists()
+
+    # Missing or invalid install evidence falls back to -B without minting unsealed-*.
+    incomplete = root / "versions" / "1.0.1"
+    incomplete.mkdir(parents=True)
+    for _ in range(5):
+        assert python_cache.policy_arguments(root, runtime=incomplete) == ["-B"]
+    assert not (root / "cache").exists()

@@ -1,0 +1,9 @@
+{
+  "comment": "Surface legacy runtime root (~/.agent-worktrees) bytecode cache diagnostics and dry-run collect commands from upgraded app-footprint status/doctor/python-cache status without scanning, and discover .copilot-extensions/apps/* roots in default_cache_roots",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

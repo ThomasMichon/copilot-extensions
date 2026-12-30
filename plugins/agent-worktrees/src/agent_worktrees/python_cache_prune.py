@@ -364,6 +364,14 @@ def _error(exc: OSError) -> str:
     return f"{type(exc).__name__}: {exc.strerror or exc}"
 
 
+def _container_is_ordinary_dir(path: Path) -> bool:
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not _is_reparse(st)
+
+
 def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path]:
     """Runtime-owned ``cache/python`` roots for this account's plugin runtimes.
 
@@ -371,18 +379,31 @@ def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path
     them as skipped instead of silently following or hiding them.
     """
     base = Path(home) if home is not None else Path.home()
+    runtime_roots: list[Path] = []
+    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance"):
+        runtime_roots.extend(sorted(base.glob(pattern)))
+    ext_dir = base / ".copilot-extensions"
+    if _container_is_ordinary_dir(ext_dir):
+        runtime_roots.extend(sorted(ext_dir.glob("*")))
+        apps_dir = ext_dir / "apps"
+        if _container_is_ordinary_dir(apps_dir):
+            runtime_roots.extend(sorted(apps_dir.glob("*")))
     candidates: list[Path] = []
-    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance", ".copilot-extensions/*"):
-        for runtime_root in sorted(base.glob(pattern)):
-            cache = runtime_root / "cache" / "python"
-            try:
-                os.stat(cache, follow_symlinks=False)
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-            except OSError:
-                # Let the normal root inspection report inaccessible caches.
-                pass
-            candidates.append(cache)
+    seen: set[str] = set()
+    for runtime_root in runtime_roots:
+        cache = runtime_root / "cache" / "python"
+        key = os.path.normcase(os.path.abspath(str(cache)))
+        if key in seen:
+            continue
+        try:
+            os.stat(cache, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            # Let the normal root inspection report inaccessible caches.
+            pass
+        seen.add(key)
+        candidates.append(cache)
     return candidates
 
 
