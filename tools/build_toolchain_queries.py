@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from typing import Any, Callable, cast
 
 from governed_feed_trust import ArtifactBuildError
@@ -15,6 +17,17 @@ from installer_dependency_config import (
 
 native_retained_path = cast(Callable[[Path], str], _native_retained_path)
 remaining_timeout = cast(Callable[..., float], _remaining_timeout)
+
+
+def toolchain_venv_command(uv: str, directory: Path, python: str) -> list[str]:
+    if sys.platform == "win32" and re.fullmatch(
+        r"cpython-\d+\.\d+\.\d+-windows-(?:x86_64|aarch64|x86)-none",
+        Path(python).parent.name,
+        flags=re.IGNORECASE,
+    ):
+        # uv can write its minor-version junction as home even with an exact patch selected.
+        return [python, "-I", "-m", "venv", "--without-pip", str(directory)]
+    return [uv, "venv", "--no-config", str(directory), "--python", python]
 
 
 def execution_options(deadline: float | None) -> dict[str, Any]:

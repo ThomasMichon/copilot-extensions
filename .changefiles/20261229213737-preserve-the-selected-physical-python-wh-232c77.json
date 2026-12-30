@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve the selected physical Python when creating Windows toolchain environments",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
