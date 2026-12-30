@@ -435,6 +435,32 @@ def test_profile_assignment_maintain_bounds_lock_wait_and_stops_on_deadline(
     import json as _json
     assert len(_json.loads(state_file.read_text(encoding="utf-8"))["assignments"]) == 1
 
+    # Repeated TTL-separated allocate() calls also clear record_sync_pending and stay bounded.
+    alloc_state = tmp_path / "alloc-assignments.json"
+    monkeypatch.setattr(profile_assignment, "state_path", lambda: alloc_state)
+    policy = cfg.ProfileAssignmentPolicy(
+        name="ab", armed=True, profiles=("p1", "p2"), eligible_lanes=("create",),
+    )
+    profiles = [
+        cfg.CopilotProfile(name="p1", label="P1"),
+        cfg.CopilotProfile(name="p2", label="P2"),
+    ]
+    t0 = datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc)
+    for idx in range(4):
+        profile_assignment.allocate(
+            policy,
+            profiles,
+            worktree_id=f"wt-alloc-{idx}",
+            lane="create",
+            generation_key=f"gen-{idx}",
+            now=t0 + timedelta(hours=idx * 2),
+            ttl_seconds=60,
+            history_limit=1,
+        )
+    persisted = _json.loads(alloc_state.read_text(encoding="utf-8"))["assignments"]
+    assert len(persisted) == 1
+    assert all(not item.get("record_sync_pending") for item in persisted)
+
 
 def test_scan_sessions_fast_and_event_reads_stop_cooperatively_on_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

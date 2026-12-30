@@ -452,6 +452,24 @@ def _sync_record_best_effort(
         return False
 
 
+def _sync_and_clear_pending(
+    path: Path,
+    items: list[tuple[str, tracking.ProfileAssignment]],
+    *,
+    history_limit: int = DEFAULT_HISTORY_LIMIT,
+    deadline: Any = None,
+) -> None:
+    if not items:
+        return
+    synced: list[tuple[str, tracking.ProfileAssignment]] = []
+    for worktree_id, assignment in items:
+        if deadline is not None and deadline.expired():
+            break
+        if _sync_record_best_effort(worktree_id, assignment, deadline=deadline) is not False:
+            synced.append((worktree_id, assignment))
+    _clear_record_sync_pending(path, synced, history_limit=history_limit, deadline=deadline)
+
+
 def expire_pending(
     *,
     now: datetime | None = None,
@@ -478,13 +496,7 @@ def expire_pending(
         if changed or compacted:
             _write_state(path, state)
         to_sync = _pending_record_syncs_locked(state)
-    synced: list[tuple[str, tracking.ProfileAssignment]] = []
-    for worktree_id, assignment in to_sync:
-        if deadline is not None and deadline.expired():
-            break
-        if _sync_record_best_effort(worktree_id, assignment, deadline=deadline) is not False:
-            synced.append((worktree_id, assignment))
-    _clear_record_sync_pending(path, synced, history_limit=history_limit, deadline=deadline)
+    _sync_and_clear_pending(path, to_sync, history_limit=history_limit, deadline=deadline)
     return len(changed)
 
 
@@ -657,8 +669,7 @@ def allocate(
             _write_state(path, state)
             profile = profile_by_name[selected_name]
 
-    for changed_worktree, changed_assignment in changed:
-        _sync_record_best_effort(changed_worktree, changed_assignment)
+    _sync_and_clear_pending(path, changed, history_limit=history_limit)
     _sync_record_best_effort(worktree_id, assignment)
     return LaunchProfileSelection(
         profile=profile,
@@ -790,8 +801,7 @@ def bind(
             f"normally ({type(exc).__name__})",
         )
         return None
-    for changed_worktree, changed_assignment in changed:
-        _sync_record_best_effort(changed_worktree, changed_assignment)
+    _sync_and_clear_pending(path, changed, history_limit=DEFAULT_HISTORY_LIMIT)
     if bound is not None:
         _sync_record_best_effort(worktree_id, bound)
     return bound
