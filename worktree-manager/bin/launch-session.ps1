@@ -350,12 +350,18 @@ function Initialize-LaunchDiagnostics {
     Write-RetainedLaunchTrace 'target-admitted'
 }
 
+$script:AdmittedLaunchTargets = @{}
 function Assert-LaunchTarget {
     param([string]$Path, [string]$Operation = 'launch')
     if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) {
         [Console]::Error.WriteLine('ERROR: Launch admission requires an absolute execution workspace.')
         Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
+    }
+    $targetKey = "$Operation|$Path"
+    if ($script:AdmittedLaunchTargets.ContainsKey($targetKey)) {
+        $script:LaunchPolicyPath = $Path
+        return
     }
     $answer = @(& $VenvPython -m agent_worktrees agent-policy check --path $Path --operation $Operation --json)
     if ($LASTEXITCODE -ne 0) {
@@ -380,6 +386,7 @@ except ValueError as exc:
         Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
+    $script:AdmittedLaunchTargets[$targetKey] = $true
     $script:LaunchPolicyPath = $Path
 }
 
@@ -1292,12 +1299,14 @@ if ($plan.worktree_id) { $script:LaunchWorktreeId = [string]$plan.worktree_id }
 # behavior, never blocks or fails the launch.
 if ($plan.action -eq 'exec' -and $script:LaunchWorktreeId -and $VenvPython -and (Test-Path -LiteralPath $VenvPython)) {
     try {
-        & $VenvPython -m agent_worktrees register-launch `
-            --worktree-id $script:LaunchWorktreeId --pid $PID `
-            --launch-id $script:LaunchId *>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-SetupLog "register-launch exited $LASTEXITCODE -- continuing unprotected" 'WARN'
-        }
+        # Fire off the critical path so version-cutover registration never delays mux creation.
+        $regArgs = @(
+            '--headless', "`"$VenvPython`"", '-m', 'agent_worktrees', 'register-launch',
+            '--worktree-id', $script:LaunchWorktreeId, '--pid', [string]$PID,
+            '--launch-id', $script:LaunchId
+        )
+        Start-Process -FilePath 'conhost.exe' -ArgumentList $regArgs `
+            -WindowStyle Hidden -ErrorAction Stop | Out-Null
     } catch {
         Write-SetupLog "register-launch failed: $($_.Exception.Message)" 'WARN'
     }

@@ -5,7 +5,7 @@
   binding/handoff lineage, and clean source-control finalization.
 - **Scope:** branch (worktree-lifetime authority; child of [agent-fabric](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-12-24
+- **Last revised:** 2026-12-29
 - **Reality docs:** [`plugins/agent-worktrees/`](../../../plugins/agent-worktrees/) ·
   [`docs/INVARIANTS.md`](../../../docs/INVARIANTS.md) ·
   [`docs/COMPATIBILITY.md`](../../../docs/COMPATIBILITY.md)
@@ -70,6 +70,29 @@ The classified list, Picker and mux status agree on this meaning.
 Operational worktree state is stored in a single SQLite-WAL database (`start-fresh-then-recover`
 from Git worktrees and Copilot `session-state`), eliminating multi-file lock
 contention while keeping [*process-count-scales-with-services-not-sessions*](../../plugin-services/README.md#process-count-scales-with-services-not-sessions).
+
+### Fast bounded launch, exact-head resume, and async DB notification
+
+Worktree launch and exact-head `--resume` must reach live native Copilot
+readiness within seconds without blocking on synchronous admit callbacks,
+status-monitor boot/RPC waits, full host process-table scans, or fleet-wide
+mux inventory sweeps:
+
+- **O(1) local custody on the critical path:** Pre-spawn checks serialize
+  participating launches through local kernel locks (worktree head-writer
+  fence followed by per-session lease), verify retained-head identity and
+  bounded exact `session-state` liveness, and claim staged launch seeds via
+  local atomic compare-and-set without waiting on resident daemons. Exclusion
+  holds until native ownership is verified, definitive non-execution occurs, or
+  a durable fail-closed in-flight marker records uncertainty.
+- **Off-path idempotent wrapper-notifier updates:** Database projections,
+  pane-lifecycle registrations, and activity logs run asynchronously via the
+  CLI-wrapper API with monotonic ordering (terminal pane exit wins even when
+  observed before a delayed start notification) and observable failure records.
+  Neither a pane nor a launch receipt certifies a healthy launch on its own.
+- **No inherited environment contract:** Launch metadata, startup manifests,
+  and wrapper-notifier inputs cross process boundaries through explicit CLI
+  arguments or one-shot files rather than ambient environment variables.
 
 ## Non-Goals / Boundaries
 

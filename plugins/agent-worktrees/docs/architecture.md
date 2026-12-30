@@ -1568,14 +1568,33 @@ the version-1 contract and original execution correlation/operation identity.
 A missing or incompatible current provider leaves that receipt unconfirmed,
 preserving the actual exit without retrying preparation, creation or the callback.
 Older providers retain direct execution without receiving new syntax.
-Before coordinator creation the shell opens a bounded private loopback
-admission channel. It verifies the retained coordinator, exact native argv,
-cwd and selected session, then calls the finite `admit` recheck before granting
-native creation. Its headed spawn callback supplies the actual retained
-coordinator identity and private environment binding to resolve Copilot's
-distinct PID. The shell still waits for the coordinator's actual exit;
-missing admission or native receipts never restore or replay the seed.
-Uncertain return observations retain the actual exit code independently.
+Before coordinator creation, providers advertising
+`backend_preadmission_modes: ["preadmitted-manifest-v1"]` use the fast bounded
+pre-admitted path: the shell acquires the O(1) per-worktree launch fence
+(`.launch-fences/<worktree>.lock`) and per-session kernel lease
+(`.session-locks/<sha256>.lock`) in fixed order (shared with head-changing
+record writers), calls `--phase prepare` with explicit `--preadmit-parent-pid`
+and `--preadmit-parent-birth` arguments, executes O(1) local `session-state`
+liveness and single-session mux admission under local file-lock custody (without
+waiting on `status-monitor` RPCs, host-wide process-table scans, or fleet mux
+inventory sweeps), reuses a verified content-addressed headed Session Host
+bundle cached outside removable runtime slots (`.headed-runtime-cache`), and
+emits a one-shot `--startup-manifest` file that the coordinator atomically
+claims via rename before spawning Copilot. The shell holds both fences until
+real native ownership (`inuse.<pid>.lock` or bound `running` headed state) is
+confirmed—retaining them through child exit if ownership remains unconfirmed—and
+then records the authoritative `--phase spawned` receipt using a one-shot nonce
+file while Copilot is already live in the pane. Older providers that do not
+advertise `preadmitted-manifest-v1` retain the legacy loopback TCP `admit`
+channel with bounded, path-scrubbed refusal reasons (including timeout
+diagnostics). Missing admission or native receipts never restore or replay a
+claimed seed, and uncertain return observations retain the actual exit code
+independently.
+Off-path Worktree Manager `pane_lifecycle start` notifications run
+asynchronously while capturing the original installation identity and pairing
+with monotonic per-pane `--record-terminal-tombstone` end records so a fast pane
+exit cannot be resurrected by a delayed start and never clobbers live sibling
+panes or newer successor incarnations.
 Ordinary no-seed native setup uses its retained setup record for this same
 backend path when the selected provider advertises support; custom no-seed
 commands retain their original direct invocation.

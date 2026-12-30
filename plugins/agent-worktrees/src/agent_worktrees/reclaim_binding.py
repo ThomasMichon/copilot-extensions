@@ -81,8 +81,6 @@ def resolve_bound_copilots(
 
     if strict and session_ids is None:
         raise ValueError("Strict binding observation requires registered session IDs")
-    if session_ids is None and table is None:
-        table = process_table_cache.cached(reclaim.build_process_table)
     state_dir = sessions._session_state_dir()
     results: list[dict[str, Any]] = []
     if not strict and not state_dir.exists():
@@ -104,7 +102,8 @@ def resolve_bound_copilots(
         if not ids:
             return results
         entries = [state_dir / sid for sid in ids]
-    table = process_table_cache.cached(reclaim.build_process_table) if table is None else table
+    # Defer the full host process-table scan until a live Copilot lock PID is
+    # actually discovered; cold launches have zero live PIDs and stay O(1).
     posix = platform.system() != "Windows"
     pane_ttys: list[set[str] | None] = [None]
     use_batch_lookup = (
@@ -192,6 +191,8 @@ def resolve_bound_copilots(
                     wt_id = None
         if worktree_id and wt_id != worktree_id:
             continue
+        if table is None:
+            table = process_table_cache.cached(reclaim.build_process_table)
         for pid in live_pids:
             homing = reclaim.homing_of(pid, table)
             if homing == "bare" and posix:

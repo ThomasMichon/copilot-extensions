@@ -1458,6 +1458,7 @@ def test_selected_runtime_describes_literal_output_support_without_preparation()
         ] if os.name == "posix" else [],
         "backend_process_receipts": ["direct-v1", "headed-native-child-v1"],
         "backend_preparation_modes": ["direct-v1", "headed-live-owner-v1"],
+        "backend_preadmission_modes": ["preadmitted-manifest-v1"],
         "setup_admission_modes": ["posix-live-owner-v1"] if os.name == "posix" else [],
     }
     assert not result.stderr
