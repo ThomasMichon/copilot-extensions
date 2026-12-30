@@ -163,6 +163,7 @@ def create_app(
     pool_publication_enabled: bool = False,
     periodic_relevance_interval: float = 0.0,
     consumer_telemetry: Any = LEGACY,
+    local_control_ipc: bool = False,
 ) -> FastAPI:
     """Build the coordinator app over an existing :class:`TaskQueue`.
 
@@ -198,6 +199,7 @@ def create_app(
     control_token = as_control_authority(control_token)
     validate_periodic_relevance(
         periodic_relevance_interval, cohort_sources, wake_is_active, control_token,
+        local_control_ipc=local_control_ipc,
     )
     if pool_publication_enabled and (
         cohort_sources is None or not control_token.configured
@@ -255,6 +257,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         loop = asyncio.get_running_loop()
+        _app.state.event_loop = loop
         def notify(signal: Callable[[], None]) -> None:
             loop.call_soon_threadsafe(signal)
         bus.bind_loop(loop)
@@ -808,6 +811,10 @@ def create_app(
                     waiter_maintenance.start()
                 yield
             finally:
+                local_ctrl = getattr(_app.state, "local_control_server", None)
+                if local_ctrl is not None:
+                    await local_ctrl.stop_and_drain()
+                _app.state.event_loop = None
                 from .telemetry import close_configured_retained_sink
 
                 close_configured_retained_sink()
@@ -920,6 +927,7 @@ def create_app(
     # Back-compat alias for the pre-generalization attribute name.
     app.state.satellites = directory
     app.state.worktree_status_relay = relay
+    app.state.local_control_ipc = local_control_ipc
     # Graceful-cutover drain gate (docs/patterns/graceful-daemon-cutover.md).
     app.state.drain_gate = DrainGate()
     from .coordinator_pool_source import CoordinatorPoolSource
@@ -960,16 +968,11 @@ def create_app(
             }
             for error in errors
         ]
-        return JSONResponse(
-            status_code=status,
-            content=jsonable_encoder({"detail": safe_errors}),
-        )
-
+        return JSONResponse(status_code=status, content=jsonable_encoder({"detail": safe_errors}))
 
     register_status_routes(
-        app, queue, bus, control_token=control_token,
-        data_auth_required=token is not None,
-        cohort_source_owned=cohort_source is not None,
+        app, queue, bus, control_token=control_token, data_auth_required=token is not None,
+        cohort_source_owned=cohort_source is not None, local_control_ipc=local_control_ipc,
     )
     register_directory_routes(app, directory)
     register_task_routes(
@@ -978,12 +981,11 @@ def create_app(
         fencing_guard=fencing_guard,
     )
     register_spawn_routes(
-        app, queue, bus, control_token=control_token,
-        restricted_ingress_authenticated=bool(token),
+        app, queue, bus, control_token=control_token, restricted_ingress_authenticated=bool(token),
     )
     register_registry_routes(
-        app, queue, control_token=control_token, cohort_source=cohort_source,
-        relevance_sources=cohort_sources,
+        app, queue, control_token=control_token,
+        cohort_source=cohort_source, relevance_sources=cohort_sources,
     )
     register_execution_scope_routes(app, queue, bus, control_token=control_token)
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)

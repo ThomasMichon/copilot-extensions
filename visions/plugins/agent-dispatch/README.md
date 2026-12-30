@@ -5,7 +5,7 @@
   worktrees, machines, and containers under one shared identity.
 - **Scope:** branch (per-plugin vision under [agent-fabric](../../agent-fabric/README.md))
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-29
 - **Reality docs:** [`docs/architecture.md`](../../../docs/architecture.md) ·
   [`plugins/agent-dispatch/`](../../../plugins/agent-dispatch/) ·
   [`docs/COMPATIBILITY.md`](../../../docs/COMPATIBILITY.md)
@@ -80,8 +80,27 @@ bespoke per-role daemons, absorbing static markdown charters over time
 (`docs/COMPATIBILITY.md`) and supporting bounded specialist consultations
 ([reviewer vision](reviewer/README.md#portfolio-consultation)).
 
+### OS-authenticated local control boundary & non-env capability passing
+
+Local same-user control operations (such as emitter relevance reconciliation and
+local readiness probes) authenticate mutually through an OS-authenticated local
+control channel within the user's permission boundary, rather than propagating
+control tokens or token-fetching commands across process environment variables.
+
+Loopback TCP alone does not prove same-user identity. TCP, cross-user, remote,
+and shared/federated endpoints stay explicitly bearer-authenticated, task-scoped
+workers never gain control authority, and every control route continues to
+enforce its specific operation authorization (such as registered, enabled
+emitter scope). Where a non-local boundary still requires a capability, callers
+pass a protected file, STDIO pipe, or direct vault reference rather than raw
+credentials in logs or inter-process environment variables.
+
 ## Non-Goals / Boundaries
 
+- **No inter-process environment variables for config, auth, or state:**
+  Environment variables are restricted to debug control, test hooks, and
+  optional debug overrides; supervisors, launchers, and emitters do not pass
+  control credentials or credential-fetching commands across process boundaries.
 - **No ad-hoc workflow DSL in the queue:** Deterministic multi-step pipelines
   belong in ordinary scripts invoking `[DATA]`/`[PROC]` CLIs under `wt job`,
   using `agent-dispatch` only where durable async queuing or worker pooling is needed.

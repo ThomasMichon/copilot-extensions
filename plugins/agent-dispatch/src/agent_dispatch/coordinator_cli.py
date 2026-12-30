@@ -181,8 +181,10 @@ def _cmd_health(args: argparse.Namespace) -> int:
 def _cmd_control_readiness(args: argparse.Namespace) -> int:
     """Explicit, read-only, redacted control-authority readiness probe."""
     from .client_authority import client_authority
+    from .client_control import local_control_transport_for_args
     from .control_readiness import (
         CONTROL_READINESS_PATH,
+        ControlSourceProbe,
         _auth_headers,
         _result,
         emit,
@@ -197,6 +199,26 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
     discovery = {"token": explicit_token} if explicit_token else {}
     shared_flag = bool(getattr(args, "shared", False))
     use_shared_control = False
+
+    if not explicit_url and not shared_flag and authority in {"local", "legacy"}:
+        local_transport = local_control_transport_for_args(args, use_shared_control=False)
+        if local_transport is not None:
+            local_probe = ControlSourceProbe(
+                source="local_os_peer", configured=True, present=True, token=None,
+            )
+            with cli.DispatchClient(
+                local_transport.base_url,
+                token=None,
+                control_token=None,
+                transport=local_transport,
+            ) as client:
+                def local_request_probe(_control_token: str | None) -> Any:
+                    return client._http.get(CONTROL_READINESS_PATH)
+
+                result = evaluate_control_readiness(
+                    local_probe, request_probe=local_request_probe, has_data_token=False,
+                )
+            return emit(result)
 
     if explicit_url:
         url = str(explicit_url)

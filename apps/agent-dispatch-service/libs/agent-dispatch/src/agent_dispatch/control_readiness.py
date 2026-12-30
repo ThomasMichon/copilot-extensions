@@ -52,19 +52,75 @@ def resolve_control_source(
     env: Mapping[str, str] | None = None,
     run_command: Callable[[str], tuple[str | None, str | None]] | None = None,
 ) -> ControlSourceProbe:
-    """Inspect client control-credential configuration using existing precedence.
+    """Inspect client control-credential configuration using non-env CLI surfaces first.
 
     Precedence:
-    1. Explicit ``--control-token`` CLI argument (``source="direct"``).
-    2. Direct environment variable (``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN``).
-    3. Command environment variable (``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN_COMMAND``),
-       executed freshly on demand only when this probe runs.
-    4. Absent (``source="missing"``).
+    1. ``--control-token-file`` (protected file, ``source="file"``).
+    2. ``--control-token-stdin`` (STDIO pipe, ``source="stdin"``).
+    3. ``--control-token-vault-ref`` (direct vault reference, ``source="vault_ref"``).
+    4. Explicit ``--control-token`` CLI argument (``source="direct"``).
+    5. Debug/test-hook environment variable (``AGENT_DISPATCH_[SHARED_]CONTROL_TOKEN[_COMMAND]``).
+    6. Absent (``source="missing"``).
 
     Never reads ``service.env``, overlays configuration, or echoes credential text.
     """
+    from .client_control import read_cached_control_token_stdin
+    from .local_control_ipc import (
+        read_control_token_file,
+        resolve_control_token_vault_ref,
+    )
+
+    token_file = getattr(args, "control_token_file", None)
+    if token_file is not None:
+        if not isinstance(token_file, str) or not token_file.strip():
+            return ControlSourceProbe(
+                source="file", configured=True, present=False, token=None,
+                diagnostic="control token file path is empty",
+            )
+        token, reason = read_control_token_file(token_file)
+        if token is not None:
+            return ControlSourceProbe(source="file", configured=True, present=True, token=token)
+        return ControlSourceProbe(
+            source="file", configured=True, present=False, token=None,
+            diagnostic=reason or "control token file could not be read",
+        )
+
+    if getattr(args, "control_token_stdin", False):
+        token, reason = read_cached_control_token_stdin(args)
+        if token is not None:
+            return ControlSourceProbe(source="stdin", configured=True, present=True, token=token)
+        return ControlSourceProbe(
+            source="stdin", configured=True, present=False, token=None,
+            diagnostic=reason or "control token stdin could not be read",
+        )
+
+    vault_ref = getattr(args, "control_token_vault_ref", None)
+    if vault_ref is not None:
+        if not isinstance(vault_ref, str) or not vault_ref.strip():
+            return ControlSourceProbe(
+                source="vault_ref", configured=True, present=False, token=None,
+                diagnostic="control token vault reference is empty",
+            )
+        token, reason = resolve_control_token_vault_ref(vault_ref)
+        if token is not None:
+            return ControlSourceProbe(
+                source="vault_ref", configured=True, present=True, token=token,
+            )
+        return ControlSourceProbe(
+            source="vault_ref", configured=True, present=False, token=None,
+            diagnostic=reason or "control token vault reference failed",
+        )
+
     explicit = getattr(args, "control_token", None)
-    if isinstance(explicit, str) and explicit:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit:
+            return ControlSourceProbe(
+                source="direct",
+                configured=True,
+                present=False,
+                token=None,
+                diagnostic="configured control token is empty",
+            )
         if not _is_valid_header_token(explicit):
             return ControlSourceProbe(
                 source="direct",
@@ -228,7 +284,7 @@ def evaluate_control_readiness(
     has_data_token: bool = False,
 ) -> dict[str, Any]:
     """Probe ``GET /control-readiness`` and classify client vs server state."""
-    if probe.source == "command" and not probe.present:
+    if probe.source in ("command", "vault_ref") and not probe.present:
         return _result(
             probe,
             ready=False,
@@ -236,10 +292,10 @@ def evaluate_control_readiness(
             server_control_configured=None,
             status="client_command_failed",
             retryable=True,
-            diagnostic=probe.diagnostic or "control token command failed",
+            diagnostic=probe.diagnostic or "control token lookup failed",
         )
 
-    if probe.source == "direct" and not probe.present:
+    if probe.source in ("direct", "file", "stdin") and not probe.present:
         return _result(
             probe,
             ready=False,

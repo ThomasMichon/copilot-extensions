@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Callable
 from typing import Any, Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from . import remote_dispatch
@@ -163,23 +163,38 @@ def register_verification_routes(
     def append_event_note(
         task_id: str,
         body: EventNoteBody,
+        request: Request,
         _auth: None = Depends(_make_control_auth(control_token, _emit_producer_event)),  # noqa: B008
         sender_proof: str | None = Header(default=None, alias="X-Agent-Dispatch-Sender-Proof"),
     ) -> dict[str, Any]:
-        control = current_control_or_503(control_token)
-        assert control is not None  # enforced by _make_control_auth
-        expected = scoped_control_token(control, f"event-note:{body.sender}")
-        if sender_proof is None or not secrets.compare_digest(sender_proof, expected):
-            _emit_producer_event(
-                "producer_scope.transition_rejected",
-                {
-                    "code": "producer_control_forbidden",
-                    "operation": "event_note",
-                    "reason": "invalid_control_authority",
-                    "retryable": False,
-                },
-            )
-            raise HTTPException(status_code=403, detail="invalid or missing producer control bearer")
+        local_peer = getattr(request.state, "local_os_peer", None)
+        if local_peer is None or sender_proof is not None:
+            control = current_control_or_503(control_token)
+            if control is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "producer_control_unavailable",
+                        "operation": "event_note",
+                        "reason": "control_authority_not_configured",
+                        "message": "event-note sender proof requires a configured control token",
+                        "retryable": False,
+                    },
+                )
+            expected = scoped_control_token(control, f"event-note:{body.sender}")
+            if sender_proof is None or not secrets.compare_digest(sender_proof, expected):
+                _emit_producer_event(
+                    "producer_scope.transition_rejected",
+                    {
+                        "code": "producer_control_forbidden",
+                        "operation": "event_note",
+                        "reason": "invalid_control_authority",
+                        "retryable": False,
+                    },
+                )
+                raise HTTPException(
+                    status_code=403, detail="invalid or missing producer control bearer",
+                )
         task = queue.get(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"no such task {task_id!r}")

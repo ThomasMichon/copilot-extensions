@@ -83,6 +83,8 @@ _GLOBAL_VALUE_FLAGS: frozenset[str] = frozenset(
         "--url",
         "--token",
         "--control-token",
+        "--control-token-file",
+        "--control-token-vault-ref",
         "--task-token",
         "--task-token-file",
         "--task-scope",

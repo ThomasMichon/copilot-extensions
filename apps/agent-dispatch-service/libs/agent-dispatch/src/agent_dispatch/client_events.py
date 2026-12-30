@@ -39,10 +39,19 @@ class EventStreamClientMixin:
 
         if read_timeout <= 0 or not math.isfinite(read_timeout):
             raise ValueError("assignment stream read timeout must be finite and positive")
+        from .local_control_ipc import AsyncLocalControlIPCTransport, LocalControlIPCTransport
+
+        sync_transport = getattr(self._http, "_transport", None)
+        async_transport = (
+            AsyncLocalControlIPCTransport(sync_transport.endpoint, timeout=read_timeout)
+            if isinstance(sync_transport, LocalControlIPCTransport)
+            else None
+        )
         async with httpx.AsyncClient(
             base_url=self._http.base_url,
             headers=self._http.headers,
             timeout=httpx.Timeout(10.0, read=read_timeout),
+            transport=async_transport,
         ) as client:
             async with client.stream("GET", "/events", params={"ready_frame": "1"}) as resp:
                 if resp.status_code >= 400:

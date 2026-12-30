@@ -79,8 +79,11 @@ def register_relevance_routes(
         publish_task_transition(queue, app.state.bus, outcome)
 
     @app.get(f"{RELEVANCE_PATH}/contract", dependencies=dependencies)
-    def contract() -> dict[str, Any]:
-        return relevance_contract(control_token)
+    def contract(request: Request) -> dict[str, Any]:
+        return relevance_contract(
+            control_token,
+            local_os_control=bool(getattr(request.app.state, "local_control_ipc", False)),
+        )
 
     @app.get(f"{RELEVANCE_PATH}/tasks/{{task_id}}", dependencies=dependencies)
     def snapshot(task_id: str, registration_id: str) -> dict[str, Any]:
