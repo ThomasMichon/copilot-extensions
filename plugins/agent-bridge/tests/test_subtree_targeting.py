@@ -1447,7 +1447,13 @@ class TestCoreV2SubtreeTargeting:
             return 0, json.dumps(denied).encode(), b""
 
         def _fake_policy_check(
-            ws: str, op: str, metadata: dict[str, object], *, text_transport: bool = False,
+            ws: str,
+            op: str,
+            metadata: dict[str, object],
+            *,
+            text_transport: bool = False,
+            allow_shell_snapshot: bool = False,
+            context: str | None = None,
         ) -> tuple[str, bytes]:
             seen_policy_workspaces.append(ws)
             return f"check {ws}", b"payload"

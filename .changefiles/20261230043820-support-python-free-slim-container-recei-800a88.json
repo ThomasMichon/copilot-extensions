@@ -1,0 +1,9 @@
+{
+  "comment": "Support Python-free slim container receiving-policy shell snapshots for driver-exec exec launches (#17851)",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}
