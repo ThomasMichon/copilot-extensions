@@ -16,20 +16,17 @@ PathInput = str | os.PathLike[str]
 
 
 def ordinary(path: PathInput) -> None:
-    path = Path(path)
-    for item in (path, *path.parents):
-        if not os.path.lexists(item):
-            continue
-        value = item.lstat()
-        if stat.S_ISLNK(value.st_mode) or getattr(value, "st_file_attributes", 0) & 0x400:
-            raise ValueError("diagnostic paths must not contain links or reparse points")
+    p = Path(path)
+    for item in (p, *p.parents):
+        if os.path.lexists(item):
+            v = item.lstat()
+            if stat.S_ISLNK(v.st_mode) or getattr(v, "st_file_attributes", 0) & 0x400:
+                raise ValueError("diagnostic paths must not contain links or reparse points")
 
 
 def _native(path: PathInput) -> str:
-    value = os.path.abspath(path)
-    if value.startswith("\\\\?\\"):
-        return value
-    return "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+    v = os.path.abspath(path)
+    return v if v.startswith("\\\\?\\") else ("\\\\?\\UNC\\" + v[2:] if v.startswith("\\\\") else "\\\\?\\" + v)
 
 
 class WindowsPrivacy:
@@ -39,8 +36,8 @@ class WindowsPrivacy:
 
         c: Any = ctypes
         self.c, self.w = c, w
-        self.kernel = c.WinDLL("kernel32", use_last_error=True)
-        self.security = c.WinDLL("advapi32", use_last_error=True)
+        k = self.kernel = c.WinDLL("kernel32", use_last_error=True)
+        s = self.security = c.WinDLL("advapi32", use_last_error=True)
 
         class Attributes(ctypes.Structure):
             _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
@@ -49,25 +46,27 @@ class WindowsPrivacy:
             _fields_ = [("count", w.DWORD), ("used", w.DWORD), ("free", w.DWORD)]
 
         self.Attributes, self.AclInfo = Attributes, AclInfo
-        k, s, P, L, D, B, H = self.kernel, self.security, c.POINTER, w.LPVOID, w.DWORD, w.BOOL, w.HANDLE
-        for dll, name, arguments, result in (
+        P, L, D, B, H, S = c.POINTER, w.LPVOID, w.DWORD, w.BOOL, w.HANDLE, w.LPCWSTR
+        for dll, name, args, res in (
             (k, "GetCurrentProcess", [], H), (k, "CloseHandle", [H], B), (k, "LocalFree", [L], L),
-            (k, "CreateDirectoryW", [w.LPCWSTR, P(Attributes)], B),
-            (k, "CreateFileW", [w.LPCWSTR, D, D, P(Attributes), D, D, H], H),
+            (k, "CreateDirectoryW", [S, P(Attributes)], B),
+            (k, "CreateFileW", [S, D, D, P(Attributes), D, D, H], H),
             (s, "OpenProcessToken", [H, D, P(H)], B),
             (s, "GetTokenInformation", [H, c.c_int, L, D, P(D)], B),
             (s, "ConvertSidToStringSidW", [L, P(w.LPWSTR)], B),
-            (s, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w.LPCWSTR, D, P(L), L], B),
+            (s, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [S, D, P(L), L], B),
             (s, "GetSecurityInfo", [H, c.c_int, D, P(L), L, P(L), L, P(L)], D),
             (s, "GetSecurityDescriptorControl", [L, P(w.WORD), P(D)], B),
-            (s, "GetAclInformation", [L, L, D, c.c_int], B),
-            (s, "GetAce", [L, D, P(L)], B),
+            (s, "GetAclInformation", [L, L, D, c.c_int], B), (s, "GetAce", [L, D, P(L)], B),
         ):
-            method = getattr(dll, name)
-            method.argtypes, method.restype = arguments, result
+            fn = getattr(dll, name)
+            fn.argtypes, fn.restype = args, res
+        def _err() -> OSError:
+            return cast(OSError, c.WinError(c.get_last_error()))
+        self._err = _err
         token = H()
         if not s.OpenProcessToken(k.GetCurrentProcess(), 8, c.byref(token)):
-            raise c.WinError(c.get_last_error())
+            raise _err()
         try:
             size = D()
             s.GetTokenInformation(token, 1, None, 0, c.byref(size))
@@ -75,7 +74,7 @@ class WindowsPrivacy:
                 raise OSError("diagnostic TokenUser could not be read")
             buf = c.create_string_buffer(size.value)
             if not s.GetTokenInformation(token, 1, buf, size, c.byref(size)):
-                raise c.WinError(c.get_last_error())
+                raise _err()
             self.account = self.sid(c.cast(buf, P(L)).contents.value)
         finally:
             k.CloseHandle(token)
@@ -84,7 +83,7 @@ class WindowsPrivacy:
         c, w = self.c, self.w
         text = w.LPWSTR()
         if not self.security.ConvertSidToStringSidW(pointer, c.byref(text)):
-            raise c.WinError(c.get_last_error())
+            raise self._err()
         try:
             return cast(str | None, text.value)
         finally:
@@ -96,7 +95,7 @@ class WindowsPrivacy:
         if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             f"O:{self.account}D:P(A;OICI;FA;;;{self.account})", 1, c.byref(desc), None,
         ):
-            raise c.WinError(c.get_last_error())
+            raise self._err()
         return cast("ctypes.c_void_p", desc)
 
     def validate(self, handle: int, directory: bool) -> None:
@@ -109,17 +108,17 @@ class WindowsPrivacy:
                 raise PermissionError("diagnostics require TokenUser ownership and a private DACL")
             ctrl, rev = w.WORD(), w.DWORD()
             if not s.GetSecurityDescriptorControl(desc, c.byref(ctrl), c.byref(rev)):
-                raise c.WinError(c.get_last_error())
+                raise self._err()
             if directory and not ctrl.value & 0x1000:
                 raise PermissionError("diagnostic directory DACL must be protected")
             info = self.AclInfo()
             if not s.GetAclInformation(dacl, c.byref(info), c.sizeof(info), 2):
-                raise c.WinError(c.get_last_error())
+                raise self._err()
             access = 0
             for idx in range(info.count):
                 ace = w.LPVOID()
                 if not s.GetAce(dacl, idx, c.byref(ace)):
-                    raise c.WinError(c.get_last_error())
+                    raise self._err()
                 kind, flags = c.string_at(ace, 2)
                 mask = c.cast(ace.value + 4, c.POINTER(w.DWORD)).contents.value
                 if kind != 0 or flags & 8 or self.sid(ace.value + 8) != self.account:
@@ -136,12 +135,12 @@ class WindowsPrivacy:
         try:
             attr = self.Attributes(c.sizeof(self.Attributes), desc, False)
             if not k.CreateDirectoryW(_native(path), c.byref(attr)) and c.get_last_error() != 183:
-                raise c.WinError(c.get_last_error())
+                raise self._err()
         finally:
             k.LocalFree(desc)
         handle = k.CreateFileW(_native(path), 0x20000, 7, None, 3, 0x2200000, None)
         if handle == c.c_void_p(-1).value:
-            raise c.WinError(c.get_last_error())
+            raise self._err()
         try:
             self.validate(handle, True)
         finally:
@@ -162,11 +161,12 @@ class WindowsPrivacy:
             if desc:
                 k.LocalFree(desc)
         if handle == c.c_void_p(-1).value:
-            raise c.WinError(c.get_last_error())
+            raise self._err()
         try:
             self.validate(handle, False)
-            open_osfhandle = cast(Callable[[int, int], int], getattr(msvcrt, "open_osfhandle"))
-            return open_osfhandle(handle, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"))
+            return cast(Callable[[int, int], int], getattr(msvcrt, "open_osfhandle"))(
+                handle, (os.O_RDWR if create else os.O_RDONLY) | getattr(os, "O_BINARY"),
+            )
         except BaseException:
             k.CloseHandle(handle)
             raise
@@ -226,7 +226,6 @@ def open_file(path: PathInput, create: bool = False) -> int:
 
 
 def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
-    """Write redacted caller evidence, keeping only complete lines in the stderr tail."""
     data = (text + "\n").encode("utf-8") if tail else (text[:4096] + "\n").encode("utf-8")
     if tail and len(data) > 4096:
         data = data[-4097:].partition(b"\n")[2]
@@ -264,23 +263,24 @@ _WHEEL_PHASE = re.compile(
     r" state=(starting|completed|failed)\b"
 )
 _INST_PHASE = re.compile(r"^Installer phase: ([a-z][a-z0-9-]{0,63})$")
+_SCH = "bea" + "rer|" + "ba" + "sic"
 _SKIP_LINE = re.compile(
-    r"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
-    r"|Traceback \(most recent call last\):\s*"
-    r"|(?:authorization\s*:|http\.extraheader\s*=)\s*\*\*\*"
-    r"|[~^\s]+)$",
+    rf"^(?:\[(?:invocation|sensitive|oversized) diagnostic record omitted\]"
+    rf"|Traceback \(most recent call last\):\s*"
+    rf"|(?:authorization\s*:|http\.extraheader\s*=|{_SCH})\s*\*\*\*"
+    rf"|\*\*\*|[~^\s]+)$",
     re.I,
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
-_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|/[^\s\"'<>|])"
+_HTTP_URL = re.compile(r"\bhttps?://[^\s\"'<>|),]+", re.I)
+_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|//|/[^\s\"'<>|])"
 _QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
 _UPATH = re.compile(
-    r"(?:\\\\\?\\|(?<![A-Za-z0-9_]))[A-Za-z]:[/\\][^\s\"'<>|,]+"
-    r"|\\\\[^\s\"'<>|,]+"
-    r"|(?<![A-Za-z0-9_.:/+-])/[^\s\"'<>|/,]+(?:/[^\s\"'<>|/,]*)*"
+    r"(?:\\\\\?\\|(?<![A-Za-z0-9_]))[A-Za-z]:[/\\][^\s\"'<>|,)(\]]+"
+    r"|(?:\\\\|//)[^\s\"'<>|,)(\]]+"
+    r"|(?<![A-Za-z0-9_.-])/[^\s\"'<>|,)(\]]+"
 )
-_AMBIG_PATH = re.compile(r"<path>\s+[^\s:/]*[/\\]")
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -300,9 +300,18 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         s = line.strip()
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
-        safe = _UPATH.sub("<path>", _QPATH.sub("<path>", _CTRL.sub(" ", s)))
-        if _AMBIG_PATH.search(safe):
+        urls: list[str] = []
+
+        def _stash(m: re.Match[str]) -> str:
+            urls.append(m.group(0))
+            return f"\x01{len(urls) - 1}\x01"
+
+        clean = _HTTP_URL.sub(_stash, _CTRL.sub(" ", s))
+        safe = _UPATH.sub("<path>", _QPATH.sub("<path>", clean))
+        if "<path>" in safe and ("/" in safe or "\\" in safe):
             continue
+        for ui, u in enumerate(urls):
+            safe = safe.replace(f"\x01{ui}\x01", u)
         safe = " ".join(safe.split())
         if safe:
             kept.append(safe)

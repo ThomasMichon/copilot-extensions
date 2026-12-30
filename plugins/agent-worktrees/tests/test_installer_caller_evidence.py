@@ -407,9 +407,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('install progress\\n' * 400)\n"
         f"sys.stderr.write({markers!r})\n"
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
-        "sys.stderr.write('RuntimeError: startup probe failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", /operator-private, \"/operator-private\", /\\u00e1l\\u00eece/private/f, C:/Work/private/f (https://example.com/a/b)\\n')\n"
-        "sys.stderr.write('Ambiguous unquoted path C:\\\\Users\\\\Alice Smith\\\\slot\\n')\n"
-        "sys.stderr.write('Ambiguous posix path /Users/Alice Smith/slot\\n')\n"
+        "sys.stderr.write('RuntimeError: startup probe failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", /operator-private, \"/operator-private\", /\\u00e1l\\u00eece/private/f, C:/Work/private/f, //server-private/share-private/slot, path:/operator-private/slot (https://example.com/a/b)\\n')\n"
+        "sys.stderr.write('Ambiguous unquoted path C:\\\\Users\\\\Alice Secret Project\\\\slot\\n')\n"
+        "sys.stderr.write('Ambiguous posix path /Users/Alice Secret Project/slot\\n')\n"
         "sys.stderr.write('Traceback (most recent call last):\\n')\n"
         "sys.stderr.write('  File \"C:\\\\Users\\\\example\\\\install_source.py\", line 864, in main\\n')\n"
         "sys.stderr.write('    engine._child(cmd)\\n')\n"
@@ -452,9 +452,15 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert caller["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
     assert caller["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
     diagnostic = caller["diagnostic"]
-    assert "RuntimeError: startup probe failed at <path>, <path>, <path>, <path>, <path> (https://example.com/a/b)" in diagnostic
+    expected_msg = (
+        "RuntimeError: startup probe failed at <path>, <path>, <path>, <path>, "
+        "<path>, <path>, path:<path> (https://example.com/a/b)"
+    )
+    assert expected_msg in diagnostic
     assert "synthetic-secret" not in diagnostic
     assert "Alice Smith" not in diagnostic
+    assert "Secret Project" not in diagnostic
+    assert "server-private" not in diagnostic
     assert "operator-private" not in diagnostic
     assert "\u00e1l\u00eece" not in diagnostic
     assert "private" not in diagnostic
@@ -476,7 +482,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert emitted["caller_output"]["phases"]["stderr_tail"] == {"phase": "offline", "state": "failed"}
     assert emitted["caller_output"]["phases"]["installer"] == {"phase": "prepare", "state": "entered"}
     assert emitted["caller_output"]["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
-    assert "RuntimeError: startup probe failed at <path>, <path>, <path>, <path>, <path> (https://example.com/a/b)" in emitted["caller_output"]["diagnostic"]
+    assert expected_msg in emitted["caller_output"]["diagnostic"]
 
 
 def test_clipped_tail_boundary_cannot_spoof_terminal_phase(
@@ -556,9 +562,12 @@ def test_diagnostic_excerpt_respects_event_budget_and_omits_unsafe_only_stderr(
     assert "installer_diagnostics" in emitted_lines[-1]["details"]
     assert "diagnostic" in emitted_lines[-1]["details"]["installer_diagnostics"]["caller_output"]
 
-    # Unsafe/omission-only stderr: no diagnostic excerpt should be invented.
+    # Unsafe/omission-only stderr (including standalone and split masked schemes): no excerpt invented.
     unsafe_only = (
         "Authorization:\n" + "bea" + "rer synthetic-secret\n"
+        + "bea" + "rer synthetic-secret\n"
+        + "bea" + "rer\nsynthetic-secret\n"
+        + "ba" + "sic c3ludGhldGlj\n"
         "Traceback (most recent call last):\n"
         '  File "C:\\Users\\example\\install_source.py", line 1, in <module>\n'
         "    main()\n"
