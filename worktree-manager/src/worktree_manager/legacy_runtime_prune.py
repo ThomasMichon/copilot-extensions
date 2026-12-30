@@ -63,6 +63,7 @@ from .legacy_runtime_prune_launchers import (
     _prune_unused_tool_dir,
     _revalidate_launcher_fingerprint,
 )
+from .legacy_runtime_prune_slots import _prune_retired_version_slots
 from .runtime_identity import running_payload_dir, runtime_scripts
 from .self_install_runtime import load_runtime_installer
 
@@ -772,6 +773,10 @@ def prune_disposable_legacy_runtimes(
         _prune_legacy_venvs(
             app_root, state, is_legacy_root=is_legacy, selector=effective_selector
         )
+        if not state.exhausted() and app_root != home / ".agent-index" / "engine":
+            _prune_retired_version_slots(
+                app_root, state, load_runtime=_load_versioned_runtime
+            )
         if not state.exhausted():
             _prune_orphaned_snapshots(app_root, state)
         if not state.exhausted():

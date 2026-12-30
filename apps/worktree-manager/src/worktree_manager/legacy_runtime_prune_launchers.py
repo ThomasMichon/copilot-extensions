@@ -219,6 +219,27 @@ def _script_references_preversioned_venv(text: str, venv_name: str) -> bool:
     return False
 
 
+_PATH_COMPONENT_CONT = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._+-")
+
+
+def _needle_matches_text(text: str, needle: str, *, exact_component: bool) -> bool:
+    if not exact_component:
+        return needle in text
+    start = 0
+    nlen = len(needle)
+    tlen = len(text)
+    while True:
+        pos = text.find(needle, start)
+        if pos < 0:
+            return False
+        end = pos + nlen
+        before_ok = pos == 0 or text[pos - 1] not in _PATH_COMPONENT_CONT
+        after_ok = end == tlen or text[end] not in _PATH_COMPONENT_CONT
+        if before_ok and after_ok:
+            return True
+        start = pos + 1
+
+
 def _path_referenced_by_launchers(
     app_root: Path,
     target: Path,
@@ -226,6 +247,7 @@ def _path_referenced_by_launchers(
     state: _RunState,
     *,
     preversioned_venv_name: str | None = None,
+    exact_component: bool = False,
 ) -> bool:
     """Fail-closed check for launchers/scripts referencing ``target`` (including symlinked ones)."""
     needles = (
@@ -269,7 +291,7 @@ def _path_referenced_by_launchers(
                     text = path.read_text(encoding="utf-8", errors="ignore").casefold()
                 except OSError:
                     return True
-                if any(needle in text for needle in needles):
+                if any(_needle_matches_text(text, needle, exact_component=exact_component) for needle in needles):
                     return True
                 if preversioned_venv_name and _script_references_preversioned_venv(
                     text, preversioned_venv_name
@@ -289,6 +311,7 @@ def _is_candidate_in_use(
     state: _RunState,
     *,
     preversioned_venv_name: str | None = None,
+    exact_component: bool = False,
 ) -> str | None:
     """Return a skip reason if ``candidate`` is referenced by a live process or launcher."""
     if _has_live_process_referencing_path(candidate, state):
@@ -299,6 +322,7 @@ def _is_candidate_in_use(
         extra_needles,
         state,
         preversioned_venv_name=preversioned_venv_name,
+        exact_component=exact_component,
     ):
         return "referenced-by-launcher"
     return None
