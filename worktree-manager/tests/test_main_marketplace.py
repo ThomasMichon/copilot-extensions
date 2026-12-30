@@ -461,4 +461,36 @@ def test_footprint_migration_receiver_refreshes_promoted_overlays_post_switch(
     assert skip == {"status": "skipped", "reason": "launcher-missing", "side": "new"}
 
 
+def test_sync_main_marketplace_fsyncs_boundaries_only_not_every_tree_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo="https://example.invalid/repo.git")
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
+    )
+
+    recorded: list[tuple[str, bool]] = []
+    real_write = main_marketplace._write_atomic
+
+    def traced_write(
+        path: Path, data: bytes, *, executable: bool = False,
+        deadline: float | None = None, fsync: bool = True,
+    ) -> None:
+        recorded.append((path.name, fsync))
+        real_write(path, data, executable=executable, deadline=deadline, fsync=fsync)
+
+    monkeypatch.setattr(main_marketplace, "_write_atomic", traced_write)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
+    )
+    boundary = {main_marketplace.IN_PROGRESS_MARKER_NAME, main_marketplace.MAIN_MARKETPLACE_STATE_NAME}
+    assert any(name == main_marketplace.IN_PROGRESS_MARKER_NAME and flag for name, flag in recorded)
+    assert any(name == main_marketplace.MAIN_MARKETPLACE_STATE_NAME and flag for name, flag in recorded)
+    tree_writes = [(name, flag) for name, flag in recorded if name not in boundary]
+    assert tree_writes and all(flag is False for _name, flag in tree_writes)
+
+
+
 

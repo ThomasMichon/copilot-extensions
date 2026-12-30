@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from typing import Any, TypedDict, cast
@@ -152,10 +153,10 @@ def prepare_local_snapshot(
     component: str, extras: tuple[str, ...] = (), expected_commit: str | None = None,
 ) -> Path:
     """Prepare one component snapshot using local promoted wheels, with zero GitHub calls."""
-    with _leased_local_generation(local_folder, deadline=deadline, expected_commit=expected_commit) as (gen_root, manifest):
-        _verify_local_install_source(gen_root, manifest, deadline=deadline)
-        resolved = _resolve_local_component(component, manifest)
-        return _prepare_local_profiles(gen_root, output, uv, deadline, [(component, resolved, extras)], nested_profiles=False)[component]
+    return _prepare_leased_local(
+        local_folder, output, uv, deadline, (component,),
+        {component: extras} if extras else None, expected_commit, nested=False, key_by_resolved=False,
+    )[component]
 
 
 def _emit_progress(message: str) -> None:
@@ -199,20 +200,26 @@ def _prepare_local_profiles(
     return snapshots
 
 
+def _prepare_leased_local(
+    local_folder: Path, output: Path, uv: Path, deadline: float,
+    components: tuple[str, ...], extras: dict[str, tuple[str, ...]] | None,
+    expected_commit: str | None, *, nested: bool, key_by_resolved: bool | None = None,
+) -> dict[str, Path]:
+    if not components:
+        raise ValueError("Local promoted preparation requires at least one component")
+    with _leased_local_generation(local_folder, deadline=deadline, expected_commit=expected_commit) as (gen_root, manifest):
+        _verify_local_install_source(gen_root, manifest, deadline=deadline)
+        pairs = _resolve_local_pairs(components, manifest, extras, key_by_resolved=not nested if key_by_resolved is None else key_by_resolved)
+        return _prepare_local_profiles(gen_root, output, uv, deadline, pairs, nested_profiles=nested)
+
+
 def prepare_local_snapshots(
     local_folder: Path, output: Path, uv: Path, deadline: float, *,
     components: tuple[str, ...], extras: dict[str, tuple[str, ...]] | None = None,
     expected_commit: str | None = None,
 ) -> dict[str, Path]:
     """Prepare a portfolio of component snapshots in one leased local-promotion pass."""
-    if not components:
-        raise ValueError("Local promoted snapshot preparation requires at least one component")
-    with _leased_local_generation(
-        local_folder, deadline=deadline, expected_commit=expected_commit,
-    ) as (gen_root, manifest):
-        _verify_local_install_source(gen_root, manifest, deadline=deadline)
-        pairs = _resolve_local_pairs(components, manifest, extras, key_by_resolved=False)
-        return _prepare_local_profiles(gen_root, output, uv, deadline, pairs, nested_profiles=True)
+    return _prepare_leased_local(local_folder, output, uv, deadline, components, extras, expected_commit, nested=True)
 
 
 def prepare_local(
@@ -224,19 +231,12 @@ def prepare_local(
     """Export an application footprint from one leased local-promotion generation."""
     import application_footprint
 
-    if not components:
-        raise ValueError("Local promoted preparation requires at least one component")
-    with _leased_local_generation(
-        local_folder, deadline=deadline, expected_commit=expected_commit,
-    ) as (gen_root, manifest):
-        _verify_local_install_source(gen_root, manifest, deadline=deadline)
-        pairs = _resolve_local_pairs(components, manifest, extras, key_by_resolved=True)
-        snaps = _prepare_local_profiles(gen_root, output, uv, deadline, pairs, nested_profiles=False)
-        _emit_progress(f"exporting footprint ({len(pairs)} application(s))")
-        return application_footprint.export_prepared(
-            {k: str(v) for k, v in snaps.items()}, output,
-            published_applications=published_applications, deadline=deadline,
-        )
+    snaps = _prepare_leased_local(local_folder, output, uv, deadline, components, extras, expected_commit, nested=False)
+    _emit_progress(f"exporting footprint ({len(snaps)} application(s))")
+    return application_footprint.export_prepared(
+        {k: str(v) for k, v in snaps.items()}, output,
+        published_applications=published_applications, deadline=deadline,
+    )
 
 
 def export_local_marketplace(
@@ -463,25 +463,52 @@ _UNAVAILABLE_GH_MARKERS = (
 
 
 def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
-    def run(
-        argv: list[str], *, timeout: float = 120, binary: bool = False, verification: bool = False,
-    ) -> subprocess.CompletedProcess[Any]:
-        environment = os.environ.copy()
-        environment.pop("ARTIFACT_VERIFY_TOKEN", None)
-        try:
-            result = subprocess.run(
-                [*command, *argv], capture_output=True, text=not binary,
-                env=environment, timeout=timeout,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except FileNotFoundError as error:
-            raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from error
-        streams = [result.stderr, *([result.stdout[:8192] if binary else result.stdout] if result.returncode else [])]
-        for stream in streams:
-            lowered = stream.lower()
-            if any((m.encode("ascii") if isinstance(lowered, bytes) else m) in lowered for m in _UNAVAILABLE_GH_MARKERS):
+    lock, resolved, direct = threading.Lock(), [False], ["", ""]
+    scoped = len(command) >= 6 and command[-5:-2] == ["repos", "gh", "--require-account"] and command[-1] == "--"
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _chk(res: subprocess.CompletedProcess[Any], *, binary: bool) -> None:
+        streams = [res.stderr, *([res.stdout[:8192] if binary else res.stdout] if res.returncode else [])]
+        for s in streams:
+            low = s.lower()
+            if any((m.encode("ascii") if isinstance(low, bytes) else m) in low for m in _UNAVAILABLE_GH_MARKERS):
                 raise ReleaseInputsUnavailable("Repository-scoped GitHub authentication is unavailable")
-        return result
+
+    def run(argv: list[str], *, timeout: float = 120, binary: bool = False, verification: bool = False) -> subprocess.CompletedProcess[Any]:
+        if not resolved[0] and scoped:
+            with lock:
+                if not resolved[0]:
+                    gh = shutil.which("gh") or ""
+                    if gh:
+                        pe = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
+                        try:
+                            p = subprocess.run([*command, "auth", "token"], capture_output=True, text=True, env=pe, timeout=min(timeout, 60), creationflags=flags)
+                        except FileNotFoundError as e:
+                            raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from e
+                        _chk(p, binary=False)
+                        t = p.stdout.strip() if p.returncode == 0 else ""
+                        if 1 <= len(t) <= 512 and not any(c.isspace() or ord(c) < 32 for c in t):
+                            direct[0], direct[1] = gh, t
+                    resolved[0] = True
+        env = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
+        tok = direct[1]
+        if tok:
+            for k in ("GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+                env.pop(k, None)
+            env.update(GH_TOKEN=tok, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+            cmd = [direct[0], *argv]
+        else:
+            cmd = [*command, *argv]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)
+        except FileNotFoundError as e:
+            raise ReleaseInputsUnavailable("Repository-scoped GitHub CLI is unavailable") from e
+        if tok and res.returncode:
+            tv: Any = tok.encode("utf-8") if binary else tok
+            rv: Any = b"[redacted]" if binary else "[redacted]"
+            res = subprocess.CompletedProcess(res.args, res.returncode, res.stdout.replace(tv, rv) if res.stdout else res.stdout, res.stderr.replace(tv, rv) if res.stderr else res.stderr)
+        _chk(res, binary=binary)
+        return res
     return cast(discovery.ReleaseRunner, run)
 
 
@@ -512,60 +539,56 @@ def main(argv: list[str] | None = None) -> int:
         help="frozen build-toolchain source; seasoned-public is for GitHub-hosted runners only",
     )
     args = parser.parse_args(argv)
-    if args.local_promoted_footprint is not None:
+    local_fp = args.local_promoted_footprint
+    comps = args.component or []
+    if local_fp is not None:
         if args.checkout is not None or args.repository is not None:
             parser.error("--local-promoted-footprint cannot be combined with --checkout or --repository")
         if args.frozen_seeds or args.github_command is not None or args.toolchain_source != "governed":
             parser.error("--local-promoted-footprint cannot be combined with --frozen-seeds, --github-command, or --toolchain-source")
     elif args.checkout is None or not args.commit or not args.repository:
         parser.error("--checkout, --commit, and --repository are required unless --local-promoted-footprint is set")
-    if args.published_applications and not (args.component and (args.frozen_seeds or args.local_promoted_footprint is not None)):
+    if args.published_applications and not (comps and (args.frozen_seeds or local_fp is not None)):
         parser.error("--published-applications requires a component roster and --frozen-seeds or --local-promoted-footprint")
     if args.toolchain_source != "governed":
-        if not (args.frozen_seeds and args.component):
+        if not (args.frozen_seeds and comps):
             parser.error("--toolchain-source requires a component roster and --frozen-seeds")
         if not (os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"):
             parser.error("--toolchain-source seasoned-public is only for GitHub-hosted runners; managed machines keep the governed package feed")
-    if args.snapshot and (len(args.component or []) != 1 or args.snapshots or args.marketplace or args.frozen_seeds):
+    if args.snapshot and (len(comps) != 1 or args.snapshots or args.marketplace or args.frozen_seeds):
         parser.error("--snapshot requires one component and no footprint or marketplace export")
-    if args.snapshots and (not args.component or args.marketplace or args.frozen_seeds or args.published_applications):
+    if args.snapshots and (not comps or args.marketplace or args.frozen_seeds or args.published_applications):
         parser.error("--snapshots requires at least one --component")
     if args.github_command is not None and (
-        (not args.snapshot and not args.snapshots and not args.component) or args.frozen_seeds
+        (not args.snapshot and not args.snapshots and not comps) or args.frozen_seeds
         or not isinstance(args.github_command, list) or not 1 <= len(args.github_command) <= 64
         or any(not isinstance(v, str) or not v or any(c in v for c in "\r\n\0") for v in args.github_command)
     ):
         parser.error("--github-command requires a bounded command vector and release selection")
-    if args.index_host and "agent-index" not in (args.component or []):
-        parser.error("--index-host requires agent-index")
-    if args.chat_host and "chat-service" not in (args.component or []):
-        parser.error("--chat-host requires chat-service")
     extras: dict[str, tuple[str, ...]] = {}
     if args.application_extras is not None:
-        if not isinstance(args.application_extras, dict) or len(args.application_extras) > 64 or set(args.application_extras) - set(args.component or []):
+        if not isinstance(args.application_extras, dict) or len(args.application_extras) > 64 or set(args.application_extras) - set(comps):
             parser.error("--application-extras must be an object mapping selected components to extra lists")
-        for comp_name, raw_values in args.application_extras.items():
-            if (
-                not isinstance(comp_name, str) or not isinstance(raw_values, list) or len(raw_values) > 64
-                or any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", v) for v in raw_values)
-                or len(set(raw_values)) != len(raw_values)
-            ):
-                parser.error(f"Invalid --application-extras entry for {comp_name!r}")
-            if raw_values:
-                extras[comp_name] = tuple(raw_values)
-    if args.index_host:
-        extras["agent-index"] = tuple(dict.fromkeys((*extras.get("agent-index", ()), "server", "store")))
-    if args.chat_host:
-        extras["chat-service"] = tuple(dict.fromkeys((*extras.get("chat-service", ()), "service")))
+        for cn, rv in args.application_extras.items():
+            if not isinstance(cn, str) or not isinstance(rv, list) or len(rv) > 64 or len(set(rv)) != len(rv) or any(not isinstance(v, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", v) for v in rv):
+                parser.error(f"Invalid --application-extras entry for {cn!r}")
+            if rv:
+                extras[cn] = tuple(rv)
+    for flag_on, flag_name, comp_key, extra_vals in (
+        (args.index_host, "--index-host", "agent-index", ("server", "store")),
+        (args.chat_host, "--chat-host", "chat-service", ("service",)),
+    ):
+        if flag_on:
+            if comp_key not in comps:
+                parser.error(f"{flag_name} requires {comp_key}")
+            extras[comp_key] = tuple(dict.fromkeys((*extras.get(comp_key, ()), *extra_vals)))
     output = args.output.absolute()
     deadline = args.deadline if args.deadline is not None else time.monotonic() + 1500
     source.preparation._remaining(deadline)
-    if args.local_promoted_footprint is not None:
-        local_folder = _promoted_footprint().parse_promoted_footprint_path(
-            args.local_promoted_footprint, source="--local-promoted-footprint",
-        )
+    if local_fp is not None:
+        local_folder = _promoted_footprint().parse_promoted_footprint_path(local_fp, source="--local-promoted-footprint")
         if args.marketplace:
-            if args.component:
+            if comps:
                 parser.error("marketplace export takes no component selection")
             export_local_marketplace(local_folder, output, deadline, expected_commit=args.commit)
             return 0
@@ -573,16 +596,14 @@ def main(argv: list[str] | None = None) -> int:
     if not uv:
         parser.error("Manager preparation requires uv")
     uv_path = Path(uv)
-    if args.local_promoted_footprint is not None:
+    if local_fp is not None:
         if args.snapshot:
-            comp = args.component[0]
-            snap = prepare_local_snapshot(local_folder, output, uv_path, deadline, component=comp, extras=extras.get(comp, ()), expected_commit=args.commit)
-            print(json.dumps({"snapshot": str(snap)}, sort_keys=True))
+            comp = comps[0]
+            print(json.dumps({"snapshot": str(prepare_local_snapshot(local_folder, output, uv_path, deadline, component=comp, extras=extras.get(comp, ()), expected_commit=args.commit))}, sort_keys=True))
         elif args.snapshots:
-            snaps = prepare_local_snapshots(local_folder, output, uv_path, deadline, components=tuple(args.component), extras=extras, expected_commit=args.commit)
-            print(json.dumps({k: str(v) for k, v in snaps.items()}, sort_keys=True))
+            print(json.dumps({k: str(v) for k, v in prepare_local_snapshots(local_folder, output, uv_path, deadline, components=tuple(comps), extras=extras, expected_commit=args.commit).items()}, sort_keys=True))
         else:
-            print(prepare_local(local_folder, output, uv_path, deadline, components=tuple(args.component or ("worktree-manager",)), extras=extras, expected_commit=args.commit, published_applications=args.published_applications))
+            print(prepare_local(local_folder, output, uv_path, deadline, components=tuple(comps or ("worktree-manager",)), extras=extras, expected_commit=args.commit, published_applications=args.published_applications))
         return 0
     assert args.checkout is not None and isinstance(args.commit, str) and isinstance(args.repository, str)
     checkout, commit, repo = args.checkout.resolve(strict=True), args.commit, args.repository

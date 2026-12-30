@@ -65,6 +65,17 @@ else:
     _HEADLESS = 0
 
 
+def _retain_wheels(
+    archives: dict[str, Path], expected: dict[str, str], *,
+    deadline: float, read_only: bool = False,
+) -> Any:
+    return retain_wheel_inputs(
+        archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
+        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30,
+        deadline=deadline, read_only=read_only,
+    )
+
+
 def wheel_limits() -> WheelLimits:
     return WheelLimits(
         max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30,
@@ -157,10 +168,7 @@ def _associated_first_party(
         raise ProfileError("associated source wheel filenames collide")
     limits = wheel_limits()
     result: dict[str, dict[str, Any]] = {}
-    with retain_wheel_inputs(
-        archives, expected, max_wheels=256, max_archive_bytes=128 << 20,
-        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-    ) as retained:
+    with _retain_wheels(archives, expected, deadline=deadline, read_only=True) as retained:
         expanded = 0
         for row in entries:
             facts = inspect_archive(retained.archives[row["filename"]], limits=limits, deadline=deadline)
@@ -191,7 +199,6 @@ def _associated_first_party(
             }
             if name == application:
                 result[name].update(source_project=project_key(manifest), application_sources=sources)
-        retained.verify()
     if result.keys() != declared.keys() - embedded.keys():
         raise ProfileError("associated wheels do not complete the declared first-party source set")
     if source_inputs.select_project(snapshot, component).identity != selected.identity:
@@ -360,75 +367,70 @@ def _write_snapshot(
         json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
     )
     emitted_wheel_directories = [(project["wheel_inputs"], retained.digests)]
-    with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
+    with source_inputs.project_inputs(prepared, component, deadline=deadline, read_only=True) as (observed, inputs):
         if observed.identity != selected.identity:
             raise ProfileError("prepared snapshot source changed during readback")
-        if uv is not None:
-            from runtime_application_project import emit, helper_supports_runtime_scope
+        construction = source_inputs.application_inputs(observed, inputs) if uv is not None else None
+    if uv is not None:
+        from runtime_application_project import emit, helper_supports_runtime_scope
 
-            project_metadata = dependencies._toml(frozen_plugin / "pyproject.toml")
-            metadata = project_metadata["project"]
-            profile_record = profile.record()
-            environment = profile_record["target"]["environment"]
-            major, minor = environment["python_full_version"].split(".")[:2]
-            application = prepared / "applications" / component
-            commands = metadata.get("scripts", {})
-            primary = metadata["name"] if metadata["name"] in commands else next(iter(commands), "")
-            roots = profile_record["roots"]
-            root_names = {
-                canonicalize_name(_requirement(requirement, deadline).name) for requirement in roots
-            }
-            construction = source_inputs.application_inputs(observed, inputs)
-            setup, start, declared_scope = application_callbacks(
-                selected.record, component, primary, extras=tuple(construction["extras"]),
-                metadata=project_metadata, payload=frozen_plugin,
-            )
-            app_cfg = project_metadata.get("tool", {}).get("copilot-extensions", {}).get("application", {})
-            supports_scope = helper_supports_runtime_scope(frozen_plugin)
-            emit(
-                application, distribution=canonicalize_name(metadata["name"]), version=metadata["version"],
-                requires_python=f">={environment['python_full_version']},<{major}.{int(minor) + 1}",
-                commands=commands, primary=primary, setup=setup, start=start,
-                remove=app_cfg.get("remove"), callback_timeout_seconds=app_cfg.get("callback_timeout_seconds"),
-                runtime_scope=declared_scope if supports_scope else None,
-                wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
-                runtime_source=selected.identity.document(), target_environment=environment,
-                target_tags=profile_record["target"]["tags"],
-                construction=construction,
-                requirements=[
-                    *roots,
-                    *(row["name"] + "==" + row["version"] for row in profile_record["wheels"]
-                      if row["name"] not in root_names),
-                ],
-            )
-            emitted_wheel_directories.append((
-                application.relative_to(prepared).as_posix() + "/wheels",
-                {row["filename"]: retained.digests[row["filename"]] for row in profile_record["wheels"]},
-            ))
-            _lock_application(application, uv=uv, deadline=deadline)
-            project["application"] = application.relative_to(prepared).as_posix()
-            if not supports_scope:
-                project["runtime_scope"] = declared_scope
-        (prepared / source_inputs.MANIFEST).write_text(
-            json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        assert construction is not None
+        project_metadata = dependencies._toml(frozen_plugin / "pyproject.toml")
+        metadata = project_metadata["project"]
+        profile_record = profile.record()
+        environment = profile_record["target"]["environment"]
+        major, minor = environment["python_full_version"].split(".")[:2]
+        application = prepared / "applications" / component
+        commands = metadata.get("scripts", {})
+        primary = metadata["name"] if metadata["name"] in commands else next(iter(commands), "")
+        roots = profile_record["roots"]
+        root_names = {
+            canonicalize_name(_requirement(requirement, deadline).name) for requirement in roots
+        }
+        setup, start, declared_scope = application_callbacks(
+            selected.record, component, primary, extras=tuple(construction["extras"]),
+            metadata=project_metadata, payload=frozen_plugin,
         )
-        readback = source_inputs.select_project(prepared, component)
-        if readback.identity != selected.identity or readback.record != record:
-            raise ProfileError("prepared snapshot source changed during readback")
-        if profile_path.read_bytes() != profile.canonical:
-            raise ProfileError("prepared snapshot profile changed during emission")
-        # The inspected scope owns private copies, not these emitted files.
-        for directory, digests in emitted_wheel_directories:
-            with retain_wheel_inputs(
-                {
-                    name: source_inputs._member(prepared, directory + "/" + name)
-                    for name in digests
-                },
-                digests, max_wheels=256, max_archive_bytes=128 << 20,
-                max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-            ) as emitted:
-                emitted.verify()
-        inputs.verify()
+        app_cfg = project_metadata.get("tool", {}).get("copilot-extensions", {}).get("application", {})
+        supports_scope = helper_supports_runtime_scope(frozen_plugin)
+        emit(
+            application, distribution=canonicalize_name(metadata["name"]), version=metadata["version"],
+            requires_python=f">={environment['python_full_version']},<{major}.{int(minor) + 1}",
+            commands=commands, primary=primary, setup=setup, start=start,
+            remove=app_cfg.get("remove"), callback_timeout_seconds=app_cfg.get("callback_timeout_seconds"),
+            runtime_scope=declared_scope if supports_scope else None,
+            wheels={row["name"]: wheels / row["filename"] for row in profile_record["wheels"]},
+            runtime_source=selected.identity.document(), target_environment=environment,
+            target_tags=profile_record["target"]["tags"],
+            construction=construction,
+            requirements=[
+                *roots,
+                *(row["name"] + "==" + row["version"] for row in profile_record["wheels"]
+                  if row["name"] not in root_names),
+            ],
+        )
+        emitted_wheel_directories.append((
+            application.relative_to(prepared).as_posix() + "/wheels",
+            {row["filename"]: retained.digests[row["filename"]] for row in profile_record["wheels"]},
+        ))
+        _lock_application(application, uv=uv, deadline=deadline)
+        project["application"] = application.relative_to(prepared).as_posix()
+        if not supports_scope:
+            project["runtime_scope"] = declared_scope
+    (prepared / source_inputs.MANIFEST).write_text(
+        json.dumps(record, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+    )
+    readback = source_inputs.select_project(prepared, component)
+    if readback.identity != selected.identity or readback.record != record:
+        raise ProfileError("prepared snapshot source changed during readback")
+    if profile_path.read_bytes() != profile.canonical:
+        raise ProfileError("prepared snapshot profile changed during emission")
+    for directory, digests in emitted_wheel_directories:
+        with _retain_wheels(
+            {name: source_inputs._member(prepared, directory + "/" + name) for name in digests},
+            dict(digests), deadline=deadline, read_only=True,
+        ):
+            pass
     if source_in_place:
         if (
             engine._package_roots(frozen_plugin, closed_wheels=True) != packages

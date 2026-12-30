@@ -79,36 +79,38 @@ def _ordinary(path: Path) -> None:
             raise ValueError(f"main-marketplace path must not traverse linked paths: {candidate}")
 
 
+def _win_lock_op(fd: int, unlock: bool) -> bool:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ov = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+    if unlock:
+        kernel.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+        kernel.UnlockFileEx.restype = wintypes.BOOL
+        return bool(kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(ov)))
+    kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    kernel.LockFileEx.restype = wintypes.BOOL
+    if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x3, 0, 1, 0, ctypes.byref(ov)):
+        return True
+    err = ctypes.get_last_error()
+    if err in {33, 5}:
+        return False
+    raise ctypes.WinError(err)
+
+
 def _try_exclusive_lock(fd: int) -> bool:
     """Acquire a non-blocking exclusive lock matching ``plugin_resolve.promoted_override``."""
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
-        class _Overlapped(ctypes.Structure):
-            _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
-            ]
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.LockFileEx.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-        ]
-        kernel.LockFileEx.restype = wintypes.BOOL
-        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
-        # LOCKFILE_FAIL_IMMEDIATELY (0x1) | LOCKFILE_EXCLUSIVE_LOCK (0x2)
-        if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x3, 0, 1, 0, ctypes.byref(overlapped)):
-            return True
-        last_error = ctypes.get_last_error()
-        if last_error in {33, 5}:
-            return False
-        raise ctypes.WinError(last_error)
+        return _win_lock_op(fd, unlock=False)
     import fcntl
 
     try:
@@ -122,27 +124,7 @@ def _try_exclusive_lock(fd: int) -> bool:
 
 def _unlock_exclusive_lock(fd: int) -> None:
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
-        class _Overlapped(ctypes.Structure):
-            _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
-            ]
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.UnlockFileEx.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD,
-            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-        ]
-        kernel.UnlockFileEx.restype = wintypes.BOOL
-        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
-        kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlapped))
+        _win_lock_op(fd, unlock=True)
         return
     import fcntl
 
@@ -223,40 +205,34 @@ def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
     return (target / promoted_footprint.PIPELINE_STATE_PATH).is_file()
 
 
-def _git_archive(checkout: Path, commit: str, *, deadline: float | None = None) -> bytes:
-    timeout = promoted_footprint._remaining(deadline, cap=120.0)
+def _run_git(
+    checkout: Path, args: list[str], *, cap: float, text: bool = False,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    timeout = promoted_footprint._remaining(deadline, cap=cap)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(
+    kw: dict[str, Any] = {"text": True, "encoding": "utf-8", "errors": "replace"} if text else {}
+    return subprocess.run(
         [
-            "git",
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.longpaths=true",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "gc.auto=0",
-            "-C",
-            str(checkout),
-            "archive",
-            "--format=tar",
-            commit,
-            "--",
-            *_ARCHIVE_PATHS,
+            "git", "--no-replace-objects", "-c", "core.fsmonitor=false",
+            "-c", "core.longpaths=true", "-c", f"core.hooksPath={os.devnull}",
+            "-c", "gc.auto=0", "-C", str(checkout), *args,
         ],
-        capture_output=True,
-        env=env,
-        timeout=timeout,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, env=env, timeout=timeout, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kw,
+    )
+
+
+def _git_archive(checkout: Path, commit: str, *, deadline: float | None = None) -> bytes:
+    result = _run_git(
+        checkout, ["archive", "--format=tar", commit, "--", *_ARCHIVE_PATHS],
+        cap=120.0, deadline=deadline,
     )
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip() or str(result.returncode)
         raise RuntimeError(f"git archive failed for main-marketplace ({commit[:12]}): {detail}")
-    return result.stdout
+    return bytes(result.stdout)
 
 
 def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
@@ -274,7 +250,7 @@ def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
             if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
                 raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
             out_path = resolved_dest.joinpath(*posix.parts)
-            if not out_path.resolve(strict=False).is_relative_to(resolved_dest):
+            if not Path(os.path.normpath(out_path)).is_relative_to(resolved_dest):
                 raise ValueError(f"Tar member escapes staging directory: {member.name!r}")
             if member.isdir():
                 out_path.mkdir(parents=True, exist_ok=True)
@@ -294,14 +270,14 @@ def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
                 )
 
 
-def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+def _retry_win_op(op: Any, *, deadline: float | None = None) -> None:
     retry_until = time.monotonic() + 2.0
     if deadline is not None:
         retry_until = min(retry_until, deadline)
     delay = 0.005
     while True:
         try:
-            os.replace(src, dst)
+            op()
             return
         except PermissionError as exc:
             if (
@@ -314,15 +290,23 @@ def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) 
             delay = min(delay * 2.0, 0.05)
 
 
-def _write_atomic(path: Path, data: bytes, *, executable: bool = False, deadline: float | None = None) -> None:
+def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+    _retry_win_op(lambda: os.replace(src, dst), deadline=deadline)
+
+
+def _write_atomic(
+    path: Path, data: bytes, *, executable: bool = False, deadline: float | None = None,
+    fsync: bool = True,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+            if fsync:
+                stream.flush()
+                os.fsync(stream.fileno())
         if executable and os.name != "nt":
             tmp_path.chmod(0o755)
         _replace_with_retry(tmp_path, path, deadline=deadline)
@@ -331,50 +315,24 @@ def _write_atomic(path: Path, data: bytes, *, executable: bool = False, deadline
 
 
 def _unlink_with_retry(path: Path, *, deadline: float | None = None) -> None:
-    retry_until = time.monotonic() + 2.0
-    if deadline is not None:
-        retry_until = min(retry_until, deadline)
-    delay = 0.005
-    while True:
+    def _do() -> None:
         try:
             path.unlink()
-            return
         except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            if (
-                os.name != "nt"
-                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
-                or time.monotonic() >= retry_until
-            ):
-                raise
-            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
-            delay = min(delay * 2.0, 0.05)
+            pass
+    _retry_win_op(_do, deadline=deadline)
 
 
 def _rmtree_with_retry(path: Path, *, deadline: float | None = None) -> None:
     if path.is_symlink():
         _unlink_with_retry(path, deadline=deadline)
         return
-    retry_until = time.monotonic() + 2.0
-    if deadline is not None:
-        retry_until = min(retry_until, deadline)
-    delay = 0.005
-    while True:
+    def _do() -> None:
         try:
             shutil.rmtree(path)
-            return
         except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            if (
-                os.name != "nt"
-                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
-                or time.monotonic() >= retry_until
-            ):
-                raise
-            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
-            delay = min(delay * 2.0, 0.05)
+            pass
+    _retry_win_op(_do, deadline=deadline)
 
 
 def _ensure_directory(path: Path, *, deadline: float | None = None) -> None:
@@ -406,19 +364,23 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
             dst_file = dst / rel_file
             data = src_file.read_bytes()
             executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
-            if os.path.lexists(dst_file):
-                if dst_file.is_symlink():
+            try:
+                dst_info = dst_file.lstat()
+            except FileNotFoundError:
+                dst_info = None
+            if dst_info is not None:
+                if stat.S_ISLNK(dst_info.st_mode):
                     _unlink_with_retry(dst_file, deadline=deadline)
-                elif dst_file.is_dir():
+                elif stat.S_ISDIR(dst_info.st_mode):
                     _rmtree_with_retry(dst_file, deadline=deadline)
-                elif dst_file.is_file():
+                elif stat.S_ISREG(dst_info.st_mode) and dst_info.st_size == len(data):
                     try:
-                        dst_executable = os.name != "nt" and bool(dst_file.stat().st_mode & 0o111)
-                        if dst_file.read_bytes() == data and (os.name == "nt" or dst_executable == executable):
+                        dst_executable = os.name != "nt" and bool(dst_info.st_mode & 0o111)
+                        if (os.name == "nt" or dst_executable == executable) and dst_file.read_bytes() == data:
                             continue
                     except OSError:
                         pass
-            _write_atomic(dst_file, data, executable=executable, deadline=deadline)
+            _write_atomic(dst_file, data, executable=executable, deadline=deadline, fsync=False)
 
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
@@ -437,41 +399,14 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
 
 
 def _git_tree(checkout: Path, commit: str, *, deadline: float | None = None) -> str:
-    timeout = promoted_footprint._remaining(deadline, cap=30.0)
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(
-        [
-            "git",
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.longpaths=true",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "gc.auto=0",
-            "-C",
-            str(checkout),
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            f"{commit}^{{tree}}",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    result = _run_git(
+        checkout, ["rev-parse", "--verify", "--end-of-options", f"{commit}^{{tree}}"],
+        cap=30.0, text=True, deadline=deadline,
     )
     if result.returncode:
         detail = result.stderr.strip() or str(result.returncode)
         raise RuntimeError(f"git rev-parse tree failed for main-marketplace ({commit[:12]}): {detail}")
-    tree = result.stdout.strip()
+    tree = str(result.stdout).strip()
     if not _SHA40.fullmatch(tree):
         raise ValueError(f"Unexpected tree SHA for main-marketplace ({commit[:12]}): {tree!r}")
     return tree
