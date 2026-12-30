@@ -187,10 +187,6 @@ def _get_client(
     if effective_ensure:
         if (globals().get("_ensure_daemon") or __getattr__("_ensure_daemon"))() is False and require_available:
             raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
-    elif ensure and require_available:
-        is_running = globals().get("_service_is_running") or __getattr__("_service_is_running")
-        if is_running() is False:
-            raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
     from .daemon_skew import in_status_health_probe
 
     if effective_ensure:

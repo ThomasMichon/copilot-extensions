@@ -211,6 +211,27 @@ def test_no_ensure_suppresses_implicit_start_even_on_handlers_calling_default_ge
     assert doc["ensured"] is False
 
 
+def test_require_available_under_no_ensure_honors_healthy_explicit_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _make_empty_config(tmp_path, monkeypatch, with_auth=True)
+    monkeypatch.setenv("AGENT_BRIDGE_BASE_URL", "http://127.0.0.1:59999")
+    monkeypatch.setenv("AGENT_BRIDGE_NO_ENSURE", "1")
+    monkeypatch.setattr(cli, "_service_is_running", lambda: False)
+    ensure_calls: list[str] = []
+    monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
+    monkeypatch.setattr(
+        BridgeClient,
+        "assert_client_supported",
+        lambda self: None,
+    )
+
+    client = cli._get_client(ensure=True, require_available=True)
+    assert client._base == "http://127.0.0.1:59999"
+    assert ensure_calls == []
+
+
 def test_status_json_preserves_reachable_http_503_contract(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
