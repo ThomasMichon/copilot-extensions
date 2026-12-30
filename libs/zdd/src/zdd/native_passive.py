@@ -392,7 +392,7 @@ def prepare_native_unit(
             runtime.verify_unchanged(verify_definition(settled))
             if settled.clean_exit_of(unit):
                 break
-            if settled != unit:
+            if settled != unit and not settled.clean_stop_post_of(unit):
                 raise NativePreparationError("native preparation exit or pending restart is unconfirmed")
             time.sleep(deadline.wait_slice())
         lease.require_owned()

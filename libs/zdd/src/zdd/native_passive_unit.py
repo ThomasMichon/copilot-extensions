@@ -65,14 +65,26 @@ class NativeUnit:
             raise NativePreparationError("selected native process is outside its reported cgroup")
         return PeerIdentity(self.main_pid, birth, str(linux_uid()))
 
-    def clean_exit_of(self, started: NativeUnit) -> bool:
+    def _same_successful_main_exit(self, started: NativeUnit) -> bool:
         return (
             self.name == started.name and self.fragment == started.fragment
             and self.working_directory == started.working_directory
-            and self.active_state == "inactive" and self.sub_state == "dead"
             and self.main_pid == 0 and self.job == 0 and self.restarts == started.restarts
             and self.exec_main_pid == started.main_pid and self.exec_code == 1
             and self.exec_status == 0 and self.result == "success"
+        )
+
+    def clean_exit_of(self, started: NativeUnit) -> bool:
+        return (
+            self.active_state == "inactive" and self.sub_state == "dead"
+            and self.invocation in ("", "0" * 32, started.invocation)
+            and self._same_successful_main_exit(started)
+        )
+
+    def clean_stop_post_of(self, started: NativeUnit) -> bool:
+        return (
+            self.active_state == "deactivating" and self.sub_state == "stop-post"
+            and self.invocation == started.invocation and self._same_successful_main_exit(started)
         )
 
 

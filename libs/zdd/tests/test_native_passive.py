@@ -81,12 +81,12 @@ def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-@pytest.mark.parametrize("unit,queued_restart", [
-    ("agent-bridge.service", False), ("agent-dispatch.service", False),
-    ("agent-dispatch.service", True),
+@pytest.mark.parametrize("unit,settlement", [
+    ("agent-bridge.service", "clean"), ("agent-dispatch.service", "clean"),
+    ("agent-dispatch.service", "restart"), ("agent-dispatch.service", "stop-post"),
 ])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
-    short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, queued_restart: bool,
+    short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, settlement: str,
     supported_runtime: None,
 ) -> None:
     root = short_root
@@ -100,6 +100,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
         test_socket.close()
         selected = native_passive.SelectedService(root, root, unit, "1.2.3")
         child: subprocess.Popen[bytes] | None = None
+        stop_post_seen = False
 
         def exact_peer(self: NativeUnit) -> PeerIdentity:
             birth = diagnostics.process_start_time(self.main_pid)
@@ -109,10 +110,20 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
         monkeypatch.setattr(NativeUnit, "peer", exact_peer)
 
         def inspect(name: str, timeout: float) -> NativeUnit:
+            nonlocal stop_post_seen
             assert name == unit and timeout > 0
             if child is None:
                 return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root, True)
             if child.poll() is not None:
+                if settlement == "stop-post" and not stop_post_seen:
+                    stop_post_seen = True
+                    assert (selected.stage / "request.json").is_file()
+                    return NativeUnit(
+                        unit, "deactivating", "stop-post", 0, "/" + unit, "1" * 32,
+                        root / unit, root, True, result="success",
+                        exec_main_pid=child.pid, exec_code=1,
+                    )
+                queued_restart = settlement == "restart"
                 return NativeUnit(
                     unit, "activating" if queued_restart else "inactive",
                     "auto-restart" if queued_restart else "dead", 0, "", "", root / unit, root, True,
@@ -139,7 +150,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert not (selected.stage / "readback-ready").exists()
 
         try:
-            if queued_restart:
+            if settlement == "restart":
                 with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="pending restart"):
                     native_passive.prepare_native_unit(
                         selected, old, port, lease=lease, verify_definition=_interpreter,
@@ -160,6 +171,7 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             assert result.predecessor == old and result.unit == unit
             assert routing.routing_table_path(root).read_bytes() == before
             assert not selected.stage.exists()
+            assert stop_post_seen == (settlement == "stop-post")
         finally:
             if child is not None and child.poll() is None:
                 child.terminate()
