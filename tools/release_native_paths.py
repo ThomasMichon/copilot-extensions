@@ -38,6 +38,10 @@ def _loader(
 # remain governed by the ordinary commit-bound dependency and coverage checks.
 REGIONS = {
     (_SOURCE, "_runtime"): ('''
+retained = globals().get("_retained_runtime")
+if retained is not None:
+    return cast(ModuleType, retained)
+''', '''
 candidates: list[Path] = []
 for name in ("versioned_runtime.py", "_versioned_runtime.py"):
     path = Path(__file__).with_name(name)
@@ -58,7 +62,7 @@ path = candidates[0]
 ''' + _loader(
         '"source_identity_versioned_runtime"', "path", "module",
         'SourceIdentityError("Co-located runtime primitive is unavailable")',
-    ),),
+    ) + "return module\n"),
     (_PRIMITIVE, "_runtime_component"): (
         'source = Path(__file__).with_name(name + ".py")\n'
         'spec = importlib.util.spec_from_file_location(__name__ + "_" + name, source)\n'

@@ -437,6 +437,10 @@ class _Discovery:
             body = scope.body[1:] if ast.get_docstring(scope) is not None else scope.body
             if any(node not in region for node in body):
                 self.fail(scope, "native path transformation changed")
+        if scope.name == "_runtime" and any(
+            isinstance(node, ast.Return) and node not in region for node in _scope_nodes(scope)
+        ):
+            self.fail(scope, "native runtime provider returns an unqualified module")
         decorators = scope.decorator_list
         if scope.name in {"_runtime", "_short_slot_reader"}:
             if (
@@ -446,10 +450,14 @@ class _Discovery:
                 self.fail(scope, "native runtime cache binding changed")
         elif decorators:
             self.fail(scope, "native loader decorator is unsupported")
-        imports = {"Path": "pathlib.Path", **{name: name for name in ("importlib", "os", "runpy", "sys", "stat")}}
+        imports = {
+            "Path": "pathlib.Path", "cast": "typing.cast", "ModuleType": "types.ModuleType",
+            **{name: name for name in ("importlib", "os", "runpy", "sys", "stat")},
+        }
         if self.relative == SLOT_OWNERSHIP:
-            # The composed SDK supplies Path; its fragment namespace is checked at module scope.
+            # The composed SDK supplies these names; its fragment namespace is checked at module scope.
             del imports["Path"]
+            del imports["cast"]
         for node in region:
             if isinstance(node, ast.Name) and node.id in imports and aliases.get(node.id) != imports[node.id]:
                 self.fail(node, "native loader import is rebound")
@@ -524,10 +532,16 @@ class _Discovery:
     def dynamic_modules(
         self, nodes: list[ast.AST], writes: Counter[str],
         imports: dict[str, set[str]], inherited: dict[str, set[str]] | None,
+        *, native: set[ast.AST] | None,
     ) -> dict[str, set[str]]:
-        """Refuse tools-only dynamic graphs while preserving parent-owned exec."""
-        if not self.relative.startswith("tools/"):
+        """Reject escaped executable bindings outside the owned read regions."""
+        if native is None and not self.relative.startswith("tools/"):
             return {}
+        namespaces = _DYNAMIC_NAMESPACES if native is None else {"builtins"}
+        operations = _DYNAMIC_OPERATIONS if native is None else {
+            "builtins.__import__", "builtins.eval", "builtins.exec", "builtins.compile",
+        }
+        escapes = {target for target in _DYNAMIC_NAMESPACE_ESCAPES if target.split(".")[0] in namespaces}
         origins = {
             name: set(targets) for name, targets in (
                 inherited if inherited is not None else {
@@ -537,10 +551,10 @@ class _Discovery:
                 }
             ).items()
         }
+        if native is not None:
+            origins.setdefault("compile", {"builtins.compile"})
         for name, targets in imports.items():
-            relevant = targets.intersection(
-                _DYNAMIC_NAMESPACES | _DYNAMIC_OPERATIONS | _DYNAMIC_NAMESPACE_ESCAPES,
-            )
+            relevant = targets.intersection(namespaces | operations | escapes)
             if relevant:
                 origins.setdefault(name, set()).update(relevant)
         if writes["exec"] and _DIRECT_EXEC in origins.get("exec", set()):
@@ -549,7 +563,7 @@ class _Discovery:
         for node in nodes:
             if (
                 isinstance(node, ast.ImportFrom) and not node.level
-                and node.module in _DYNAMIC_NAMESPACES
+                and node.module in namespaces
                 and any(item.name == "*" for item in node.names)
             ):
                 self.fail(node, "wildcard dynamic module or executable import")
@@ -562,26 +576,47 @@ class _Discovery:
                 for target in origins.get(root, ())
             }
             parent = self.parents.get(node)
-            # Only an unaliased, unbound builtin call is delegated. The parent
-            # guard owns its registered native-build input, not this analyzer.
-            direct_exec = (
-                isinstance(node, ast.Name) and node.id == "exec"
-                and targets == {_DIRECT_EXEC}
-                and isinstance(parent, ast.Call) and parent.func is node
-            )
-            if direct_exec:
-                continue
+            if isinstance(node, ast.Name) and isinstance(parent, ast.Call) and parent.func is node:
+                direct_exec = node.id == "exec" and targets == {_DIRECT_EXEC}
+                direct_compile = node.id == "compile" and targets == {"builtins.compile"}
+                # In tools the parent guard owns direct exec. Native reads must match their own region.
+                if (native is None and direct_exec) or (
+                    native is not None and node in native and (direct_exec or direct_compile)
+                ):
+                    continue
             if (
-                targets.intersection(_DYNAMIC_OPERATIONS | {_DIRECT_EXEC})
-                or spelling in _DYNAMIC_OPERATIONS
+                targets.intersection(operations | {_DIRECT_EXEC})
+                or spelling in operations
             ):
                 self.fail(node, "dynamic module loading or executable alias is not admitted")
-            if targets.intersection(_DYNAMIC_NAMESPACE_ESCAPES) or (
-                targets.intersection(_DYNAMIC_NAMESPACES)
+            if targets.intersection(escapes) or (
+                targets.intersection(namespaces)
                 and not (isinstance(parent, ast.Attribute) and parent.value is node)
             ):
                 self.fail(node, "dynamic module or executable namespace cannot escape")
         return origins
+
+    def native_component_receiver(self, node: ast.Name | ast.Attribute, nodes: list[ast.AST],
+                                  writes: Counter[str]) -> bool:
+        if isinstance(node, ast.Name):
+            return self.relative == RUNTIME + "versioned_runtime.py"
+        if self.relative != RUNTIME + "versioned_runtime_source.py":
+            return False
+        receiver = node.value
+        if isinstance(receiver, ast.Name):
+            if writes[receiver.id] != 1:
+                return False
+            for binding in nodes:
+                if (
+                    isinstance(binding, ast.Assign) and len(binding.targets) == 1
+                    and _spelling(binding.targets[0]) == receiver.id and self.dominates(binding, node)
+                ):
+                    receiver = binding.value
+                    break
+        return (
+            isinstance(receiver, ast.Call) and _spelling(receiver.func) == "_runtime"
+            and not receiver.args and not receiver.keywords
+        )
 
     def scope(
         self, scope: ast.AST, inherited: dict[str, str],
@@ -627,7 +662,6 @@ class _Discovery:
             for node in ast.walk(scope.args):
                 if isinstance(node, ast.arg):
                     writes[node.arg] += 1
-        dynamic_origins = self.dynamic_modules(nodes, writes, import_targets, inherited_dynamic)
         aliases = {name: target for name, target in inherited.items() if not writes[name]}
         aliases.update({
             name: target for name, target in imports.items()
@@ -644,6 +678,19 @@ class _Discovery:
                     target.rsplit(".", 1)[-1] in _SENSITIVE | {"Path"} for target in targets
                 ):
                     self.fail(node, "loader or path import is shadowed")
+        is_context = self.relative == CONTEXT + "installation_context.py"
+        is_slot = self.relative == SLOT_OWNERSHIP
+        is_runtime = self.relative.startswith(RUNTIME)
+        is_fragment = (
+            self.relative.startswith(CONTEXT + "_installation_context_")
+            and not self.relative.endswith("_worker.py")
+        )
+        owned_native = is_runtime or is_context or is_fragment or self.relative == CONTEXT + "_installation_slot_binding.py"
+        native = self.native_loads(scope, writes, aliases)
+        dynamic_origins = self.dynamic_modules(
+            nodes, writes, import_targets, inherited_dynamic,
+            native=native if owned_native else None,
+        )
         if writes["__file__"]:
             for node in nodes:
                 if isinstance(node, ast.Name) and node.id == "__file__" and isinstance(node.ctx, ast.Load):
@@ -660,19 +707,13 @@ class _Discovery:
                     self.fail(scope, "installed runtime actor imports are rebound")
             self.handled.update(node for node in nodes if isinstance(node, ast.Call))
             return
-        native = self.native_loads(scope, writes, aliases)
-        is_context = self.relative == CONTEXT + "installation_context.py"
-        is_slot = self.relative == SLOT_OWNERSHIP
-        if (
-            scope is self.tree and self.relative.startswith(CONTEXT + "_installation_context_")
-            and not self.relative.endswith("_worker.py")
-        ):
+        if scope is self.tree and is_fragment:
             for name, expected in (("Path", "pathlib.Path"), ("cast", "typing.cast")):
                 if (writes[name] or self.relative == CONTEXT_BASE) and aliases.get(name) != expected:
                     self.fail(scope, "composed native context import is rebound")
             if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
                 self.fail(scope, "composed native context origin helper is rebound")
-        if self.relative.startswith(RUNTIME) or is_context or is_slot:
+        if owned_native:
             if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
                 self.fail(scope, "native loader builtin is rebound")
             if scope is self.tree:
@@ -689,16 +730,17 @@ class _Discovery:
                 ):
                     self.fail(node, "native slot reader has no qualified file origin")
                 if (
-                    isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-                    and node.id in {"compile", "exec"} and node not in native
-                ):
-                    self.fail(node, "native executable read has no qualified file origin")
-                if (
                     isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
                     and _spelling(node).split(".")[0] in {"os", "sys", "stat"}
                 ):
                     self.fail(node, "native loader namespace is mutated")
-        if self.relative.startswith(RUNTIME):
+        if is_runtime:
+            primitive = self.relative == RUNTIME + "versioned_runtime.py"
+            is_source = self.relative == RUNTIME + "versioned_runtime_source.py"
+            if writes["_runtime_component"] != int(primitive and scope is self.tree) or (
+                is_source and writes["_runtime"] != int(scope is self.tree)
+            ):
+                self.fail(scope, "canonical native component owner is rebound")
             for node in nodes:
                 if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
                     continue
@@ -711,8 +753,15 @@ class _Discovery:
                 if not short_reader and identifier != "_runtime_component":
                     continue
                 parent = self.parents.get(node)
+                if short_reader and isinstance(scope, ast.FunctionDef):
+                    if writes["component"] != 1 or not any(
+                        isinstance(arg, ast.arg) and arg.arg == "component" for arg in ast.walk(scope.args)
+                    ):
+                        self.fail(node, "native slot component callback is rebound")
+                elif not self.native_component_receiver(node, nodes, writes):
+                    self.fail(node, "native component receiver is not canonical")
                 if (
-                    self.relative == RUNTIME + "versioned_runtime.py"
+                    primitive
                     and isinstance(parent, ast.keyword) and parent.arg == "component"
                     and isinstance(receiver := self.parents[parent], ast.Call)
                     and _spelling(receiver.func) == "read_version_dir"

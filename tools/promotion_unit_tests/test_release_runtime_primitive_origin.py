@@ -48,6 +48,7 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
 @pytest.mark.parametrize(("relative", "before", "after"), [
     (RUNTIME + "versioned_runtime_source.py", '"_versioned_runtime.py"', '"../foreign.py"'),
     (RUNTIME + "versioned_runtime_source.py", "from pathlib import Path", "from pathlib import PurePath as Path"),
+    (RUNTIME + "versioned_runtime_source.py", "\n    return module\n", "\n    return unrelated\n"),
     (RUNTIME + "versioned_runtime.py", 'name + ".py"', '"/tmp/foreign.py"'),
     (RUNTIME + "versioned_runtime.py", "read_source.read_bytes()", "unqualified.read_bytes()"),
     (RUNTIME + "versioned_runtime.py", "def _runtime_component", "compile = None\n\n\ndef _runtime_component"),
@@ -63,6 +64,8 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
      "\nif True:\n    _FRAGMENT_FILES = ()\n_load_fragments()\n"),
     (CONTEXT + "installation_context.py", "def _load_fragments()",
      'def _load_fragments(_FRAGMENT_FILES=("../unqualified.py",))'),
+    (CONTEXT + "installation_context.py", "def _load_fragments() -> None:\n",
+     'def _load_fragments() -> None:\n    _FRAGMENT_FILES = ("../unqualified.py",)\n'),
     (CONTEXT + "installation_context.py", "def _load_fragments()",
      "def _load_fragments(_fragment_directory=None)"),
     (CONTEXT + "installation_context.py", "def _load_fragments()",
@@ -75,3 +78,33 @@ def test_native_loader_rejects_unqualified_read_origin(relative: str, before: st
     assert before in source
     with pytest.raises(UnitEvidenceError):
         dynamic_loads(ast.parse(source.replace(before, after)), relative)
+
+
+@pytest.mark.parametrize(("relative", "body"), [
+    (RUNTIME + "versioned_runtime.py", "import builtins\nbuiltins.exec(candidate_bytes)"),
+    (RUNTIME + "versioned_runtime.py", "from builtins import exec as execute\nexecute(candidate_bytes)"),
+    (RUNTIME + "versioned_runtime.py", "from builtins import compile as make_code\n"
+     "make_code(candidate_bytes, '<candidate>', 'exec')"),
+    (CONTEXT + "_installation_context_base.py", "import builtins\nbuiltins.eval(candidate_bytes)"),
+])
+def test_native_loader_rejects_unqualified_executable_aliases(relative: str, body: str) -> None:
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="dynamic module loading or executable alias"):
+        dynamic_loads(ast.parse(source + "\n" + body), relative)
+
+
+@pytest.mark.parametrize(("file", "extension"), [
+    ("versioned_runtime.py", 'def candidate(_runtime_component):\n'
+     '    return _runtime_component("versioned_runtime_identity")\n'),
+    ("versioned_runtime.py", 'def candidate():\n    _runtime_component = other\n'
+     '    return _runtime_component("versioned_runtime_identity")\n'),
+    ("versioned_runtime.py", 'def candidate():\n    from other import _runtime_component\n'
+     '    return _runtime_component("versioned_runtime_identity")\n'),
+    ("versioned_runtime_source.py", 'def candidate(runtime):\n'
+     '    return runtime._runtime_component("versioned_runtime_identity")\n'),
+])
+def test_runtime_component_origin_requires_the_canonical_receiver(file: str, extension: str) -> None:
+    relative = RUNTIME + file
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="canonical native component owner|native component receiver"):
+        dynamic_loads(ast.parse(source + "\n" + extension), relative)
