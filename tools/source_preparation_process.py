@@ -13,6 +13,22 @@ from types import ModuleType
 from typing import Any, BinaryIO, Iterator
 
 
+def profile_worker_command(worker: Path, tool_dependencies: Path | None) -> list[str]:
+    if tool_dependencies is None:
+        return [sys.executable, str(worker)]
+    from prepare_runtime_source import _check_ordinary_directory_chain
+
+    if not tool_dependencies.is_absolute():
+        raise ValueError("Profile worker requires an absolute recovery tool dependency directory")
+    _check_ordinary_directory_chain(tool_dependencies)
+    return [
+        sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c",
+        "import runpy,sys;sys.path.append(sys.argv[1]);"
+        "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')",
+        str(tool_dependencies), str(worker),
+    ]
+
+
 @contextmanager
 def observe_profile_progress(
     profiles_root: Path, components: tuple[str, ...], *, enabled: bool,

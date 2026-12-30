@@ -643,21 +643,11 @@ def _prepare_profiles(
 
     environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
     preparation._remaining(deadline)
-    worker = str(Path(__file__).with_name("local_install_profile.py"))
-    command = [sys.executable, worker]
-    if tool_dependencies is not None:
-        preparation._check_ordinary_directory_chain(tool_dependencies)
-        if not tool_dependencies.is_absolute() or not tool_dependencies.is_dir():
-            raise ValueError("Profile worker requires an ordinary recovery tool dependency directory")
-        command = [
-            sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c",
-            "import runpy,sys;sys.path.append(sys.argv[1]);"
-            "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')",
-            str(tool_dependencies), worker,
-        ]
     result = preparation_process.run(
         [
-            *command,
+            *preparation_process.profile_worker_command(
+                Path(__file__).with_name("local_install_profile.py"), tool_dependencies,
+            ),
             "--install-source", str(built), "--output", str(output / "profiles"),
             "--uv", uv, "--deadline", str(deadline),
             "--application-components", json.dumps(components),
