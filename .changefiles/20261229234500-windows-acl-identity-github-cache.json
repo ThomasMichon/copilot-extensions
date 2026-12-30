@@ -1,0 +1,9 @@
+{
+  "comment": "Protect Windows identity-github cache with an owner/SYSTEM-only protected NTFS DACL (windows-acl) instead of user-scope DPAPI so cached PR attribution keys work identically across interactive desktop and OpenSSH/S4U sessions while keeping legacy dpapi cache read compatibility",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
