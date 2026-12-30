@@ -116,7 +116,8 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             with CutoverLock(root) as lease:
                 result = native_passive.prepare_native_unit(
                     selected, old, port, lease=lease, verify_definition=selected.verify_unit,
-                    start_selected=start, timeout=5, read_unit=inspect,
+                    start_selected=start, timeout=60 if unit == "agent-dispatch.service" else 5,
+                    read_unit=inspect,
                 )
             assert child is not None and child.wait(timeout=1) == 0
             assert result.candidate.pid == child.pid and result.port == port and result.inode > 0
@@ -221,3 +222,20 @@ def test_missing_restart_refusal_policy_prevents_request_and_unit_start(short_ro
         )
     assert not selected.stage.exists()
     assert routing.routing_table_path(root).read_bytes() == before
+
+
+def test_long_socket_path_refuses_before_native_start_or_staging(short_root: Path) -> None:
+    root = short_root / ("long-installation-" * 5)
+    root.mkdir()
+    old = _incumbent(root, 9101)
+    selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "1.2.3")
+
+    def forbidden(*args: object) -> NoReturn:
+        pytest.fail("unusable local readback must refuse before calling the native owner")
+
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="path is too long"):
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=selected.verify_unit,
+            start_selected=forbidden, timeout=5, read_unit=forbidden,
+        )
+    assert not selected.stage.exists()

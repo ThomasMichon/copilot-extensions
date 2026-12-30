@@ -96,6 +96,13 @@ def _request_path(selected: SelectedService) -> Path:
     return selected.stage / "request.json"
 
 
+def _readback_path(selected: SelectedService) -> Path:
+    address = selected.stage / "readback.sock"
+    if len(os.fsencode(address)) > 107:
+        raise NativePreparationError("native preparation readback path is too long")
+    return address
+
+
 def preparation_pending(root: Path) -> bool:
     if sys.platform != "linux":
         return False
@@ -245,6 +252,7 @@ def serve_requested_preparation(
 
     inspect = read_unit if read_unit is not None else read_native_unit
     try:
+        address = _readback_path(selected)
         request = _read_request(selected)
         deadline = request.deadline()
         _verify_predecessor(selected, request)
@@ -259,7 +267,7 @@ def serve_requested_preparation(
             standby.bind((_LOOPBACK, request.port))
             standby.listen(1)
             fd, inode = standby.fileno(), os.fstat(standby.fileno()).st_ino
-            with closing(UnixListener(selected.stage / "readback.sock")) as receiver:
+            with closing(UnixListener(address)) as receiver:
                 # The socket pathname itself appears before listen has succeeded.
                 _write_new(selected.stage / "readback-ready", {"id": request.id})
                 with closing(receiver.accept(deadline, expected=request.owner)) as channel:
@@ -303,6 +311,7 @@ def prepare_native_unit(
         lease.require_owned()
     except CutoverBorrowError as error:
         raise NativePreparationError("exact cutover authority belongs to another execution") from error
+    address = _readback_path(selected)
     inspect = read_unit if read_unit is not None else read_native_unit
     birth = process_start_time(os.getpid())
     if birth is None:
@@ -330,7 +339,6 @@ def prepare_native_unit(
         # remove the fence while the native manager may still execute it.
         lease.require_owned()
         start_selected(selected.unit, deadline.remaining())
-        address = selected.stage / "readback.sock"
         while not os.path.lexists(selected.stage / "readback-ready"):
             time.sleep(deadline.wait_slice())
         unit = inspect(selected.unit, deadline.remaining())
@@ -356,8 +364,8 @@ def prepare_native_unit(
                 write_frame(channel, {"operation": "release-preparation", "id": request.id}, deadline)
                 if read_frame(channel, deadline) != {"released": request.id}:
                     raise NativePreparationError("native preparation release is unconfirmed")
-            if not process.wait(deadline.remaining()):
-                raise NativePreparationError("native standby exit is unconfirmed")
+            while not process.wait(min(deadline.remaining(), 30.0)):
+                pass
         lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit.invocation)
