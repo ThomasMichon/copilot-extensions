@@ -41,7 +41,8 @@ from .receiving import receiving_marketplace
 
 SNAPSHOT_HEADER = "REPOSITORY_POLICY_SNAPSHOT_V1"
 MAX_POLICY_FILE_BYTES = 262_144
-MAX_SNAPSHOT_BYTES = 1_048_576
+# Two 256 KiB policy files under `od -An -v -tx1` (3 ASCII bytes/byte) take ~1.5 MiB plus framing.
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 # 65 * 4096 = 266,240 bytes (> MAX_POLICY_FILE_BYTES so concurrent growth is caught host-side).
 _DD_BLOCK_SIZE = 4096
 _DD_BLOCK_COUNT = 65
@@ -87,15 +88,15 @@ def build_receiving_policy_snapshot_command(
     lines.extend([
         "if command -v base64 >/dev/null 2>&1; then _rp_enc=base64",
         "elif command -v od >/dev/null 2>&1; then _rp_enc=hex",
-        "else printf 'ERR no_encoder\\n'; exit 3; fi",
+        "else printf 'ERR no_encoder\\n' >&2; exit 3; fi",
         "_rp_encode() { if [ \"$_rp_enc\" = base64 ]; then base64; else od -An -v -tx1; fi; }",
-        f"cd -P -- {shlex.quote(workspace)} 2>/dev/null || {{ printf 'ERR workspace_invalid\\n'; exit 3; }}",
+        f"cd -P -- {shlex.quote(workspace)} 2>/dev/null || {{ printf 'ERR workspace_invalid\\n' >&2; exit 3; }}",
         "_rp_nl='\n'",
-        "_rp_sx=$(pwd -P; printf x) || { printf 'ERR workspace_invalid\\n'; exit 3; }",
+        "_rp_sx=$(pwd -P; printf x) || { printf 'ERR workspace_invalid\\n' >&2; exit 3; }",
         "_rp_start=${_rp_sx%x}; _rp_start=${_rp_start%\"$_rp_nl\"}",
         "_rp_dir=\"$_rp_start\"; _rp_root=\"$_rp_start\"",
         "while :; do",
-        "  [ -x \"$_rp_dir\" ] || { printf 'ERR inspect_denied .git\\n'; exit 3; }",
+        "  [ -x \"$_rp_dir\" ] || { printf 'ERR inspect_denied .git\\n' >&2; exit 3; }",
         "  if [ -e \"$_rp_dir/.git\" ] || [ -L \"$_rp_dir/.git\" ]; then _rp_root=\"$_rp_dir\"; break; fi",
         "  [ \"$_rp_dir\" = / ] && break",
         "  _rp_parent=${_rp_dir%/*}; [ -n \"$_rp_parent\" ] || _rp_parent=/",
@@ -104,34 +105,34 @@ def build_receiving_policy_snapshot_command(
         "done",
         "_rp_check_dir() {",
         "  _rp_d=\"$_rp_root/$1\"; _rp_rel=$2",
-        "  [ -L \"$_rp_d\" ] && { printf 'ERR symlink_unsupported %s\\n' \"$_rp_rel\"; exit 3; }",
+        "  [ -L \"$_rp_d\" ] && { printf 'ERR symlink_unsupported %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "  if [ -d \"$_rp_d\" ]; then",
-        "    [ -x \"$_rp_d\" ] || { printf 'ERR inspect_denied %s\\n' \"$_rp_rel\"; exit 3; }",
+        "    [ -x \"$_rp_d\" ] || { printf 'ERR inspect_denied %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "    return 0",
         "  fi",
-        "  [ -e \"$_rp_d\" ] && { printf 'ERR inspect_not_dir %s\\n' \"$_rp_rel\"; exit 3; }",
+        "  [ -e \"$_rp_d\" ] && { printf 'ERR inspect_not_dir %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "  return 1",
         "}",
         "_rp_emit_file() {",
         "  _rp_rel=$1; _rp_f=\"$_rp_root/$_rp_rel\"",
-        "  [ -L \"$_rp_f\" ] && { printf 'ERR symlink_unsupported %s\\n' \"$_rp_rel\"; exit 3; }",
+        "  [ -L \"$_rp_f\" ] && { printf 'ERR symlink_unsupported %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "  [ -e \"$_rp_f\" ] || return 1",
-        "  [ -f \"$_rp_f\" ] && [ ! -d \"$_rp_f\" ] && [ -r \"$_rp_f\" ] || { printf 'ERR unreadable %s\\n' \"$_rp_rel\"; exit 3; }",
-        "  _rp_sz=$(wc -c < \"$_rp_f\" 2>/dev/null) || { printf 'ERR unreadable %s\\n' \"$_rp_rel\"; exit 3; }",
+        "  [ -f \"$_rp_f\" ] && [ ! -d \"$_rp_f\" ] && [ -r \"$_rp_f\" ] || { printf 'ERR unreadable %s\\n' \"$_rp_rel\" >&2; exit 3; }",
+        "  _rp_sz=$(wc -c < \"$_rp_f\" 2>/dev/null) || { printf 'ERR unreadable %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "  _rp_sz=$(printf '%s' \"$_rp_sz\" | tr -d ' \\t\\r\\n')",
-        "  case \"$_rp_sz\" in ''|*[!0-9]*) printf 'ERR unreadable %s\\n' \"$_rp_rel\"; exit 3 ;; esac",
-        f"  [ \"$_rp_sz\" -le {MAX_POLICY_FILE_BYTES} ] || {{ printf 'ERR too_large %s\\n' \"$_rp_rel\"; exit 3; }}",
+        "  case \"$_rp_sz\" in ''|*[!0-9]*) printf 'ERR unreadable %s\\n' \"$_rp_rel\" >&2; exit 3 ;; esac",
+        f"  [ \"$_rp_sz\" -le {MAX_POLICY_FILE_BYTES} ] || {{ printf 'ERR too_large %s\\n' \"$_rp_rel\" >&2; exit 3; }}",
         "  printf 'FILE_BEGIN %s\\n' \"$_rp_rel\"",
         "  exec 3>&1",
         f"  _rp_dd_rc=$( {{ {{ dd bs={_DD_BLOCK_SIZE} count={_DD_BLOCK_COUNT} < \"$_rp_f\" 2>/dev/null; printf '%s' $? >&4; }} | _rp_encode >&3; }} 4>&1 )",
         "  _rp_enc_rc=$?",
         "  exec 3>&-",
-        "  [ \"$_rp_dd_rc\" = 0 ] && [ \"$_rp_enc_rc\" -eq 0 ] || { printf '\\nERR read_failed %s\\n' \"$_rp_rel\"; exit 3; }",
+        "  [ \"$_rp_dd_rc\" = 0 ] && [ \"$_rp_enc_rc\" -eq 0 ] || { printf 'ERR read_failed %s\\n' \"$_rp_rel\" >&2; exit 3; }",
         "  printf '\\nFILE_END %s\\n' \"$_rp_rel\"",
         "  return 0",
         "}",
         f"printf '{SNAPSHOT_HEADER}\\nENC %s\\nROOT_BEGIN\\n' \"$_rp_enc\"",
-        "printf '%s' \"$_rp_root\" | _rp_encode || { printf '\\nERR encode_failed\\n'; exit 3; }",
+        "printf '%s' \"$_rp_root\" | _rp_encode || { printf 'ERR encode_failed\\n' >&2; exit 3; }",
         "printf '\\nROOT_END\\n'",
         "_rp_base_found=0",
     ])
@@ -318,6 +319,22 @@ def evaluate_receiving_policy_snapshot(
     }
     validate_hosting_result(answer)
     return answer
+
+
+def summarize_receiving_policy_error(output: str, error: str, rc: int) -> str:
+    """Return a bounded, content-free error summary that never echoes snapshot file payloads."""
+    cleaned_err = (error or "").strip()
+    if cleaned_err and SNAPSHOT_HEADER not in cleaned_err:
+        return cleaned_err[:256]
+    cleaned_out = (output or "").strip()
+    if SNAPSHOT_HEADER in cleaned_out or SNAPSHOT_HEADER in cleaned_err:
+        for stream in (cleaned_err, cleaned_out):
+            for line in reversed(stream.replace("\r\n", "\n").splitlines()):
+                stripped = line.strip()
+                if stripped.startswith("ERR "):
+                    return stripped[:256]
+        return f"receiving policy snapshot collection failed (exit {rc})"
+    return cleaned_out[:256] if cleaned_out else f"exit {rc}"
 
 
 def resolve_receiving_policy_output(

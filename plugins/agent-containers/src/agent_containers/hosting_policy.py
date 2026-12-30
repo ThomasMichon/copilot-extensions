@@ -270,8 +270,12 @@ def _run(
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"Required guest repository hosting check is unavailable: {exc}") from exc
     if result.returncode:
+        from repository_policy.receiving import summarize_receiving_policy_error
+
         raise RuntimeError(
             "Guest repository hosting refused or receiver unsupported: "
-            + (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}")
+            + summarize_receiving_policy_error(
+                result.stdout or "", result.stderr or "", result.returncode,
+            )
         )
     return result

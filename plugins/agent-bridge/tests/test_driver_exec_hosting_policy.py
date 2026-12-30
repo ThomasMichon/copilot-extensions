@@ -560,3 +560,23 @@ async def test_driver_exec_evaluates_python_free_shell_snapshot_for_root_and_sub
     with pytest.raises(AgentHostingDenied, match="marketplaces/selected/config.yaml"):
         await query_provider_policy(_target(portable_receiving_policy={"version": 1}), operation="launch")
 
+    # 3. Late failure after emitting base file never leaks encoded base content in diagnostics.
+    secret_encoded = base64.b64encode(b"expose_agent: true\n# SECRET_BRIDGE_LINE\n").decode("ascii")
+    partial = "\n".join([
+        SNAPSHOT_HEADER,
+        "ENC base64",
+        "ROOT_BEGIN",
+        base64.b64encode(b"/workspaces/example").decode("ascii"),
+        "ROOT_END",
+        "FILE_BEGIN .copilot-extensions/agent-worktrees/config.yaml",
+        secret_encoded,
+        "FILE_END .copilot-extensions/agent-worktrees/config.yaml",
+        "ERR symlink_unsupported .copilot-extensions/agent-worktrees/marketplaces/selected/config.yaml",
+    ]).encode("ascii")
+    calls_fail: list[Call] = []
+    _fake_provider(monkeypatch, calls_fail, (3, partial, b""))
+    with pytest.raises(AgentHostingError, match="symlink_unsupported") as exc_fail:
+        await query_provider_policy(_target(portable_receiving_policy={"version": 1}), operation="launch")
+    assert secret_encoded not in str(exc_fail.value)
+    assert SNAPSHOT_HEADER not in str(exc_fail.value)
+

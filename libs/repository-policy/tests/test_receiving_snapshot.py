@@ -245,7 +245,7 @@ def test_shell_snapshot_executes_end_to_end_without_python3_in_path(
     ov_cfg.symlink_to(secret)
     res3 = subprocess.run([sh, "-c", cmd], input=payload, capture_output=True, env=env, timeout=15)
     assert res3.returncode == 3
-    assert b"symlink_unsupported" in res3.stdout
+    assert b"symlink_unsupported" in res3.stderr
 
     # 4. Nested .git file (worktree pointer) takes precedence over parent .git.
     ov_cfg.unlink()
@@ -266,7 +266,7 @@ def test_shell_snapshot_executes_end_to_end_without_python3_in_path(
     bad_dir.mkdir()
     res5 = subprocess.run([sh, "-c", nested_cmd], capture_output=True, env=env, timeout=15)
     assert res5.returncode == 3
-    assert b"unreadable" in res5.stdout
+    assert b"unreadable" in res5.stderr
 
     # 6. Broken python3 shim falls back cleanly to shell snapshot.
     broken_py = bin_dir / "python3"
@@ -282,3 +282,62 @@ def test_shell_snapshot_executes_end_to_end_without_python3_in_path(
     assert res6.returncode == 0, res6.stderr.decode()
     assert resolve_receiving_policy_output(res6.stdout.decode(), _ctx("selected"))["allowed"] is True
     assert os.path.exists(str(broken_py))
+
+
+def test_malformed_yaml_does_not_leak_policy_contents_in_diagnostics() -> None:
+    secret_marker = "SECRET_YAML_TOKEN_98765"
+    malformed = f"expose_agent: [unclosed\n# {secret_marker}\n".encode("utf-8")
+    snap = _snapshot("/workspaces/repo", [(CANONICAL, malformed)])
+    with pytest.raises(RepositoryPolicyError, match="config.yaml") as exc_info:
+        evaluate_receiving_policy_snapshot(snap, _ctx("selected"))
+    assert secret_marker not in str(exc_info.value)
+    assert exc_info.value.__cause__ is not None
+    assert secret_marker not in str(exc_info.value.__cause__)
+    assert exc_info.value.__cause__.__cause__ is None
+
+
+def test_two_max_size_hex_encoded_policy_files_fit_within_snapshot_budget() -> None:
+    prefix = b"expose_agent: true\n# "
+    pad = b"a" * (MAX_POLICY_FILE_BYTES - len(prefix) - 1) + b"\n"
+    full_file = prefix + pad
+    assert len(full_file) == MAX_POLICY_FILE_BYTES
+    snap = _snapshot(
+        "/workspaces/repo",
+        [(CANONICAL, full_file), (OVERLAY, full_file)],
+        encoding="hex",
+    )
+    res = evaluate_receiving_policy_snapshot(snap, _ctx("selected"))
+    assert res["allowed"] is True
+    assert res["expose_agent"] is True
+    assert res["sources"] == [f"/workspaces/repo/{CANONICAL}", f"/workspaces/repo/{OVERLAY}"]
+
+
+def test_summarize_receiving_policy_error_discards_partial_snapshot_payloads() -> None:
+    from repository_policy.receiving import summarize_receiving_policy_error
+
+    secret_yaml = b"expose_agent: true\n# SECRET_BASE_CONTENT\n"
+    encoded_secret = base64.b64encode(secret_yaml).decode("ascii")
+    partial_stdout = "\n".join([
+        SNAPSHOT_HEADER,
+        "ENC base64",
+        "ROOT_BEGIN",
+        base64.b64encode(b"/workspaces/repo").decode("ascii"),
+        "ROOT_END",
+        f"FILE_BEGIN {CANONICAL}",
+        encoded_secret,
+        f"FILE_END {CANONICAL}",
+        f"ERR symlink_unsupported {OVERLAY}",
+    ])
+    # Even when stderr is empty and stdout holds partial base64 + ERR line, base64 never leaks.
+    summary_stdout_only = summarize_receiving_policy_error(partial_stdout, "", 3)
+    assert "symlink_unsupported" in summary_stdout_only
+    assert encoded_secret not in summary_stdout_only
+    assert SNAPSHOT_HEADER not in summary_stdout_only
+
+    # When stderr carries the ERR line, stderr is returned without stdout payload.
+    summary_stderr = summarize_receiving_policy_error(
+        partial_stdout, f"ERR symlink_unsupported {OVERLAY}\n", 3,
+    )
+    assert summary_stderr == f"ERR symlink_unsupported {OVERLAY}"
+    assert encoded_secret not in summary_stderr
+

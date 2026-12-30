@@ -81,10 +81,17 @@ def _answer(
     from .hosting_policy import validate_policy_result
 
     if rc:
+        from repository_policy.receiving import summarize_receiving_policy_error
+
+        detail = (
+            summarize_receiving_policy_error(output, error, rc)
+            if portable
+            else (error.strip() or output.strip() or f"exit {rc}")
+        )
         raise AgentHostingError(
             ("Guest repository hosting refused or receiver unsupported: " if portable else
              "Selected provider has no portable receiving handoff; legacy receiver refused or unsupported: ")
-            + (error.strip() or output.strip() or f"exit {rc}")
+            + detail
         )
     if portable and context is not None:
         from repository_policy.receiving import resolve_receiving_policy_output

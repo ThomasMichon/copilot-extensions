@@ -98,3 +98,10 @@ def resolve_receiving_policy_output(
     from .receiving_snapshot import resolve_receiving_policy_output as _resolve
 
     return _resolve(output, context, operation=operation)
+
+
+def summarize_receiving_policy_error(output: str, error: str, rc: int) -> str:
+    """Return a bounded, content-free diagnostic without exposing partial snapshot payloads."""
+    from .receiving_snapshot import summarize_receiving_policy_error as _summarize
+
+    return _summarize(output, error, rc)

@@ -120,8 +120,10 @@ def repository_root(path: str | os.PathLike[str]) -> Path:
 def _parse_policy_text(text: str, source: object) -> bool | None:
     try:
         raw = yaml.load(text, Loader=_PolicyLoader)
-    except yaml.YAMLError as exc:
-        raise RepositoryPolicyError(f"Cannot read repository policy {source}: {exc}") from exc
+    except yaml.YAMLError:
+        raise RepositoryPolicyError(
+            f"Cannot read repository policy {source}: malformed or duplicate YAML policy"
+        ) from None
     if raw is None:
         return None
     if not isinstance(raw, dict):
