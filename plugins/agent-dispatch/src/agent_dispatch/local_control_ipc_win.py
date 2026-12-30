@@ -472,9 +472,13 @@ class WinPipeStream:
     def write_all(self, data: bytes, timeout: float) -> None:
         if self._handle is None:
             raise OSError("pipe closed")
+        deadline = time.monotonic() + max(0.0, timeout)
         view = memoryview(data)
         offset = 0
         while offset < len(view):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("local control pipe write timed out")
             chunk = bytes(view[offset : offset + 65536])
             buf = c.create_string_buffer(chunk, len(chunk))
             written = c.c_uint32()
@@ -491,7 +495,15 @@ class WinPipeStream:
                     err = self._api.native.error()
                     if err != _WIN_ERROR_IO_PENDING:
                         raise OSError(f"WriteFile failed ({err})")
-                    n = self._wait_io(ov, io_event, timeout)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        self._api.native.k.CancelIoEx(self._handle, c.byref(ov))
+                        transferred = c.c_uint32()
+                        self._api.native.k.GetOverlappedResult(
+                            self._handle, c.byref(ov), c.byref(transferred), True,
+                        )
+                        raise TimeoutError("local control pipe write timed out")
+                    n = self._wait_io(ov, io_event, rem)
                 if n <= 0:
                     raise OSError("pipe closed during write")
                 self._wrote = True

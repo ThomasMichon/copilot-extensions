@@ -2255,3 +2255,61 @@ def test_async_ipc_cancellation_while_awaiting_sse_headers_closes_late_stream(
         await transport.aclose()
 
     asyncio.run(_run())
+
+
+def test_win_pipe_write_all_enforces_single_monotonic_deadline_across_slices() -> None:
+    """Multi-slice WinPipeStream.write_all shares one monotonic deadline across 64 KiB slices."""
+    import ctypes
+    import time
+
+    from agent_dispatch.local_control_ipc_win import WinPipeStream
+
+    observed_timeouts: list[float] = []
+
+    class _FakeKernel:
+        def WriteFile(self, _h: int, _buf: Any, _size: int, _written: Any, _ov: Any) -> int:
+            return 0
+
+        def CloseHandle(self, _h: int) -> int:
+            return 1
+
+        def CancelIoEx(self, _h: int, _ov: Any) -> int:
+            return 1
+
+        def GetOverlappedResult(self, _h: int, _ov: Any, _tr: Any, _wait: bool) -> int:
+            return 1
+
+    class _FakeNative:
+        k = _FakeKernel()
+
+        def error(self) -> int:
+            return 997  # ERROR_IO_PENDING
+
+    class _FakeOverlapped(ctypes.Structure):
+        _fields_ = [("hEvent", ctypes.c_void_p)]
+
+    class _FakeAPI:
+        native = _FakeNative()
+        OVERLAPPED = _FakeOverlapped
+
+        def create_event(self, *, manual_reset: bool = True) -> int:
+            return 11
+
+    stream = WinPipeStream(cast(Any, _FakeAPI()), 99, server_side=False)
+
+    def _slow_wait_io(_ov: Any, _ev: int, slice_timeout: float) -> int:
+        observed_timeouts.append(slice_timeout)
+        time.sleep(0.07)
+        if slice_timeout < 0.07:
+            raise TimeoutError("slice exceeded remaining deadline")
+        return 65536
+
+    cast(Any, stream)._wait_io = _slow_wait_io
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        stream.write_all(b"x" * (65536 * 6), timeout=0.18)
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.45
+    assert len(observed_timeouts) >= 2
+    assert observed_timeouts[1] < observed_timeouts[0]
+    stream._handle = None

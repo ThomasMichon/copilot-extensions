@@ -330,8 +330,18 @@ class _UnixStream:
         return self._sock.recv(size)
 
     def write_all(self, data: bytes, timeout: float) -> None:
-        self._sock.settimeout(max(0.05, timeout))
-        self._sock.sendall(data)
+        deadline = time.monotonic() + max(0.0, timeout)
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError("local control socket write timed out")
+            self._sock.settimeout(max(0.001, remaining))
+            sent = self._sock.send(view[offset:])
+            if sent <= 0:
+                raise OSError("socket closed during write")
+            offset += sent
 
     def shutdown(self) -> None:
         with suppress(OSError):
