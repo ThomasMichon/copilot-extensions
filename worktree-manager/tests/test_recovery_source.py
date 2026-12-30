@@ -40,9 +40,12 @@ def _record_result(events: list[Any], event: Any, result: Result) -> Result:
 
 @pytest.fixture(autouse=True)
 def isolated_manager_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from worktree_manager import application_footprints
+
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "default-manager"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(recovery, "footprint_preview", lambda project: {"status": "unit-fixture"})
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: "legacy")
 
 
 def request(**changes: Any) -> dict[str, Any]:
@@ -962,6 +965,97 @@ def test_native_stages_preserve_exits_and_never_report_manager_as_suite(
          "engine": "engine-repair", "suite": "suite-execution"}[stage]
         for stage in calls
     ]
+
+
+@pytest.mark.parametrize("fail_at", ["", "prepare", "manager", "footprint", "suite"])
+def test_new_footprint_recovers_from_pinned_applications_not_the_legacy_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: str,
+) -> None:
+    from worktree_manager import application_footprints, runtime_source_prepare, runtime_source_repair
+    from worktree_manager import update_bootstrap
+    from worktree_manager.runtime_source import ResolvedSource
+    from worktree_manager.runtime_source_config import RuntimeSource
+
+    calls: list[str] = []
+    footprint = "new"
+    monkeypatch.setattr(application_footprints, "install_footprint", lambda: footprint)
+    receipt = tmp_path / "deploy-manifest.json"
+    receipt.write_text(json.dumps({
+        "schema_version": 3, "service": "agent-worktrees",
+        "commandBinding": {"source": {"kind": "directory"}, "sourceFingerprint": "unregistered"},
+    }), encoding="utf-8")
+    incumbent = receipt.read_bytes()
+
+    def legacy_repair(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("application recovery must not use the captured legacy origin")
+
+    monkeypatch.setattr(runtime_source_repair, "fresh_engine_plan", legacy_repair)
+    monkeypatch.setattr(update_bootstrap, "_repair_installation", legacy_repair)
+    monkeypatch.setattr(recovery, "native_engine", legacy_repair)
+    monkeypatch.setattr(recovery, "entry", lambda *args: None)
+    monkeypatch.setattr(recovery.shutil, "which", lambda *args: "uv")
+    resolved = ResolvedSource(
+        RuntimeSource("exact", repo=str(tmp_path / "object-donor"), ref="a" * 40), tmp_path,
+        "a" * 40, "b" * 40, "c" * 40, "c" * 40,
+    )
+    names = ("agent-bridge", "agent-worktrees")
+    inventory: dict[str, Any] = {
+        "contract": 1, "runtime_sources": {
+            "schema": "copilot-extensions.prepared-runtime-sources", "version": 2,
+            "application_footprint_targeting": 1, "application_profiles": {},
+        },
+        "entries": [
+            dict.fromkeys(("title", "enabled", "payload", "selected", "running", "source", "limitation"), "")
+            | {"id": name, "kind": "universal", "installed": True, "updatable": True}
+            for name in names
+        ],
+    }
+    monkeypatch.setattr(recovery, "native_inventory", lambda project: inventory)
+
+    def applications(tool: Path, source: ResolvedSource, selected: tuple[str, ...],
+                     output: Path, **kwargs: Any) -> dict[str, Path]:
+        calls.append("prepare")
+        assert source is resolved and selected == names
+        assert output == tmp_path / "applications"
+        assert kwargs["source_descriptor"] == {"source": "github", "url": recovery.UPSTREAM}
+        if fail_at == "prepare":
+            raise ValueError("source preparation refused")
+        return {name: output / name for name in selected}
+
+    def manager(record: dict[str, Any], root: Path) -> int:
+        nonlocal footprint
+        calls.append("manager")
+        if fail_at == "footprint":
+            footprint = "legacy"
+        return 19 if fail_at == "manager" else 0
+
+    def execute(project: str | None, packet: dict[str, Any]) -> int:
+        calls.append("suite")
+        assert packet == {
+            "schema": "copilot-extensions.prepared-runtime-sources", "version": 2,
+            "source": {"commit": "a" * 40, "tree": "b" * 40, "main_seed": "c" * 40},
+            "sources": {name: {"snapshot": str(tmp_path / "applications" / name), "profile": None}
+                        for name in names},
+        }
+        return 37 if fail_at == "suite" else 0
+
+    monkeypatch.setattr(runtime_source_prepare, "prepare_applications", applications)
+    monkeypatch.setattr(recovery, "prepare_legacy", lambda source, workspace, name: {"payload": name})
+    monkeypatch.setattr(recovery, "install_manager", manager)
+    monkeypatch.setattr(recovery, "native_suite", execute)
+    report: dict[str, Any] = {"manager_root": str(tmp_path / "manager"), "effects": [],
+                              "repository": recovery.UPSTREAM}
+    if fail_at in {"prepare", "footprint"}:
+        with pytest.raises(ValueError, match="source preparation refused|footprint changed"):
+            recovery.apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report)
+    else:
+        assert recovery.apply(request(operation="install"), resolved, tmp_path, tmp_path, {}, report) == {
+            "manager": 19, "suite": 37, "": 0,
+        }[fail_at]
+    assert calls == (["prepare"] if fail_at == "prepare" else
+                     ["prepare", "manager"] if fail_at in {"manager", "footprint"} else
+                     ["prepare", "manager", "suite"])
+    assert receipt.read_bytes() == incumbent
 
 
 @pytest.mark.parametrize("native_source", [{"source_install": True}], indirect=True)
