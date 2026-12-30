@@ -130,11 +130,28 @@ def test_native_loader_rejects_unqualified_executable_aliases(relative: str, bod
      '    return runtime._runtime_component("versioned_runtime_identity")\n'),
     ("versioned_runtime_source.py", "def candidate():\n    runtime = _runtime()\n"
      "    del runtime._runtime_component\n"),
+    ("versioned_runtime_source.py", 'def candidate():\n'
+     '    return getattr(_runtime(), "_runtime_component")("versioned_runtime_identity")\n'),
+    ("versioned_runtime_source.py", 'def candidate(receiver):\n'
+     '    selector = getattr(receiver, "_runtime_component")\n'
+     '    return selector("versioned_runtime_identity")\n'),
 ])
 def test_runtime_component_origin_requires_the_canonical_receiver(file: str, extension: str) -> None:
     relative = RUNTIME + file
     source = (ROOT / relative).read_text(encoding="utf-8")
     with pytest.raises(
-        UnitEvidenceError, match="canonical native component owner|native component receiver|attribute is mutated",
+        UnitEvidenceError,
+        match="canonical native component owner|native component receiver|attribute is mutated|accessed indirectly",
     ):
         dynamic_loads(ast.parse(source + "\n" + extension), relative)
+
+
+@pytest.mark.parametrize("body", [
+    "import os as platform_os\nplatform_os.path.abspath = replacement",
+    "from os import path as native_paths\ndel native_paths.abspath",
+])
+def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
+    relative = RUNTIME + "versioned_runtime_construction.py"
+    source = (ROOT / relative).read_text(encoding="utf-8")
+    with pytest.raises(UnitEvidenceError, match="native loader namespace is mutated"):
+        dynamic_loads(ast.parse(source + "\n" + body), relative)

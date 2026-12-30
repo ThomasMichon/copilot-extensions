@@ -197,3 +197,8 @@ def native_binding_allowed(
             return True
         expression = parents.get(expression)
     return False
+
+
+def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
+    # The matched construction adapter is the only owner of the string-based lookup.
+    return isinstance(node, ast.Constant) and node.value == "_runtime_component" and node not in region

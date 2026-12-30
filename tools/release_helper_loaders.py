@@ -12,7 +12,7 @@ from typing import NoReturn, cast
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
-    native_binding_allowed,
+    indirect_component_reference, native_binding_allowed,
 )
 from retained_actor_presentation import (
     legacy_guardian_projection,
@@ -749,7 +749,11 @@ class _Discovery:
                     self.fail(node, "native slot reader has no qualified file origin")
                 if (
                     isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
-                    and _spelling(node).split(".")[0] in {"os", "sys", "stat"}
+                    and (root := _spelling(node).split(".")[0])
+                    and any(
+                        target.split(".")[0] in {"os", "sys", "stat"}
+                        for target in {root, inherited.get(root, ""), *import_targets.get(root, ())}
+                    )
                 ):
                     self.fail(node, "native loader namespace is mutated")
         if is_runtime:
@@ -760,15 +764,11 @@ class _Discovery:
             ):
                 self.fail(scope, "canonical native component owner is rebound")
             for node in nodes:
-                if (
-                    isinstance(node, ast.Attribute) and node.attr == "_runtime_component"
-                    and not isinstance(node.ctx, ast.Load)
-                ) or (
-                    isinstance(node, ast.Call) and _spelling(node.func) in {"setattr", "delattr"}
-                    and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
-                    and node.args[1].value == "_runtime_component"
-                ):
+                if (isinstance(node, ast.Attribute) and node.attr == "_runtime_component"
+                        and not isinstance(node.ctx, ast.Load)):
                     self.fail(node, "native component loader attribute is mutated")
+                if indirect_component_reference(node, native):
+                    self.fail(node, "native component loader cannot be accessed indirectly")
                 if not isinstance(node, (ast.Name, ast.Attribute)) or not isinstance(node.ctx, ast.Load):
                     continue
                 identifier = getattr(node, "id", getattr(node, "attr", ""))
