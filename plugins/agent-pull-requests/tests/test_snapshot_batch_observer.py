@@ -1183,6 +1183,31 @@ def test_transient_value_error_recovers_after_opt_in_cooldown_and_backoff(
     assert owner.cycle(expires_at=5000)["observed"] == 1
     assert batch_calls == [(1,), (1,)]
 
+    # Cycle 5 at t=1400 with full active ledger (MAX_RECOVERIES=1): a second transient
+    # error leaves a pending fence; past cooldown, the observer automatically archives
+    # the full ledger to snapshot-query-recoveries.json and restores observation after backoff.
+    from agent_pull_requests import snapshot_batch_recovery
+    monkeypatch.setattr(snapshot_batch_recovery, "MAX_RECOVERIES", 1)
+    fail_once[0] = True
+    clock[0] = 1400.
+    assert owner.cycle(expires_at=5000)["observed"] == 0
+    assert batch_calls == [(1,), (1,), (1,)]
+
+    # Cycle 6 at t=1700 (cooldown reached on full active ledger): archives gen 1 & applies backoff.
+    clock[0] = 1700.
+    assert owner.cycle(expires_at=5000)["observed"] == 0
+    assert batch_calls == [(1,), (1,), (1,)]
+    assert (tmp_path / snapshot_batch_recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    doc2 = json.loads(store.path.read_bytes())
+    assert len(doc2["github_snapshot_batches"]["recoveries"]) == 1
+    assert doc2["github_snapshot_batches"]["scopes"][0]["pending"] is None
+    assert doc2["github_snapshot_batches"]["scopes"][0]["secondary_until"] == 1760.
+
+    # Cycle 7 at t=1760 (after backoff): observation resumes automatically without manual stop.
+    clock[0] = 1760.
+    assert owner.cycle(expires_at=5000)["observed"] == 1
+    assert batch_calls == [(1,), (1,), (1,), (1,)]
+
 
 def test_encoded_sizes_and_facts_upper_bound_preserve_exact_limits() -> None:
     from agent_pull_requests.repository_state import encoded_sizes

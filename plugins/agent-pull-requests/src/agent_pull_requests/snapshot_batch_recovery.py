@@ -66,14 +66,25 @@ def _parse_archive_generation(name: str) -> int:
 
 def validate_archived_generations(value: object) -> None:
     """Validate replay-committed multi-generation archive manifest (version 3)."""
-    if not isinstance(value, list) or not 2 <= len(value) <= MAX_ARCHIVE_GENERATIONS:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_ARCHIVE_GENERATIONS:
         raise ValueError("invalid bounded snapshot query recovery archive manifest")
-    for idx, entry in enumerate(value, start=1):
+    first_entry = value[0]
+    if (
+        not isinstance(first_entry, dict)
+        or set(first_entry) != {"generation", "sha256"}
+        or type(first_entry["generation"]) is not int
+        or first_entry["generation"] < 1
+    ):
+        raise ValueError("invalid snapshot query recovery archive manifest entry")
+    first_gen = first_entry["generation"]
+    if first_gen == 1 and len(value) < 2:
+        raise ValueError("invalid bounded snapshot query recovery archive manifest")
+    for offset, entry in enumerate(value):
         if (
             not isinstance(entry, dict)
             or set(entry) != {"generation", "sha256"}
             or type(entry["generation"]) is not int
-            or entry["generation"] != idx
+            or entry["generation"] != first_gen + offset
             or not _identity(entry["sha256"], 64)
         ):
             raise ValueError("invalid snapshot query recovery archive manifest entry")
@@ -173,12 +184,12 @@ def _read_single_archive(
 
     try:
         info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("invalid snapshot query recovery archive path")
+        with path.open("rb") as stream:
+            data = stream.read(_ARCHIVE_BYTES + 1)
     except FileNotFoundError as exc:
         raise ValueError("snapshot query recovery archive missing or changed during read") from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("invalid snapshot query recovery archive path")
-    with path.open("rb") as stream:
-        data = stream.read(_ARCHIVE_BYTES + 1)
     if len(data) > _ARCHIVE_BYTES:
         raise ValueError("snapshot query recovery archive exceeds its bound")
     value = json_object(data)
@@ -194,7 +205,7 @@ def _read_single_archive(
 
 def _load_and_validate_archives(
     store: ReplayStore, document: Document,
-) -> tuple[list[list[RecoveryRecord]], list[str], bool]:
+) -> tuple[list[int], list[list[RecoveryRecord]], list[str], bool]:
     """Load and cross-validate all archive generations against the active replay ledger."""
     state = document[STATE_FIELD]
     version = document.get(VERSION_FIELD, 1)
@@ -209,18 +220,29 @@ def _load_and_validate_archives(
             raise ValueError(f"duplicate snapshot query recovery archive generation: {gen}")
         discovered[gen] = entry
 
-    sorted_gens = sorted(discovered)
-    if sorted_gens != list(range(1, len(sorted_gens) + 1)):
-        raise ValueError("snapshot query recovery archive generations are not contiguous")
-    if len(sorted_gens) > MAX_ARCHIVE_GENERATIONS:
-        raise ValueError("snapshot query recovery archive generation count exceeds limit")
+    if version == 3:
+        committed = state["archived_generations"]
+        min_gen = committed[0]["generation"]
+        max_gen = committed[-1]["generation"]
+        expected_gens = list(range(min_gen, max_gen + 1))
+        window = {gen: path for gen, path in discovered.items() if gen >= min_gen}
+        sorted_gens = sorted(window)
+        if any(gen not in window for gen in expected_gens):
+            raise ValueError("committed snapshot query recovery archive missing")
+        if sorted_gens not in (expected_gens, [*expected_gens, max_gen + 1]):
+            raise ValueError("unexpected snapshot query recovery archive generation")
+    else:
+        window = discovered
+        sorted_gens = sorted(window)
+        if sorted_gens != list(range(1, len(sorted_gens) + 1)):
+            raise ValueError("snapshot query recovery archive generations are not contiguous")
 
     generations: list[list[RecoveryRecord]] = []
     digests: list[str] = []
     seen_ids: set[str] = set()
     seen_fences: set[tuple[str, str]] = set()
     for gen in sorted_gens:
-        rows, digest = _read_single_archive(store, state, discovered[gen])
+        rows, digest = _read_single_archive(store, state, window[gen])
         for row in rows:
             fence = (row["key"], row["pending"])
             if row["recovery_id"] in seen_ids or fence in seen_fences:
@@ -233,14 +255,10 @@ def _load_and_validate_archives(
     if version == 3:
         committed = state["archived_generations"]
         expected = len(committed)
-        if len(generations) < expected:
-            raise ValueError("committed snapshot query recovery archive missing")
-        if len(generations) > expected + 1:
-            raise ValueError("unexpected snapshot query recovery archive generation")
         for idx, entry in enumerate(committed):
             if digests[idx] != entry["sha256"]:
                 raise ValueError("committed snapshot query recovery archive digest mismatch")
-        # On v3 volumes, only an uncommitted extra generation (expected + 1) may
+        # On v3 volumes, only an uncommitted extra generation (max_gen + 1) may
         # equal the full active ledger; overlap with a committed generation is invalid.
         retry_tail = bool(
             len(generations) == expected + 1
@@ -255,6 +273,8 @@ def _load_and_validate_archives(
             and len(active_history) >= MAX_RECOVERIES
             and generations[-1] == active_history
         )
+        if len(generations) > MAX_ARCHIVE_GENERATIONS and not retry_tail:
+            raise ValueError("snapshot query recovery archive generation count exceeds limit")
         if len(generations) >= 2 and not (len(generations) == 2 and retry_tail):
             raise ValueError("snapshot query recovery archives exceed replay version")
 
@@ -265,7 +285,25 @@ def _load_and_validate_archives(
         if row["recovery_id"] in archived_ids or (row["key"], row["pending"]) in archived_fences:
             raise ValueError("snapshot query recovery active history overlaps archive")
 
-    return generations, digests, retry_tail
+    return sorted_gens, generations, digests, retry_tail
+
+
+def _prune_superseded_archives(root: Path, *, min_generation: int) -> None:
+    """Best-effort removal of archive files older than the committed sliding window."""
+    if min_generation <= 1:
+        return
+    for entry in root.iterdir():
+        if not is_recovery_archive_filename(entry.name):
+            continue
+        try:
+            gen = _parse_archive_generation(entry.name)
+        except ValueError:
+            continue
+        if gen < min_generation:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
 
 
 def _snapshot_batch_document(
@@ -282,6 +320,62 @@ def _snapshot_batch_document(
     return store._review_transaction(
         read_meta, expires_at=expires_at, checkpoint=checkpoint, persist=False,
     )
+
+
+def _publish_archive_generation(
+    store: ReplayStore,
+    snap_state: Document,
+    snap_history: list[RecoveryRecord],
+    gen_numbers: list[int],
+    digests: list[str],
+    retry_tail: bool,
+    *,
+    before_replace: Callable[[], None],
+    evict_oldest: bool = False,
+) -> list[tuple[int, str]] | None:
+    """Publish the next immutable archive generation outside the shared replay lock.
+
+    Returns the retained ``(generation, sha256)`` window to commit in
+    ``watch-replay.json``, or ``None`` if ``evict_oldest`` is ``False`` and
+    ``MAX_ARCHIVE_GENERATIONS`` is already exhausted.
+    """
+    entries = list(zip(gen_numbers, digests))
+    if retry_tail:
+        if not evict_oldest and len(entries) > MAX_ARCHIVE_GENERATIONS:
+            return None
+        return entries[-MAX_ARCHIVE_GENERATIONS:] if evict_oldest else entries
+    if not evict_oldest and len(entries) >= MAX_ARCHIVE_GENERATIONS:
+        return None
+    next_gen = (gen_numbers[-1] + 1) if gen_numbers else 1
+    target = archive_path_for_generation(store.root, next_gen)
+    # Persist the immutable generation before clearing the active ledger.
+    # A crash before watch-replay replacement leaves both copies intact
+    # for exact retry detection without clobbering prior generations.
+    _atomic_write_json(
+        target,
+        {"schema": _ARCHIVE_SCHEMA, "namespace": store.namespace, "recoveries": snap_history},
+        before_replace=before_replace, create_parent=False, no_clobber=True,
+    )
+    round_trip, new_digest = _read_single_archive(store, snap_state, target)
+    if round_trip != snap_history:
+        raise ValueError("snapshot query recovery archive did not round-trip")
+    entries.append((next_gen, new_digest))
+    return entries[-MAX_ARCHIVE_GENERATIONS:] if evict_oldest else entries
+
+
+def _apply_archive_manifest(
+    document: Document, state: Document, committed_entries: list[tuple[int, str]],
+) -> None:
+    if len(committed_entries) >= 2 or (
+        len(committed_entries) == 1 and committed_entries[0][0] >= 2
+    ):
+        state["archived_generations"] = [
+            {"generation": gen, "sha256": digest}
+            for gen, digest in committed_entries
+        ]
+        document[VERSION_FIELD] = 3
+    elif document.get(VERSION_FIELD, 1) < 2:
+        document[VERSION_FIELD] = 2
 
 
 def recover(
@@ -314,7 +408,7 @@ def recover(
 
     # 2. Validate existing archives and (if needed) publish the next immutable generation
     # outside the shared replay lock.
-    generations, digests, retry_tail = _load_and_validate_archives(store, snapshot)
+    gen_numbers, generations, digests, retry_tail = _load_and_validate_archives(store, snapshot)
     all_archived = [row for gen in generations for row in gen]
     if any(row["recovery_id"] == selection.recovery_id for row in (*snap_history, *all_archived)):
         raise ValueError("recovery identity already recorded; use original readback")
@@ -324,29 +418,19 @@ def recover(
     if snap_row is None or snap_row["pending"] != selection.pending:
         raise ValueError("snapshot query fence differs from selected admission")
 
-    committed_digests = list(digests)
+    committed_entries = list(zip(gen_numbers, digests))
     will_rotate = False
     if len(snap_history) >= MAX_RECOVERIES:
         if not archive_full_history:
             raise ValueError("snapshot query recovery capacity exhausted")
         will_rotate = True
-        if not retry_tail:
-            if len(generations) >= MAX_ARCHIVE_GENERATIONS:
-                raise ValueError("snapshot query recovery archive capacity exhausted")
-            next_gen = len(generations) + 1
-            target = archive_path_for_generation(store.root, next_gen)
-            # Persist the immutable generation before clearing the active ledger.
-            # A crash before watch-replay replacement leaves both copies intact
-            # for exact retry detection without clobbering prior generations.
-            _atomic_write_json(
-                target,
-                {"schema": _ARCHIVE_SCHEMA, "namespace": store.namespace, "recoveries": snap_history},
-                before_replace=current, create_parent=False, no_clobber=True,
-            )
-            round_trip, new_digest = _read_single_archive(store, snap_state, target)
-            if round_trip != snap_history:
-                raise ValueError("snapshot query recovery archive did not round-trip")
-            committed_digests.append(new_digest)
+        published = _publish_archive_generation(
+            store, snap_state, snap_history, gen_numbers, digests, retry_tail,
+            before_replace=current, evict_oldest=False,
+        )
+        if published is None:
+            raise ValueError("snapshot query recovery archive capacity exhausted")
+        committed_entries = published
     elif archive_full_history:
         raise ValueError("snapshot query recovery history is not full")
 
@@ -376,14 +460,7 @@ def recover(
         history: list[RecoveryRecord] = [] if will_rotate else list(state.get("recoveries", []))
         history.append(result)
         state["recoveries"] = history
-        if len(committed_digests) >= 2:
-            state["archived_generations"] = [
-                {"generation": idx, "sha256": digest}
-                for idx, digest in enumerate(committed_digests, start=1)
-            ]
-            document[VERSION_FIELD] = 3
-        elif document.get(VERSION_FIELD, 1) < 2:
-            document[VERSION_FIELD] = 2
+        _apply_archive_manifest(document, state, committed_entries)
         row.update(pending=None, observed_at=now)
         return result
 
@@ -405,7 +482,9 @@ def read_recovery(
     generations: list[list[RecoveryRecord]] = []
     for attempt in range(3):
         try:
-            generations, _digests, _retry_tail = _load_and_validate_archives(store, snapshot)
+            _gen_nums, generations, _digests, _retry_tail = _load_and_validate_archives(
+                store, snapshot,
+            )
             break
         except ValueError:
             if attempt == 2:
@@ -442,6 +521,7 @@ def recovery_capacity_withholds_admission(state: Document) -> bool:
 
 def stale_pending_eligible(
     document: Document, key: str, now: float, *, cooldown_seconds: int,
+    allow_archive: bool = True,
 ) -> str | None:
     """Return the pending token if ``key`` is past cooldown and within recovery capacity."""
     state = document[STATE_FIELD]
@@ -450,7 +530,7 @@ def stale_pending_eligible(
         return None
     if not _instant(now) or now < row["observed_at"] or now < row["observed_at"] + cooldown_seconds:
         return None
-    if not recovery_slots_remaining(state):
+    if not recovery_slots_remaining(state) and not allow_archive:
         return None
     return str(row["pending"])
 
@@ -508,13 +588,22 @@ def recover_stale_pending(
     backoff_seconds: int = DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
     expires_at: int,
     checkpoint: Callable[[], None] | None = None,
+    archive_full_history: bool = True,
 ) -> RecoveryRecord | None:
     """Bounded cooldown-gated recovery of an unresolved pending fence for the active owner.
 
-    Retains full ``outcome-unknown`` provenance in ``recoveries`` (never evicting past
-    ``MAX_RECOVERIES``), never shortens existing backoff or refunds external request
-    allowances, and applies an explicit ``secondary_until`` backoff window before re-probing.
+    Retains full ``outcome-unknown`` provenance in ``recoveries``. When the active
+    ledger reaches ``MAX_RECOVERIES`` and ``archive_full_history`` is enabled, archives
+    the full active ledger into the next immutable generation file outside the shared
+    replay lock before recording the new receipt. Once ``MAX_ARCHIVE_GENERATIONS`` is
+    reached, advances a sliding window of the latest ``MAX_ARCHIVE_GENERATIONS``
+    committed generations and prunes superseded older archive files only after
+    ``watch-replay.json`` commits, so observation never stalls on archive capacity.
+    Never shortens existing backoff or refunds external request allowances, and
+    applies an explicit ``secondary_until`` backoff window before re-probing.
     """
+    import copy
+
     if not store.github_snapshot_batches:
         raise ValueError("selected snapshot batch owner and reader required")
     if not _identity(key, 64):
@@ -529,14 +618,25 @@ def recover_stale_pending(
         )
     if checkpoint is not None and not callable(checkpoint):
         raise ValueError("snapshot query recovery checkpoint must be callable")
+    if type(archive_full_history) is not bool:
+        raise ValueError("snapshot query recovery archive selection must be explicit")
 
-    def eligible(document: Document) -> str | None:
-        return stale_pending_eligible(
+    def inspect_state(document: Document) -> tuple[str | None, Document | None]:
+        stale = stale_pending_eligible(
             document, key, store.clock(), cooldown_seconds=cooldown_seconds,
+            allow_archive=archive_full_history,
         )
+        if stale is None:
+            return None, None
+        if len(document[STATE_FIELD].get("recoveries", [])) < MAX_RECOVERIES:
+            return stale, None
+        return stale, {
+            VERSION_FIELD: document.get(VERSION_FIELD, 1),
+            STATE_FIELD: copy.deepcopy(document[STATE_FIELD]),
+        }
 
-    stale_pending = store._review_transaction(
-        eligible, expires_at=expires_at, checkpoint=checkpoint, persist=False,
+    stale_pending, full_snapshot = store._review_transaction(
+        inspect_state, expires_at=expires_at, checkpoint=checkpoint, persist=False,
     )
     if stale_pending is None:
         return None
@@ -546,21 +646,87 @@ def recover_stale_pending(
     def current() -> None:
         if checkpoint is not None:
             checkpoint()
+        store.check_current(expires_at, None)
         if recorded_at is not None and not recorded_at <= store.clock():
             raise ValueError("snapshot batch clock moved backwards")
 
-    def transition(document: Document) -> RecoveryRecord | None:
-        nonlocal recorded_at
-        now = store.clock()
-        if stale_pending_eligible(
-            document, key, now, cooldown_seconds=cooldown_seconds,
-        ) != stale_pending:
-            return None
-        recorded_at = now
-        return apply_stale_pending_recovery(
-            document, key, stale_pending, now, backoff_seconds=backoff_seconds,
+    if full_snapshot is None:
+        def transition(document: Document) -> RecoveryRecord | None:
+            nonlocal recorded_at
+            now = store.clock()
+            if stale_pending_eligible(
+                document, key, now, cooldown_seconds=cooldown_seconds, allow_archive=False,
+            ) != stale_pending:
+                return None
+            recorded_at = now
+            return apply_stale_pending_recovery(
+                document, key, stale_pending, now, backoff_seconds=backoff_seconds,
+            )
+
+        return store._review_transaction(
+            transition, expires_at=expires_at, checkpoint=current, before_replace=current,
         )
 
-    return store._review_transaction(
-        transition, expires_at=expires_at, checkpoint=current, before_replace=current,
+    snap_version = full_snapshot[VERSION_FIELD]
+    snap_state = full_snapshot[STATE_FIELD]
+    snap_history: list[RecoveryRecord] = list(snap_state.get("recoveries", []))
+
+    gen_numbers, generations, digests, retry_tail = _load_and_validate_archives(
+        store, full_snapshot,
     )
+    all_archived = [row for gen in generations for row in gen]
+    if any((row["key"], row["pending"]) == (key, stale_pending) for row in all_archived):
+        raise ValueError("snapshot query fence already archived")
+    committed_entries = _publish_archive_generation(
+        store, snap_state, snap_history, gen_numbers, digests, retry_tail,
+        before_replace=current, evict_oldest=True,
+    )
+    if committed_entries is None:
+        return None
+    used_ids = {row["recovery_id"] for row in (*snap_history, *all_archived)}
+
+    def transition_archived(document: Document) -> RecoveryRecord | None:
+        nonlocal recorded_at
+        if document.get(VERSION_FIELD, 1) != snap_version or document[STATE_FIELD] != snap_state:
+            return None
+        now = store.clock()
+        if stale_pending_eligible(
+            document, key, now, cooldown_seconds=cooldown_seconds, allow_archive=True,
+        ) != stale_pending:
+            return None
+        state = document[STATE_FIELD]
+        row = next((r for r in state["scopes"] if r["key"] == key), None)
+        if row is None or row["pending"] != stale_pending:
+            return None
+        backoff_until = now + backoff_seconds
+        if not _instant(backoff_until):
+            raise ValueError("invalid snapshot batch recovery backoff instant")
+        recorded_at = now
+        recovery_id = uuid.uuid4().hex
+        while recovery_id in used_ids:
+            recovery_id = uuid.uuid4().hex
+        result: RecoveryRecord = {
+            "key": key,
+            "pending": stale_pending,
+            "recovery_id": recovery_id,
+            "observed_at": row["observed_at"],
+            "primary_until": row["primary_until"],
+            "secondary_until": row["secondary_until"],
+            "recorded_at": now,
+            "disposition": _DISPOSITION,
+        }
+        state["recoveries"] = [result]
+        _apply_archive_manifest(document, state, committed_entries)
+        row.update(
+            pending=None,
+            observed_at=now,
+            secondary_until=max(row["secondary_until"], backoff_until),
+        )
+        return result
+
+    committed = store._review_transaction(
+        transition_archived, expires_at=expires_at, checkpoint=current, before_replace=current,
+    )
+    if committed is not None and committed_entries:
+        _prune_superseded_archives(store.root, min_generation=committed_entries[0][0])
+    return committed
