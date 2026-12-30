@@ -220,26 +220,28 @@ def verified_caller_own_pane(worktree_id: str, *, pane: str | None = None) -> st
         caller_session = os.environ.get(key, "").strip()
         if caller_session:
             return resolved_pane if caller_session == expected else None
-    if platform.system() == "Windows":
-        tmux_env = os.environ.get("TMUX", "").strip()
-        parts = tmux_env.split(",") if tmux_env else []
-        if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit() and not parts[1].startswith("0"):
-            caller_pid = int(parts[1])
-            try:
-                from agent_remote_driver.mux_observation import _data_dir, _namespace
+    if platform.system() != "Windows":
+        # Native POSIX tmux pane IDs are unique across all sessions on the server.
+        return resolved_pane
+    tmux_env = os.environ.get("TMUX", "").strip()
+    parts = tmux_env.split(",") if tmux_env else []
+    if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit() and not parts[1].startswith("0"):
+        caller_pid = int(parts[1])
+        try:
+            from agent_remote_driver.mux_observation import _data_dir, _namespace
 
-                root = _data_dir()
-                namespace = _namespace()
-                base = f"{namespace}__{expected}" if namespace else expected
-                entry = _psmux_pid_entry(root / f"{base}.pid")
-                if (
-                    entry is not None
-                    and entry[0] == caller_pid
-                    and locks.process_start_time(caller_pid) == entry[1]
-                ):
-                    return resolved_pane
-            except Exception:
-                return None
+            root = _data_dir()
+            namespace = _namespace()
+            base = f"{namespace}__{expected}" if namespace else expected
+            entry = _psmux_pid_entry(root / f"{base}.pid")
+            if (
+                entry is not None
+                and entry[0] == caller_pid
+                and locks.process_start_time(caller_pid) == entry[1]
+            ):
+                return resolved_pane
+        except Exception:
+            return None
     return None
 
 

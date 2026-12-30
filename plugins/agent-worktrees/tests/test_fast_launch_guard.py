@@ -721,3 +721,77 @@ def test_verified_caller_own_pane_tmux_server_pid_fallback(
     assert guard.verified_caller_own_pane(wt_id) == "%4"
 
 
+def test_posix_native_tmux_preserves_own_pane_exemption_for_preadmitted_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    from agent_remote_driver.headed import launcher as headed_launcher
+    from agent_remote_driver.session_host.osutil import process_start_time
+    from agent_worktrees import agent_policy
+
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.delenv("PSMUX_PANE", raising=False)
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,5555,0")
+    monkeypatch.setenv("TMUX_PANE", "%7")
+
+    assert guard.verified_caller_own_pane("wt-posix", pane="%7") == "%7"
+    assert guard.verified_caller_own_pane("wt-posix") == "%7"
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    tracking_dir = tmp_path / "worktrees"
+    sid = str(uuid4())
+    (tmp_path / "session-state" / sid).mkdir(parents=True)
+    rec = tracking.create_new_record(
+        "wt-posix", "worktree/wt-posix", str(checkout), "demo", "test", "linux", tracking_dir,
+    )
+    rec.head_session = sid
+    rec.sessions = [tracking.SessionEntry(session_id=sid, started_at="2026-12-29T00:00:00")]
+    tracking.save_record(rec, rec.yaml_path)
+
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
+    monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%7"))
+    monkeypatch.setattr(
+        headed_launcher, "prepare_headed_command",
+        lambda argv, **kwargs: ["python", "-I", "-S", "cached.pyz", "--startup-manifest", str(kwargs["startup_manifest"]), "--", *argv],
+    )
+
+    parent_birth = process_start_time(os.getpid())
+    assert parent_birth is not None
+    with launch_seed_state.local_launch_custody():
+        reply = launch_seed_native.prepare(
+            rec.yaml_path,
+            ["copilot", f"--resume={sid}"],
+            seed_id=None,
+            admission_only=True,
+            native_resume_session=sid,
+            headed=True,
+            preadmit_parent_pid=os.getpid(),
+            preadmit_parent_birth=parent_birth,
+            own_pane="%7",
+        )
+    assert reply["headed"]["preadmitted"] is True
+    assert reply["headed"]["session_id"] == sid
+
+    # A different active pane (%9 != %7) on POSIX tmux is still refused.
+    monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_k: ("present", "%9"))
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["copilot", f"--resume={sid}"],
+                seed_id=None,
+                admission_only=True,
+                native_resume_session=sid,
+                headed=True,
+                preadmit_parent_pid=os.getpid(),
+                preadmit_parent_birth=parent_birth,
+                own_pane="%7",
+            )
+
+
