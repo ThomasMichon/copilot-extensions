@@ -865,8 +865,8 @@ def test_windows_cache_uses_owner_acl_without_dpapi_and_reads_legacy_dpapi(
     # Permissive / failed ACL verification fails closed.
     with monkeypatch.context() as patch:
         patch.setattr(
-            gh_id, "_verify_windows_private_file",
-            lambda _path: (_ for _ in ()).throw(ValueError("overly broad ACL")),
+            gh_id, "_verify_windows_private_handle",
+            lambda _fd: (_ for _ in ()).throw(ValueError("overly broad ACL")),
         )
         assert gh_id.load_cached_github_keyring() is None
 

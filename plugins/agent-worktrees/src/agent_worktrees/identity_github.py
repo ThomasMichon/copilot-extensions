@@ -410,23 +410,32 @@ def _write_windows_private_temp_file(tmp: Path, data: bytes) -> None:
     kernel.FlushFileBuffers.restype = w.BOOL
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.CloseHandle.restype = w.BOOL
+    advapi.ConvertStringSidToSidW.argtypes = [w.LPCWSTR, ctypes.POINTER(w.LPVOID)]
+    advapi.ConvertStringSidToSidW.restype = w.BOOL
+    advapi.SetSecurityInfo.argtypes = [
+        w.HANDLE, w.DWORD, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID,
+    ]
+    advapi.SetSecurityInfo.restype = w.DWORD
 
     sid = _windows_token_user_sid()
-    # Apply protected DACL at creation time (dwShareMode=0) so no other account can
-    # ever open a handle before keys are written, even under a permissive parent dir.
+    # Apply protected DACL at creation time (dwShareMode=0) and pin Owner on the open
+    # exclusive handle before closing so no other account can open or substitute tmp.
     dacl_sddl = f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)"
-    descriptor = w.LPVOID()
+    descriptor, owner_sid_ptr = w.LPVOID(), w.LPVOID()
     if not convert(dacl_sddl, 1, ctypes.byref(descriptor), None):
         raise IdentityGitHubError("failed to build Windows creation DACL for identity cache")
+    if not advapi.ConvertStringSidToSidW(sid, ctypes.byref(owner_sid_ptr)):
+        kernel.LocalFree(descriptor)
+        raise IdentityGitHubError("failed to parse Windows owner SID for identity cache")
     invalid_handle = w.HANDLE(-1).value
     handle = invalid_handle
     try:
         attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
-        generic_write = 0x40000000
+        access = 0x40000000 | 0x00040000 | 0x00080000  # GENERIC_WRITE | WRITE_DAC | WRITE_OWNER
         create_new = 1
         file_attr_normal = 0x80
         handle = kernel.CreateFileW(
-            str(tmp), generic_write, 0, ctypes.byref(attrs),
+            str(tmp), access, 0, ctypes.byref(attrs),
             create_new, file_attr_normal, None,
         )
         if handle == invalid_handle:
@@ -439,11 +448,15 @@ def _write_windows_private_temp_file(tmp: Path, data: bytes) -> None:
             raise IdentityGitHubError("failed to write private Windows identity cache temp file")
         if not kernel.FlushFileBuffers(handle):
             raise IdentityGitHubError("failed to flush private Windows identity cache temp file")
+        if advapi.SetSecurityInfo(
+            handle, 1, _OWNER_SECURITY_INFORMATION, owner_sid_ptr, None, None, None,
+        ) != 0:
+            raise IdentityGitHubError("failed to pin Windows owner SID on open identity cache")
     finally:
         if handle != invalid_handle:
             kernel.CloseHandle(handle)
+        kernel.LocalFree(owner_sid_ptr)
         kernel.LocalFree(descriptor)
-    _protect_windows_private_file(tmp)
 
 
 def _canonicalize_windows_sid(value: str) -> str:
@@ -516,27 +529,23 @@ def _verify_windows_private_sddl(
         raise ValueError("Windows identity cache requires an owner/SYSTEM-only protected DACL")
 
 
-def _verify_windows_private_file(path: Path) -> None:
+def _verify_windows_private_handle(fd: int) -> None:
+    """Verify Owner + protected DACL on an already-open Windows file descriptor (zero TOCTOU)."""
     import ctypes
     from ctypes import wintypes as w
+    import importlib
 
-    if _is_windows_reparse_or_link(path):
-        raise ValueError("Windows identity cache cannot be a symlink or reparse point")
+    msvcrt: Any = importlib.import_module("msvcrt")
+
     advapi: Any = getattr(ctypes, "WinDLL")("advapi32", use_last_error=True)
     kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-    get_sec = advapi.GetFileSecurityW
-    get_sec.argtypes = [
-        w.LPCWSTR, w.DWORD, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD),
+    advapi.GetSecurityInfo.argtypes = [
+        w.HANDLE, w.DWORD, w.DWORD,
+        ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.LPVOID),
+        ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.LPVOID),
+        ctypes.POINTER(w.LPVOID),
     ]
-    get_sec.restype = w.BOOL
-    info_flags = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
-    needed = w.DWORD()
-    get_sec(str(path), info_flags, None, 0, ctypes.byref(needed))
-    if not needed.value:
-        raise ValueError("failed to inspect Windows identity cache security descriptor")
-    descriptor = ctypes.create_string_buffer(needed.value)
-    if not get_sec(str(path), info_flags, descriptor, needed, ctypes.byref(needed)):
-        raise ValueError("failed to read Windows identity cache security descriptor")
+    advapi.GetSecurityInfo.restype = w.DWORD
     convert = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
     convert.argtypes = [
         w.LPVOID, w.DWORD, w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.POINTER(w.DWORD),
@@ -544,13 +553,29 @@ def _verify_windows_private_file(path: Path) -> None:
     convert.restype = w.BOOL
     kernel.LocalFree.argtypes = [w.LPVOID]
     kernel.LocalFree.restype = w.LPVOID
-    text = w.LPWSTR()
-    if not convert(descriptor, 1, info_flags, ctypes.byref(text), None):
-        raise ValueError("failed to format Windows identity cache security descriptor")
+    info_flags = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
+    descriptor, text = w.LPVOID(), w.LPWSTR()
+    osf = getattr(msvcrt, "get_osfhandle")(fd)
+    if advapi.GetSecurityInfo(
+        osf, 1, info_flags, None, None, None, None, ctypes.byref(descriptor),
+    ) != 0:
+        raise ValueError("failed to read Windows identity cache handle security descriptor")
     try:
-        _verify_windows_private_sddl(text.value or "", _windows_token_user_sid())
+        if not convert(descriptor, 1, info_flags, ctypes.byref(text), None):
+            raise ValueError("failed to format Windows identity cache security descriptor")
+        try:
+            _verify_windows_private_sddl(text.value or "", _windows_token_user_sid())
+        finally:
+            kernel.LocalFree(text)
     finally:
-        kernel.LocalFree(text)
+        kernel.LocalFree(descriptor)
+
+
+def _verify_windows_private_file(path: Path) -> None:
+    if _is_windows_reparse_or_link(path):
+        raise ValueError("Windows identity cache cannot be a symlink or reparse point")
+    with path.open("rb") as stream:
+        _verify_windows_private_handle(stream.fileno())
 
 
 def write_protected_cache(
@@ -608,34 +633,40 @@ def load_cached_github_keyring(
         target = cache_path()
         if target.is_symlink() or (os.name == "nt" and _is_windows_reparse_or_link(target)):
             raise ValueError("identity cache cannot be a symlink")
-        st = target.stat()
-        if os.name != "nt" and (stat.S_IMODE(st.st_mode) & 0o077):
-            raise ValueError("identity cache permissions must be owner-only (0600)")
-        if st.st_size > MAX_CACHE_BYTES:
-            raise ValueError("identity cache is oversized")
-        doc = json.loads(target.read_bytes().decode("utf-8"))
-        if (
-            not isinstance(doc, dict)
-            or doc.get("version") != 1
-            or not isinstance(doc.get("repo"), str)
-            or not isinstance(doc.get("host"), str)
-            or doc["repo"].casefold() != selected["repo"].casefold()
-            or doc.get("path") != selected["path"]
-            or doc["host"].casefold() != selected["host"].casefold()
-            or not isinstance(doc.get("active_kid"), str)
-            or not isinstance(doc.get("keys"), dict)
-            or doc["active_kid"] not in doc["keys"]
-            or not 1 <= len(doc["keys"]) <= MAX_KEYS
-        ):
-            raise ValueError("identity cache does not match configured repository")
-        protected = doc.get("protected")
-        if os.name == "nt":
-            if protected == "windows-acl":
-                _verify_windows_private_file(target)
-            elif protected != "dpapi":
-                raise ValueError("Windows identity cache has unsupported protection mode")
-        elif protected != "posix-0600":
-            raise ValueError("POSIX identity cache has unexpected protection mode")
+        with target.open("rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("identity cache must be a regular file")
+            if os.name != "nt" and (stat.S_IMODE(st.st_mode) & 0o077):
+                raise ValueError("identity cache permissions must be owner-only (0600)")
+            if st.st_size > MAX_CACHE_BYTES:
+                raise ValueError("identity cache is oversized")
+            raw_doc = stream.read(MAX_CACHE_BYTES + 1)
+            if len(raw_doc) > MAX_CACHE_BYTES:
+                raise ValueError("identity cache is oversized")
+            doc = json.loads(raw_doc.decode("utf-8"))
+            if (
+                not isinstance(doc, dict)
+                or doc.get("version") != 1
+                or not isinstance(doc.get("repo"), str)
+                or not isinstance(doc.get("host"), str)
+                or doc["repo"].casefold() != selected["repo"].casefold()
+                or doc.get("path") != selected["path"]
+                or doc["host"].casefold() != selected["host"].casefold()
+                or not isinstance(doc.get("active_kid"), str)
+                or not isinstance(doc.get("keys"), dict)
+                or doc["active_kid"] not in doc["keys"]
+                or not 1 <= len(doc["keys"]) <= MAX_KEYS
+            ):
+                raise ValueError("identity cache does not match configured repository")
+            protected = doc.get("protected")
+            if os.name == "nt":
+                if protected == "windows-acl":
+                    _verify_windows_private_handle(stream.fileno())
+                elif protected != "dpapi":
+                    raise ValueError("Windows identity cache has unsupported protection mode")
+            elif protected != "posix-0600":
+                raise ValueError("POSIX identity cache has unexpected protection mode")
         keys: dict[str, bytes] = {}
         for kid, b64 in doc["keys"].items():
             if not isinstance(kid, str) or not _KID_RE.fullmatch(kid):
