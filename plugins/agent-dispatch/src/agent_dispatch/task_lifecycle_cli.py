@@ -102,14 +102,66 @@ def _cmd_claim_status(args: argparse.Namespace) -> int:
     quickly, not spend most of its budget trying to boot.
     """
     from .client import DispatchError
-    from .client_authority import require_explicit_claim_authority
+    from .client_authority import client_authority, default_authority, require_explicit_claim_authority
 
     require_explicit_claim_authority(args)
+    waiter_generation = getattr(args, "waiter_generation", None)
+    restart_policy = bool(getattr(args, "native_restart_policy", False))
+    if waiter_generation is not None:
+        from . import waiter_claim_status
+        from .config import default_db_path, has_live_local_coordinator, shared_url
+
+        if restart_policy or args.task_id.startswith("l1."):
+            print(
+                "agent-dispatch: --waiter-generation cannot combine with --native-restart-policy or relationship refs",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            task_id, generation = waiter_claim_status.validate_subject(args.task_id, waiter_generation)
+        except ValueError as exc:
+            print(f"agent-dispatch: {exc}", file=sys.stderr)
+            return 1
+        authority = client_authority(args)
+        if authority == "central" and not shared_url():
+            snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="central")
+            return _core()._emit({"exists": False, "waiter_claim_status": snap})
+        if (
+            authority == "local"
+            and default_authority() == "central"
+            and not default_db_path().exists()
+            and not has_live_local_coordinator()
+        ):
+            snap = waiter_claim_status.unconfigured_snapshot(task_id, generation, authority="local")
+            return _core()._emit({"exists": False, "waiter_claim_status": snap})
+        try:
+            with _core()._client(args, ensure=False, allow_ssh_failover=False) as c:
+                payload = c.waiter_claim_status(task_id, generation)
+        except DispatchError as exc:
+            print(
+                f"agent-dispatch: waiter claim status error HTTP {exc.status_code}: {exc.detail}",
+                file=sys.stderr,
+            )
+            return 1
+        except Exception as exc:
+            print(f"agent-dispatch: coordinator unreachable: {exc}", file=sys.stderr)
+            return 1
+        status_obj = payload.get("waiter_claim_status") if isinstance(payload, dict) else None
+        if not waiter_claim_status.valid_snapshot(status_obj, task_id=task_id, generation=generation):
+            print(
+                "agent-dispatch: coordinator does not confirm waiter generation claim status",
+                file=sys.stderr,
+            )
+            return 1
+        assert isinstance(status_obj, dict)
+        return _core()._emit({
+            "exists": bool(status_obj["task_exists"]),
+            "waiter_claim_status": {**status_obj, "authority": authority},
+        })
     if args.task_id.startswith("l1."):
         from .task_relationship_cli import claim_status
 
         return claim_status(args, core=_core())
-    restart_policy = bool(getattr(args, "native_restart_policy", False))
     if restart_policy and not any(
         getattr(args, flag, None) for flag in ("local", "shared", "url")
     ):
