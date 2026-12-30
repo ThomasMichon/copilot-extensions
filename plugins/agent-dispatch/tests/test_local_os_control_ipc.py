@@ -2372,3 +2372,93 @@ def test_stalled_event_stream_writes_do_not_starve_control_response_io(
             f.result(timeout=5.0)
         srv.close()
         q.close()
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="local OS-authenticated control IPC is only supported on Linux and Windows",
+)
+def test_local_control_ipc_backpressure_under_slot_saturation(tmp_path: Path) -> None:
+    """Clients exceeding max_connections wait cleanly instead of getting WriteFile(233)/EOF drops."""
+    import threading
+    import time
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/slow")
+    def _slow() -> dict[str, bool]:
+        time.sleep(0.25)
+        return {"ok": True}
+
+    run_dir = tmp_path / "run"
+    srv = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, own_loop=True, max_connections=2,
+    )
+    try:
+        tr = local_control_ipc.LocalControlIPCTransport(
+            srv.endpoint, timeout=10.0, run_directory=run_dir,
+        )
+        try:
+            with httpx.Client(base_url=tr.base_url, transport=tr, trust_env=False, timeout=10.0) as hc:
+                results: list[tuple[int, int]] = []
+                errors: list[tuple[int, str]] = []
+                lock = threading.Lock()
+
+                def _call(idx: int) -> None:
+                    try:
+                        r = hc.get("/slow")
+                        with lock:
+                            results.append((idx, r.status_code))
+                    except Exception as exc:  # pragma: no cover - regression assertion
+                        with lock:
+                            errors.append((idx, f"{type(exc).__name__}: {exc}"))
+
+                threads = [threading.Thread(target=_call, args=(i,)) for i in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=15.0)
+                assert not errors, f"unexpected saturation errors: {errors}"
+                assert len(results) == 6
+                assert all(code == 200 for _, code in results)
+        finally:
+            tr.close()
+    finally:
+        srv.close()
+
+    # max_connections=1 exercises last-worker pipe close + replacement handoff on Windows.
+    run_dir_one = tmp_path / "run-one"
+    srv1 = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir_one, own_loop=True, max_connections=1,
+    )
+    try:
+        tr1 = local_control_ipc.LocalControlIPCTransport(
+            srv1.endpoint, timeout=10.0, run_directory=run_dir_one,
+        )
+        try:
+            with httpx.Client(base_url=tr1.base_url, transport=tr1, trust_env=False, timeout=10.0) as hc1:
+                results1: list[int] = []
+                errors1: list[str] = []
+                lock1 = threading.Lock()
+
+                def _call1() -> None:
+                    try:
+                        r = hc1.get("/slow")
+                        with lock1:
+                            results1.append(r.status_code)
+                    except Exception as exc:  # pragma: no cover - regression assertion
+                        with lock1:
+                            errors1.append(f"{type(exc).__name__}: {exc}")
+
+                ts1 = [threading.Thread(target=_call1) for _ in range(4)]
+                for t in ts1:
+                    t.start()
+                for t in ts1:
+                    t.join(timeout=15.0)
+                assert not errors1, f"unexpected max_connections=1 handoff errors: {errors1}"
+                assert results1 == [200, 200, 200, 200]
+        finally:
+            tr1.close()
+    finally:
+        srv1.close()

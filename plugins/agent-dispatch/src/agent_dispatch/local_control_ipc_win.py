@@ -27,6 +27,7 @@ _WIN_SECURITY_SQOS_PRESENT = 0x00100000
 _WIN_SECURITY_IDENTIFICATION = 0x00010000
 _WIN_ERROR_IO_PENDING = 997
 _WIN_ERROR_PIPE_CONNECTED = 535
+_WIN_ERROR_FILE_NOT_FOUND = 2
 _WIN_ERROR_PIPE_BUSY = 231
 _WIN_ERROR_BROKEN_PIPE = 109
 _WIN_ERROR_NO_DATA = 232
@@ -351,6 +352,15 @@ class WinPipeAPI:
             if err == _WIN_ERROR_PIPE_BUSY and rem > 0:
                 self.native.k.WaitNamedPipeW(pipe_name, max(10, min(200, int(rem * 1000))))
                 continue
+            if err == _WIN_ERROR_FILE_NOT_FOUND and rem > 0:
+                # At saturation (e.g. max_connections=1), the last worker closing its
+                # pipe instance can briefly remove the pipe name before the accept loop
+                # creates the replacement instance. Retry only while the exact expected
+                # server process generation is still alive.
+                live_birth = birth_fn(expected_pid)
+                if live_birth is not None and live_birth == expected_birth:
+                    time.sleep(min(0.05, rem))
+                    continue
             raise httpx.ConnectError(f"cannot connect to local control pipe (win32 error {err})")
         try:
             try:
@@ -392,12 +402,14 @@ class WinPipeStream:
         server_side: bool,
         stop_event: int | None = None,
         drain_timeout: float = 2.0,
+        on_release_handle: Any = None,
     ) -> None:
         self._api = api
         self._handle: int | None = handle
         self._server_side = server_side
         self._stop_event = stop_event
         self._drain_timeout = max(0.05, drain_timeout)
+        self._on_release_handle = on_release_handle
         self._wrote = False
         self._peer_eof = False
 
@@ -540,6 +552,9 @@ class WinPipeStream:
         if self._server_side:
             with suppress(Exception):
                 self._api.native.k.DisconnectNamedPipe(handle)
+        if self._on_release_handle is not None:
+            self._on_release_handle(handle)
+            return
         with suppress(Exception):
             self._api.native.k.CloseHandle(handle)
 

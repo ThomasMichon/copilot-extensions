@@ -66,7 +66,7 @@ def _normalized_owner_ref(owner_ref: str | None) -> str | None:
 
 
 def _worktree_projection(record: tracking.WorktreeRecord) -> dict[str, Any]:
-    """Build a worktree dict carrying machine identity fields expected by ``run`` claim settlement."""
+    """Build a worktree dict carrying machine identity and pairing fields expected by callers."""
     return {
         "id": record.worktree_id,
         "repo": record.repo,
@@ -74,6 +74,10 @@ def _worktree_projection(record: tracking.WorktreeRecord) -> dict[str, Any]:
         "path": record.worktree_path,
         **({"machine": record.machine} if record.machine else {}),
         **({"platform": record.platform} if record.platform else {}),
+        **({"pair_id": record.pair_id} if record.pair_id else {}),
+        **({"pair_role": record.pair_role} if record.pair_role else {}),
+        **({"pair_ref": record.pair_ref} if record.pair_ref else {}),
+        **({"pair_kind": record.pair_kind} if record.pair_kind else {}),
         **(record.machine_identity.to_record_fields() if record.machine_identity is not None else {}),
     }
 
