@@ -295,12 +295,16 @@ def _validate_marketplace_entries(
         )
     manifest_key = next(
         (Path(*PurePosixPath(rel).parts) for rel in promoted_footprint._MARKETPLACE_JSON_CANDIDATES
-         if Path(*PurePosixPath(rel).parts) in files),
+         if Path(*PurePosixPath(rel).parts) in files or Path(*PurePosixPath(rel).parts) in dirs),
         None,
     )
     if manifest_key is None:
         raise promoted_footprint.PromotedFootprintError(
             "Promoted-footprint marketplace directory is missing marketplace.json"
+        )
+    if manifest_key not in files:
+        raise promoted_footprint.PromotedFootprintError(
+            f"marketplace.json must be an ordinary regular file: {manifest_key}"
         )
     raw_manifest = files[manifest_key][0]
     if len(raw_manifest) > promoted_footprint.MAX_METADATA_BYTES:

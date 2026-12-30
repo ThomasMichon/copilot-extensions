@@ -347,6 +347,7 @@ def test_inventory_tree_closes_iterator_and_rejects_type_flips(
     engine_dir = str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine")
     if engine_dir not in sys.path:
         sys.path.insert(0, engine_dir)
+    import installer_wheel_inputs as wheel_inputs
     import runtime_application_artifacts as artifacts
 
     slot = tmp_path / "slot"
@@ -355,7 +356,7 @@ def test_inventory_tree_closes_iterator_and_rejects_type_flips(
         (slot / f"f{i:02d}.bin").write_bytes(b"x" * 16)
     monkeypatch.setattr(artifacts, "_MAX_TREE_BYTES", 32)
     closed: list[bool] = []
-    real_inspect = artifacts._inspect_row_list
+    real_inspect = wheel_inputs._inspect_row_list
 
     def tracked(rows: list[Any], fn: Callable[[Any], Any]) -> Generator[tuple[Any, Any], None, None]:
         gen = real_inspect(rows, fn)
