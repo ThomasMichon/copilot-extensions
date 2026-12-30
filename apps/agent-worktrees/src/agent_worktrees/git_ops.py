@@ -419,7 +419,7 @@ def _classify_git_state(
         try:
             options: _GitProbeOptions = (
                 cast(_GitProbeOptions, _observation_options(deadline)) if deadline is not None
-                else {"timeout": _CLASSIFY_GIT_TIMEOUT}
+                else {"timeout": push_timeout.capped_timeout(_CLASSIFY_GIT_TIMEOUT, cmd=("git", *args))}
             )
             result = git(*args, cwd=path, check=False, **options)
         except (subprocess.TimeoutExpired, push_timeout.ObservationUnavailable) as error:
@@ -477,7 +477,7 @@ def _classify_git_state(
             else:
                 opts: _GitProbeOptions = (
                     cast(_GitProbeOptions, _observation_options(deadline, cap=timeout_cap))
-                    if deadline is not None else {"timeout": min(_CLASSIFY_GIT_TIMEOUT, timeout_cap)}
+                    if deadline is not None else {"timeout": push_timeout.capped_timeout(min(_CLASSIFY_GIT_TIMEOUT, timeout_cap), cmd=("git", *args))}
                 )
                 probe = git(*args, cwd=path, check=False, **opts)
         except subprocess.TimeoutExpired:
@@ -607,11 +607,11 @@ def _classify_branch(
 
 def has_remote(remote: str, *, cwd: str | Path) -> bool:
     """Return True if *remote* is configured in the repo."""
-    result = git("remote", cwd=cwd, check=False)
+    kw: dict[str, Any] = {"timeout": push_timeout.capped_timeout(_CLASSIFY_GIT_TIMEOUT, cmd=("git", "remote"))} if push_timeout.probe_deadline() is not None else {}
+    result = git("remote", cwd=cwd, check=False, **kw)
     if result.returncode != 0:
         return False
-    remotes = (result.stdout or "").split()
-    return remote in remotes
+    return remote in (result.stdout or "").split()
 
 
 def remote_url(remote: str, *, cwd: str | Path) -> str | None:

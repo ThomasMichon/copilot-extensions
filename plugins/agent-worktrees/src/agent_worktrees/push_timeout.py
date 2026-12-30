@@ -21,6 +21,9 @@ holding a lock/mutex) after the caller has already given up and returned.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+import contextlib
+import contextvars
 import os
 import math
 import platform
@@ -33,6 +36,42 @@ from typing import IO, Any, Literal, cast, overload
 #: for a contended provisioning mutex.
 DEFAULT_PUSH_TIMEOUT = 180.0
 OBSERVATION_CLEANUP_SECONDS = 5.0
+
+_PROBE_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "git_probe_deadline", default=None,
+)
+
+
+def probe_deadline() -> float | None:
+    """Return the active cooperative monotonic deadline for Git probes, if any."""
+    return _PROBE_DEADLINE.get()
+
+
+@contextlib.contextmanager
+def probe_deadline_scope(deadline_at: float | None) -> Iterator[None]:
+    """Bind a cooperative monotonic deadline inherited across ``copy_context()`` workers."""
+    current = _PROBE_DEADLINE.get()
+    effective = (
+        min(current, deadline_at)
+        if current is not None and deadline_at is not None
+        else (deadline_at if deadline_at is not None else current)
+    )
+    token = _PROBE_DEADLINE.set(effective)
+    try:
+        yield
+    finally:
+        _PROBE_DEADLINE.reset(token)
+
+
+def capped_timeout(base: float, *, cmd: Sequence[str] = ("git",)) -> float:
+    """Return *base* capped by any active ``probe_deadline_scope``; raise on expiry."""
+    limit = _PROBE_DEADLINE.get()
+    if limit is None:
+        return base
+    remaining = limit - time.monotonic()
+    if remaining <= 0.0:
+        raise subprocess.TimeoutExpired(list(cmd), 0.0)
+    return min(base, remaining)
 
 
 class ObservationUnavailable(subprocess.SubprocessError):
