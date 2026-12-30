@@ -1090,3 +1090,56 @@ def test_finalized_main_closed_wheel_compose_scopes_extraction_and_skips_sibling
     assert selected.closed_wheel_source is True
     assert engine._package_roots(selected.payload, closed_wheels=True) == (selected.payload,)
     assert len(engine._package_roots(selected.payload, closed_wheels=False)) == 2
+
+
+def test_parallel_release_verification_prioritizes_verification_error_over_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one parallel worker raises ReleaseInputsUnavailable before another fails
+    verification, the non-absence verification error must win and prevent exit-3 fallback."""
+    import threading
+    from artifact_source_build import PromotionArtifactError
+
+    commit, main_head = "a" * 40, "b" * 40
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    unavailable_finished = threading.Event()
+
+    index = {
+        "dev_head": "d" * 40,
+        "artifacts": [
+            {"plugin": "agent-worktrees", "version": "2.0.0", "filename": "aw.zip"},
+            {"plugin": "agent-bridge", "version": "3.0.0", "filename": "ab.zip"},
+        ],
+    }
+
+    def fake_compose(
+        _repo: Path, src_commit: str, mh: str | None, inputs: Path, **_kwargs: Any,
+    ) -> dict[str, Any]:
+        (inputs / "source").mkdir(parents=True)
+        return {
+            "schema": "copilot-extensions.install-source", "version": 1,
+            "kind": "main", "source_commit": src_commit, "source_tree": "c" * 40,
+            "main_head": mh, "projects": {},
+        }
+
+    def fake_read_artifact(
+        _release_dir: Path, *, component: str, **_kwargs: Any,
+    ) -> tuple[dict[str, Any], str]:
+        if component == "agent-worktrees":
+            unavailable_finished.set()
+            raise release.ReleaseInputsUnavailable("transient auth refusal")
+        unavailable_finished.wait(timeout=5.0)
+        raise PromotionArtifactError("tampered bundle attestation")
+
+    monkeypatch.setattr(discovery, "discover_promoted_source", lambda *_a, **_k: (index, {}))
+    monkeypatch.setattr(source, "compose", fake_compose)
+    monkeypatch.setattr(discovery, "read_selected_source_artifact", fake_read_artifact)
+
+    with pytest.raises(PromotionArtifactError, match="tampered bundle attestation"):
+        release.main([
+            "--checkout", str(checkout), "--commit", commit, "--main-head", main_head,
+            "--repository", "example/repository", "--output", str(tmp_path / "out"),
+            "--uv", str(tmp_path / "uv"), "--snapshots",
+            "--component", "agent-worktrees", "--component", "agent-bridge",
+        ])

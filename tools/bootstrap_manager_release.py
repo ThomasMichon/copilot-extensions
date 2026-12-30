@@ -350,10 +350,17 @@ def _populate_released_inputs(
         c, e, k, m, d = _verify(matched[0])
         verified[c] = (e, k, m, d)
     else:
+        errors: list[BaseException] = []
         with ThreadPoolExecutor(max_workers=min(_RELEASE_DOWNLOAD_WORKERS, len(matched))) as pool:
             for future in as_completed([pool.submit(_verify, item) for item in matched]):
-                c, e, k, m, d = future.result()
-                verified[c] = (e, k, m, d)
+                try:
+                    c, e, k, m, d = future.result()
+                    verified[c] = (e, k, m, d)
+                except BaseException as exc:
+                    errors.append(exc)
+        if errors:
+            fatal = [err for err in errors if not isinstance(err, ReleaseInputsUnavailable)]
+            raise fatal[0] if fatal else errors[0]
     _, _, payloads, identities = source._source_projects(tree, record, projects)
     for comp, _entry, standalone, key in matched:
         entry, _k, manifest, manifest_digest = verified[comp]
