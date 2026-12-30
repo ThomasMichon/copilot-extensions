@@ -800,3 +800,49 @@ def test_windows_cache_uses_owner_acl_without_dpapi_and_reads_legacy_dpapi(
         patch.setattr(gh_id, "_dpapi_unprotect", lambda blob: legacy_key if blob == b"fake-dpapi-blob" else b"")
         legacy = gh_id.load_cached_github_keyring()
         assert legacy == (active_kid, {active_kid: legacy_key})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows permissive parent directory ACL test")
+def test_windows_cache_born_private_under_permissive_parent_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from ctypes import wintypes as w
+
+    permissive_dir = tmp_path / "permissive-install"
+    permissive_dir.mkdir()
+    sid = gh_id._windows_token_user_sid()
+    advapi: Any = getattr(ctypes, "WinDLL")("advapi32", use_last_error=True)
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD)]
+    convert.restype = w.BOOL
+    apply_sec = advapi.SetFileSecurityW
+    apply_sec.argtypes = [w.LPCWSTR, w.DWORD, w.LPVOID]
+    apply_sec.restype = w.BOOL
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    descriptor = w.LPVOID()
+    # Grant BUILTIN\Users inheritable read on parent dir to verify cache is born protected.
+    sddl = f"D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)"
+    assert convert(sddl, 1, ctypes.byref(descriptor), None)
+    try:
+        assert apply_sec(
+            str(permissive_dir),
+            gh_id._DACL_SECURITY_INFORMATION | gh_id._PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    finally:
+        kernel.LocalFree(descriptor)
+
+    monkeypatch.setattr(cfg, "install_dir", lambda: permissive_dir)
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(gh_id, "_github_env", lambda repo, host: {})
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+
+    created = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    gh_id._verify_windows_private_file(gh_id.cache_path())
+    loaded = gh_id.load_cached_github_keyring()
+    assert loaded is not None and loaded[0] == created["active_kid"]

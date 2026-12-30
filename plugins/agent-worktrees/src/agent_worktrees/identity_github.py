@@ -361,7 +361,7 @@ def _protect_windows_private_file(path: Path) -> None:
             | _PROTECTED_DACL_SECURITY_INFORMATION
         )
         if not apply_sec(str(path), owner_dacl, descriptor):
-            if ctypes.get_last_error() != 5:
+            if getattr(ctypes, "get_last_error")() != 5:
                 raise IdentityGitHubError(
                     "failed to apply Windows owner-only DACL to identity cache",
                 )
@@ -374,6 +374,76 @@ def _protect_windows_private_file(path: Path) -> None:
                 raise IdentityGitHubError("failed to pin Windows owner SID on identity cache")
     finally:
         kernel.LocalFree(descriptor)
+
+
+def _write_windows_private_temp_file(tmp: Path, data: bytes) -> None:
+    """Create ``tmp`` on Windows with a protected owner/SYSTEM DACL before writing any bytes."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", w.DWORD),
+            ("lpSecurityDescriptor", w.LPVOID),
+            ("bInheritHandle", w.BOOL),
+        ]
+
+    advapi: Any = getattr(ctypes, "WinDLL")("advapi32", use_last_error=True)
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [
+        w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD),
+    ]
+    convert.restype = w.BOOL
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    kernel.CreateFileW.argtypes = [
+        w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(_SecurityAttributes),
+        w.DWORD, w.DWORD, w.HANDLE,
+    ]
+    kernel.CreateFileW.restype = w.HANDLE
+    kernel.WriteFile.argtypes = [
+        w.HANDLE, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD), ctypes.c_void_p,
+    ]
+    kernel.WriteFile.restype = w.BOOL
+    kernel.FlushFileBuffers.argtypes = [w.HANDLE]
+    kernel.FlushFileBuffers.restype = w.BOOL
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+
+    sid = _windows_token_user_sid()
+    # Apply protected DACL at creation time (dwShareMode=0) so no other account can
+    # ever open a handle before keys are written, even under a permissive parent dir.
+    dacl_sddl = f"D:P(A;;FA;;;{sid})(A;;FA;;;SY)"
+    descriptor = w.LPVOID()
+    if not convert(dacl_sddl, 1, ctypes.byref(descriptor), None):
+        raise IdentityGitHubError("failed to build Windows creation DACL for identity cache")
+    invalid_handle = w.HANDLE(-1).value
+    handle = invalid_handle
+    try:
+        attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
+        generic_write = 0x40000000
+        create_new = 1
+        file_attr_normal = 0x80
+        handle = kernel.CreateFileW(
+            str(tmp), generic_write, 0, ctypes.byref(attrs),
+            create_new, file_attr_normal, None,
+        )
+        if handle == invalid_handle:
+            raise IdentityGitHubError("failed to create private Windows identity cache temp file")
+        written = w.DWORD()
+        buf = ctypes.create_string_buffer(data, len(data))
+        if not kernel.WriteFile(handle, buf, len(data), ctypes.byref(written), None) or (
+            written.value != len(data)
+        ):
+            raise IdentityGitHubError("failed to write private Windows identity cache temp file")
+        if not kernel.FlushFileBuffers(handle):
+            raise IdentityGitHubError("failed to flush private Windows identity cache temp file")
+    finally:
+        if handle != invalid_handle:
+            kernel.CloseHandle(handle)
+        kernel.LocalFree(descriptor)
+    _protect_windows_private_file(tmp)
 
 
 def _verify_windows_private_sddl(raw: str, sid: str) -> None:
@@ -466,18 +536,18 @@ def write_protected_cache(
     target = cache_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".identity-github-cache-{secrets.token_hex(6)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(tmp, flags, 0o600)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(encoded)
-            stream.flush()
-            os.fsync(stream.fileno())
         if os.name == "nt":
-            _protect_windows_private_file(tmp)
+            _write_windows_private_temp_file(tmp, encoded)
         else:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp, flags, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.chmod(tmp, 0o600)
         os.replace(tmp, target)
         if os.name == "nt":
