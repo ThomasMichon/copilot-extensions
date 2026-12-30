@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import breadcrumb, process_exit, routing
-from .cutover_lock import CutoverLock, lock_path
+from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
 from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
@@ -194,11 +194,14 @@ def _release_matched_request(
     selected: SelectedService, request: _Request, peer: PeerIdentity, invocation: str,
 ) -> None:
     claim = selected.stage / "claim.json"
+    ready = selected.stage / "readback-ready"
     if (
         _read_request(selected) != request or _read_private(claim) != _claim_data(request, peer, invocation)
-        or {entry.name for entry in selected.stage.iterdir()} != {"request.json", "claim.json"}
+        or _read_private(ready) != {"id": request.id}
+        or {entry.name for entry in selected.stage.iterdir()} != {"request.json", "claim.json", ready.name}
     ):
         raise NativePreparationError("native preparation request changed before settlement")
+    ready.unlink()
     claim.unlink()
     _request_path(selected).unlink()
     selected.stage.rmdir()
@@ -255,6 +258,8 @@ def serve_requested_preparation(
             standby.listen(1)
             fd, inode = standby.fileno(), os.fstat(standby.fileno()).st_ino
             with closing(UnixListener(selected.stage / "readback.sock")) as receiver:
+                # The socket pathname itself appears before listen has succeeded.
+                _write_new(selected.stage / "readback-ready", {"id": request.id})
                 with closing(receiver.accept(deadline, expected=request.owner)) as channel:
                     _verify_predecessor(selected, request)
                     write_frame(channel, {
@@ -287,11 +292,15 @@ def prepare_native_unit(
     from .private_unix import connect
 
     if (
-        sys.platform != "linux" or not lease.held or lease.path != lock_path(selected.routing_root)
+        sys.platform != "linux" or lease.path != lock_path(selected.routing_root)
         or type(port) is not int or not 0 < port < 65536 or port == predecessor.port
         or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 120
     ):
         raise NativePreparationError("exact cutover authority and bounded native preparation are required")
+    try:
+        lease.require_owned()
+    except CutoverBorrowError as error:
+        raise NativePreparationError("exact cutover authority belongs to another execution") from error
     inspect = read_unit if read_unit is not None else read_native_unit
     birth = process_start_time(os.getpid())
     if birth is None:
@@ -309,6 +318,7 @@ def prepare_native_unit(
     if initial.active_state != "inactive" or initial.sub_state != "dead" or initial.main_pid != 0:
         raise NativePreparationError("selected native service is not independently inactive")
     try:
+        lease.require_owned()
         selected.stage.mkdir(mode=0o700)
         _write_new(_request_path(selected), request.wire(selected))
         _verify_predecessor(selected, request)
@@ -316,9 +326,10 @@ def prepare_native_unit(
             raise NativePreparationError("selected native service changed before preparation start")
         # A failed or uncertain start retains the request. Never replay it or
         # remove the fence while the native manager may still execute it.
+        lease.require_owned()
         start_selected(selected.unit, deadline.remaining())
         address = selected.stage / "readback.sock"
-        while not os.path.lexists(address):
+        while not os.path.lexists(selected.stage / "readback-ready"):
             time.sleep(deadline.wait_slice())
         unit = inspect(selected.unit, deadline.remaining())
         selected.verify_unit(unit)
@@ -338,14 +349,16 @@ def prepare_native_unit(
                 inode = _listener(peer, reply.get("fd"), reply.get("inode"), request.port)
                 if inspect(selected.unit, deadline.remaining()) != unit or unit.peer() != peer:
                     raise NativePreparationError("selected native invocation changed during readback")
+                lease.require_owned()
                 _verify_predecessor(selected, request)
                 write_frame(channel, {"operation": "release-preparation", "id": request.id}, deadline)
                 if read_frame(channel, deadline) != {"released": request.id}:
                     raise NativePreparationError("native preparation release is unconfirmed")
             if not process.wait(deadline.remaining()):
                 raise NativePreparationError("native standby exit is unconfirmed")
+        lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit.invocation)
         return Preparation(request.id, predecessor, port, peer, unit.name, unit.invocation, inode)
-    except (OSError, ValueError, PrivateIPCError, routing.ActivePublicationRefused):
+    except (OSError, ValueError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None

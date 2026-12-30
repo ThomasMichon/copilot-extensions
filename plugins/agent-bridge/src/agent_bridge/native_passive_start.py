@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from zdd.native_passive import SelectedService, preparation_pending, serve_requested_preparation
-from zdd.native_passive_unit import NativePreparationError
+from zdd.native_passive_unit import NativePreparationError, refuse_entry
 
 from . import __version__
 from .boot_enrollment import _selected_launcher
@@ -27,4 +27,4 @@ def run_if_pending() -> bool:
         return True
     except (OSError, ValueError, NativePreparationError):
         print("agent-bridge: native passive preparation refused; ordinary startup withheld", file=sys.stderr)
-        return True
+        refuse_entry(root, systemd_unit_name(root))

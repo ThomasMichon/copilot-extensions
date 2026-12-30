@@ -22,6 +22,7 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool,
 ) -> None:
     (tmp_path / ".native-passive").mkdir(mode=0o700)
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
     monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
     monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path)
     monkeypatch.setattr(
@@ -33,7 +34,12 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     create_app = Mock(side_effect=AssertionError("preparation must never open the application"))
     monkeypatch.setattr("agent_bridge.app.create_app", create_app)
-    service_start_cli._run_start(Namespace())
+    if refusal:
+        with pytest.raises(SystemExit) as result:
+            service_start_cli._run_start(Namespace())
+        assert result.value.code == 78
+    else:
+        service_start_cli._run_start(Namespace())
     create_app.assert_not_called()
     prepare.assert_called_once_with(SelectedService(
         tmp_path, tmp_path, systemd_unit_name(tmp_path), __version__,

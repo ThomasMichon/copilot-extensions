@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -21,7 +25,7 @@ from zdd.private_protocol import PeerIdentity
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux passive preparation")
 
 _CHILD = """
-import os, sys
+import os, socket, sys, time
 from pathlib import Path
 from zdd import diagnostics, native_passive
 from zdd.native_passive_unit import NativeUnit
@@ -38,6 +42,13 @@ def inspect(name, timeout):
         name, "active", "running", os.getpid(), "/" + name, "1" * 32,
         root / name, root,
     )
+if unit == "agent-bridge.service":
+    listen = socket.socket.listen
+    def delayed_listen(sock, backlog=0):
+        if sock.family == socket.AF_UNIX:
+            time.sleep(.4)
+        listen(sock, backlog)
+    socket.socket.listen = delayed_listen
 assert native_passive.serve_requested_preparation(selected, read_unit=inspect)
 """
 
@@ -93,6 +104,12 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 [sys.executable, "-c", _CHILD, str(root), unit],
                 env={**os.environ, "INVOCATION_ID": "1" * 32},
             )
+            if unit == "agent-bridge.service":
+                deadline = time.monotonic() + min(timeout, 2)
+                while not (selected.stage / "readback.sock").exists():
+                    assert time.monotonic() < deadline and child.poll() is None
+                    time.sleep(.005)
+                assert not (selected.stage / "readback-ready").exists()
 
         try:
             with CutoverLock(root) as lease:
@@ -162,3 +179,45 @@ def test_native_unit_matches_the_original_pid_and_full_cgroup(
     else:
         with pytest.raises(NativePreparationError, match="outside"):
             sample.peer()
+
+
+def test_sibling_thread_cannot_use_cutover_lease_to_prepare(short_root: Path) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "1.2.3")
+
+    def forbidden(*args: object) -> NoReturn:
+        raise AssertionError("foreign lease must refuse before reading or starting the unit")
+
+    with CutoverLock(root) as lease, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(
+            native_passive.prepare_native_unit, selected, old, 9102, lease=lease,
+            verify_definition=selected.verify_unit, start_selected=forbidden, timeout=5,
+            read_unit=forbidden,
+        )
+        with pytest.raises(NativePreparationError, match="another execution"):
+            result.result(timeout=3)
+    assert not selected.stage.exists()
+
+
+def test_exact_native_refusal_exits_as_a_nonrestarting_signal(short_root: Path) -> None:
+    code = """
+import os, sys
+from pathlib import Path
+from zdd import diagnostics, native_passive_unit as native
+from zdd.private_protocol import PeerIdentity
+
+root = Path(sys.argv[1])
+native.NativeUnit.peer = lambda self: PeerIdentity(
+    self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
+)
+native.read_native_unit = lambda name, timeout: native.NativeUnit(
+    name, "active", "running", os.getpid(), "/" + name, "1" * 32, root / name, root,
+)
+native.refuse_entry(root, "agent-bridge.service")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(short_root)],
+        env={**os.environ, "INVOCATION_ID": "1" * 32}, timeout=5, check=False,
+    )
+    assert result.returncode == -signal.SIGTERM
