@@ -4,12 +4,12 @@ from __future__ import annotations
 import configparser
 from fnmatch import fnmatchcase
 import hashlib
-import io
 import json
 import os
 import re
 import stat
 import sys
+import tempfile
 import zipfile
 from collections.abc import Mapping
 from email.message import Message
@@ -148,23 +148,23 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
                 validate_source_binding(manifest, candidate_root)
             for wheel in wheels:
                 digest = hashlib.sha256()
-                archive = io.BytesIO()
-                with bundle.open(wheel["filename"]) as stream:
-                    for chunk in iter(lambda: stream.read(1 << 20), b""):
-                        digest.update(chunk)
-                        archive.write(chunk)
-                if f"sha256:{digest.hexdigest()}" != wheel["sha256"]:
-                    raise PromotionArtifactError(f"{path.name}: wheel digest mismatch")
-                archive.seek(0)
-                validate_wheel(
-                    archive, wheel,
-                    source_dir=candidate_root / wheel["source"] if candidate_root is not None else None,
-                    component=(
-                        next((key for key, source in COMPONENTS.items() if source == wheel["source"]), None)
-                        if core else entry.get("component") if wheel["role"] == primary_role else None
-                    ),
-                    candidate_root=candidate_root,
-                )
+                with tempfile.SpooledTemporaryFile(max_size=32 << 20) as archive:
+                    with bundle.open(wheel["filename"]) as stream:
+                        for chunk in iter(lambda: stream.read(1 << 20), b""):
+                            digest.update(chunk)
+                            archive.write(chunk)
+                    if f"sha256:{digest.hexdigest()}" != wheel["sha256"]:
+                        raise PromotionArtifactError(f"{path.name}: wheel digest mismatch")
+                    archive.seek(0)
+                    validate_wheel(
+                        cast(BinaryIO, archive), wheel,
+                        source_dir=candidate_root / wheel["source"] if candidate_root is not None else None,
+                        component=(
+                            next((key for key, source in COMPONENTS.items() if source == wheel["source"]), None)
+                            if core else entry.get("component") if wheel["role"] == primary_role else None
+                        ),
+                        candidate_root=candidate_root,
+                    )
             return cast(dict[str, Any], manifest)
     except (
         OSError, UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile,
