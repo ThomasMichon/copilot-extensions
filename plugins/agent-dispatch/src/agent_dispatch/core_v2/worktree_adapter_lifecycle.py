@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import subprocess
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -263,6 +264,9 @@ class _WorktreesLifecycleMixin:
                     found_entry = entry
             if found_entry is None:
                 return "unknown", None
+            hyd_state = str(found_entry.get("hydration_state") or found_entry.get("hydration") or "").lower()
+            if hyd_state == "dehydrated":
+                self._path_map[(project, worktree_id)] = None
             has_pair_metadata = any(
                 bool(found_entry.get(k)) for k in ("pair_id", "pair_role", "pair_kind", "pair_ref")
             )
@@ -394,17 +398,9 @@ class _WorktreesLifecycleMixin:
             if rem_run is not None and rem_run <= 0.0:
                 return False
             return self._run_rehydrate(project, worktree_id, paired=True, timeout_budget_s=rem_run)
-        # Fallback for older runtimes without ``rehydrate --paired``: restore primary + verified
-        # sibling, preserve resume for already-hydrated paired workspaces on legacy runtimes
-        # that omit pair_ref/local_pair, and fail closed whenever hydration is unresolved.
-        rem_main = _remaining()
-        if rem_main is not None and rem_main <= 0.0:
-            return False
-        main_ok, restored_primary = self._run_rehydrate_status(
-            project, worktree_id, paired=False, timeout_budget_s=rem_main,
-        )
-        if not main_ok:
-            return False
+        # Fallback for older runtimes without ``rehydrate --paired``: inspect pair status BEFORE
+        # calling ``rehydrate`` so a dehydrated paired harness on a rolled-back runtime is NEVER
+        # partially restored without its sibling (preserving the obligation across retries/restarts).
         rem_pair = _remaining()
         if rem_pair is not None and rem_pair <= 0.0:
             return False
@@ -412,14 +408,41 @@ class _WorktreesLifecycleMixin:
             project, worktree_id, timeout_budget_s=rem_pair,
         )
         if pair_status == "unpaired":
-            return True
-        if (
-            pair_status == "legacy_pair_unexported"
-            and not restored_primary
-            and not caps.get("automatic_paired_dehydrate")
-        ):
+            rem_main = _remaining()
+            if rem_main is not None and rem_main <= 0.0:
+                return False
+            return self._run_rehydrate(project, worktree_id, paired=False, timeout_budget_s=rem_main)
+        if pair_status == "legacy_pair_unexported":
+            unresolved: set[tuple[str, str]] = getattr(self, "_unresolved_pair_rehydrate", set())
+            self._unresolved_pair_rehydrate = unresolved
+            if (
+                (project, worktree_id) in unresolved
+                or caps.get("automatic_paired_dehydrate")
+            ):
+                return False
+            wt_path = self._path_map.get((project, worktree_id))
+            if not wt_path or not Path(wt_path).is_dir():
+                # Checkout is absent/dehydrated on a legacy runtime that cannot resolve its
+                # paired sibling: refuse WITHOUT restoring the harness alone so retries and
+                # restarts keep requiring full paired restoration.
+                return False
+            rem_main = _remaining()
+            if rem_main is not None and rem_main <= 0.0:
+                return False
+            main_ok, restored_primary = self._run_rehydrate_status(
+                project, worktree_id, paired=False, timeout_budget_s=rem_main,
+            )
+            if not main_ok or restored_primary:
+                if restored_primary:
+                    unresolved.add((project, worktree_id))
+                return False
             return True
         if pair_status != "paired" or sibling is None:
+            return False
+        rem_main = _remaining()
+        if rem_main is not None and rem_main <= 0.0:
+            return False
+        if not self._run_rehydrate(project, worktree_id, paired=False, timeout_budget_s=rem_main):
             return False
         rem_sib = _remaining()
         if rem_sib is not None and rem_sib <= 0.0:

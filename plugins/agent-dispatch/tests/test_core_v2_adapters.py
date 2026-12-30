@@ -2002,8 +2002,11 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
     bin_path = tmp_path / "fake-aw.bin"
     bin_path.write_text("v1", encoding="utf-8")
     runtime_upgraded = [False]
+    wt_upg_dir = tmp_path / "wt-upg-checkout"
+    wt_upg_dir.mkdir()
     wt_upg_dehydrated = [False]
     finalized: list[tuple[str, str]] = []
+    rehydrate_calls: list[str] = []
 
     def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
         cmd = list(argv)
@@ -2073,14 +2076,15 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
                     "worktrees": [
                         {
                             "id": "wt-upg",
-                            "path": "/tmp/wt-upg",
+                            "path": str(wt_upg_dir),
                             "pair_id": "wt-upg",
                             "pair_role": "harness",
                             "pair_kind": "worktree",
+                            **({"hydration_state": "dehydrated"} if wt_upg_dehydrated[0] else {}),
                         },
                         {
                             "id": "wt-legacy-unpaired",
-                            "path": "/tmp/wt-legacy-unpaired",
+                            "path": str(tmp_path / "wt-legacy-unpaired"),
                         },
                     ],
                 }),
@@ -2095,6 +2099,7 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
             )
         if "rehydrate" in cmd:
             wt_id = cmd[cmd.index("rehydrate") + 1]
+            rehydrate_calls.append(wt_id)
             if wt_id == "wt-upg" and not wt_upg_dehydrated[0]:
                 return subprocess.CompletedProcess(
                     cmd, 1, json.dumps({"code": "not-dehydrated", "complete": False}), "",
@@ -2123,8 +2128,13 @@ def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_miss
     assert finalized == []
     wt_upg_dehydrated[0] = False
     assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is True
+    # When dehydrated on a rolled-back legacy runtime, rehydrate_workspace refuses BEFORE
+    # restoring the harness alone, so retries and restarts STILL refuse until upgraded!
     wt_upg_dehydrated[0] = True
+    rehydrate_calls.clear()
     assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is False
+    assert auth.rehydrate_workspace("wt-upg", task_id="t1", repo="my-project") is False
+    assert rehydrate_calls == []
     assert auth.rehydrate_workspace("wt-legacy-unpaired", task_id="t-unp", repo="my-project") is True
     no_pair_auth = WorktreesWorkspaceAuthority(
         launch_prefix=[str(bin_path)], runner=_runner, no_pair=True,

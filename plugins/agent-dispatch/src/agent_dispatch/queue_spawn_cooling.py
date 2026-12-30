@@ -191,14 +191,8 @@ class SpawnCoolingMixin:
                 or row["release_requested"] or row["conversation_retired"]
                 or not (
                     state == SpawnState.SPAWNED and task.status == Status.SUSPENDED
-                    or state == SpawnState.COLD and (
-                        task.status == Status.SUSPENDED
-                        or (
-                            task.status == Status.QUEUED
-                            and task.owner is None
-                            and task.owner_session_id is None
-                        )
-                    )
+                    or state == SpawnState.COLD and task.status == Status.QUEUED
+                    and task.owner is None and task.owner_session_id is None
                 )
             ):
                 raise TaskError("dormant startup changed or remains incomplete")
