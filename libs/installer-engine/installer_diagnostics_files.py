@@ -91,12 +91,12 @@ class WindowsPrivacy:
 
     def descriptor(self) -> ctypes.c_void_p:
         c, w = self.c, self.w
-        desc = w.LPVOID()
+        d = w.LPVOID()
         if not self.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            f"O:{self.account}D:P(A;OICI;FA;;;{self.account})", 1, c.byref(desc), None,
+            f"O:{self.account}D:P(A;OICI;FA;;;{self.account})", 1, c.byref(d), None,
         ):
             raise self._err()
-        return cast("ctypes.c_void_p", desc)
+        return cast("ctypes.c_void_p", d)
 
     def validate(self, handle: int, directory: bool) -> None:
         c, w, s, k = self.c, self.w, self.security, self.kernel
@@ -130,21 +130,20 @@ class WindowsPrivacy:
             k.LocalFree(desc)
 
     def mkdir(self, path: PathInput) -> None:
-        c, k = self.c, self.kernel
-        desc = self.descriptor()
+        c, k, d = self.c, self.kernel, self.descriptor()
         try:
-            attr = self.Attributes(c.sizeof(self.Attributes), desc, False)
-            if not k.CreateDirectoryW(_native(path), c.byref(attr)) and c.get_last_error() != 183:
+            a = self.Attributes(c.sizeof(self.Attributes), d, False)
+            if not k.CreateDirectoryW(_native(path), c.byref(a)) and c.get_last_error() != 183:
                 raise self._err()
         finally:
-            k.LocalFree(desc)
-        handle = k.CreateFileW(_native(path), 0x20000, 7, None, 3, 0x2200000, None)
-        if handle == c.c_void_p(-1).value:
+            k.LocalFree(d)
+        h = k.CreateFileW(_native(path), 0x20000, 7, None, 3, 0x2200000, None)
+        if h == c.c_void_p(-1).value:
             raise self._err()
         try:
-            self.validate(handle, True)
+            self.validate(h, True)
         finally:
-            k.CloseHandle(handle)
+            k.CloseHandle(h)
 
     def open(self, path: PathInput, create: bool) -> int:
         import msvcrt
@@ -301,7 +300,7 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         urls: list[str] = []
 
         def _stash(m: re.Match[str]) -> str:
-            urls.append(m.group(0))
+            urls.append(m.group(0).partition("?")[0].partition("#")[0])
             return f"\x01{len(urls) - 1}\x01"
 
         clean = _HTTP_URL.sub(_stash, _CTRL.sub(" ", s))

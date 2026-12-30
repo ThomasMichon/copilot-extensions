@@ -407,7 +407,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('install progress\\n' * 400)\n"
         f"sys.stderr.write({markers!r})\n"
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
-        "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", \"\\\\Users\\\\Example\\\\private\", \\'../private-project/config.json\\', and \"/operator-private\" (https://example.com/a/b)\\n')\n"
+        "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", \"\\\\Users\\\\Example\\\\private\", \\'../private-project/config.json\\', and \"/operator-private\" (https://example.com/a/b?sig=synthetic-sig&token=synthetic-tok#frag)\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
         "sys.stderr.write('Probe3: C:/Work/private/f\\n')\n"
@@ -474,6 +474,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     )
     assert expected_msg in diagnostic
     assert "synthetic-secret" not in diagnostic
+    assert "synthetic-sig" not in diagnostic
+    assert "synthetic-tok" not in diagnostic
+    assert "#frag" not in diagnostic
     assert "Alice Smith" not in diagnostic
     assert "O'Neil" not in diagnostic
     assert "Neil" not in diagnostic
