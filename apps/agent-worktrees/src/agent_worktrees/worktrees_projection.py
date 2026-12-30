@@ -49,7 +49,7 @@ picker_hidden agent_bound bound_agent dispatch_attempt active_effort charter fol
 sparse_mode sparse_paths
 summary status_note_at activity activity_at caller_worktree controller_revision
 controllers controller_findings reciprocal_relation owner_ref pair_id pair_role
-pair_kind current_profile_assignment state ahead behind dirty current_branch
+pair_ref pair_kind current_profile_assignment state ahead behind dirty current_branch
 branch_drift cleanup_bucket closure ff_eligible mux_session mux_clients
 mux_attached turn_count session_head_mismatch session_head_mismatch_scanned_id
 live_session_ids session_lock_live session_lock_stale stale_lock_pids
