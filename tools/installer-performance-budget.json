@@ -2,25 +2,25 @@
   "baselines": {
     "application_resources": {
       "agent_worktrees": {
-        "bytes": 11032061,
+        "bytes": 10054203,
         "duplicate_py_names": 63,
-        "files": 433,
+        "files": 431,
         "max_duplicate_copies": 3,
-        "py_files": 331
+        "py_files": 330
       },
       "worktree_manager": {
-        "bytes": 14128725,
+        "bytes": 12167512,
         "duplicate_py_names": 211,
-        "files": 642,
-        "max_duplicate_copies": 5,
-        "py_files": 585
+        "files": 638,
+        "max_duplicate_copies": 4,
+        "py_files": 583
       }
     },
     "plugin_scripts": {
-      "max_plugin_scripts_py_files": 408,
-      "total_scripts_bytes": 27340100,
-      "total_scripts_py_files": 1291,
-      "vendored_installer_engine_copies": 13
+      "max_plugin_scripts_py_files": 124,
+      "total_scripts_bytes": 23368291,
+      "total_scripts_py_files": 1007,
+      "vendored_installer_engine_copies": 12
     }
   },
   "schema": "copilot-extensions.installer-performance-budget/v1",
