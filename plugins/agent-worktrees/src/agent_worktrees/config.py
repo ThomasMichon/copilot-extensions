@@ -636,6 +636,7 @@ class Config:
     ThomasMichon/copilot-extensions#3296."""
     copilot_identity_switch_enabled: bool = False
     """Master switch for :mod:`copilot_identity`; default false, config-file based. See docs/config-reference.md."""
+    update_parallelism: int = config_acquisition.DEFAULT_UPDATE_PARALLELISM
     checkout_free_pr: dict[str, PRConfig] = field(default_factory=dict, kw_only=True)
     explicit_pr_target: RepoConfig | None = field(default=None, kw_only=True, repr=False)
     ordinary_provenance: dict[str, Any] = field(default_factory=dict, kw_only=True)
@@ -1165,14 +1166,9 @@ def _load_config_uncached(
         headless=bool(ordinary.get("headless", False)),
         auto_fast_forward=bool(ordinary.get("auto_fast_forward", True)),
         agenda_default=parse_agenda_default(ordinary.get("agendas")),
-        default_copilot_account=str(
-            machine_raw.get(
-                "default_copilot_account",
-                global_raw.get("default_copilot_account", ""),
-            )
-            or ""
-        ),
+        default_copilot_account=str(machine_raw.get("default_copilot_account", global_raw.get("default_copilot_account", "")) or ""),
         copilot_identity_switch_enabled=bool(machine_raw.get("copilot_identity_switch_enabled", global_raw.get("copilot_identity_switch_enabled", False))),
+        update_parallelism=config_acquisition.parse_update_parallelism(machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))),
     )
     config = config_acquisition.owner_call(
         config_acquisition.execution_config, config_acquisition.EXECUTION_CONFIG_OWNER,

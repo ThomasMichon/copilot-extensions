@@ -202,8 +202,16 @@ capacity-exhausted polls. Once a scope's `pending` marker has aged at least
 `stale_pending_cooldown_seconds` past `observed_at` (never under a backward
 clock), the atomic transition:
 - records the unresolved fence in `recoveries` with `disposition: "outcome-unknown"`
-  (selecting metadata version 2, never evicting past `MAX_RECOVERIES` (64), and
-  failing closed once recovery capacity is exhausted),
+  (selecting metadata version 2; when the active ledger reaches
+  `MAX_RECOVERIES` (64), automatically archives the full active ledger into the
+  next immutable generation file outside the shared replay lock before
+  recording the new receipt. Once `MAX_ARCHIVE_GENERATIONS` (64) archived
+  generations exist, advances a bounded sliding window of the newest
+  `MAX_ARCHIVE_GENERATIONS` committed generations in `watch-replay.json` and
+  prunes superseded older archive files only after commit, so neither active
+  ledger capacity nor archive capacity ever requires manual intervention;
+  missing or tampered committed archives in the retained window still fail
+  closed),
 - never shortens existing `primary_until`/`secondary_until` holds or refunds
   external request allowances, and
 - sets an explicit conservative `secondary_until` backoff window (60 seconds by
@@ -214,11 +222,15 @@ Repeated interrupted or ambiguous sends can consume all 64 active receipts.
 Proven-unsent results do not consume a receipt. New native query admissions
 reserve the remaining receipt headroom for existing pending scopes in the same
 replay transaction. This does not gate independent scalar reads. At capacity,
-an idle ledger can still admit one query; if its outcome is unknown, the exact
-pending fence remains available to the stopped-owner recovery API below. Other
-scopes cannot create more pending fences while the full ledger holds that query.
-This refusal launches no native query, changes no receipt or cooldown, and has
-no promised retry time. It does not automatically archive or settle anything.
+an idle ledger can still admit one query; other scopes cannot create more
+pending fences while the full active ledger holds that query. Competing-scope
+refusal launches no native query, changes no receipt or cooldown, and has no
+promised retry time. Once the pending query itself ages past
+`stale_pending_cooldown_seconds`, automatic stale-pending recovery archives the
+full active ledger into the next monotonically numbered immutable generation
+(sliding the `MAX_ARCHIVE_GENERATIONS` window and pruning superseded older
+files post-commit when full), freeing active receipt slots after the
+post-recovery backoff without manual intervention.
 
 ## Explicit owner recovery API
 

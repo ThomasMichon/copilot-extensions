@@ -154,6 +154,10 @@ def adopt(
         return {"status": "adopted"}
 
 
+class _NeedsArchiveRecovery(Exception):
+    """Internal sentinel to exit the replay lock before archiving a full ledger."""
+
+
 class BatchAdmission:
     """An interrupted/undecodable query remains unresolved, never an expired lease."""
 
@@ -263,10 +267,10 @@ class BatchAdmission:
                         recovery_slots_remaining,
                         stale_pending_eligible,
                     )
-                    if not recovery_slots_remaining(state):
-                        return BatchDeferral("native-admission-recovery-capacity")
                     stale = stale_pending_eligible(document, key, now, cooldown_seconds=cooldown)
                     if stale is not None:
+                        if not recovery_slots_remaining(state):
+                            raise _NeedsArchiveRecovery
                         recovered_at = now
                         apply_stale_pending_recovery(document, key, stale, now)
                 if row["pending"] is not None:
@@ -304,9 +308,31 @@ class BatchAdmission:
 
         try:
             return self.store._review_transaction(
-                reserve_and_commit, expires_at=expires_at, checkpoint=admitted, persist=False, staged=True,
+                reserve_and_commit, expires_at=expires_at, checkpoint=admitted,
+                persist=False, staged=True,
                 before_replace=admitted if cooldown is not None else None,
             )
+        except _NeedsArchiveRecovery:
+            if cooldown is None:
+                return BatchDeferral("native-admission-pending")
+            from .snapshot_batch_recovery import (
+                DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
+                recover_stale_pending,
+            )
+            recovered = recover_stale_pending(
+                self.store, key, cooldown_seconds=cooldown,
+                expires_at=expires_at, checkpoint=admitted,
+            )
+            if recovered is None:
+                return BatchDeferral("native-admission-pending")
+            prior_backoff = max(recovered["primary_until"], recovered["secondary_until"])
+            recovery_until = recovered["recorded_at"] + DEFAULT_STALE_PENDING_BACKOFF_SECONDS
+            backoff_until = max(prior_backoff, recovery_until)
+            if self.store.clock() < backoff_until:
+                if recovery_until > prior_backoff:
+                    return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
+                return BatchDeferral("provider_retry_after_cooldown", backoff_until)
+            return BatchDeferral("native-admission-pending")
         except NativeCommandNotStarted:
             if reserved is not None:
                 self.cancel_prelaunch(key, reserved, expires_at=expires_at, checkpoint=checkpoint)
