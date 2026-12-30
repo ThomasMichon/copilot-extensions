@@ -377,6 +377,31 @@ def test_sync_main_marketplace_stages_archive_before_acquiring_exclusive_lock(
     assert events == ["archive", "lock_enter", "lock_exit"]
 
 
+def test_sync_main_marketplace_in_place_avoids_staging_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+
+    def fail_extract(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("in-place sync must not extract archive to a staging directory")
+
+    monkeypatch.setattr(main_marketplace, "_safe_extract_tar", fail_extract)
+    target2 = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2),
+        suite_root=suite_root,
+    )
+    assert target2 == target
+    assert json.loads((target2 / "plugins" / "agent-roles" / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.8.3-dev1"
+    assert not list(suite_root.glob(".main-marketplace-staging-*"))
+
+
 def test_sync_main_marketplace_from_checkout_resolves_tree_and_validates(
     tmp_path: Path,
 ) -> None:

@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -359,60 +360,45 @@ _PAYLOAD_IGNORE_DIR_NAMES = {
 _PAYLOAD_IGNORE_SUFFIXES = (".pyc", ".pyo")
 
 
-def directory_content_hash(d: Path) -> str:
-    """A hex digest over every regular file's relative path and content
-    under ``d`` (skipping VCS/cache/build-artifact noise), sorted so
-    traversal order never affects the result. This hashes the actual
-    working tree -- never `git HEAD` -- because promotion builds from a
-    scratch tree already mutated by version bumps and materialization: the
-    bytes a build actually consumes can differ from `HEAD` even when both
-    nominally describe the same commit, and the payload hash must track
-    what was really built. Must be called BEFORE building anything from
-    ``d`` -- a build backend (even one invoked with build isolation) can
-    leave residue inside the source tree itself (e.g. a `*.egg-info`
-    directory setuptools' `build_meta` creates alongside the sources), and
-    hashing after the fact would fold build output into the identity of
-    the very input that produced it."""
+def directory_content_hash(
+    d: Path, *, _digest_out: dict[str, tuple[tuple[int, int, int, int], str]] | None = None,
+) -> str:
+    """Hex digest over regular files under ``d`` (skipping VCS/cache/build noise), pre-build."""
     entries: list[tuple[str, str]] = []
-    for p in sorted(d.rglob("*")):
-        if ".test-runs" in p.relative_to(d).parts:
-            continue
-        if not p.is_file():
-            continue
-        rel_parts = p.relative_to(d).parts
-        if any(part in _PAYLOAD_IGNORE_DIR_NAMES for part in rel_parts[:-1]):
-            continue
-        if any(part.endswith(".egg-info") for part in rel_parts):
-            # A build backend (setuptools' build_meta in particular) can
-            # leave a `*.egg-info` directory inside the source tree even
-            # for an isolated wheel build -- unlike `_PAYLOAD_IGNORE_DIR_NAMES`'
-            # fixed names, its own directory name varies per-package (e.g.
-            # `demo.egg-info`), so it must be matched by suffix, not exact
-            # name. Without this, a build left behind from one invocation
-            # changes the NEXT invocation's "pre-build" payload hash for
-            # otherwise-unchanged source (mirrors `uv_editable_ref._file_hashes`'s
-            # own identical exclusion).
-            continue
-        if p.suffix in _PAYLOAD_IGNORE_SUFFIXES:
-            continue
-        rel = p.relative_to(d).as_posix()
-        entries.append((rel, hashlib.sha256(p.read_bytes()).hexdigest()))
-    flattened = [field for pair in sorted(entries) for field in pair]
-    return _hash_fields(*flattened)
+    local: dict[str, tuple[tuple[int, int, int, int], str]] | None = {} if _digest_out is not None else None
+
+    def _walk(directory: str, prefix: str) -> None:
+        with os.scandir(directory) as children:
+            for e in children:
+                n = e.name
+                if n in _PAYLOAD_IGNORE_DIR_NAMES or n.endswith(".egg-info"):
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    _walk(e.path, f"{prefix}{n}/")
+                elif not n.endswith(_PAYLOAD_IGNORE_SUFFIXES) and e.is_file(follow_symlinks=True):
+                    with open(e.path, "rb") as s:
+                        h = hashlib.sha256(s.read()).hexdigest()
+                        if local is not None:
+                            st = os.fstat(s.fileno())
+                            local[os.path.normcase(os.path.normpath(e.path))] = (
+                                (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), h,
+                            )
+                    entries.append((f"{prefix}{n}", h))
+
+    _walk(os.fspath(d), "")
+    if _digest_out is not None and local:
+        _digest_out.update(local)
+    return _hash_fields(*(f for pair in sorted(entries) for f in pair))
 
 
 def compute_payload_hash(
     dirs: list[Path], *, workers: int = 1, root: Path | None = None,
+    _digest_out: dict[str, tuple[tuple[int, int, int, int], str]] | None = None,
 ) -> str:
-    """A single hash over every directory in ``dirs`` (plugin + vendored
-    libs), each identified by its repo-relative path and its own working-
-    tree content hash (`directory_content_hash`). Sorted so key order never
-    affects the hash, and the relative path is included so swapping which
-    lib lives at which path is itself a change (not just the content). Must
-    be called BEFORE building any wheel from ``dirs`` -- see
-    `directory_content_hash`'s own docstring."""
+    """Single hash over repo-relative paths and working-tree digests of ``dirs``, pre-build."""
+    fn = (lambda p: directory_content_hash(p, _digest_out=_digest_out)) if _digest_out is not None else directory_content_hash
     return payload_hash_directories(dirs, root=REPO if root is None else root,
-        directory_hash=directory_content_hash, hash_fields=_hash_fields, workers=workers)
+        directory_hash=fn, hash_fields=_hash_fields, workers=workers)
 
 
 def parse_wheel_filename(path: Path) -> dict[str, str]:

@@ -249,11 +249,14 @@ def wheel_inputs(
         max_snapshot_bytes=1 << 30, deadline=deadline, read_only=read_only,
         **({"retention_deadline": retention_deadline} if retention_deadline is not None else {}),
     ) as retained:
+        from installer_wheel_inputs import _inspect_row_list
+
         distributions: list[tuple[str, str, str, str]] = []
         seen_names: set[str] = set()
         expanded = 0
-        for row in rows:
-            facts = inspect_archive(retained.archives[row["filename"]], limits=limits, deadline=deadline)
+        for row, facts in _inspect_row_list(
+            rows, lambda r: inspect_archive(retained.archives[r["filename"]], limits=limits, deadline=deadline),
+        ):
             expanded += facts.unpacked_size
             if expanded > limits.max_expanded_bytes:
                 raise ValueError("project wheel closure exceeds its expanded byte budget")

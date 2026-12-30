@@ -298,3 +298,41 @@ def test_subprocess_timeout_is_not_retried_or_converted_to_success(
     with pytest.raises(subprocess.TimeoutExpired):
         publisher.verify_attestation_subject(subject, **IDENTITY)
     assert gh.call_count == (3 if initializes_first else 1)
+
+
+def test_run_win_serialized_prevents_overlapping_calls_and_enforces_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(
+                attestation._run_win_serialized,
+                lock, ["gh", "attestation", "verify"], binary=False, env={}, timeout=5.0, flags=0,
+            )
+            for _ in range(3)
+        ]
+        assert all(f.result(timeout=5.0).returncode == 0 for f in futs)
+    assert max_active == 1
+
+    with lock:
+        with pytest.raises(subprocess.TimeoutExpired):
+            attestation._run_win_serialized(
+                lock, ["gh", "attestation", "verify"], binary=False, env={}, timeout=0.02, flags=0,
+            )
+

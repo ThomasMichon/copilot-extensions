@@ -107,6 +107,7 @@ def test_emitted_launchers_follow_interpreter_abi_not_host_machine(
         launcher = (application / name).read_text(encoding="utf-8")
         assert f"cpython-3.13.0-windows-{target}-none" in launcher
         assert "--compile-bytecode" in launcher
+        assert "pyvenv.cfg" in launcher
         assert "--python-platform" not in launcher
     for name in ("fixture-app.ps1", "fixture-app.cmd", "fixture-app.sh"):
         launcher = (application / name).read_text(encoding="utf-8")
