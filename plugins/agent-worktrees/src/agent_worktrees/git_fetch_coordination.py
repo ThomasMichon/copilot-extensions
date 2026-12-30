@@ -475,8 +475,8 @@ def note_fetch_succeeded(
                 elif _recent_fetches.pop(fetch_key, None) is not None:
                     _recent_generation += 1
             else:
-                if bucket is not None:
-                    bucket.entries.pop(fetch_key, None)
+                for active_bucket in _active_sweep_buckets:
+                    active_bucket.entries.pop(fetch_key, None)
                 if _recent_fetches.pop(fetch_key, None) is not None:
                     _recent_generation += 1
         need_scan = worktree_path is not None and bool(_fetch_backoff)
@@ -570,8 +570,15 @@ def _reserve_writer_locked(
     write_key: WriteKey, fetch_key: FetchKey, sweep_bucket: _SweepBucket | None,
 ) -> _InflightFetch:
     """Reserve ``write_key`` under ``_fetch_lock`` and invalidate conflicting cached reuse."""
+    global _recent_generation
     _write_seq[write_key] = _write_seq.get(write_key, 0) + 1
     _evict_conflicting_locked(fetch_key, write_key[0])
+    if sweep_bucket is None:
+        # Forced refreshes overwrite the shared ref even for the same FetchKey.
+        for active_bucket in _active_sweep_buckets:
+            active_bucket.entries.pop(fetch_key, None)
+        if _recent_fetches.pop(fetch_key, None) is not None:
+            _recent_generation += 1
     flight = _InflightFetch(
         event=threading.Event(),
         fetch_key=fetch_key,

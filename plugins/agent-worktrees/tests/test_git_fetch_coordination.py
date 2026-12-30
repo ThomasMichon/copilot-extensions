@@ -996,9 +996,9 @@ def test_forced_fetch_rejects_reusable_publication_when_config_changes_mid_fetch
     git_classification_memo.clear()
     try:
         # 1. Editing common/config mid-forced-fetch keeps FetchKey identical, clears its backoff,
-        #    and refuses to pair old-remote refs with the new config fingerprint.
+        #    evicts any already-active sweep bucket holding that key, and refuses to pair
+        #    old-remote refs with the new config fingerprint.
         key_before = git_classification_memo.fetch_scope_key(wts["wt-a"], "origin", "dev")
-        git_classification_memo.note_fetch_timeout(key_before)
 
         def mutating_common_config_fetch() -> subprocess.CompletedProcess[str]:
             (common / "config").write_text(
@@ -1007,13 +1007,22 @@ def test_forced_fetch_rejects_reusable_publication_when_config_changes_mid_fetch
             )
             return subprocess.CompletedProcess(["git", "fetch"], 0, "", "")
 
-        out1 = git_fetch_coordination.run_scoped_fetch(
-            wts["wt-a"], "origin", "dev",
-            run_fetch=mutating_common_config_fetch, fetch_started=lambda: True,
-        )
-        assert out1.fetch_failed is False
-        assert not git_classification_memo.fetch_backed_off(key_before)
         with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            git_classification_memo.note_fetch_succeeded(
+                key_before, worktree_path=str(wts["wt-a"]),
+            )
+            assert git_classification_memo.fetch_satisfied_in_scope(
+                key_before, worktree_path=str(wts["wt-a"]),
+            )
+            git_classification_memo.note_fetch_timeout(key_before)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                out1 = pool.submit(
+                    git_fetch_coordination.run_scoped_fetch,
+                    wts["wt-a"], "origin", "dev",
+                    run_fetch=mutating_common_config_fetch, fetch_started=lambda: True,
+                ).result(timeout=5.0)
+            assert out1.fetch_failed is False
+            assert not git_classification_memo.fetch_backed_off(key_before)
             assert not git_classification_memo.fetch_satisfied_in_scope(
                 key_before, worktree_path=str(wts["wt-a"]),
             )
