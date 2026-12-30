@@ -742,13 +742,25 @@ def test_create_pr_new_on_checked_out_live_feature_branch_preflights_reused_cand
 
 def test_verify_windows_private_sddl_enforces_owner_and_system_only() -> None:
     sid = "S-1-5-21-100-200-300-1001"
+    alias_map = {"SY": "S-1-5-18", "LA": "S-1-5-21-100-200-300-500"}
+
+    def resolver(value: str) -> str:
+        return alias_map.get(value, value)
     for valid in (
         f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
         f"O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})",
         f"O:{sid}D:PAI(A;;FA;;;{sid})(A;;FA;;;SY)",
         f"O:{sid}D:P(A;;FA;;;OW)(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;S-1-5-18)",
     ):
-        gh_id._verify_windows_private_sddl(valid, sid)
+        gh_id._verify_windows_private_sddl(valid, sid, resolve_sid=resolver)
+
+    # SDDL alias spelling (e.g. O:LA for built-in Administrator) resolves to numeric SID.
+    gh_id._verify_windows_private_sddl(
+        "O:LAD:P(A;;FA;;;LA)(A;;FA;;;SY)",
+        "S-1-5-21-100-200-300-500",
+        resolve_sid=resolver,
+    )
 
     for invalid in (
         f"O:S-1-5-21-9-9-9-500D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
@@ -758,7 +770,74 @@ def test_verify_windows_private_sddl_enforces_owner_and_system_only() -> None:
         "D:P(A;;FA;;;SY)",
     ):
         with pytest.raises(ValueError):
-            gh_id._verify_windows_private_sddl(invalid, sid)
+            gh_id._verify_windows_private_sddl(invalid, sid, resolve_sid=resolver)
+
+
+def test_protect_windows_private_file_s4u_two_step_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    target = tmp_path / "cache.json"
+    target.write_text("{}", encoding="utf-8")
+    calls: list[int] = []
+    fail_on: set[int] = set()
+    last_err = [0]
+
+    class _FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeAdvapi:
+        def __init__(self) -> None:
+            def _convert(_sddl: Any, _rev: Any, desc_ptr: Any, _size: Any) -> int:
+                desc_ptr._obj.value = 1234
+                return 1
+
+            def _set_sec(_path: Any, info: int, _desc: Any) -> int:
+                calls.append(info)
+                if len(calls) == 1:
+                    last_err[0] = 5
+                    return 0
+                if info in fail_on:
+                    last_err[0] = 5
+                    return 0
+                return 1
+
+            self.ConvertStringSecurityDescriptorToSecurityDescriptorW = _FakeFn(_convert)
+            self.SetFileSecurityW = _FakeFn(_set_sec)
+
+    class _FakeKernel:
+        def __init__(self) -> None:
+            self.LocalFree = _FakeFn(lambda _p: 0)
+
+    def _fake_windll(name: str, **_kwargs: Any) -> Any:
+        return _FakeAdvapi() if name == "advapi32" else _FakeKernel()
+
+    monkeypatch.setattr(gh_id, "_is_windows_reparse_or_link", lambda _p: False)
+    monkeypatch.setattr(gh_id, "_windows_token_user_sid", lambda: "S-1-5-21-1-2-3-1001")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err[0], raising=False)
+
+    gh_id._protect_windows_private_file(target)
+    dacl_only = gh_id._DACL_SECURITY_INFORMATION | gh_id._PROTECTED_DACL_SECURITY_INFORMATION
+    assert calls == [
+        gh_id._OWNER_SECURITY_INFORMATION | dacl_only,
+        dacl_only,
+        gh_id._OWNER_SECURITY_INFORMATION,
+    ]
+
+    for failing_step in (dacl_only, gh_id._OWNER_SECURITY_INFORMATION):
+        calls.clear()
+        fail_on.clear()
+        fail_on.add(failing_step)
+        with pytest.raises(gh_id.IdentityGitHubError):
+            gh_id._protect_windows_private_file(target)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows NTFS ACL protection test")

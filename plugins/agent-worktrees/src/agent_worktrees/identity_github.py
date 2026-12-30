@@ -446,7 +446,41 @@ def _write_windows_private_temp_file(tmp: Path, data: bytes) -> None:
     _protect_windows_private_file(tmp)
 
 
-def _verify_windows_private_sddl(raw: str, sid: str) -> None:
+def _canonicalize_windows_sid(value: str) -> str:
+    """Resolve an SDDL SID alias (e.g. ``SY``, ``LA``) to its numeric SID on Windows."""
+    if value.startswith("S-") or value == "OW":
+        return value
+    if os.name != "nt":
+        return {"SY": "S-1-5-18"}.get(value, value)
+    import ctypes
+    from ctypes import wintypes as w
+
+    advapi: Any = getattr(ctypes, "WinDLL")("advapi32", use_last_error=True)
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    advapi.ConvertStringSidToSidW.argtypes = [w.LPCWSTR, ctypes.POINTER(w.LPVOID)]
+    advapi.ConvertStringSidToSidW.restype = w.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = w.BOOL
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    sid_ptr, text = w.LPVOID(), w.LPWSTR()
+    if not advapi.ConvertStringSidToSidW(value, ctypes.byref(sid_ptr)):
+        return value
+    try:
+        if not advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(text)):
+            return value
+        try:
+            return text.value or value
+        finally:
+            kernel.LocalFree(ctypes.cast(text, w.LPVOID))
+    finally:
+        kernel.LocalFree(sid_ptr)
+
+
+def _verify_windows_private_sddl(
+    raw: str, sid: str, *, resolve_sid: Any = None,
+) -> None:
+    resolver = resolve_sid if resolve_sid is not None else _canonicalize_windows_sid
     dacl_pos = raw.find("D:")
     if not raw.startswith("O:") or dacl_pos < 2:
         raise ValueError(
@@ -461,18 +495,25 @@ def _verify_windows_private_sddl(raw: str, sid: str) -> None:
     sacl_pos = dacl_sddl.find("S:")
     if sacl_pos >= 0:
         dacl_sddl = dacl_sddl[:sacl_pos]
-    if owner_sid != sid:
+    target_sid = resolver(sid)
+    if resolver(owner_sid) != target_sid:
         raise ValueError("Windows identity cache owner SID does not match current user")
     match = re.fullmatch(r"D:P(?:AI|AR)*(\(.*)", dacl_sddl)
     if match is None:
         raise ValueError("Windows identity cache requires a protected DACL")
-    aces = match.group(1)
-    system = "(A;;FA;;;SY)"
-    for principal in (sid, "OW"):
-        owner_ace = f"(A;;FA;;;{principal})"
-        if aces in {owner_ace + system, system + owner_ace}:
-            return
-    raise ValueError("Windows identity cache requires an owner/SYSTEM-only protected DACL")
+    aces = re.findall(r"\([^)]*\)", match.group(1))
+    if "".join(aces) != match.group(1) or len(aces) != 2:
+        raise ValueError("Windows identity cache requires an owner/SYSTEM-only protected DACL")
+    principals: set[str] = set()
+    for ace in aces:
+        ace_match = re.fullmatch(r"\(A;;FA;;;([^)]+)\)", ace)
+        if ace_match is None:
+            raise ValueError("Windows identity cache requires an owner/SYSTEM-only protected DACL")
+        trustee = ace_match.group(1)
+        resolved = target_sid if trustee == "OW" else resolver(trustee)
+        principals.add(resolved)
+    if principals != {target_sid, "S-1-5-18"}:
+        raise ValueError("Windows identity cache requires an owner/SYSTEM-only protected DACL")
 
 
 def _verify_windows_private_file(path: Path) -> None:
