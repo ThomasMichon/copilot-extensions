@@ -149,12 +149,16 @@ def _open(path: Path, create: bool = False) -> int:
     return files().open_file(path, create)
 
 
+def _uopen(path: Path, mode: str = "r", create: bool = False) -> TextIO:
+    return os.fdopen(_open(path, create), mode, encoding="utf-8")
+
+
 def _pdir(path: Path, create: bool = False) -> Path:
     return files().private_directory(path, create)
 
 
 def _read_record(path: Path) -> dict[str, Any]:
-    with os.fdopen(_open(path), "r", encoding="utf-8") as handle:
+    with _uopen(path) as handle:
         text = handle.read(8193)
     if len(text) > 8192:
         raise ValueError("diagnostic metadata exceeds its bound")
@@ -195,7 +199,7 @@ def reference() -> dict[str, Any]:
 
 
 def _record(path: Path, document: Mapping[str, Any]) -> None:
-    with os.fdopen(_open(path, True), "w", encoding="utf-8") as handle:
+    with _uopen(path, "w", True) as handle:
         json.dump(document, handle)
         handle.flush()
         os.fsync(handle.fileno())
@@ -233,64 +237,60 @@ def launch_reference(
     environment: Mapping[str, str], *, plugin: str = "agent-worktrees",
 ) -> dict[str, Any]:
     """Read only bounded producer evidence; launch metadata is not entry proof."""
-    directory = context(environment, plugin=plugin)
-    result: dict[str, Any] = {
-        "attempt": directory.name, "directory": str(directory),
-        "attribution": "UNATTRIBUTED", "installer_entry": "missing",
-        "status": "missing", "missing_diagnostics": True,
+    d = context(environment, plugin=plugin)
+    res: dict[str, Any] = {
+        "attempt": d.name, "directory": str(d), "attribution": "UNATTRIBUTED",
+        "installer_entry": "missing", "status": "missing", "missing_diagnostics": True,
     }
     try:
         writers = []
-        for count, path in enumerate(directory.iterdir()):
+        for count, p in enumerate(d.iterdir()):
             if count >= 512:
                 raise ValueError("diagnostic writer inventory exceeds its bound")
-            if not path.name.endswith(".start.json"):
+            if not p.name.endswith(".start.json"):
                 continue
-            identifier = path.name.removesuffix(".start.json")
-            if _HEX32.fullmatch(identifier) is None:
+            wid = p.name.removesuffix(".start.json")
+            if _HEX32.fullmatch(wid) is None:
                 raise ValueError("invalid diagnostic writer name")
-            record = _read_record(path)
-            if record.get("writer") != identifier:
+            if _read_record(p).get("writer") != wid:
                 raise ValueError("diagnostic writer mismatch")
-            result["installer_entry"] = "observed"
-            with os.fdopen(_open(directory / f"{identifier}.log"), "rb"):
+            res["installer_entry"] = "observed"
+            with os.fdopen(_open(d / f"{wid}.log"), "rb"):
                 pass
-            writers.append(identifier)
+            writers.append(wid)
         if writers:
-            result.update(
-                status="available", missing_diagnostics=False, writers=sorted(writers),
-            )
-        if (directory / "missing-diagnostics.json").exists():
-            _read_record(directory / "missing-diagnostics.json")
-            result.update(status="missing", missing_diagnostics=True)
-        association = directory / "installation.json"
-        if association.exists():
-            record = _read_record(association)
-            _validate_association(record, directory)
-            result.update(attribution="VALIDATED_INSTALLATION_RECORDED", installation=record)
+            res.update(status="available", missing_diagnostics=False, writers=sorted(writers))
+        if (d / "missing-diagnostics.json").exists():
+            _read_record(d / "missing-diagnostics.json")
+            res.update(status="missing", missing_diagnostics=True)
+        assoc = d / "installation.json"
+        if assoc.exists():
+            rec = _read_record(assoc)
+            _validate_association(rec, d)
+            res.update(attribution="VALIDATED_INSTALLATION_RECORDED", installation=rec)
     except (OSError, ValueError, TypeError):
-        result.update(status="unknown", missing_diagnostics=True)
-    return result
+        res.update(status="unknown", missing_diagnostics=True)
+    return res
 
 
-def _validate_association(record: Mapping[str, Any], directory: Path) -> None:
-    if set(record) != {
+def _validate_association(r: Mapping[str, Any], d: Path) -> None:
+    if set(r) != {
         "schema", "attempt", "log_directory", "runtime_root", "runtime_slot",
         "package_version", "runtime_generation", "deployment_manifest_sha256",
     } or (
-        record["schema"] != _SCHEMA + ".installation"
-        or record["attempt"] != directory.name
-        or record["log_directory"] != str(directory)
-        or not isinstance(record["runtime_root"], str)
-        or not Path(record["runtime_root"]).is_absolute()
-        or any(not isinstance(record[key], str) or not record[key] or len(record[key]) > 512
-               for key in ("runtime_slot", "package_version"))
-        or record["runtime_slot"] in {".", ".."}
-        or any(char in record["runtime_slot"] for char in "/\\\r\n\0")
-        or (record["runtime_generation"] is not None
-            and (not isinstance(record["runtime_generation"], str)
-                 or len(record["runtime_generation"]) > 512))
-        or re.fullmatch("[a-f0-9]{64}", record["deployment_manifest_sha256"]) is None
+        r["schema"] != _SCHEMA + ".installation"
+        or r["attempt"] != d.name
+        or r["log_directory"] != str(d)
+        or not isinstance(r["runtime_root"], str)
+        or not Path(r["runtime_root"]).is_absolute()
+        or any(not isinstance(r[k], str) or not r[k] or len(r[k]) > 512
+               for k in ("runtime_slot", "package_version"))
+        or r["runtime_slot"] in {".", ".."}
+        or any(ch in r["runtime_slot"] for ch in "/\\\r\n\0")
+        or (r["runtime_generation"] is not None
+            and (not isinstance(r["runtime_generation"], str)
+                 or len(r["runtime_generation"]) > 512))
+        or re.fullmatch("[a-f0-9]{64}", r["deployment_manifest_sha256"]) is None
     ):
         raise ValueError("invalid installer diagnostic installation association")
 
@@ -825,7 +825,7 @@ def recover_producer_checkpoint(environment: Mapping[str, str], identifier: str)
     _validate_checkpoint(record, identifier)
     output = directory / f"{identifier}.recovered.{secrets.token_hex(8)}.log"
     redact = _redactor()
-    with os.fdopen(_open(output, True), "w", encoding="utf-8") as destination:
+    with _uopen(output, "w", True) as destination:
         for channel, state in record["channels"].items():
             preview = _partial_preview(state, record["binary"].get(channel), redact)
             if preview:
@@ -934,7 +934,7 @@ def capture(*, presentation: bool = False) -> Iterator[dict[str, BinaryIO]]:
         redact = _redactor()
         for channel in ("stdout", "stderr"):
             streams.append(os.fdopen(_open(directory / f"{writer}.{channel}.raw", True), "wb", buffering=0))
-        with os.fdopen(_open(directory / f"{writer}.pending", True), "w", encoding="utf-8") as handle:
+        with _uopen(directory / f"{writer}.pending", "w", True) as handle:
             handle.write("private raw transport; inherited writers may remain\n")
     except Exception:
         _close_streams()
@@ -948,7 +948,7 @@ def capture(*, presentation: bool = False) -> Iterator[dict[str, BinaryIO]]:
             try:
                 # Snapshot lengths, not EOF: retained descendants may append.
                 path = cast(Path, directory) / f"{writer}.log"
-                with os.fdopen(_open(path, True), "w", encoding="utf-8") as handle:
+                with _uopen(path, "w", True) as handle:
                     for channel in ("stdout", "stderr"):
                         handle.write(f"[{channel}]\n")
                         archive_snapshot(cast(Path, directory) / f"{writer}.{channel}.raw", handle, redact)

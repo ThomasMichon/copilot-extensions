@@ -409,6 +409,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
         "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", \"\\\\Users\\\\Example\\\\private\", \\'../private-project/config.json\\', and \"/operator-private\" (https://example.com/a/b?sig=synthetic-sig&token=synthetic,private-secret#frag)\\n')\n"
         "sys.stderr.write('Download failed https://example.com/c?token=synthetic)private-paren\\n')\n"
+        "sys.stderr.write('Download quoted https://example.com/d?token=\"quoted-secret\"\\n')\n"
+        "sys.stderr.write('RuntimeError: {\"url\":\"https://example.com/a\",\"path\":\"/operator-private/slot\"}\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
         "sys.stderr.write('Probe3: C:/Work/private/f\\n')\n"
@@ -479,6 +481,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "synthetic-sig" not in diagnostic
     assert "private-secret" not in diagnostic
     assert "private-paren" not in diagnostic
+    assert "quoted-secret" not in diagnostic
+    assert '"url"' not in diagnostic
     assert "#frag" not in diagnostic
     assert "Alice Smith" not in diagnostic
     assert "O'Neil" not in diagnostic

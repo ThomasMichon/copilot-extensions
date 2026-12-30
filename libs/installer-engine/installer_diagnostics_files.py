@@ -268,7 +268,7 @@ _SKIP_LINE = re.compile(
 )
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
-_HTTP_URL = re.compile(r"\bhttps?://[^\s<>|]+", re.I)
+_HTTP_URL = re.compile(r"""\bhttps?://[^\s"'<>|{}\[\]]+""", re.I)
 _QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|(?:~|\.{1,2})[/\\]|[/\\][^\s\"'<>|])"
 _QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
 _UPATH = re.compile(
@@ -296,18 +296,23 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
         urls: list[str] = []
+        ambig = False
         src = _CTRL.sub(" ", s)
 
         def _stash(m: re.Match[str]) -> str:
-            raw = m.group(0)
+            nonlocal ambig
+            raw, prev, nxt = m.group(0), src[m.start() - 1 : m.start()], src[m.end() : m.end() + 1]
             base = raw.partition("?")[0].partition("#")[0]
-            cl = {"(": ")", '"': '"', "'": "'"}.get(src[m.start() - 1 : m.start()], "")
-            if cl and raw.endswith(cl) and not base.endswith(cl):
-                base += cl
+            if prev == "(" and raw.endswith(")") and not base.endswith(")"):
+                base += ")"
+            if ("?" in raw or "#" in raw) and nxt and nxt not in " \t" and nxt != prev:
+                ambig = True
             urls.append(base)
             return f"\x01{len(urls) - 1}\x01"
 
         clean = _HTTP_URL.sub(_stash, src)
+        if ambig:
+            continue
         q = _QPATH.sub("<path>", clean)
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
