@@ -300,9 +300,12 @@ def reconcile_serving(args: argparse.Namespace) -> None:
     from .venue_cli import _cmd_deploy
 
     code = 0
+    native_probe = getattr(args, "probe_native_owner", False)
     try:
         if getattr(args, "force", False) or getattr(args, "recover", False):
             raise ServingReconcileError("serving reconcile cannot force retirement or run recovery")
+        if native_probe and not getattr(args, "probe_serving", False):
+            raise ServingReconcileError("native owner verification requires a read-only probe")
         with observe_serving(Path(config_dir())) as serving:
             state = (
                 compare_serving_version(serving.version, __version__)
@@ -312,17 +315,28 @@ def reconcile_serving(args: argparse.Namespace) -> None:
                 raise ServingReconcileError("serving daemon is newer than the selected runtime")
             if state == "current" and serving is not None:
                 verify_target_protocol(getattr(serving, "protocol_version", None))
-            if state in ("older", "different-source"):
+            result = {"ok": True, "serving_reconcile": state, "skipped": serving is None}
+            if native_probe:
+                from .native_serving_owner import verify_native_serving_owner
+
+                if serving is None or state != "current":
+                    raise ServingReconcileError("no verified current local worker for native ownership")
+                result.update(
+                    native_owner=verify_native_serving_owner(serving),
+                    consumer_continuity="unverified",
+                )
+            elif state in ("older", "different-source"):
                 if getattr(args, "probe_serving", False):
                     code = 10
                 else:
                     _cmd_deploy(args, serving=serving)
                     return
-            result = {"ok": True, "serving_reconcile": state, "skipped": serving is None}
     except ServingReconcileError as exc:
         result = {"ok": False, "error": str(exc)}
     if getattr(args, "json", False):
         _core()._json_out(result)
+    elif result["ok"] and native_probe:
+        print("[OK] Selected native service owns the serving worker; consumer continuity is unverified.")
     elif result["ok"]:
         print(f"[OK] Serving runtime reconcile: {result['serving_reconcile']} (no cutover).")
     else:

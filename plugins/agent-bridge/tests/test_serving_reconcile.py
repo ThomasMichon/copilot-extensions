@@ -707,10 +707,11 @@ def test_serving_reconcile_actual_cutover_requires_native_retirement(
 
     core._service_health_on_port.side_effect = health
 
-    def urlopen(url: str, **_kwargs: Any) -> MagicMock:
+    def urlopen(url: str | urllib.request.Request, **_kwargs: Any) -> MagicMock:
+        address = url.full_url if isinstance(url, urllib.request.Request) else url
         response = MagicMock(status=200)
         response.__enter__.return_value = response
-        response.read.return_value = json.dumps(health(urlparse(url).port)).encode()
+        response.read.return_value = json.dumps(health(urlparse(address).port)).encode()
         return response
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
