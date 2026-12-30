@@ -530,3 +530,9 @@ class WinPipeStream:
                 self._api.native.k.DisconnectNamedPipe(handle)
         with suppress(Exception):
             self._api.native.k.CloseHandle(handle)
+
+    def __del__(self) -> None:
+        if getattr(self, "_handle", None) is not None:
+            self._peer_eof = True
+            with suppress(Exception):
+                self.close()

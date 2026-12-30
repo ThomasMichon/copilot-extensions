@@ -2195,3 +2195,63 @@ def test_round9_regressions_normcase_accept_header_large_payload_noun_form_and_s
     finally:
         srv_acc.close()
         q_acc.close()
+
+
+def test_async_ipc_cancellation_while_awaiting_sse_headers_closes_late_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an async SSE request while awaiting headers aborts and closes late streams."""
+    import asyncio
+    import threading
+
+    ep = local_control_ipc.LocalControlEndpoint(
+        transport="pipe" if sys.platform == "win32" else "unix",
+        endpoint="inert-async-cancel",
+        pid=os.getpid(),
+        process_start_time="inert-birth",
+    )
+
+    reading_started = threading.Event()
+    release_headers = threading.Event()
+    shutdown_called = threading.Event()
+    closed_called = threading.Event()
+
+    class _DelayedHeaderSSEStream:
+        def read(self, _size: int, _timeout: float) -> bytes:
+            reading_started.set()
+            release_headers.wait(timeout=5.0)
+            return (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+            )
+
+        def write_all(self, _data: bytes, _timeout: float) -> None:
+            return
+
+        def shutdown(self) -> None:
+            shutdown_called.set()
+
+        def close(self) -> None:
+            closed_called.set()
+
+    async def _run() -> None:
+        transport = local_control_ipc.AsyncLocalControlIPCTransport(ep, timeout=5.0)
+        monkeypatch.setattr(
+            transport._sync, "_open_stream", lambda _t: _DelayedHeaderSSEStream(),
+        )
+        req = httpx.Request("GET", f"{transport.base_url}/events?ready_frame=1")
+        pending = asyncio.create_task(transport.handle_async_request(req))
+        assert await asyncio.to_thread(reading_started.wait, 5.0)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert shutdown_called.is_set()
+        # Simulate the background thread returning a late SSE response after cancellation.
+        release_headers.set()
+        assert await asyncio.to_thread(closed_called.wait, 5.0), (
+            "late streaming response after cancellation was not closed"
+        )
+        await transport.aclose()
+
+    asyncio.run(_run())

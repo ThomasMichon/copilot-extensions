@@ -8,8 +8,10 @@ import os
 import socket
 import stat
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,11 +32,13 @@ class _LocalIPCByteStream(httpx.SyncByteStream):
         conn: h11.Connection,
         request: httpx.Request,
         read_timeout: float | None,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         self._stream = stream
         self._conn = conn
         self._request = request
         self._read_timeout = read_timeout
+        self._on_close = on_close
         self._closed = False
 
     def __iter__(self) -> Iterator[bytes]:
@@ -73,6 +77,9 @@ class _LocalIPCByteStream(httpx.SyncByteStream):
     def close(self) -> None:
         if not self._closed:
             self._closed = True
+            if self._on_close is not None:
+                with suppress(Exception):
+                    self._on_close()
             self._stream.close()
 
 
@@ -125,6 +132,8 @@ class LocalControlIPCTransport(httpx.BaseTransport):
 
             self._win_api = WinPipeAPI()
         self._closed = False
+        self._active_lock = threading.Lock()
+        self._active_streams: set[_ByteStream] = set()
 
     def set_remaining_deadline(self, fn: Callable[[], float | None] | None) -> None:
         """Bind ``ConnectRetryClient.remaining_deadline`` so IPC I/O honors ``deadline_scope``."""
@@ -209,7 +218,12 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             sock.close()
             raise
 
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
+    def handle_request(
+        self,
+        request: httpx.Request,
+        *,
+        on_stream: Callable[[_ByteStream], None] | None = None,
+    ) -> httpx.Response:
         if self._closed:
             raise httpx.ConnectError("local control transport is closed", request=request)
         ext_timeout = (request.extensions or {}).get("timeout") or {}
@@ -253,6 +267,13 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             raise httpx.ConnectTimeout(str(exc), request=request) from exc
         except httpx.ConnectError as exc:
             raise httpx.ConnectError(str(exc), request=request) from exc
+        with self._active_lock:
+            if self._closed:
+                stream.close()
+                raise httpx.ConnectError("local control transport is closed", request=request)
+            self._active_streams.add(stream)
+        if on_stream is not None:
+            on_stream(stream)
         keep_open = False
         try:
             conn = h11.Connection(h11.CLIENT)
@@ -321,10 +342,17 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             )
             if is_sse:
                 keep_open = True
+
+                def _release_sse() -> None:
+                    with self._active_lock:
+                        self._active_streams.discard(stream)
+
                 return httpx.Response(
                     status_code=status_code,
                     headers=resp_headers,
-                    stream=_LocalIPCByteStream(stream, conn, request, read_timeout),
+                    stream=_LocalIPCByteStream(
+                        stream, conn, request, read_timeout, on_close=_release_sse,
+                    ),
                     request=request,
                 )
 
@@ -371,21 +399,80 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             )
         finally:
             if not keep_open:
+                with self._active_lock:
+                    self._active_streams.discard(stream)
                 stream.close()
 
     def close(self) -> None:
-        self._closed = True
+        with self._active_lock:
+            self._closed = True
+            streams = list(self._active_streams)
+            self._active_streams.clear()
+        for stream in streams:
+            with suppress(Exception):
+                stream.shutdown()
+            with suppress(Exception):
+                stream.close()
 
 
 class AsyncLocalControlIPCTransport(httpx.AsyncBaseTransport):
     """Async ``httpx.AsyncBaseTransport`` over OS-authenticated local IPC for SSE clients."""
 
-    def __init__(self, endpoint: LocalControlEndpoint, *, timeout: float = 30.0) -> None:
-        self._sync = LocalControlIPCTransport(endpoint, timeout=timeout)
+    def __init__(
+        self,
+        endpoint: LocalControlEndpoint,
+        *,
+        timeout: float = 30.0,
+        run_directory: Path | None = None,
+    ) -> None:
+        self._sync = LocalControlIPCTransport(
+            endpoint, timeout=timeout, run_directory=run_directory,
+        )
+        self.base_url = self._sync.base_url
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         await request.aread()
-        resp = await asyncio.to_thread(self._sync.handle_request, request)
+        cancelled = threading.Event()
+        active_lock = threading.Lock()
+        active_streams: list[_ByteStream] = []
+
+        def _on_stream(stream: _ByteStream) -> None:
+            with active_lock:
+                active_streams.append(stream)
+                should_abort = cancelled.is_set()
+            if should_abort:
+                with suppress(Exception):
+                    stream.shutdown()
+
+        def _run() -> httpx.Response:
+            resp = self._sync.handle_request(request, on_stream=_on_stream)
+            if cancelled.is_set():
+                with suppress(Exception):
+                    resp.close()
+                raise httpx.ConnectError(
+                    "async local control request cancelled", request=request,
+                )
+            return resp
+
+        task: asyncio.Task[httpx.Response] = asyncio.create_task(asyncio.to_thread(_run))
+        try:
+            resp = await task
+        except BaseException:
+            cancelled.set()
+            with active_lock:
+                streams = list(active_streams)
+            for stream in streams:
+                with suppress(Exception):
+                    stream.shutdown()
+
+            def _close_late(done_task: asyncio.Task[httpx.Response]) -> None:
+                if done_task.cancelled():
+                    return
+                with suppress(BaseException):
+                    done_task.result().close()
+
+            task.add_done_callback(_close_late)
+            raise
         if isinstance(resp.stream, _LocalIPCByteStream):
             return httpx.Response(
                 status_code=resp.status_code,
