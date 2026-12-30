@@ -10,13 +10,14 @@ Other current-version skips require a selected completed runtime and interpreter
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -586,7 +587,11 @@ def _plan_registered_scoped(
         return dataclasses.replace(step, status=f"source deployment receipt invalid: {error}")
     if (name != "agent-bridge" and not force and pver and dver
             and reconcile._versions_equal(dver, pver)
-            and (not check_footprint or _runtime_footprint_current(step))):
+            and (
+                not check_footprint
+                or (source is not None and source.application is not None and dver == pver)
+                or _runtime_footprint_current(step)
+            )):
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
@@ -720,7 +725,11 @@ def plan_module(
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=f"source deployment receipt invalid: {error}")
     if (name != "agent-bridge" and not force and pver and dver
-            and pver == dver and (not check_footprint or _runtime_footprint_current(step))):
+            and pver == dver and (
+                not check_footprint
+                or (source is not None and source.application is not None)
+                or _runtime_footprint_current(step)
+            )):
         return dataclasses.replace(step, status="SKIPPED (current)")
     if source is not None and source.application is not None:
         return _application_step(step, force=force)
@@ -765,6 +774,31 @@ def plan_module(
     ))
 
 
+def _can_parallelize_plan(name: str, source: PreparedRuntimeSource | None) -> bool:
+    """True only when planning ``name`` avoids in-process cwd/environ mutations."""
+    if name in {"agent-index", "agent-vault"}:
+        return False
+    return source is not None and source.application is not None
+
+
+def _run_partitioned_plan(
+    entries: Sequence[tuple[bool, Callable[[], RuntimeUpdateStep]]],
+) -> tuple[RuntimeUpdateStep, ...]:
+    """Run parallel-safe planners concurrently and global-mutating planners serially, keeping order."""
+    from . import _update_parallel
+
+    parallel_indices = [idx for idx, (ok, _) in enumerate(entries) if ok]
+    serial_indices = [idx for idx, (ok, _) in enumerate(entries) if not ok]
+    results: dict[int, RuntimeUpdateStep] = {}
+    if parallel_indices:
+        parallel_out = _update_parallel.run_parallel_tasks([entries[idx][1] for idx in parallel_indices])
+        for idx, step in zip(parallel_indices, parallel_out):
+            results[idx] = step
+    for idx in serial_indices:
+        results[idx] = entries[idx][1]()
+    return tuple(results[idx] for idx in range(len(entries)))
+
+
 def plan_modules(
     plugin_dir: Path, platform_name: str, skip_modules: list[str] | None,
     *, force: bool = False, targets: Mapping[str, _RegisteredPluginTarget] | None = None,
@@ -790,52 +824,60 @@ def plan_modules(
         ),)
     if skip_modules is not None and not skip_modules:
         return ()
-    steps = []
-    for mod in modules:
+
+    def _plan_one_module(mod: dict[str, Any]) -> RuntimeUpdateStep:
         name = mod["name"]
-        if selected_plugins and name not in selected_plugins:
-            continue
         target = targets.get(name) if targets is not None else None
         target_ctx = target.context if target is not None else None
         pdir = plugin_dir.parent / mod.get("source", name)
         if skip_modules and name in skip_modules:
-            step = RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED")
-        elif targets is not None and (target is None or not target.required):
-            step = RuntimeUpdateStep(
+            return RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED")
+        if targets is not None and (target is None or not target.required):
+            return RuntimeUpdateStep(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
-        else:
-            with _promoted_scope(target_ctx) as active_override:
-                app_source = sources.get(name) if sources is not None else None
-                app = _prepared_application(app_source)
-                mod_pdir: Path | None = pdir
-                live_kind = "inactive"
-                if active_override is not None:
-                    if _namespaced_cell_active(name):
+        with _promoted_scope(target_ctx) as active_override:
+            app_source = sources.get(name) if sources is not None else None
+            app = _prepared_application(app_source)
+            mod_pdir: Path | None = pdir
+            live_kind = "inactive"
+            if active_override is not None:
+                if _namespaced_cell_active(name):
+                    mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
+                else:
+                    mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
+            else:
+                live_kind, live_pdir = _live_directory_lookup(name, target_ctx)
+                if live_kind != "inactive":
+                    if live_kind == "remote" or _namespaced_cell_active(name):
                         mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
                     else:
-                        mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
-                else:
-                    live_kind, live_pdir = _live_directory_lookup(name, target_ctx)
-                    if live_kind != "inactive":
-                        if live_kind == "remote" or _namespaced_cell_active(name):
-                            mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
-                        else:
-                            mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
-                if mod_pdir is None:
-                    missing_status, missing_req = (
-                        ("SKIPPED (not in live marketplace)", False) if active_override is None and live_kind == "absent"
-                        else ("payload not installed", True)
-                    )
-                    step = RuntimeUpdateStep(name, "module_update", Path(), status=missing_status, required=missing_req)
-                else:
-                    step = plan_module(
-                        name, mod_pdir, platform_name, force=force or name in force_runtimes,
-                        gate_context=target_ctx, source=app_source,
-                        repository_contexts=target.planning_contexts(name) if target else (),
-                    )
-        steps.append(step)
-    return tuple(steps)
+                        mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
+            if mod_pdir is None:
+                missing_status, missing_req = (
+                    ("SKIPPED (not in live marketplace)", False) if active_override is None and live_kind == "absent"
+                    else ("payload not installed", True)
+                )
+                return RuntimeUpdateStep(name, "module_update", Path(), status=missing_status, required=missing_req)
+            return plan_module(
+                name, mod_pdir, platform_name, force=force or name in force_runtimes,
+                gate_context=target_ctx, source=app_source,
+                repository_contexts=target.planning_contexts(name) if target else (),
+            )
+
+    selected_mods = [
+        mod for mod in modules
+        if not selected_plugins or mod["name"] in selected_plugins
+    ]
+    return _run_partitioned_plan([
+        (
+            _can_parallelize_plan(
+                mod["name"], sources.get(mod["name"]) if sources is not None else None,
+            ),
+            functools.partial(_plan_one_module, mod),
+        )
+        for mod in selected_mods
+    ])
 
 
 def plan_portfolio(
@@ -870,17 +912,22 @@ def plan_portfolio(
             sources=sources, selected_plugins=selected_plugins,
         )
         excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
-        registered = tuple(
-            plan_registered(
-                name, platform_name, force=force or name in force_runtimes,
-                gate_context=target.context,
-                repository_contexts=target.planning_contexts(name),
-                source=sources.get(name) if sources is not None else None,
+        registered_entries = [
+            (
+                _can_parallelize_plan(name, sources.get(name) if sources is not None else None),
+                functools.partial(
+                    plan_registered,
+                    name, platform_name, force=force or name in force_runtimes,
+                    gate_context=target.context,
+                    repository_contexts=target.planning_contexts(name),
+                    source=sources.get(name) if sources is not None else None,
+                ),
             )
             for name, target in sorted(targets.items())
             if target.required and name not in excluded
             and not (skip_modules is not None and not skip_modules)
-        )
+        ]
+        registered = _run_partitioned_plan(registered_entries)
         return engine, modules, registered
 
 
@@ -905,7 +952,11 @@ def plan_engine(
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=f"source deployment receipt invalid: {error}")
     if (not force and pver and pver == dver
-            and (not check_footprint or _runtime_footprint_current(step))):
+            and (
+                not check_footprint
+                or (source is not None and source.application is not None)
+                or _runtime_footprint_current(step)
+            )):
         if "COPILOT_EXTENSIONS_CONTEXT" in environment or not reconcile.hook_shims_drifted(plugin_dir):
             return dataclasses.replace(step, status="SKIPPED (current)")
     if action not in {"install", "update", "repair"}:

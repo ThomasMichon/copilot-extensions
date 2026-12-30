@@ -1,0 +1,212 @@
+"""Native PSMux lifetime across a strict launching-caller Job."""
+
+import importlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from uuid import uuid4
+
+import pytest
+
+from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
+from agent_remote_driver import mux_creation
+from agent_remote_driver.session_host.osutil import pid_alive, process_start_time
+from worktree_manager import mux_daemon
+
+
+_CALLER = """
+import json, os, subprocess, time
+from pathlib import Path
+import sys
+from agent_procutil import no_window_kwargs
+sys.path.insert(0, os.environ["FIXTURE_TOOLKIT"])
+from plugin_test_command_safety import SANDBOX_ENV, install_command_guard, validate_private_mux_args
+sandbox = Path(os.environ[SANDBOX_ENV])
+install_command_guard(sandbox)
+scope = validate_private_mux_args(json.loads(os.environ["FIXTURE_MUX_SCOPE"]),
+                                  sandbox=sandbox, cwd=Path.cwd())
+argv = json.loads(os.environ["FIXTURE_MUX_REQUEST"])
+if argv:
+    if argv[1:3] != scope:
+        raise ValueError("Mismatched fixture namespace")
+    subprocess.run(argv, check=True, timeout=15, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, **no_window_kwargs())
+    result = {}
+else:
+    from work_coalescing_singleton import client
+    address, request = json.loads(os.environ["FIXTURE_MUX_HOST"])
+    host, _, port = address["endpoint"].partition(":")
+    health = client.request(host, int(port), address["token"],
+                            kind="mux-cutover-health-v1", key="health",
+                            payload={}, request_deadline_s=3)
+    if health.get("windows_worktree_mux_create") != "windows-worktree-mux-create-v1":
+        raise RuntimeError("Host mux launch capability unavailable")
+    result = client.request(host, int(port), address["token"],
+                            kind="windows-worktree-mux-create-v1", key=request["session"],
+                            payload=request, request_deadline_s=20)
+path = Path(os.environ["FIXTURE_CALLER_READY"])
+temporary = path.with_suffix(".tmp")
+temporary.write_text(json.dumps(result), encoding="utf-8")
+temporary.replace(path)
+time.sleep(60)
+"""
+
+_PANE = """
+import os, time
+from pathlib import Path
+marker = Path(os.environ["FIXTURE_PANE_READY"])
+temporary = marker.with_suffix(".tmp")
+temporary.write_text(str(os.getpid()), encoding="utf-8")
+temporary.replace(marker)
+while not Path(os.environ["FIXTURE_PANE_RELEASE"]).exists():
+    time.sleep(0.05)
+"""
+
+
+def _wait_for(check: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 15
+    while not check():
+        if time.monotonic() >= deadline:
+            pytest.fail("Native fixture did not settle")
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("host_side", [False, True], ids=["caller-job", "host-side"])
+def test_psmux_and_pane_lifetime_follow_the_server_creator(
+    host_side: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "win32" or os.environ.get("COPILOT_DRIVER_HEADED_MUX_E2E") != "1":
+        pytest.skip("Explicitly select the isolated Windows PSMux lane")
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    guard = importlib.import_module("plugin_test_command_safety")
+    sandbox = Path(os.environ[guard.SANDBOX_ENV])
+    guard.install_command_guard(sandbox)
+    scope = guard.private_mux_args(tmp_path)
+    guard.validate_private_mux_args(scope, sandbox=sandbox, cwd=tmp_path)
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    binary = os.environ.get("PSMUX_TEST_BIN") or shutil.which("psmux.exe")
+    assert binary
+    for key, value in {
+        "PATH": str(Path(binary).parent) + os.pathsep + os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "PSMUX_CONFIG_FILE": os.devnull,
+        "PSMUX_DATA_DIR": str(tmp_path / "psmux-data"),
+        "PSMUX_NO_WARM": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    caller_ready, pane_ready, release = (tmp_path / name for name in (
+        "caller-ready", "pane-ready", "pane-release",
+    ))
+    monkeypatch.setenv("FIXTURE_PANE_READY", str(pane_ready))
+    monkeypatch.setenv("FIXTURE_PANE_RELEASE", str(release))
+    pane = tmp_path / "pane.py"
+    pane.write_text(_PANE, encoding="utf-8")
+    pane_launch = tmp_path / "pane-launch.ps1"
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "bin" / pane_launch.name, pane_launch)
+    wrapper = tmp_path / "pane-wrapper.ps1"
+    wrapper.write_text("param([string]$Python, [string]$Script)\n& $Python -I -B $Script\n", encoding="utf-8")
+    manifest = tmp_path / "pane-args" / f"aw-pane-{uuid4().hex}.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({
+        "version": 1, "wrapper": str(wrapper), "argv": [sys.executable, str(pane)],
+    }), encoding="utf-8")
+    target = "wt-fixture-" + uuid4().hex
+
+    def query(action: str, *args: str) -> subprocess.CompletedProcess[str]:
+        assert action in {"has-session", "display-message", "kill-session"}
+        return subprocess.run([binary, *scope, action, *args, "-t", target],
+                              cwd=tmp_path, capture_output=True, text=True, timeout=5,
+                              **no_window_kwargs())
+
+    def quoted(path: Path) -> str:
+        return "'" + str(path).replace("'", "''") + "'"
+
+    def fixture_has_session(_: str, session: str, *, timeout: float = 2) -> bool:
+        assert session == target
+        result = query("has-session")
+        assert result.returncode in (0, 1)
+        return result.returncode == 0
+
+    # The production inventory covers the host; this test owns only its private registry.
+    monkeypatch.setattr(mux_creation, "has_session", fixture_has_session)
+    run_session = mux_creation.run_session
+
+    def scoped_session(
+        argv: list[str], session: str, release: Callable[[], None],
+        *, environment: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        assert session == target
+        return run_session([argv[0], *scope, *argv[1:]], session, release, environment=environment)
+
+    monkeypatch.setattr(mux_creation, "run_session", scoped_session)
+    create = ["new-session", "-d", "-s", target, "-c", str(tmp_path), "pwsh.exe",
+              "-NoProfile", "-NoLogo", "-File", quoted(pane_launch), "-Manifest", quoted(manifest)]
+    if host_side:
+        create[4:4] = ["-P", "-F", "#{pane_id}"]
+    identity = ["-p", "#{pid}|#{session_id}:#{session_created}|#{pane_id}"]
+    assert query("has-session").returncode == 1
+    request = [] if host_side else [binary, *scope, *create]
+    caller_env = dict(os.environ, **{
+        "FIXTURE_MUX_REQUEST": json.dumps(request), "FIXTURE_CALLER_READY": str(caller_ready),
+        "FIXTURE_MUX_SCOPE": json.dumps(scope), "FIXTURE_TOOLKIT": str(tools),
+    })
+    runtime = None
+    caller = job = None
+    try:
+        if host_side:
+            runtime = mux_daemon.MuxDaemonRuntime(
+                tmp_path / "mappings.json", root=tmp_path / "resident",
+            )
+            runtime.start()
+            assert runtime.server is not None
+            caller_env["FIXTURE_MUX_HOST"] = json.dumps([
+                runtime.server.rendezvous(), {
+                    "session": target, "argv": create, "data_dir": str((tmp_path / "psmux-data").resolve()),
+                },
+            ])
+        caller, job = spawn_sync_in_kill_on_close_job(
+            [sys.executable, "-I", "-B", "-c", _CALLER],
+            cwd=tmp_path, env=caller_env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            require_job=True, allow_breakaway=False, **no_window_kwargs(),
+        )
+        assert job is not None
+        _wait_for(caller_ready.is_file)
+        if host_side:
+            launched = json.loads(caller_ready.read_text(encoding="utf-8"))
+            assert launched["status"] == "created", launched
+            assert launched["pane"].startswith("%")
+        _wait_for(pane_ready.is_file)
+        pid = int(pane_ready.read_text(encoding="utf-8"))
+        birth = process_start_time(pid)
+        original = query("display-message", *identity)
+        assert original.returncode == 0, original.stderr
+        server_pid = int(original.stdout.split("|", maxsplit=1)[0])
+        server_birth = process_start_time(server_pid)
+        assert birth and server_birth and pid_alive(pid) and pid_alive(server_pid)
+        job.close()
+        job = None
+        caller.wait(timeout=10)
+        if host_side:
+            assert pid_alive(pid) and process_start_time(pid) == birth
+            assert pid_alive(server_pid) and process_start_time(server_pid) == server_birth
+            assert query("display-message", *identity).stdout == original.stdout
+        else:
+            _wait_for(lambda: not pid_alive(pid) and not pid_alive(server_pid))
+            assert query("has-session").returncode == 1
+    finally:
+        if job is not None:
+            job.close()
+        if caller is not None:
+            caller.wait(timeout=10)
+        if runtime is not None:
+            runtime.shutdown()
+        release.touch()
+        query("kill-session")

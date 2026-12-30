@@ -22,10 +22,13 @@ import stat
 import subprocess as _subprocess_mod
 import sys
 import sysconfig
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+_INPROCESS_LOCK = threading.RLock()
 
 _MAX_METADATA_BYTES = 1_048_576
 _DEFAULT_FOOTPRINT_DEADLINE_S = 15.0
@@ -116,58 +119,59 @@ def isolated_preflight_context(
     cwd: Path | None = None,
 ) -> Iterator[None]:
     """Run payload preflight code in-process with isolated sys.path/modules/env/cwd."""
-    saved_path = list(sys.path)
-    saved_modules = dict(sys.modules)
-    saved_env = dict(os.environ)
-    saved_cwd = os.getcwd() if cwd is not None else None
-    has_fork_reg = hasattr(os, "register_at_fork")
-    saved_register_at_fork: Any = getattr(os, "register_at_fork", None)
-    payload_roots: list[Path] = []
-    for directory in script_dirs:
-        try:
-            resolved = directory.resolve()
-            payload_roots.append(resolved)
-            if resolved.parent != resolved:
-                payload_roots.append(resolved.parent)
-        except OSError:
-            pass
-    root_tuple = tuple(dict.fromkeys(payload_roots))
-    try:
-        for mod_name in list(sys.modules):
-            if _matches_isolated_prefix(mod_name):
-                sys.modules.pop(mod_name, None)
-        sys.path[:] = [str(directory) for directory in script_dirs] + _trusted_interpreter_paths()
-        importlib.invalidate_caches()
-        if has_fork_reg:
-            # Read-only ephemeral preflight probes tear down their modules on exit;
-            # suppress process-lifetime POSIX at-fork registrations to avoid leaks.
-            setattr(os, "register_at_fork", lambda **_kw: None)
-        os.environ.clear()
-        os.environ.update(environment)
-        if cwd is not None:
-            os.chdir(cwd)
-        yield
-    finally:
-        if has_fork_reg:
-            setattr(os, "register_at_fork", saved_register_at_fork)
-        if saved_cwd is not None:
+    with _INPROCESS_LOCK:
+        saved_path = list(sys.path)
+        saved_modules = dict(sys.modules)
+        saved_env = dict(os.environ)
+        saved_cwd = os.getcwd() if cwd is not None else None
+        has_fork_reg = hasattr(os, "register_at_fork")
+        saved_register_at_fork: Any = getattr(os, "register_at_fork", None)
+        payload_roots: list[Path] = []
+        for directory in script_dirs:
             try:
-                os.chdir(saved_cwd)
+                resolved = directory.resolve()
+                payload_roots.append(resolved)
+                if resolved.parent != resolved:
+                    payload_roots.append(resolved.parent)
             except OSError:
                 pass
-        os.environ.clear()
-        os.environ.update(saved_env)
-        sys.path[:] = saved_path
-        # Evict only payload-owned modules; retain newly imported stdlib/site-packages
-        # modules so repeated probes do not re-run interpreter shutdown registrations.
-        for mod_name in list(sys.modules):
-            if mod_name not in saved_modules and _is_payload_module(
-                mod_name, sys.modules[mod_name], root_tuple,
-            ):
-                sys.modules.pop(mod_name, None)
-        for mod_name, module in saved_modules.items():
-            if sys.modules.get(mod_name) is not module:
-                sys.modules[mod_name] = module
+        root_tuple = tuple(dict.fromkeys(payload_roots))
+        try:
+            for mod_name in list(sys.modules):
+                if _matches_isolated_prefix(mod_name):
+                    sys.modules.pop(mod_name, None)
+            sys.path[:] = [str(directory) for directory in script_dirs] + _trusted_interpreter_paths()
+            importlib.invalidate_caches()
+            if has_fork_reg:
+                # Read-only ephemeral preflight probes tear down their modules on exit;
+                # suppress process-lifetime POSIX at-fork registrations to avoid leaks.
+                setattr(os, "register_at_fork", lambda **_kw: None)
+            os.environ.clear()
+            os.environ.update(environment)
+            if cwd is not None:
+                os.chdir(cwd)
+            yield
+        finally:
+            if has_fork_reg:
+                setattr(os, "register_at_fork", saved_register_at_fork)
+            if saved_cwd is not None:
+                try:
+                    os.chdir(saved_cwd)
+                except OSError:
+                    pass
+            os.environ.clear()
+            os.environ.update(saved_env)
+            sys.path[:] = saved_path
+            # Evict only payload-owned modules; retain newly imported stdlib/site-packages
+            # modules so repeated probes do not re-run interpreter shutdown registrations.
+            for mod_name in list(sys.modules):
+                if mod_name not in saved_modules and _is_payload_module(
+                    mod_name, sys.modules[mod_name], root_tuple,
+                ):
+                    sys.modules.pop(mod_name, None)
+            for mod_name, module in saved_modules.items():
+                if sys.modules.get(mod_name) is not module:
+                    sys.modules[mod_name] = module
 
 
 _DEVNULL_NORM = os.path.normcase(os.path.abspath(os.devnull))
@@ -307,30 +311,31 @@ def run_preflight_script(
     deadline = time.monotonic() + timeout_s
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
-    saved_argv = list(sys.argv)
     returncode = 0
-    try:
-        with (
-            isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
-            _bounded_blocking_operations(deadline),
-            _deadline_cpu_trace(deadline),
-            contextlib.redirect_stdout(stdout_buf),
-            contextlib.redirect_stderr(stderr_buf),
-        ):
-            sys.argv = [str(script), *argv]
-            try:
-                runpy.run_path(str(script), run_name="__main__")
-            except SystemExit as exc:
-                if exc.code is None:
-                    returncode = 0
-                elif isinstance(exc.code, int):
-                    returncode = exc.code
-                else:
+    with _INPROCESS_LOCK:
+        saved_argv = list(sys.argv)
+        try:
+            with (
+                isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
+                _bounded_blocking_operations(deadline),
+                _deadline_cpu_trace(deadline),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                sys.argv = [str(script), *argv]
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as exc:
+                    if exc.code is None:
+                        returncode = 0
+                    elif isinstance(exc.code, int):
+                        returncode = exc.code
+                    else:
+                        returncode = 1
+                except Exception:
                     returncode = 1
-            except Exception:
-                returncode = 1
-    finally:
-        sys.argv = saved_argv
+        finally:
+            sys.argv = saved_argv
     if time.monotonic() > deadline:
         return 1, ""
     return returncode, stdout_buf.getvalue()

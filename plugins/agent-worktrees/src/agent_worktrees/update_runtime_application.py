@@ -720,8 +720,10 @@ class PreparedApplication:
                 return None
         except (FileNotFoundError, UnicodeError, ValueError):
             return None
+        from ._update_parallel import run_cancellable_subprocess
+
         try:
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 [
                     sys.executable,
                     "-I",
@@ -735,11 +737,8 @@ class PreparedApplication:
                     "--expect-hash",
                     json.loads(self.selection)["payload_hash"],
                 ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
                 timeout=120 if os.name == "nt" else 30,
-                check=False,
+                env=os.environ,
                 **no_window_kwargs(),
             )
         except subprocess.SubprocessError as error:

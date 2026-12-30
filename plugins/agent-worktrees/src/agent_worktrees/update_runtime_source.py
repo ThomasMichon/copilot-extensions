@@ -415,12 +415,13 @@ class PreparedRuntimeSource:
             if digest is None:
                 return None
             hash_arguments = ["--expect-hash", digest]
+        from ._update_parallel import run_cancellable_subprocess
+
         try:
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 [sys.executable, "-I", "-B", str(owner / "scripts" / "versioned_runtime.py"),
                  "--root", str(root), "--json", "is-complete", selected, *hash_arguments],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=SOURCE_COMPLETION_TIMEOUT_S, check=False, **no_window_kwargs(),
+                env=os.environ, timeout=SOURCE_COMPLETION_TIMEOUT_S, **no_window_kwargs(),
             )
         except subprocess.SubprocessError as error:
             raise ValueError(f"Source completion probe failed: {error}") from error

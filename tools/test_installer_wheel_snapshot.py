@@ -263,8 +263,9 @@ def test_snapshot_refuses_source_replacement_before_open(
             pytest.fail("replacement admitted")
 
 
+@pytest.mark.parametrize("read_only", [False, True])
 def test_snapshot_refuses_mutation_of_earlier_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool,
 ) -> None:
     paths, hashes = inputs(tmp_path)
     first, second = paths.values()
@@ -277,7 +278,11 @@ def test_snapshot_refuses_mutation_of_earlier_source(
 
     monkeypatch.setattr(snapshots, "_open", changed)
     with pytest.raises((ValueError, PermissionError), match="changed|denied"):
-        with retain(paths, hashes):
+        with snapshots.retain_wheel_inputs(
+            paths, hashes, max_wheels=4, max_archive_bytes=1024,
+            max_total_bytes=2048, max_snapshot_bytes=2048,
+            deadline=time.monotonic() + 30, read_only=read_only,
+        ):
             pytest.fail("earlier source changed before exact set was retained")
 
 
@@ -324,6 +329,79 @@ def test_windows_snapshot_denies_writes_and_replacement_but_allows_readers(tmp_p
         with pytest.raises(PermissionError):
             os.replace(replacement, path)
         snapshot.verify()
+
+
+def test_readonly_snapshot_verifies_in_place_without_temp_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, hashes = inputs(tmp_path)
+    monkeypatch.setattr(
+        policy, "_temporary_inputs",
+        lambda *_a, **_kw: pytest.fail("read_only snapshot must not stage temporary copies"),
+    )
+    with snapshots.retain_wheel_inputs(
+        paths, hashes, max_wheels=4, max_archive_bytes=1024,
+        max_total_bytes=2048, max_snapshot_bytes=2048,
+        deadline=time.monotonic() + 30, read_only=True,
+    ) as snapshot:
+        assert {name: path.resolve() for name, path in snapshot.paths.items()} == {
+            name: path.resolve() for name, path in paths.items()
+        }
+        assert dict(snapshot.digests) == hashes
+        for name, stream in snapshot.archives.items():
+            assert stream.read() == paths[name].read_bytes()
+
+    bad = dict(hashes)
+    first_name = next(iter(bad))
+    bad[first_name] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="digest"):
+        with snapshots.retain_wheel_inputs(
+            paths, bad, max_wheels=4, max_archive_bytes=1024,
+            max_total_bytes=2048, max_snapshot_bytes=2048,
+            deadline=time.monotonic() + 30, read_only=True,
+        ):
+            pytest.fail("corrupted read_only snapshot admitted")
+
+
+def test_readonly_wheel_inputs_rejects_duplicate_normalized_distribution_names(
+    tmp_path: Path,
+) -> None:
+    import base64
+    import hashlib
+    import install_source
+    import json
+    import zipfile
+
+    wheels_dir = tmp_path / "wheels"
+    wheels_dir.mkdir()
+    rows = []
+    for filename, dist_name in (("demo_pkg-1.0.0-py3-none-any.whl", "demo-pkg"), ("demo_pkg-1.0.0-py3-none-win_amd64.whl", "Demo_Pkg")):
+        whl = wheels_dir / filename
+        meta = f"Metadata-Version: 2.1\nName: {dist_name}\nVersion: 1.0.0\n".encode("utf-8")
+        tag = "py3-none-any" if filename.endswith("any.whl") else "py3-none-win_amd64"
+        wheel_txt = f"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: {tag}\n".encode("utf-8")
+        def _rec(member: str, data: bytes) -> str:
+            b64 = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            return f"{member},sha256={b64},{len(data)}"
+        rec_lines = [
+            _rec("demo_pkg-1.0.0.dist-info/METADATA", meta),
+            _rec("demo_pkg-1.0.0.dist-info/WHEEL", wheel_txt),
+            "demo_pkg-1.0.0.dist-info/RECORD,,",
+        ]
+        with zipfile.ZipFile(whl, "w") as archive:
+            archive.writestr("demo_pkg-1.0.0.dist-info/METADATA", meta)
+            archive.writestr("demo_pkg-1.0.0.dist-info/WHEEL", wheel_txt)
+            archive.writestr("demo_pkg-1.0.0.dist-info/RECORD", "\n".join(rec_lines) + "\n")
+        rows.append({
+            "name": "demo-pkg", "version": "1.0.0", "filename": filename,
+            "sha256": "sha256:" + hashlib.sha256(whl.read_bytes()).hexdigest(),
+            "requires_python": "", "requires_dist": [], "provides_extras": [],
+        })
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps({"wheels": rows}), encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous wheel construction distribution set"):
+        with install_source.wheel_inputs(profile_path, wheels_dir, read_only=True):
+            pytest.fail("duplicate normalized package names admitted in read_only mode")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows access-time metadata")

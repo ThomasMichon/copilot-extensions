@@ -108,6 +108,7 @@ cache-keys = [
 { file = "src/agent_remote_driver/windows_mux_processes.py" },
 { file = "src/agent_remote_driver/windows_mux_version.py" },
 { file = "src/agent_remote_driver/winjob.py" },
+{ file = "src/agent_remote_driver/worktree_mux_request.py" },
 { file = "src/config_migrate/LICENSE" },
 { file = "src/config_migrate/__init__.py" },
 { file = "src/config_migrate/core.py" },
@@ -314,7 +315,7 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-bridge"
-"version" = "0.25.20-dev1"
+"version" = "0.25.21-dev1"
 "description" = "Persistent inter-agent communication service for Copilot CLI"
 "readme" = "README.md"
 "license" = "MIT"

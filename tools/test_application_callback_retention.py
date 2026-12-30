@@ -50,10 +50,13 @@ def test_long_callback_reaches_real_child_owner_with_retained_execution_budget(
     @contextmanager
     def retained(
         snapshot: Path, component: str, *, retention_deadline: float | None = None,
+        selected: Any = None,
     ) -> Iterator[tuple[Any, SimpleNamespace]]:
         fixture.inputs.deadline = retention_deadline or clock[0] + 600
         fixture.inputs.verify = verify
-        yield source.select_project(snapshot, component), fixture.inputs
+        yield (
+            selected if selected is not None else source.select_project(snapshot, component)
+        ), fixture.inputs
         verify()
 
     observations: list[dict[str, Any]] = []
