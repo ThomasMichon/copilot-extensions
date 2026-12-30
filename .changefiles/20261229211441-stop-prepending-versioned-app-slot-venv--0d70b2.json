@@ -10,6 +10,10 @@
       "type": "patch"
     },
     {
+      "plugin": "agent-containers",
+      "type": "patch"
+    },
+    {
       "plugin": "agent-dispatch",
       "type": "patch"
     },
@@ -22,7 +26,19 @@
       "type": "patch"
     },
     {
+      "plugin": "agent-machines",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "patch"
+    },
+    {
       "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-remote-driver",
       "type": "patch"
     },
     {
@@ -35,6 +51,30 @@
     },
     {
       "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "fleet-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/dispatch",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/index",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/pr",
+      "type": "patch"
+    },
+    {
+      "plugin": "services/ssh",
       "type": "patch"
     },
     {
