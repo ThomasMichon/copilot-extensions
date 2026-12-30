@@ -243,6 +243,16 @@ def _parse_tar_entries(archive_bytes: bytes) -> tuple[set[Path], dict[Path, tupl
     """Validate and extract regular files and directories from a tar archive in memory."""
     dirs: set[Path] = set()
     files: dict[Path, tuple[bytes, bool]] = {}
+    dir_keys: set[str] = set()
+    file_keys: set[str] = set()
+
+    def _add_dir(rel_dir: Path, raw: str) -> None:
+        key = rel_dir.as_posix().casefold()
+        if key in file_keys:
+            raise ValueError(f"Conflicting tar member path in main-marketplace archive: {raw!r}")
+        dir_keys.add(key)
+        dirs.add(rel_dir)
+
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
         for member in tf.getmembers():
             if member.pax_headers and member.type == tarfile.XGLTYPE:
@@ -262,14 +272,18 @@ def _parse_tar_entries(archive_bytes: bytes) -> tuple[set[Path], dict[Path, tupl
                 raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
             rel = Path(*posix.parts)
             if member.isdir():
-                dirs.add(rel)
+                _add_dir(rel, member.name)
                 for parent in rel.parents:
                     if parent != Path("."):
-                        dirs.add(parent)
+                        _add_dir(parent, member.name)
             elif member.isfile():
                 for parent in rel.parents:
                     if parent != Path("."):
-                        dirs.add(parent)
+                        _add_dir(parent, member.name)
+                fkey = rel.as_posix().casefold()
+                if fkey in dir_keys or fkey in file_keys:
+                    raise ValueError(f"Conflicting tar member path in main-marketplace archive: {member.name!r}")
+                file_keys.add(fkey)
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise ValueError(f"Unreadable tar member: {member.name!r}")
