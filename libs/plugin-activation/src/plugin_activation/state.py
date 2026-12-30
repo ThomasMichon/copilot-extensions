@@ -166,8 +166,8 @@ def _replace_state(source: str, destination: Path) -> None:
         kernel.CloseHandle(handle)
 
 
-def _open_state_text(path: Path) -> TextIO:
-    return io.TextIOWrapper(open_binary_shared(path), encoding="utf-8")
+def _open_state_text(path: Path, *, encoding: str = "utf-8") -> TextIO:
+    return io.TextIOWrapper(open_binary_shared(path), encoding=encoding)
 
 
 def read_json_object_with_stat(
@@ -175,13 +175,15 @@ def read_json_object_with_stat(
     *,
     jsonc_header: bool = False,
     max_bytes: int | None = None,
+    allow_utf8_bom: bool = False,
 ) -> tuple[str, dict[str, Any], os.stat_result | None]:
     """Read one JSON object and return ``os.fstat`` from the exact handle read."""
     if not path.exists():
         return "", {}, None
+    encoding = "utf-8-sig" if allow_utf8_bom else "utf-8"
     try:
         if max_bytes is None:
-            with _open_state_text(path) as stream:
+            with _open_state_text(path, encoding=encoding) as stream:
                 st = os.fstat(stream.fileno())
                 raw = stream.read()
         else:
@@ -196,7 +198,7 @@ def read_json_object_with_stat(
                 payload = binary.read(max_bytes + 1)
             if len(payload) > max_bytes:
                 raise PluginStateError("settings exceed the byte limit")
-            raw = payload.decode("utf-8")
+            raw = payload.decode(encoding)
         header, body = _split_jsonc_header(raw) if jsonc_header else ("", raw)
         value = json.loads(body, object_pairs_hook=_reject_duplicates)
     except (OSError, UnicodeError, json.JSONDecodeError, PluginStateError) as exc:
@@ -211,9 +213,12 @@ def read_json_object(
     *,
     jsonc_header: bool = False,
     max_bytes: int | None = None,
+    allow_utf8_bom: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Read one JSON object, rejecting malformed input and duplicate keys."""
-    header, value, _st = read_json_object_with_stat(path, jsonc_header=jsonc_header, max_bytes=max_bytes)
+    header, value, _st = read_json_object_with_stat(
+        path, jsonc_header=jsonc_header, max_bytes=max_bytes, allow_utf8_bom=allow_utf8_bom,
+    )
     return header, value
 
 
@@ -223,6 +228,7 @@ def _object_unchanged(
     header: str = "",
     *,
     jsonc_header: bool = False,
+    allow_utf8_bom: bool = False,
 ) -> bool:
     """Return whether ``path`` already holds this exact object and header.
 
@@ -236,7 +242,9 @@ def _object_unchanged(
     if not path.exists():
         return False
     try:
-        existing_header, existing = read_json_object(path, jsonc_header=jsonc_header)
+        existing_header, existing = read_json_object(
+            path, jsonc_header=jsonc_header, allow_utf8_bom=allow_utf8_bom,
+        )
     except PluginStateError:
         return False
     return existing_header == header and existing == value
@@ -401,7 +409,7 @@ def _load_state(
         record for record in records if inventory_identity(record) == identity
     ]
     settings_path = home / "settings.json"
-    _, settings = read_json_object(settings_path)
+    _, settings = read_json_object(settings_path, allow_utf8_bom=True)
     user_activation = activation_value(settings, settings_path, identity)
     return _StateDocuments(
         home=home,
@@ -427,7 +435,7 @@ def inspect_plugin_state(
     if repo is not None:
         repo = repo.expanduser().resolve()
         repo_settings_path = repo / ".github" / "copilot" / "settings.json"
-        _, repo_settings = read_json_object(repo_settings_path)
+        _, repo_settings = read_json_object(repo_settings_path, allow_utf8_bom=True)
         repository_activation = activation_value(
             repo_settings,
             repo_settings_path,
@@ -560,7 +568,7 @@ def restore(snapshot: ActivationSnapshot, home: Path | None = None) -> None:
 def _restore_once(snapshot: ActivationSnapshot, home: Path | None) -> None:
     home = home or copilot_home()
     settings_path = home / "settings.json"
-    _, settings = read_json_object(settings_path)
+    _, settings = read_json_object(settings_path, allow_utf8_bom=True)
     activation_value(settings, settings_path, snapshot.identity)
     enabled = settings.get("enabledPlugins")
     if enabled is None and "enabledPlugins" not in settings:
@@ -576,7 +584,7 @@ def _restore_once(snapshot: ActivationSnapshot, home: Path | None) -> None:
     else:
         settings.pop("enabledPlugins", None)
     if settings or snapshot.settings_existed:
-        if not _object_unchanged(settings_path, settings):
+        if not _object_unchanged(settings_path, settings, allow_utf8_bom=True):
             write_json_object_atomic(settings_path, settings)
     elif settings_path.exists():
         settings_path.unlink()

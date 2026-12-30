@@ -67,6 +67,16 @@ def test_bounded_settings_read_rejects_pipe_substituted_at_open(
         read_json_object(path, max_bytes=1024)
 
 
+def test_bom_opt_in_does_not_change_byte_budget_or_strict_default(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf-8-sig")
+    assert read_json_object(path, max_bytes=5, allow_utf8_bom=True) == ("", {})
+    with pytest.raises(PluginStateError, match="exceed the byte limit"):
+        read_json_object(path, max_bytes=4, allow_utf8_bom=True)
+    with pytest.raises(PluginStateError, match="Unexpected UTF-8 BOM"):
+        read_json_object(path)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native Windows partial replacement errors")
 @pytest.mark.parametrize("code", [1175, 1176, 1177])
 def test_native_partial_replacement_error_retains_staged_state(
@@ -226,7 +236,8 @@ def test_snapshot_restore_preserves_user_activation_tristate(
     assert state["userActivation"] == expected
 
 
-def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path, encoding: str) -> None:
     # restore() previously rewrote the shared, user-global settings.json/
     # config.json on every call regardless of whether anything actually
     # changed, generating a distinct file-change event per plugin per update
@@ -235,6 +246,8 @@ def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
     home = _write_state(tmp_path, True, inventory_enabled=True)
     settings_path = home / "settings.json"
     config_path = home / "config.json"
+    settings_path.write_text(settings_path.read_text(encoding="utf-8"), encoding=encoding)
+    content_before = settings_path.read_bytes()
     settings_before = settings_path.stat().st_mtime_ns
     config_before = config_path.stat().st_mtime_ns
 
@@ -242,6 +255,7 @@ def test_restore_skips_rewrite_when_nothing_changed(tmp_path: Path) -> None:
     restore(snapshot, home)
 
     assert settings_path.stat().st_mtime_ns == settings_before
+    assert settings_path.read_bytes() == content_before
     assert config_path.stat().st_mtime_ns == config_before
 
 
