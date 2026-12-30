@@ -61,8 +61,85 @@ CONTROL_ENDPOINT_FILENAME = "control-endpoint.json"
 _MAX_CONTROL_DESCRIPTOR_BYTES = 16 * 1024
 _MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
 _MAX_CONCURRENT_CONNECTIONS = 32
+_MAX_CONCURRENT_STREAMS = 64
 _UNIX_SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 _UNIX_CRED_STRUCT = struct.Struct("3i")
+
+
+class _WorkerSlot:
+    """Tracks whether an active IPC worker holds a control slot or a streaming slot."""
+
+    def __init__(
+        self,
+        control_sem: threading.BoundedSemaphore,
+        stream_sem: threading.BoundedSemaphore,
+    ) -> None:
+        self._control_sem = control_sem
+        self._stream_sem = stream_sem
+        self._lock = threading.Lock()
+        self._kind: str = "control"
+
+    def promote_to_stream(self) -> bool:
+        """Transfer slot ownership from the control pool to the streaming pool."""
+        with self._lock:
+            if self._kind == "stream":
+                return True
+            if self._kind != "control":
+                return False
+            if not self._stream_sem.acquire(blocking=False):
+                return False
+            self._kind = "stream"
+            self._control_sem.release()
+            return True
+
+    @property
+    def is_stream(self) -> bool:
+        with self._lock:
+            return self._kind == "stream"
+
+    def release(self) -> None:
+        with self._lock:
+            kind = self._kind
+            self._kind = "released"
+        if kind == "control":
+            self._control_sem.release()
+        elif kind == "stream":
+            self._stream_sem.release()
+
+
+def _is_streaming_request(
+    method: str, target: str, headers: list[tuple[bytes, bytes]],
+) -> bool:
+    if method.upper() != "GET":
+        return False
+    path = unquote(urlsplit(target).path or "/")
+    if path == "/events":
+        return True
+    return any(
+        k.lower() == b"accept" and b"text/event-stream" in v.lower()
+        for k, v in headers
+    )
+
+
+def _send_stream_capacity_exhausted(
+    conn: h11.Connection, stream: _ByteStream, timeout: float,
+) -> None:
+    payload = b'{"detail":"local control stream capacity exhausted"}'
+    wire = (
+        conn.send(
+            h11.Response(
+                status_code=503,
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                    (b"connection", b"close"),
+                ],
+            )
+        )
+        + conn.send(h11.Data(data=payload))
+        + conn.send(h11.EndOfMessage())
+    )
+    stream.write_all(wire, timeout)
 
 
 @dataclass(frozen=True)
@@ -327,6 +404,7 @@ async def _invoke_asgi_streaming(
     write_timeout: float,
     register_disconnect: Callable[[asyncio.Event], None],
     unregister_disconnect: Callable[[asyncio.Event], None],
+    on_stream_response: Callable[[], bool] | None = None,
 ) -> None:
     parsed = urlsplit(target)
     raw_path_str = parsed.path or "/"
@@ -369,6 +447,19 @@ async def _invoke_asgi_streaming(
         if mtype == "http.response.start":
             status_code = int(message["status"])
             raw_headers = [(bytes(k), bytes(v)) for k, v in (message.get("headers") or ())]
+            is_sse = any(
+                k.lower() == b"content-type" and b"text/event-stream" in v.lower()
+                for k, v in raw_headers
+            )
+            if is_sse and on_stream_response is not None and not on_stream_response():
+                started = True
+                finished = True
+                try:
+                    await asyncio.to_thread(_send_stream_capacity_exhausted, conn, stream, write_timeout)
+                except (OSError, TimeoutError):
+                    pass
+                disconnect_event.set()
+                return
             out_headers = [
                 (k, v)
                 for k, v in raw_headers
@@ -412,7 +503,21 @@ def _serve_h11_connection(
     *,
     initial_data: bytes,
     peer: LocalOSPeer,
-    dispatch_stream: Callable[[h11.Connection, _ByteStream, str, str, list[tuple[bytes, bytes]], bytes, LocalOSPeer, float], None],
+    slot: _WorkerSlot,
+    dispatch_stream: Callable[
+        [
+            h11.Connection,
+            _ByteStream,
+            str,
+            str,
+            list[tuple[bytes, bytes]],
+            bytes,
+            LocalOSPeer,
+            float,
+            _WorkerSlot,
+        ],
+        None,
+    ],
     idle_timeout: float = 30.0,
 ) -> None:
     conn = h11.Connection(h11.SERVER)
@@ -447,10 +552,14 @@ def _serve_h11_connection(
             method = req_event.method.decode("ascii", errors="replace")
             target = req_event.target.decode("latin-1")
             req_headers = [(bytes(k).lower(), bytes(v)) for k, v in req_event.headers]
+            if _is_streaming_request(method, target, req_headers):
+                if not slot.promote_to_stream():
+                    _send_stream_capacity_exhausted(conn, stream, idle_timeout)
+                    return
             dispatch_stream(
-                conn, stream, method, target, req_headers, b"".join(body_parts), peer, idle_timeout,
+                conn, stream, method, target, req_headers, b"".join(body_parts), peer, idle_timeout, slot,
             )
-            if conn.our_state is h11.MUST_CLOSE or conn.our_state is not h11.DONE:
+            if slot.is_stream or conn.our_state is h11.MUST_CLOSE or conn.our_state is not h11.DONE:
                 return
             conn.start_next_cycle()
     except (OSError, TimeoutError, h11.ProtocolError):
@@ -470,6 +579,8 @@ class LocalControlServer:
         version: str = "",
         verify_peer: Callable[[LocalOSPeer], bool] | None = None,
         own_loop: bool = False,
+        max_connections: int = _MAX_CONCURRENT_CONNECTIONS,
+        max_streams: int = _MAX_CONCURRENT_STREAMS,
     ) -> None:
         if not local_control_ipc_supported():
             raise RuntimeError("OS-authenticated local control IPC is unavailable on this platform")
@@ -477,7 +588,8 @@ class LocalControlServer:
         self._run_dir = run_directory
         self._verify_peer = verify_peer
         self._stop = threading.Event()
-        self._sem = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
+        self._sem = threading.BoundedSemaphore(max(1, max_connections))
+        self._stream_sem = threading.BoundedSemaphore(max(1, max_streams))
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
         self._active_disconnects: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
@@ -536,7 +648,7 @@ class LocalControlServer:
             srv.bind(str(sock_path))
             os.chmod(sock_path, 0o600)
             sinfo = sock_path.lstat()
-            srv.listen(32)
+            srv.listen(max(32, max_connections + max_streams))
             srv.setblocking(False)
             self._unix_sock = srv
             self._unix_path = sock_path
@@ -583,6 +695,7 @@ class LocalControlServer:
         body: bytes,
         peer: LocalOSPeer,
         write_timeout: float,
+        slot: _WorkerSlot,
     ) -> None:
         app, loop = self._target_app_and_loop()
 
@@ -609,20 +722,22 @@ class LocalControlServer:
                 write_timeout=write_timeout,
                 register_disconnect=_reg,
                 unregister_disconnect=_unreg,
+                on_stream_response=slot.promote_to_stream,
             ),
             loop,
         )
         fut.result()
 
-    def _spawn_worker(self, fn: Callable[[], None]) -> bool:
+    def _spawn_worker(self, fn: Callable[[_WorkerSlot], None]) -> bool:
         if not self._sem.acquire(blocking=False):
             return False
+        slot = _WorkerSlot(self._sem, self._stream_sem)
 
         def _wrapped() -> None:
             try:
-                fn()
+                fn(slot)
             finally:
-                self._sem.release()
+                slot.release()
                 with self._workers_lock:
                     self._workers.discard(threading.current_thread())
 
@@ -653,7 +768,7 @@ class LocalControlServer:
                 except OSError:
                     pass
 
-    def _handle_unix_client(self, conn: socket.socket) -> None:
+    def _handle_unix_client(self, conn: socket.socket, slot: _WorkerSlot) -> None:
         peer = _unix_peer_cred(conn)
         if peer is None or (self._verify_peer is not None and not self._verify_peer(peer)):
             try:
@@ -665,6 +780,7 @@ class LocalControlServer:
             _UnixStream(conn),
             initial_data=b"",
             peer=peer,
+            slot=slot,
             dispatch_stream=self._dispatch_stream,
         )
 
@@ -702,7 +818,7 @@ class LocalControlServer:
         if pending is not None:
             self._win_api.native.k.CloseHandle(pending)
 
-    def _handle_windows_client(self, pipe: int) -> None:
+    def _handle_windows_client(self, pipe: int, slot: _WorkerSlot) -> None:
         from .local_control_ipc_win import WinPipeStream
 
         assert self._win_api is not None
@@ -732,6 +848,7 @@ class LocalControlServer:
             stream,
             initial_data=first_chunk,
             peer=peer,
+            slot=slot,
             dispatch_stream=self._dispatch_stream,
         )
 

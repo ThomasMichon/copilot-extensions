@@ -1039,7 +1039,7 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
         while srv_sat._sem.acquire(blocking=False):
             acquired += 1
         try:
-            assert srv_sat._spawn_worker(lambda: None) is False
+            assert srv_sat._spawn_worker(lambda _slot: None) is False
         finally:
             for _ in range(acquired):
                 srv_sat._sem.release()
@@ -1079,5 +1079,171 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
             with pytest.raises(httpx.ReadTimeout):
                 dc._http.get("/health")
         assert time.monotonic() - started < 0.8
+
+
+def test_control_token_file_toctou_and_windows_acl_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credential-file reader enforces opened-handle dev/ino, fstat, and Windows owner/DACL checks."""
+    from agent_dispatch.local_control_ipc_win import windows_dacl_is_private
+
+    # 1. Pure DACL policy checks (run on both Linux and Windows).
+    owner = "S-1-5-21-1000-2000-3000-1001"
+    allowed = {owner}
+    assert windows_dacl_is_private(
+        owner,
+        allowed,
+        [
+            (0, 0, 0x001F01FF, owner),
+            (0, 0, 0x001F01FF, "S-1-5-18"),
+            (0, 0, 0x001F01FF, "S-1-5-32-544"),
+            (1, 0, 0x00120089, "S-1-1-0"),  # Deny ACE is harmless.
+            (0, 0x08, 0x00120089, "S-1-1-0"),  # INHERIT_ONLY_ACE does not apply.
+        ],
+    ) is None
+    assert windows_dacl_is_private("S-1-5-21-9999", allowed, [(0, 0, 0x001F01FF, owner)]) is not None
+    assert windows_dacl_is_private(owner, allowed, None) is not None
+    assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120089, "S-1-1-0")]) is not None
+    assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120089, "S-1-5-32-545")]) is not None
+    assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120116, "S-1-5-21-other")]) is not None
+    assert windows_dacl_is_private(owner, allowed, [(9, 0, 0x001F01FF, owner)]) is not None
+
+    # 2. Regular-file replacement between lstat() and os.open() must be rejected (TOCTOU).
+    good = tmp_path / "good-token"
+    good.write_text("original-secret\n", encoding="utf-8")
+    replacement = tmp_path / "replacement-token"
+    replacement.write_text("replaced-secret\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(good, 0o600)
+        os.chmod(replacement, 0o644)
+
+    real_open = os.open
+    replaced = False
+
+    def _swap_before_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        nonlocal replaced
+        if not replaced and Path(path) == good:
+            replaced = True
+            os.replace(replacement, good)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _swap_before_open)
+    tok, err = local_control_ipc.read_control_token_file(good)
+    assert replaced is True
+    assert tok is None and err is not None
+    monkeypatch.setattr(os, "open", real_open)
+
+    # 3. Same-inode permission widening between lstat() and os.open() must be rejected on opened handle.
+    if os.name != "nt":
+        widened = tmp_path / "widened-token"
+        widened.write_text("widened-secret\n", encoding="utf-8")
+        os.chmod(widened, 0o600)
+        did_chmod = False
+
+        def _chmod_before_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            nonlocal did_chmod
+            if not did_chmod and Path(path) == widened:
+                did_chmod = True
+                os.chmod(widened, 0o644)
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _chmod_before_open)
+        tok_w, err_w = local_control_ipc.read_control_token_file(widened)
+        assert did_chmod is True
+        assert tok_w is None and err_w is not None
+        monkeypatch.setattr(os, "open", real_open)
+    else:
+        import subprocess
+        from agent_procutil import no_window_kwargs
+
+        win_tok = tmp_path / "win-acl-token"
+        win_tok.write_text("win-secret-bearer\n", encoding="utf-8")
+        # Baseline private file inside user temp dir succeeds.
+        ok_tok, ok_err = local_control_ipc.read_control_token_file(win_tok)
+        assert ok_err is None and ok_tok == "win-secret-bearer"
+        # Grant Everyone read access: must be rejected on the opened handle.
+        grant = subprocess.run(
+            ["icacls", str(win_tok), "/grant", "*S-1-1-0:(R)"],
+            capture_output=True,
+            text=True,
+            check=False,
+            **no_window_kwargs(),
+        )
+        assert grant.returncode == 0, grant.stderr
+        bad_tok, bad_err = local_control_ipc.read_control_token_file(win_tok)
+        assert bad_tok is None and bad_err is not None and "restrict" in bad_err.lower()
+
+
+def test_long_lived_event_streams_do_not_starve_control_requests(tmp_path: Path) -> None:
+    """Saturating streaming subscriptions must never starve ordinary local control requests."""
+    import threading
+
+    if not local_control_ipc.local_control_ipc_supported():
+        pytest.skip("local OS control IPC not supported on this platform")
+
+    run_dir = tmp_path / "stream-sat-run"
+    run_dir.mkdir()
+    q = TaskQueue(str(tmp_path / "qstream.db"))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+    # Intentionally set max_connections < max_streams so filling streams proves they release control slots.
+    srv = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0", own_loop=True, max_connections=2, max_streams=3,
+    )
+    release_streams = threading.Event()
+    ready_events = [threading.Event() for _ in range(3)]
+    stream_errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
+
+    def _hold_stream(idx: int) -> None:
+        t = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=15.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=t, trust_env=False) as hc:
+                with hc.stream("GET", "/events", params={"ready_frame": "1"}) as resp:
+                    assert resp.status_code == 200
+                    for line in resp.iter_lines():
+                        if line.startswith("event: ready"):
+                            ready_events[idx].set()
+                            break
+                    release_streams.wait(timeout=10.0)
+        except BaseException as exc:
+            if not release_streams.is_set():
+                stream_errors.append(exc)
+        finally:
+            t.close()
+
+    try:
+        for i in range(3):
+            th = threading.Thread(target=_hold_stream, args=(i,), daemon=True)
+            threads.append(th)
+            th.start()
+        for ev in ready_events:
+            assert ev.wait(timeout=5.0), f"stream did not become ready; errors={stream_errors}"
+
+        # With all 3 streaming slots occupied (> max_connections=2), control requests still succeed!
+        ctrl_t = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=5.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=ctrl_t, trust_env=False) as hc:
+                r_ready = hc.get("/control-readiness")
+                assert r_ready.status_code == 200, r_ready.text
+                r_create = hc.post(
+                    "/tasks",
+                    json={"title": "Control while streams saturated", "repo": "example-org/example-repo"},
+                )
+                assert r_create.status_code == 200, r_create.text
+                # A 4th concurrent /events stream gets a clean 503 without blocking control slots!
+                r_overflow = hc.get("/events", params={"ready_frame": "1"})
+                assert r_overflow.status_code == 503, r_overflow.text
+                # Control request STILL succeeds immediately after stream-overflow 503!
+                r_ready_after = hc.get("/control-readiness")
+                assert r_ready_after.status_code == 200, r_ready_after.text
+        finally:
+            ctrl_t.close()
+        assert not stream_errors
+    finally:
+        release_streams.set()
+        srv.close()
+        for th in threads:
+            th.join(timeout=3.0)
+        q.close()
 
 

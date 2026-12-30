@@ -33,7 +33,177 @@ _WIN_ERROR_PIPE_NOT_CONNECTED = 233
 _WIN_PIPE_EOF_ERRORS = (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA, _WIN_ERROR_PIPE_NOT_CONNECTED)
 _WIN_WAIT_OBJECT_0 = 0
 _WIN_INVALID_HANDLE = c.c_void_p(-1).value
-_MAX_PIPE_INSTANCES = 32
+# PIPE_UNLIMITED_INSTANCES (255): Python's bounded control & stream semaphores enforce admission caps.
+_MAX_PIPE_INSTANCES = 255
+# SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544), and OWNER RIGHTS (S-1-3-4,
+# which applies strictly to the already-verified file owner and is emitted by Python 3.12+
+# mkdir(0o700) / tempfile.mkdtemp() on Windows).
+_TRUSTED_SYSTEM_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544", "S-1-3-4"})
+
+
+def windows_dacl_is_private(
+    owner_sid: str | None,
+    allowed_owners: set[str],
+    aces: list[tuple[int, int, int, str]] | None,
+) -> str | None:
+    """Validate owner SID and restrictive DACL for a Windows credential file.
+
+    Returns ``None`` if the owner is trusted and no untrusted principal holds an
+    allow ACE (read or write); otherwise returns a human-readable rejection reason.
+    """
+    if not owner_sid or owner_sid not in allowed_owners:
+        return "control token file is not owned by the current user"
+    if aces is None:
+        return "control token file must have a restrictive DACL"
+    trusted = allowed_owners | _TRUSTED_SYSTEM_SIDS
+    for ace_type, ace_flags, ace_mask, ace_sid in aces:
+        if ace_flags & 0x08:  # INHERIT_ONLY_ACE does not apply to this object.
+            continue
+        if ace_type == 1:  # ACCESS_DENIED_ACE_TYPE never grants access.
+            continue
+        if ace_type != 0:  # Reject unknown/callback ACE types fail-closed.
+            return "control token file has an unsupported Windows ACL entry"
+        if ace_mask != 0 and ace_sid not in trusted:
+            return "control token file permissions must restrict access to the current user"
+    return None
+
+
+def verify_windows_private_token_file_handle(fd: int) -> str | None:
+    """Verify owner SID, non-reparse status, and restrictive DACL on an opened Windows file."""
+    import sys
+
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes as w
+    import msvcrt
+
+    try:
+        handle = int(msvcrt.get_osfhandle(fd))
+    except OSError:
+        return "cannot inspect opened control token file handle"
+
+    win_dll = getattr(c, "WinDLL")
+    kernel: Any = win_dll("kernel32", use_last_error=True)
+    security: Any = win_dll("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    kernel.LocalFree.argtypes = (w.LPVOID,)
+    kernel.LocalFree.restype = w.LPVOID
+    kernel.GetFileInformationByHandleEx.argtypes = (
+        w.HANDLE, c.c_int, w.LPVOID, w.DWORD,
+    )
+    kernel.GetFileInformationByHandleEx.restype = w.BOOL
+    security.OpenProcessToken.argtypes = (
+        w.HANDLE, w.DWORD, c.POINTER(w.HANDLE),
+    )
+    security.OpenProcessToken.restype = w.BOOL
+    security.GetTokenInformation.argtypes = (
+        w.HANDLE, c.c_int, w.LPVOID, w.DWORD, c.POINTER(w.DWORD),
+    )
+    security.GetTokenInformation.restype = w.BOOL
+    security.GetSecurityInfo.argtypes = (
+        w.HANDLE, c.c_int, w.DWORD,
+        c.POINTER(w.LPVOID), w.LPVOID, c.POINTER(w.LPVOID),
+        w.LPVOID, c.POINTER(w.LPVOID),
+    )
+    security.GetSecurityInfo.restype = w.DWORD
+    security.ConvertSidToStringSidW.argtypes = (w.LPVOID, c.POINTER(w.LPWSTR))
+    security.ConvertSidToStringSidW.restype = w.BOOL
+    security.GetAclInformation.argtypes = (w.LPVOID, w.LPVOID, w.DWORD, c.c_int)
+    security.GetAclInformation.restype = w.BOOL
+    security.GetAce.argtypes = (w.LPVOID, w.DWORD, c.POINTER(w.LPVOID))
+    security.GetAce.restype = w.BOOL
+
+    class _SidAndAttrs(c.Structure):
+        _fields_ = [("Sid", w.LPVOID), ("Attributes", w.DWORD)]
+
+    class _TokenGroups(c.Structure):
+        _fields_ = [("GroupCount", w.DWORD), ("Groups", _SidAndAttrs * 1)]
+
+    class _AclSize(c.Structure):
+        _fields_ = [("AceCount", w.DWORD), ("BytesInUse", w.DWORD), ("BytesFree", w.DWORD)]
+
+    class _AceHeaderMask(c.Structure):
+        _fields_ = [
+            ("Type", c.c_ubyte),
+            ("Flags", c.c_ubyte),
+            ("Size", w.WORD),
+            ("Mask", w.DWORD),
+            ("SidStart", w.DWORD),
+        ]
+
+    # FileAttributeTagInfo (9): [FileAttributes, ReparseTag]
+    attr_tag = (w.DWORD * 2)()
+    if not kernel.GetFileInformationByHandleEx(handle, 9, attr_tag, c.sizeof(attr_tag)):
+        return "cannot inspect opened control token file attributes"
+    if (attr_tag[0] & 0x400) or (attr_tag[0] & 0x10):
+        return "control token file must be an ordinary regular file (no symlinks)"
+
+    def _sid_str(sid_ptr: Any) -> str:
+        text = w.LPWSTR()
+        if not security.ConvertSidToStringSidW(sid_ptr, c.byref(text)) or not text.value:
+            raise OSError("ConvertSidToStringSidW failed")
+        try:
+            return str(text.value)
+        finally:
+            kernel.LocalFree(c.cast(text, w.LPVOID))
+
+    def _token_buf(tok: Any, info_class: int) -> Any:
+        size = w.DWORD()
+        security.GetTokenInformation(tok, info_class, None, 0, c.byref(size))
+        if not size.value:
+            raise OSError("GetTokenInformation size lookup failed")
+        buf = c.create_string_buffer(size.value)
+        if not security.GetTokenInformation(tok, info_class, buf, size, c.byref(size)):
+            raise OSError("GetTokenInformation failed")
+        return buf
+
+    token = w.HANDLE()
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 8, c.byref(token)):
+        return "cannot inspect current Windows user token"
+    descriptor = w.LPVOID()
+    try:
+        user_buf = _token_buf(token, 1)  # TokenUser
+        user_sid = _sid_str(c.cast(user_buf, c.POINTER(_SidAndAttrs)).contents.Sid)
+        allowed_owners: set[str] = {user_sid}
+        groups_buf = _token_buf(token, 2)  # TokenGroups
+        group_count = c.cast(groups_buf, c.POINTER(_TokenGroups)).contents.GroupCount
+        entries = (_SidAndAttrs * group_count).from_buffer(groups_buf, _TokenGroups.Groups.offset)
+        for entry in entries:
+            if (entry.Attributes & 0xC) == 0xC and not (entry.Attributes & 0x10):
+                allowed_owners.add(_sid_str(entry.Sid))
+
+        owner_ptr = w.LPVOID()
+        dacl_ptr = w.LPVOID()
+        # SE_FILE_OBJECT (1), OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (5)
+        code = int(security.GetSecurityInfo(
+            handle, 1, 5, c.byref(owner_ptr), None, c.byref(dacl_ptr), None, c.byref(descriptor),
+        ))
+        if code != 0:
+            return "cannot query control token file Windows security descriptor"
+        owner_sid = _sid_str(owner_ptr) if owner_ptr else None
+        aces: list[tuple[int, int, int, str]] | None
+        if not dacl_ptr:
+            aces = None
+        else:
+            acl_size = _AclSize()
+            if not security.GetAclInformation(dacl_ptr, c.byref(acl_size), c.sizeof(acl_size), 2):
+                return "cannot inspect control token file Windows DACL"
+            aces = []
+            for idx in range(acl_size.AceCount):
+                ace_addr = w.LPVOID()
+                if not security.GetAce(dacl_ptr, idx, c.byref(ace_addr)) or not ace_addr.value:
+                    return "cannot inspect control token file Windows ACE"
+                ace = c.cast(ace_addr, c.POINTER(_AceHeaderMask)).contents
+                ace_sid = _sid_str(int(ace_addr.value) + _AceHeaderMask.SidStart.offset)
+                aces.append((int(ace.Type), int(ace.Flags), int(ace.Mask), ace_sid))
+        return windows_dacl_is_private(owner_sid, allowed_owners, aces)
+    except OSError:
+        return "cannot verify control token file Windows security descriptor"
+    finally:
+        if descriptor:
+            kernel.LocalFree(descriptor)
+        kernel.CloseHandle(token)
 
 
 def win_pipe_name(run_directory: Path) -> str:

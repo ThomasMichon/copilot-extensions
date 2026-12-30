@@ -85,8 +85,23 @@ def read_control_token_file(path: str | Path) -> tuple[str | None, str | None]:
     try:
         with os.fdopen(fd, "rb") as stream:
             actual = os.fstat(stream.fileno())
-            if not stat.S_ISREG(actual.st_mode) or actual.st_size > _MAX_TOKEN_FILE_BYTES:
-                return None, "control token file changed during read"
+            if (
+                not stat.S_ISREG(actual.st_mode)
+                or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino)
+                or actual.st_size > _MAX_TOKEN_FILE_BYTES
+            ):
+                return None, "control token file changed during open"
+            if getuid is not None:
+                if actual.st_uid != getuid():
+                    return None, "control token file is not owned by the current user"
+                if actual.st_mode & 0o077:
+                    return None, "control token file permissions must restrict group/other access (0600)"
+            elif sys.platform == "win32":
+                from .local_control_ipc_win import verify_windows_private_token_file_handle
+
+                acl_err = verify_windows_private_token_file_handle(stream.fileno())
+                if acl_err is not None:
+                    return None, acl_err
             raw = stream.read(_MAX_TOKEN_FILE_BYTES + 1)
     except OSError as exc:
         return None, f"cannot read control token file ({exc.strerror or type(exc).__name__})"
