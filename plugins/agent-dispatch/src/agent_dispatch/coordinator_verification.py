@@ -285,6 +285,19 @@ def register_verification_routes(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"accepted": waiter is not None, "waiter": waiter}
 
+    @app.get("/tasks/{task_id}/run-waiter/{generation}/claim-status")
+    def run_waiter_claim_status(task_id: str, generation: int) -> dict[str, Any]:
+        from . import waiter_claim_status
+
+        try:
+            snapshot = waiter_claim_status.read_snapshot(queue, task_id, generation)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "exists": bool(snapshot["task_exists"]),
+            "waiter_claim_status": snapshot,
+        }
+
     @app.post("/tasks/{task_id}/run-waiter/abort")
     def abort_run_waiter(task_id: str, body: RunWaiterAbortBody) -> dict[str, Any]:
         if body.wake:

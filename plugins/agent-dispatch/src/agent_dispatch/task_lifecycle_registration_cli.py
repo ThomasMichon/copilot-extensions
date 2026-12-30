@@ -87,6 +87,10 @@ def register_task_lifecycle_commands(sub: Any) -> None:
         "--native-restart-policy", action="store_true",
         help="read current task policy without autostart or transport failover; never launch authority",
     )
+    p.add_argument(
+        "--waiter-generation", type=int, default=None,
+        help="read versioned detached waiter-generation claim status without autostart or failover",
+    )
     p.set_defaults(func=_core()._cmd_claim_status)
 
     p = sub.add_parser(
