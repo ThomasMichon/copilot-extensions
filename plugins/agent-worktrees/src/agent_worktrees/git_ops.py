@@ -412,6 +412,7 @@ def _classify_git_state(
         raise push_timeout.ObservationUnavailable("bounded observation is Windows-only")
     deadline = _observation_deadline(observation_deadline) if _windows_observation() else None
     fetch_started = False
+    fetch_attempted = False
 
     def _g(*args: str) -> subprocess.CompletedProcess[str]:
         nonlocal fetch_started
@@ -424,7 +425,7 @@ def _classify_git_state(
         except (subprocess.TimeoutExpired, push_timeout.ObservationUnavailable) as error:
             if args[0] == "fetch" and getattr(error, "observation_started", deadline is None):
                 fetch_started = True
-            setattr(error, "fetch_requested", fetch_started)
+            setattr(error, "fetch_requested", fetch_started or fetch_attempted)
             raise
         if args[0] == "fetch":
             fetch_started = True
@@ -434,20 +435,18 @@ def _classify_git_state(
     # never masquerade as confirmed refreshed evidence for cleanup.
     fetch_failed = False
     if fetch:
-        fetch_key = git_classification_memo.fetch_scope_key(path, remote, default_branch)
-        in_backoff_scope = git_classification_memo.fetch_backoff_active()
-        if in_backoff_scope and git_classification_memo.fetch_backed_off(fetch_key):
-            fetch_failed = True
-        elif not (in_backoff_scope and git_classification_memo.fetch_satisfied_in_scope(fetch_key, worktree_path=str(path))):
-            try:
-                fetch_r = _g("fetch", "--no-tags", remote, default_branch, "--quiet")
-            except subprocess.TimeoutExpired:
-                if fetch_started and in_backoff_scope:
-                    git_classification_memo.note_fetch_timeout(fetch_key)
-                raise
-            fetch_failed = fetch_r.returncode != 0
-            if not fetch_failed:
-                git_classification_memo.note_fetch_succeeded(fetch_key, worktree_path=str(path))
+        wait_deadline = deadline - push_timeout.OBSERVATION_CLEANUP_SECONDS if deadline is not None else None
+        outcome = git_classification_memo.run_scoped_fetch(
+            path, remote, default_branch,
+            run_fetch=lambda: _g("fetch", "--no-tags", remote, default_branch, "--quiet"),
+            fetch_started=lambda: fetch_started,
+            wait_deadline=wait_deadline, default_wait_timeout=_CLASSIFY_GIT_TIMEOUT,
+        )
+        fetch_attempted, fetch_failed = outcome.shared_attempt, outcome.fetch_failed
+        if outcome.wait_expired and wait_deadline is not None and time.monotonic() >= wait_deadline:
+            err = push_timeout.ObservationUnavailable("timed out waiting for in-flight git fetch")
+            setattr(err, "fetch_requested", True)
+            raise err
 
     # Dirty check
     result = _g("status", "--porcelain")
