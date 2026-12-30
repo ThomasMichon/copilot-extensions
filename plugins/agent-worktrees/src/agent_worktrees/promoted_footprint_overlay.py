@@ -54,6 +54,7 @@ from ._promoted_overlay_discovery import (
     append_git_exclude_rule as _append_git_exclude_rule_impl,
     collect_managed_checkouts as _collect_managed_checkouts_impl,
     git_exclude_has_rule as _git_exclude_has_rule,
+    git_index_confirms_untracked as _git_index_confirms_untracked,
     gitignore_has_negation as _gitignore_has_negation,
     is_healable_footprint_marketplace_entry as _is_healable_footprint_marketplace_entry,
     list_live_git_worktrees as _list_live_git_worktrees_impl,
@@ -184,6 +185,8 @@ def _assert_untracked(checkout: Path) -> bool:
     if not os.path.lexists(checkout / ".git"):
         return False
     rel_posix = _SETTINGS_REL.as_posix()
+    if _git_index_confirms_untracked(checkout, rel_posix):
+        return True
     try:
         tracked = git_ops.git(
             "ls-files", "--error-unmatch", "--", rel_posix,

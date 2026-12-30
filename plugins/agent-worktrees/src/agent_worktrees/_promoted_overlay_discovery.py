@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import hashlib
 import os
 import stat
+import struct
 import subprocess
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,32 +39,142 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def resolve_git_common_dir(checkout: Path) -> Path | None:
-    """Resolve a checkout's Git common dir in pure Python without spawning ``git``."""
+_MAX_GIT_INDEX_BYTES = 32 * 1024 * 1024
+
+
+def resolve_git_dir(checkout: Path) -> Path | None:
+    """Resolve a checkout's per-worktree Git dir in pure Python without spawning ``git``."""
     marker = checkout / ".git"
-    if not os.path.lexists(marker):
+    if not os.path.lexists(marker) or _is_link_or_reparse(marker):
         return None
     try:
-        if marker.is_dir() and not _is_link_or_reparse(marker):
-            common_dir = marker
-        elif marker.is_file() and not _is_link_or_reparse(marker):
+        if marker.is_dir():
+            git_dir = marker
+        elif marker.is_file():
             text = marker.read_text(encoding="utf-8")
             if not text.startswith("gitdir:"):
                 return None
             target = Path(text[len("gitdir:"):].strip())
             git_dir = target if target.is_absolute() else (checkout / target)
-            commondir_file = git_dir / "commondir"
-            if commondir_file.is_file() and not _is_link_or_reparse(commondir_file):
-                rel_common = commondir_file.read_text(encoding="utf-8").strip()
-                common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
-            else:
-                common_dir = git_dir
         else:
             return None
+        resolved = git_dir.resolve()
+        return resolved if resolved.is_dir() else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def resolve_git_common_dir(checkout: Path) -> Path | None:
+    """Resolve a checkout's Git common dir in pure Python without spawning ``git``."""
+    git_dir = resolve_git_dir(checkout)
+    if git_dir is None:
+        return None
+    try:
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file() and not _is_link_or_reparse(commondir_file):
+            rel_common = commondir_file.read_text(encoding="utf-8").strip()
+            common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
+        else:
+            common_dir = git_dir
         resolved = common_dir.resolve()
         return resolved if resolved.is_dir() else None
     except (OSError, UnicodeError):
         return None
+
+
+def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
+    """Return True only when a validated DIRC v2/v3 index proves ``rel_posix`` is untracked.
+
+    Fail-closed: returns False (forcing callers to run authoritative ``git ls-files``) on
+    truncated/corrupt indexes (bad trailing checksum or entry bounds), DIRC v4 indexes,
+    split indexes (``sharedindex.*`` or ``link`` extension), sparse directory entries/``sdir``,
+    symlinks, missing/oversized/unreadable indexes, or any case-folded path match.
+    """
+    git_dir = resolve_git_dir(checkout)
+    if git_dir is None:
+        return False
+    common_dir = resolve_git_common_dir(checkout) or git_dir
+    for directory in {git_dir, common_dir}:
+        try:
+            if any(name.startswith("sharedindex.") for name in os.listdir(directory)):
+                return False
+        except OSError:
+            return False
+    index_path = git_dir / "index"
+    if _is_link_or_reparse(index_path):
+        return False
+    try:
+        info = index_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 32 or info.st_size > _MAX_GIT_INDEX_BYTES:
+            return False
+        data = index_path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 32:
+        return False
+    magic, version, count = struct.unpack(">4sII", data[:12])
+    if magic != b"DIRC" or version not in (2, 3):
+        return False
+    # Verify trailing SHA-1 (20 B) or SHA-256 (32 B) checksum so truncated/corrupt indexes fail closed.
+    if hashlib.sha1(data[:-20]).digest() == data[-20:]:
+        payload_end, oid_len = len(data) - 20, 20
+    elif len(data) >= 44 and hashlib.sha256(data[:-32]).digest() == data[-32:]:
+        payload_end, oid_len = len(data) - 32, 32
+    else:
+        return False
+    fixed_hdr = 40 + oid_len + 2  # 10*4-byte stat fields + oid + 2-byte flags (62 for SHA-1, 74 for SHA-256)
+    normalized = rel_posix.lower()
+    descendant_prefix = normalized + "/"
+    parts = normalized.split("/")
+    blocked = {normalized, *("/".join(parts[:depth]) + "/" for depth in range(1, len(parts)))}
+    offset = 12
+    for _ in range(count):
+        entry_start = offset
+        if offset + fixed_hdr > payload_end:
+            return False
+        flags = struct.unpack(">H", data[offset + fixed_hdr - 2 : offset + fixed_hdr])[0]
+        offset += fixed_hdr
+        if flags & 0x4000:
+            if version != 3 or offset + 2 > payload_end:
+                return False
+            ext_flags = struct.unpack(">H", data[offset : offset + 2])[0]
+            if ext_flags & ~0x6000:
+                return False
+            offset += 2
+        nul = data.find(b"\x00", offset, payload_end)
+        if nul < 0:
+            return False
+        name_len = flags & 0x0FFF
+        actual_len = nul - offset
+        if (actual_len < 0x0FFF) if name_len == 0x0FFF else (actual_len != name_len):
+            return False
+        try:
+            entry_path = data[offset:nul].decode("utf-8", errors="strict").lower()
+        except UnicodeDecodeError:
+            return False
+        if entry_path in blocked or entry_path.startswith(descendant_prefix):
+            return False
+        # DIRC v2/v3 pads each entry with 1..8 NUL bytes to an 8-byte boundary from entry_start.
+        entry_len = (nul - entry_start) + 1
+        pad = (8 - (entry_len % 8)) % 8
+        next_offset = entry_start + entry_len + pad
+        if next_offset > payload_end or any(data[nul:next_offset]):
+            return False
+        offset = next_offset
+    # Validate extension headers after entries; per gitformat-index, only extensions
+    # starting with 'A'-'Z' are optional; all other signatures (e.g. 'link', 'sdir',
+    # unknown mandatory extensions) must fail closed to authoritative git ls-files.
+    while offset < payload_end:
+        if offset + 8 > payload_end:
+            return False
+        sig = data[offset : offset + 4]
+        ext_size = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+        if not (0x41 <= sig[0] <= 0x5A):
+            return False
+        offset += 8 + ext_size
+        if offset > payload_end:
+            return False
+    return offset == payload_end
 
 
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
@@ -460,10 +574,18 @@ def collect_managed_checkouts(
                 _add(anchor_path)
 
         if worktrees:
-            for anchor_key, anchor_path in project_anchors.items():
-                if not anchor_path.is_dir():
-                    continue
-                for wt_path in list_worktrees(anchor_path):
+            live_anchors = [(k, p) for k, p in project_anchors.items() if p.is_dir()]
+            if len(live_anchors) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(live_anchors))) as pool:
+                    futures = [
+                        pool.submit(contextvars.copy_context().run, list_worktrees, p)
+                        for _k, p in live_anchors
+                    ]
+                    listed_groups = [fut.result() for fut in futures]
+            else:
+                listed_groups = [list_worktrees(p) for _k, p in live_anchors]
+            for (anchor_key, _anchor_path), group in zip(live_anchors, listed_groups):
+                for wt_path in group:
                     if not anchors and normalize_key(wt_path) == anchor_key:
                         continue
                     _add(wt_path)
