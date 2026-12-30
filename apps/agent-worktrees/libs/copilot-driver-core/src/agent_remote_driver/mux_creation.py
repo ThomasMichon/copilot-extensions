@@ -130,9 +130,12 @@ def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
 
 def run_or_join(
     argv: list[str], *, binary: str, session: str, prepare: Callable[[], Iterable[str]],
+    host_side: bool = False,
 ) -> subprocess.CompletedProcess[str] | None:
     """Prepare a new pane only after the native creation gate admits it."""
     gated = platform.system() == "Windows" and is_psmux(binary)
+    if host_side and not gated:
+        raise ValueError("Host-side worktree mux creation requires native PSMux")
     with session_gate(
         session, exists=lambda: has_session(binary, session), enabled=gated,
     ) as release:
@@ -148,6 +151,15 @@ def run_or_join(
         argv.extend(prepare())
         if gated:
             argv[0] = selected
+            if host_side:
+                env = _creation_env(argv)
+                assert env is not None
+                env = {key: value for key, value in env.items() if key.upper() not in {
+                    "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "PSMUX_NO_WARM",
+                }}
+                # Do not adopt a standby that a transient SSH caller created.
+                env["PSMUX_NO_WARM"] = "1"
+                return run_session(argv, session, release, environment=env)
             return run_session(argv, session, release)
         result = run(argv)
         if result.returncode != 0:
@@ -157,6 +169,7 @@ def run_or_join(
 
 def run_session(
     argv: list[str], session: str, release: Callable[[], None],
+    *, environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Release check/create custody at discovery, not at client completion."""
     deadline = time.monotonic() + 15
@@ -164,7 +177,7 @@ def run_session(
     # Regular files cannot keep a pipe reader or its interpreter waiting.
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, subprocess.Popen(
         argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, cwd=str(Path.home()),
-        env=_creation_env(argv), **no_window_kwargs(),
+        env=_creation_env(argv) if environment is None else environment, **no_window_kwargs(),
     ) as child:
         pending = True
         try:

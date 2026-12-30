@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 "name" = "agent-remote-driver"
-"version" = "0.4.2-dev1"
+"version" = "0.4.3-dev1"
 "description" = "Independent Copilot execution core and reattachable Session Host"
 "readme" = "README.md"
 "license" = "MIT"
@@ -110,6 +110,7 @@ cache-keys = [
 { file = "src/agent_remote_driver/windows_mux_processes.py" },
 { file = "src/agent_remote_driver/windows_mux_version.py" },
 { file = "src/agent_remote_driver/winjob.py" },
+{ file = "src/agent_remote_driver/worktree_mux_request.py" },
 { file = "src/dropin_registry/LICENSE" },
 { file = "src/dropin_registry/__init__.py" },
 { file = "src/dropin_registry/model.py" },

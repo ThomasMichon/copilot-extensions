@@ -12,7 +12,9 @@ import re
 import socket
 import time
 
-from agent_remote_driver.mux_observation_types import Observation, ObservationUnavailable, Pane
+from agent_remote_driver.mux_observation_types import (
+    Observation, ObservationUnavailable, Pane, session_name_limit,
+)
 
 CONTRACT = "copilot-driver.mux-observation"
 VERSION = 1
@@ -62,6 +64,13 @@ def _namespace(value: str | None = None) -> str:
     if not isinstance(value, str) or value and not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", value):
         raise ValueError("Invalid native namespace")
     return value
+
+
+def worktree_launch_data_dir() -> str:
+    """Canonical registry of ordinary managed PSMux launches."""
+    if _namespace():
+        raise ValueError("Host-side worktree launch requires the default PSMux namespace")
+    return os.path.normcase(str(_data_dir().resolve()))
 
 
 def _remaining(deadline: float) -> float:
@@ -175,7 +184,7 @@ def observe_psmux(
     """
     if (
         not isinstance(session, str)
-        or not session or len(session) > 200 or session.startswith(".")
+        or not session or len(session) > session_name_limit(session) or session.startswith(".")
         or any(
             not (char.isalnum() or char in "_-." or (
                 ord(char) > 127 and char.isprintable() and not char.isspace()

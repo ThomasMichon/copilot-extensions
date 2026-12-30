@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed as as_completed
+from contextlib import contextmanager
 import contextvars
+from dataclasses import dataclass
 import os
+import queue
 import subprocess
+import sys
 import threading
 import time
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 from . import config as cfg
 from . import config_acquisition
@@ -196,6 +202,193 @@ def reconcile_max_workers() -> int:
         return DEFAULT_RECONCILE_WORKERS
     raw = machine_raw.get("update_parallelism", global_raw.get("update_parallelism"))
     return config_acquisition.parse_update_parallelism(raw)
+
+
+def _capture_heartbeat_sink() -> Callable[[str], None]:
+    """Capture a non-redirected progress sink before starting the heartbeat thread."""
+    from . import output
+
+    output._load_human_adapter()
+    operation = output.current_operation()
+    if operation is not None:
+        return operation.progress
+    stream = sys.stdout
+
+    def _write(message: str) -> None:
+        stream.write(message + "\n")
+        stream.flush()
+
+    return _write
+
+
+@dataclass
+class _HeartbeatEntry:
+    label: str
+    interval_s: float
+    started: float
+    next_due: float
+    ctx: contextvars.Context
+    sink: Callable[[str], None]
+    active: bool = True
+
+
+_HEARTBEAT_LOCK = threading.Lock()
+_HEARTBEAT_COND = threading.Condition(_HEARTBEAT_LOCK)
+_HEARTBEAT_ACTIVE: dict[int, _HeartbeatEntry] = {}
+_HEARTBEAT_SEQ = 0
+_HEARTBEAT_QUEUE: queue.Queue[tuple[_HeartbeatEntry, str]] = queue.Queue(maxsize=4)
+_HEARTBEAT_STARTED = False
+
+
+def _heartbeat_scheduler_loop() -> None:
+    while True:
+        due: list[tuple[_HeartbeatEntry, str]] = []
+        with _HEARTBEAT_COND:
+            while not _HEARTBEAT_ACTIVE:
+                _HEARTBEAT_COND.wait()
+            now = time.monotonic()
+            next_wake = min(entry.next_due for entry in _HEARTBEAT_ACTIVE.values())
+            if next_wake > now:
+                _HEARTBEAT_COND.wait(timeout=next_wake - now)
+                continue
+            for entry in list(_HEARTBEAT_ACTIVE.values()):
+                if entry.active and entry.next_due <= now:
+                    entry.next_due = now + entry.interval_s
+                    elapsed = now - entry.started
+                    due.append((entry, f"{entry.label}: still working ({elapsed:.0f}s elapsed)"))
+        for item in due:
+            try:
+                _HEARTBEAT_QUEUE.put_nowait(item)
+            except queue.Full:
+                pass
+
+
+def _heartbeat_writer_loop() -> None:
+    while True:
+        entry, message = _HEARTBEAT_QUEUE.get()
+        if not entry.active:
+            continue
+        try:
+            entry.ctx.run(entry.sink, message)
+        except Exception:
+            pass
+
+
+def _ensure_heartbeat_threads() -> None:
+    global _HEARTBEAT_STARTED
+    if _HEARTBEAT_STARTED:
+        return
+    threading.Thread(
+        target=_heartbeat_scheduler_loop, name="heartbeat-scheduler", daemon=True,
+    ).start()
+    threading.Thread(
+        target=_heartbeat_writer_loop, name="heartbeat-writer", daemon=True,
+    ).start()
+    _HEARTBEAT_STARTED = True
+
+
+@contextmanager
+def phase_heartbeat(
+    label: str, *, emit: Callable[[str], None] | None = None, interval_s: float = 15.0,
+) -> Iterator[None]:
+    """Emit periodic progress lines via a bounded shared dispatcher with instant teardown."""
+    global _HEARTBEAT_SEQ
+    if interval_s <= 0:
+        yield
+        return
+    sink = emit if emit is not None else _capture_heartbeat_sink()
+    now = time.monotonic()
+    entry = _HeartbeatEntry(
+        label=label,
+        interval_s=interval_s,
+        started=now,
+        next_due=now + interval_s,
+        ctx=contextvars.copy_context(),
+        sink=sink,
+    )
+    with _HEARTBEAT_COND:
+        _ensure_heartbeat_threads()
+        _HEARTBEAT_SEQ += 1
+        token = _HEARTBEAT_SEQ
+        _HEARTBEAT_ACTIVE[token] = entry
+        _HEARTBEAT_COND.notify_all()
+    try:
+        yield
+    finally:
+        with _HEARTBEAT_COND:
+            entry.active = False
+            _HEARTBEAT_ACTIVE.pop(token, None)
+            _HEARTBEAT_COND.notify_all()
+
+
+def run_parallel_tasks(
+    tasks: Sequence[Callable[[], _T]], *, max_workers: int | None = None,
+) -> list[_T]:
+    """Execute independent read-only tasks in bounded parallel, preserving order."""
+    if not tasks:
+        return []
+    workers = reconcile_max_workers() if max_workers is None else max(1, int(max_workers))
+    if len(tasks) <= 1 or workers <= 1:
+        return [task() for task in tasks]
+
+    effective_workers = min(workers, len(tasks))
+    parent_cancel = current_cancel_event()
+    cancel_event = parent_cancel if parent_cancel is not None else threading.Event()
+    results: dict[int, _T] = {}
+    errors: list[BaseException] = []
+    cancelled_errors: list[_ParallelUpdateCancelled] = []
+    futures: dict[Future[_T], int] = {}
+
+    def _run_with_cancel(task: Callable[[], _T]) -> _T:
+        if cancel_event.is_set():
+            raise _ParallelUpdateCancelled("parallel runtime preflight cancelled")
+        token = _CANCEL_EVENT.set(cancel_event)
+        try:
+            return task()
+        except BaseException:
+            cancel_event.set()
+            raise
+        finally:
+            _CANCEL_EVENT.reset(token)
+
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+        try:
+            for index, task in enumerate(tasks):
+                ctx = contextvars.copy_context()
+                futures[pool.submit(ctx.run, _run_with_cancel, task)] = index
+            for future in as_completed(futures):
+                if future.cancelled():
+                    continue
+                index = futures[future]
+                try:
+                    results[index] = future.result()
+                except _ParallelUpdateCancelled as cancelled:
+                    cancelled_errors.append(cancelled)
+                except BaseException as exc:
+                    cancel_event.set()
+                    for pending in futures:
+                        pending.cancel()
+                    errors.append(exc)
+        except BaseException as interrupt:
+            cancel_event.set()
+            for pending in futures:
+                pending.cancel()
+            errors.insert(0, interrupt)
+            for pending in futures:
+                if not pending.cancelled():
+                    try:
+                        pending.result()
+                    except _ParallelUpdateCancelled:
+                        pass
+                    except BaseException as exc:
+                        errors.append(exc)
+    if not errors and cancelled_errors:
+        errors.append(cancelled_errors[0])
+    if errors:
+        combined = _combine_errors(errors)
+        assert combined is not None
+        raise combined
+    return [results[index] for index in range(len(tasks))]
 
 
 def can_parallelize_step(step: update_runtime_plan.RuntimeUpdateStep) -> bool:

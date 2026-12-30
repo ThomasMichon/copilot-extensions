@@ -43,17 +43,23 @@ def retain_wheel_inputs(
     archives: Mapping[str, Path], expected: Mapping[str, str], *,
     max_wheels: int, max_archive_bytes: int, max_total_bytes: int,
     max_snapshot_bytes: int, deadline: float, retention_deadline: float | None = None,
+    read_only: bool = False,
 ) -> Iterator[WheelSnapshot]:
     """Own exact byte snapshots, not profile approval or an installation."""
+    kw: dict[str, Any] = dict(
+        max_wheels=max_wheels, max_archive_bytes=max_archive_bytes,
+        max_total_bytes=max_total_bytes, max_snapshot_bytes=max_snapshot_bytes, deadline=deadline,
+    )
+    if read_only:
+        with open_wheel_snapshot(None, archives, expected, **kw) as snapshot:
+            yield snapshot
+        return
     import installer_dependency_policy as policy
 
     with policy._temporary_inputs(None) as temporary:
-        root = policy._private_retained_root(Path(temporary)).resolve()
         with open_wheel_snapshot(
-            root, archives, expected, max_wheels=max_wheels,
-            max_archive_bytes=max_archive_bytes, max_total_bytes=max_total_bytes,
-            max_snapshot_bytes=max_snapshot_bytes, deadline=deadline,
-            retention_deadline=retention_deadline,
+            policy._private_retained_root(Path(temporary)).resolve(),
+            archives, expected, retention_deadline=retention_deadline, **kw,
         ) as snapshot:
             yield snapshot
 
@@ -69,12 +75,12 @@ def retain_wheel_bundle(
     import installer_dependency_policy as policy
 
     with policy._temporary_inputs(None) as temporary:
-        root = policy._private_retained_root(Path(temporary)).resolve()
         with open_wheel_bundle_snapshot(
-            root, bundle, expected, bundle_sha256=bundle_sha256,
-            max_bundle_bytes=max_bundle_bytes, max_wheels=max_wheels,
-            max_archive_bytes=max_archive_bytes, max_total_bytes=max_total_bytes,
-            max_snapshot_bytes=max_snapshot_bytes, deadline=deadline,
+            policy._private_retained_root(Path(temporary)).resolve(), bundle, expected,
+            bundle_sha256=bundle_sha256, max_bundle_bytes=max_bundle_bytes,
+            max_wheels=max_wheels, max_archive_bytes=max_archive_bytes,
+            max_total_bytes=max_total_bytes, max_snapshot_bytes=max_snapshot_bytes,
+            deadline=deadline,
         ) as snapshot:
             yield snapshot
 
@@ -107,12 +113,7 @@ def open_wheel_bundle_snapshot(
     max_archive_bytes: int, max_total_bytes: int, max_snapshot_bytes: int,
     deadline: float,
 ) -> Iterator[WheelSnapshot]:
-    """Retain exact ``wheels/<filename>`` members, not release/feed authority.
-
-    The caller owns a private root and cleanup, as with open_wheel_snapshot.
-    Storage includes both unpacked inputs and retained copies. All byte/count
-    bounds and the single deadline are inclusive and supplied by the caller.
-    """
+    """Retain exact ``wheels/<filename>`` members under caller-owned cleanup and budgets."""
     from installer_dependency_config import native_retained_path, private_retained_root
 
     _check_deadline(deadline)
@@ -123,8 +124,7 @@ def open_wheel_bundle_snapshot(
     if not isinstance(bundle_sha256, str) or not _SHA256_RE.fullmatch(bundle_sha256):
         raise WheelError("invalid wheel bundle digest")
     hashes = _selected_hashes(expected, max_wheels, deadline)
-    retained_path: Callable[[Path], str] = native_retained_path
-    root = Path(retained_path(root))
+    root = Path(native_retained_path(root))
     bundle = Path(os.path.abspath(bundle))
     before = _ordinary(bundle)
     if before.st_size > max_bundle_bytes:
@@ -243,26 +243,18 @@ def _open(path: Path) -> BinaryIO:
         import msvcrt
         from installer_dependency_policy import _native_retained_path
 
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        create = kernel.CreateFileW
-        create.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-        ]
-        create.restype = wintypes.HANDLE
-        close = kernel.CloseHandle
-        close.argtypes = [wintypes.HANDLE]
-        close.restype = wintypes.BOOL
-        # Deny writers and deletion for the entire held-input lifetime. Windows
-        # change time can move on reads when NTFS last-access updates are enabled.
-        retained_path: Callable[[Path], str] = _native_retained_path
-        handle = create(retained_path(path), 0x80000000, 1, None, 3, 0x00200000, None)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k.CreateFileW.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        handle = k.CreateFileW(_native_retained_path(path), 0x80000000, 1, None, 3, 0x00200000, None)
         if handle == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
         except BaseException:
-            close(handle)
+            k.CloseHandle(handle)
             raise
         try:
             return os.fdopen(descriptor, "rb")
@@ -597,21 +589,15 @@ def retained_procutil(
 
 @contextmanager
 def open_wheel_snapshot(
-    root: Path, archives: Mapping[str, Path], expected: Mapping[str, str], *,
+    root: Path | None, archives: Mapping[str, Path], expected: Mapping[str, str], *,
     max_wheels: int, max_archive_bytes: int, max_total_bytes: int,
     max_snapshot_bytes: int, deadline: float, retention_deadline: float | None = None,
 ) -> Iterator[WheelSnapshot]:
-    """Copy beneath a private invocation-owned root; its caller owns cleanup.
-
-    Budgets are inclusive. Storage counts only the copied archive bytes: no
-    extraction, cache population, resolution or backend execution occurs here.
-    Acquisition uses the original deadline. An optional later finite deadline
-    bounds retained verification only after the complete set has been acquired.
-    """
+    """Copy beneath a private invocation-owned root (or pin in-place when ``root`` is None)."""
     from installer_dependency_config import native_retained_path, private_retained_root
 
-    retained_path: Callable[[Path], str] = native_retained_path
-    root = Path(retained_path(root))
+    if root is not None:
+        root = Path(native_retained_path(root))
     _check_deadline(deadline)
     if retention_deadline is not None and (
         type(retention_deadline) not in (int, float)
@@ -642,41 +628,54 @@ def open_wheel_snapshot(
             raise WheelError("wheel snapshot storage byte budget exceeded")
         originals[name] = source, before
     _check_deadline(deadline)
-    directory = private_retained_root(root, error_type=WheelError, name="wheels")
     retained: dict[str, Path] = {}
     streams: dict[str, BinaryIO] = {}
     records: dict[str, _SnapshotRecord] = {}
+    def _open_verified(stack: ExitStack, path: Path, before: os.stat_result) -> tuple[BinaryIO, os.stat_result]:
+        stream = stack.enter_context(_open(path))
+        return stream, _unchanged(path, before, stream)
+
+    def _recheck() -> None:
+        for name, (source, before) in originals.items():
+            _check_deadline(deadline)
+            _unchanged(source, before, source_streams[name][0], opened=source_streams[name][1])
+
     with ExitStack() as opened:
+        directory = None if root is None else private_retained_root(root, error_type=WheelError, name="wheels")
         with ExitStack() as sources:
-            actual = 0
-            source_streams: dict[str, tuple[BinaryIO, os.stat_result]] = {}
+            actual, source_streams = 0, {}
+            target_stack = opened if directory is None else sources
             for name, (source, before) in originals.items():
                 _check_deadline(deadline)
-                stream = sources.enter_context(_open(source))
-                opened_info = _unchanged(source, before, stream)
+                stream, opened_info = _open_verified(target_stack, source, before)
                 source_streams[name] = stream, opened_info
-                destination = directory / name
                 limit = min(max_archive_bytes, max_total_bytes - actual, max_snapshot_bytes - actual)
-                with destination.open("xb") as output:
-                    digest, size = _digest(stream, limit, deadline, output)
+                if directory is None:
+                    digest, size = _digest(stream, limit, deadline)
+                else:
+                    destination = directory / name
+                    with destination.open("xb") as output:
+                        digest, size = _digest(stream, limit, deadline, output)
                 _unchanged(source, before, stream, opened=opened_info)
                 if digest != hashes[name] or size != before.st_size:
                     raise WheelError("wheel snapshot source digest or size mismatch")
                 actual += size
-                destination.chmod(0o400)
-                retained[name] = destination
-            # Original handles remain open until the complete set has been copied.
-            for name, (source, before) in originals.items():
-                _check_deadline(deadline)
-                stream, opened_info = source_streams[name]
-                _unchanged(source, before, stream, opened=opened_info)
+                if directory is None:
+                    retained[name], streams[name], records[name] = source, stream, (before, opened_info, hashes[name], before.st_size)
+                else:
+                    destination.chmod(0o400)
+                    retained[name] = destination
+            _recheck()
+        if directory is None:
+            _check_deadline(deadline)
+            yield WheelSnapshot(MappingProxyType(retained), MappingProxyType(streams), MappingProxyType(records), deadline)
+            _recheck()
+            return
         for name, path in retained.items():
             _check_deadline(deadline)
             before = _ordinary(path)
-            stream = opened.enter_context(_open(path))
-            opened_info = _unchanged(path, before, stream)
-            streams[name] = stream
-            records[name] = before, opened_info, hashes[name], before.st_size
+            stream, opened_info = _open_verified(opened, path, before)
+            streams[name], records[name] = stream, (before, opened_info, hashes[name], before.st_size)
         _check_deadline(deadline)
         snapshot = WheelSnapshot(
             MappingProxyType(retained), MappingProxyType(streams),
