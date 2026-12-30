@@ -130,6 +130,27 @@ def test_delayed_older_incarnation_end_cannot_overwrite_newer_successor_tombston
     assert stored["observed_end"]["exit_code"] == 0
 
 
+    # Same-timestamp predecessor ($1:2000) arriving late must NOT overwrite successor ($2:2000).
+    same_ts_older = pane_lifecycle.admit(
+        "end",
+        root=tmp_path,
+        expected_installation=installation,
+        project="example",
+        worktree_id="worktree",
+        mux_session="wt-worktree",
+        session_incarnation="$1:2000",
+        pane_id="%1",
+        exit_code=7,
+        record_terminal_tombstone=True,
+    )
+    assert same_ts_older["result"]["applied"] is False
+    assert same_ts_older["result"]["reason"] == "session_mismatch"
+    stored_same_ts = mappings.get_mapping("example", "worktree", root=tmp_path, strict=True)
+    assert stored_same_ts is not None
+    assert stored_same_ts["session_incarnation"] == "$2:2000"
+    assert stored_same_ts["observed_end"]["exit_code"] == 0
+
+
 def test_terminal_tombstone_flag_never_waives_original_installation_binding(
     tmp_path: Path,
 ) -> None:

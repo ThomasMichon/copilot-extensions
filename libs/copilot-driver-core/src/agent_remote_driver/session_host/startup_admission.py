@@ -23,7 +23,7 @@ _LIMIT = 1024 * 1024
 _REASON_LIMIT = 512
 _STARTUP_COMMITTED = b"\x01"
 _LOCAL_PATH_PATTERN = re.compile(
-    r"(?:[A-Za-z]:\\[^\s'\",;)]+|\\\\[^\s'\",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\s'\",;)]+)"
+    r"(?:[A-Za-z]:[\\/][^\r\n'\",;)]+|\\\\[^\r\n'\",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\r\n'\",;)]+)"
 )
 
 

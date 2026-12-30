@@ -405,10 +405,10 @@ function Get-AwAdmissionRefusalReason {
     $line = @($Stderr -split "`r?`n" | Where-Object { $_.StartsWith($prefix, [StringComparison]::Ordinal) })
     if (-not $line.Count) { return 'Startup admission was not confirmed' }
     $reason = (($line[-1].Substring($prefix.Length)) -replace '\s+', ' ').Trim()
-    # Scrub local filesystem/UNC path identifiers before surfacing across boundaries.
+    # Scrub local filesystem/UNC path identifiers (including spaced and forward-slash drive paths).
     $reason = [regex]::Replace(
         $reason,
-        '(?:[A-Za-z]:\\[^\s''",;)]+|\\\\[^\s''",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\s''",;)]+)',
+        '(?:[A-Za-z]:[\\/][^\r\n''",;)]+|\\\\[^\r\n''",;)]+|/(?:Users|home|tmp|var|etc|mnt|opt)/[^\r\n''",;)]+)',
         '<local-path>'
     )
     if ($reason.Length -gt 512) { $reason = $reason.Substring(0, 509) + '...' }
@@ -552,7 +552,8 @@ function Open-AwNativeWorktreeLaunchFence {
     try {
         while ($true) {
             try {
-                $stream.Lock(0, 1)
+                # Match libs/single-instance-lease Windows byte offset (1 << 30) for cross-language exclusion.
+                $stream.Lock(1073741824, 1)
                 return $stream
             } catch [IO.IOException] {
                 if ($clock.ElapsedMilliseconds -ge 5000) { throw }
@@ -583,7 +584,8 @@ function Open-AwNativeSessionFence {
     try {
         while ($true) {
             try {
-                $stream.Lock(0, 1)
+                # Match libs/single-instance-lease Windows byte offset (1 << 30) for cross-language exclusion.
+                $stream.Lock(1073741824, 1)
                 return $stream
             } catch [IO.IOException] {
                 if ($clock.ElapsedMilliseconds -ge 5000) { throw }
@@ -605,17 +607,24 @@ function Test-AwNativeOwnershipConfirmed {
             try {
                 $st = [System.Text.Json.JsonElement]::new()
                 $cp = [System.Text.Json.JsonElement]::new()
+                $cb = [System.Text.Json.JsonElement]::new()
                 if (
                     $doc.RootElement.TryGetProperty('state', [ref]$st) -and
                     $st.GetString() -ceq 'running' -and
                     $doc.RootElement.TryGetProperty('child_pid', [ref]$cp) -and
-                    $cp.ValueKind -eq [System.Text.Json.JsonValueKind]::Number
+                    $cp.ValueKind -eq [System.Text.Json.JsonValueKind]::Number -and
+                    $doc.RootElement.TryGetProperty('child_process_start_time', [ref]$cb) -and
+                    $cb.ValueKind -eq [System.Text.Json.JsonValueKind]::String
                 ) {
                     $childPid = $cp.GetInt32()
+                    $expectedBirth = $cb.GetString()
                     try {
                         $p = [Diagnostics.Process]::GetProcessById($childPid)
                         try {
-                            if (-not $p.HasExited) { return $true }
+                            $actualBirth = $p.StartTime.ToUniversalTime().ToFileTimeUtc().ToString(
+                                [Globalization.CultureInfo]::InvariantCulture
+                            )
+                            if (-not $p.HasExited -and $actualBirth -ceq $expectedBirth) { return $true }
                         } finally { $p.Dispose() }
                     } catch {}
                 }
@@ -632,7 +641,13 @@ function Test-AwNativeOwnershipConfirmed {
                     try {
                         $p = [Diagnostics.Process]::GetProcessById($lockPid)
                         try {
-                            if (-not $p.HasExited -and $p.ProcessName -match 'copilot') { return $true }
+                            $procBirthUtc = $p.StartTime.ToUniversalTime()
+                            # Reject recycled PIDs born after a stale lock file (+5s clock tolerance).
+                            if (
+                                -not $p.HasExited -and
+                                $p.ProcessName -match 'copilot' -and
+                                $procBirthUtc -le $lockFile.LastWriteTimeUtc.AddSeconds(5)
+                            ) { return $true }
                         } finally { $p.Dispose() }
                     } catch {}
                 }

@@ -102,19 +102,21 @@ def registry_path(root: Path | None = None) -> Path:
     return (root if root is not None else default_root()) / "mux-mapping.json"
 
 
-def _incarnation_created(incarnation: str | None) -> int | None:
+def _incarnation_order_key(incarnation: str | None) -> tuple[int, int] | None:
     if not isinstance(incarnation, str) or ":" not in incarnation:
         return None
-    _sid, _, created = incarnation.partition(":")
-    return int(created) if created.isdecimal() else None
+    sid, _, created = incarnation.partition(":")
+    if not created.isdecimal() or not sid.startswith("$") or not sid[1:].isdecimal():
+        return None
+    return (int(created), int(sid[1:]))
 
 
-def _is_older_incarnation(incoming: str | None, current: str | None) -> bool:
-    inc_ts = _incarnation_created(incoming)
-    cur_ts = _incarnation_created(current)
-    if inc_ts is None or cur_ts is None:
+def _is_strictly_newer_incarnation(incoming: str | None, current: str | None) -> bool:
+    inc_key = _incarnation_order_key(incoming)
+    cur_key = _incarnation_order_key(current)
+    if inc_key is None or cur_key is None:
         return False
-    return inc_ts < cur_ts
+    return inc_key > cur_key
 
 
 def _normalize_mapping_entry(payload: dict[str, Any]) -> dict[str, Any]:
@@ -526,7 +528,7 @@ class MuxMappingRegistry:
                         and exit_code is not None
                         and not current["live"]
                         and mux_session
-                        and not _is_older_incarnation(session_incarnation, current_incarnation)
+                        and _is_strictly_newer_incarnation(session_incarnation, current_incarnation)
                     ):
                         tombstone = _normalize_mapping_entry(
                             {

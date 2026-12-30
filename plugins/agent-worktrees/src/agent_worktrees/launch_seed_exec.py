@@ -744,26 +744,10 @@ def _prepare(
                 cast(str, execution.subject["resolution_id"]),
             )
         if fast_admission:
-            if (
-                (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
-                or _native_status_refused(record, effective_planned)
-            ):
-                return launch_failure.refuse(
-                    record_path, "native-head-changed-or-unverified",
-                    "Native head changed, is live, or has unconfirmed liveness.", execution=execution,
-                )
-            try:
-                fast_launch_guard.check_fast_cold_admission(
-                    record,
-                    planned_status=effective_planned,
-                    native_resume_session=native_resume_session,
-                    own_pane=own_pane,
-                    require_cold_stop=True,
-                )
-            except fast_launch_guard.FastLaunchRefusal as exc:
-                return launch_failure.refuse(
-                    record_path, "native-resume-cold-check-refused", exc.message, execution=execution,
-                )
+            if (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session)) or _native_status_refused(record, effective_planned):
+                return launch_failure.refuse(record_path, "native-head-changed-or-unverified", "Native head changed, is live, or has unconfirmed liveness.", execution=execution)
+            if cold_error := fast_launch_guard.fast_cold_refusal_message(record, planned_status=effective_planned, native_resume_session=native_resume_session, own_pane=own_pane):
+                return launch_failure.refuse(record_path, "native-resume-cold-check-refused", cold_error, execution=execution)
         else:
             if (
                 record.resolved_head_session != native_resume_session
@@ -822,24 +806,11 @@ def _prepare(
             )
         if fast_admission:
             from . import fast_launch_guard
-
-            try:
-                fast_launch_guard.check_fast_cold_admission(
-                    record,
-                    planned_status=planned_status,
-                    own_pane=own_pane,
-                    require_cold_stop=True,
-                )
-            except fast_launch_guard.FastLaunchRefusal as exc:
-                return launch_failure.refuse(
-                    record_path, "seeded-cold-check-refused", exc.message, execution=execution,
-                )
+            cold_error = fast_launch_guard.fast_cold_refusal_message(record, planned_status=planned_status, own_pane=own_pane)
         else:
             cold_error = _final_cold_error(record)
-            if cold_error:
-                return launch_failure.refuse(
-                    record_path, "seeded-cold-check-refused", cold_error, execution=execution,
-                )
+        if cold_error:
+            return launch_failure.refuse(record_path, "seeded-cold-check-refused", cold_error, execution=execution)
         receipt = launch_seed_state.take(record_path, seed_id=current.seed_id)
         if receipt["seed"] is None:
             return launch_failure.refuse(

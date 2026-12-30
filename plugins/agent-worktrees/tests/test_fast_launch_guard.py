@@ -394,3 +394,87 @@ def test_windows_birth_postdating_stale_lock_beats_unreadable_node_cmdline(
     # Even if node.exe cmdline is unreadable (would return None), birth check proves stale -> False!
     monkeypatch.setattr(session_liveness, "_windows_process_cmdline", lambda _pid: None)
     assert session_liveness.copilot_pid_state(5151, lock_path=stale_lock) is False
+
+
+def test_probe_single_mux_session_fails_closed_when_endpoint_absent_but_pid_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import platform
+    from agent_remote_driver import mux_observation
+    from agent_remote_driver.mux_observation_types import Observation
+
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(mux_observation, "_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(mux_observation, "_namespace", lambda: "")
+    (tmp_path / "wt-livepid.port").write_text("54321\n", encoding="ascii")
+    (tmp_path / "wt-livepid.pid").write_text("4242:100\n", encoding="ascii")
+    monkeypatch.setattr(mux_observation, "observe_psmux", lambda *_a, **_k: Observation("absent"))
+    monkeypatch.setattr(guard, "_psmux_pid_live", lambda _p: True)
+    assert guard.probe_single_mux_session_o1("livepid") == ("unknown", None)
+
+    monkeypatch.setattr(guard, "_psmux_pid_live", lambda _p: False)
+    assert guard.probe_single_mux_session_o1("livepid") == ("absent", None)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or shutil.which("pwsh") is None, reason="Windows PowerShell required",
+)
+def test_powershell_cross_language_fence_birth_and_spaced_path_scrubbing(tmp_path: Path) -> None:
+    from agent_procutil.owned_process import run_caller_owned
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "native-seed-boundary.ps1"
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None
+    record_path = tmp_path / "wt-cross.yaml"
+    record_path.write_text("worktree_id: wt-cross\n", encoding="utf-8")
+    sid = str(uuid4())
+
+    # 1. Cross-language contention: Python holds worktree + session leases (byte 1 << 30);
+    # PowerShell Open-AwNativeWorktreeLaunchFence / Open-AwNativeSessionFence MUST observe contention.
+    with guard.launch_fences(record_path, sid, timeout=2.0):
+        ps_lock_cmd = (
+            f". '{script}'; "
+            f"$rec = '{record_path}'; "
+            "$wtBlocked = $false; "
+            "$s = [IO.File]::Open((Join-Path (Join-Path (Split-Path -Parent $rec) '.launch-fences') 'wt-cross.lock'), "
+            "[IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite); "
+            "try { try { $s.Lock(1073741824, 1); $s.Unlock(1073741824, 1) } catch [IO.IOException] { $wtBlocked = $true } } "
+            "finally { $s.Dispose() }; "
+            "$rSpaced = Get-AwAdmissionRefusalReason 'Startup admission refused: bad C:\\Users\\Example User\\private\\wt.yaml' $false @{}; "
+            "$rFwd = Get-AwAdmissionRefusalReason 'Startup admission refused: bad C:/Users/example/private/wt.yaml' $false @{}; "
+            "ConvertTo-Json -Compress -InputObject @{ wtBlocked = $wtBlocked; spaced = $rSpaced; fwd = $rFwd }"
+        )
+        res = run_caller_owned(
+            [pwsh, "-NoProfile", "-NoLogo", "-Command", ps_lock_cmd],
+            timeout=15, max_stdout_bytes=4096, max_stderr_bytes=4096,
+        )
+        assert res.returncode == 0, res.stderr
+        parsed = json.loads(res.stdout)
+        assert parsed["wtBlocked"] is True
+        assert "Example User" not in parsed["spaced"] and "<local-path>" in parsed["spaced"]
+        assert "example" not in parsed["fwd"] and "<local-path>" in parsed["fwd"]
+
+    # 2. Recycled PID birth check in Test-AwNativeOwnershipConfirmed (wrong child_process_start_time
+    # AND stale lock file whose LastWriteTimeUtc predates the live process birth).
+    state_file = tmp_path / "headed-stale-birth.json"
+    state_file.write_text(json.dumps({
+        "state": "running", "child_pid": os.getpid(), "child_process_start_time": "1",
+    }), encoding="utf-8")
+    stale_sid = str(uuid4())
+    sdir = tmp_path / "copilot-home" / "session-state" / stale_sid
+    sdir.mkdir(parents=True)
+    stale_lock = sdir / f"inuse.{os.getpid()}.lock"
+    stale_lock.write_text("", encoding="utf-8")
+    os.utime(stale_lock, (1_700_000_000, 1_700_000_000))
+    ps_birth_cmd = (
+        f". '{script}'; "
+        f"$env:COPILOT_HOME = '{tmp_path / 'copilot-home'}'; "
+        f"$owned = Test-AwNativeOwnershipConfirmed '{stale_sid}' '{state_file}'; "
+        "ConvertTo-Json -Compress -InputObject @{ owned = $owned }"
+    )
+    res2 = run_caller_owned(
+        [pwsh, "-NoProfile", "-NoLogo", "-Command", ps_birth_cmd],
+        timeout=15, max_stdout_bytes=4096, max_stderr_bytes=4096,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert json.loads(res2.stdout)["owned"] is False

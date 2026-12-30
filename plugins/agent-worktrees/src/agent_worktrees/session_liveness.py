@@ -562,41 +562,9 @@ def _windows_image_is_copilot_cli(image_path: str, pid: int) -> bool | None:
 def _windows_handle_creation_filetime(
     kernel32: Any, handle: Any, pid: int,
 ) -> tuple[bool, int | None]:
-    """Return ``(probe_supported, filetime_100ns)`` for an already-open Windows handle."""
-    import ctypes
-    from ctypes import wintypes
+    from . import fast_launch_guard
 
-    get_times = getattr(kernel32, "GetProcessTimes", None)
-    if get_times is not None:
-        created = wintypes.FILETIME()
-        exited = wintypes.FILETIME()
-        kernel = wintypes.FILETIME()
-        user = wintypes.FILETIME()
-        try:
-            get_times.argtypes = [
-                wintypes.HANDLE,
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-            ]
-            get_times.restype = wintypes.BOOL
-        except AttributeError:
-            pass
-        if not get_times(
-            handle,
-            ctypes.byref(created),
-            ctypes.byref(exited),
-            ctypes.byref(kernel),
-            ctypes.byref(user),
-        ):
-            return True, None
-        filetime = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
-        return (True, filetime if filetime > 0 else None)
-    raw_start = locks.process_start_time(pid)
-    if isinstance(raw_start, str) and raw_start.isdigit():
-        return True, int(raw_start)
-    return False, None
+    return fast_launch_guard.windows_handle_creation_filetime(kernel32, handle, pid)
 
 
 def _windows_birth_matches(
@@ -641,68 +609,13 @@ def _windows_birth_matches(
 
 
 def _windows_snapshot_exe_name(pid: int) -> str | None:
-    """Look up a Windows PID's executable basename via Toolhelp32 without OpenProcess.
+    from . import fast_launch_guard
 
-    Returns the lowercased ``szExeFile`` when found, ``""`` when the snapshot
-    succeeded and the PID is absent, or ``None`` if enumeration itself failed.
-    """
-    import ctypes
-    from ctypes import wintypes
-
-    TH32CS_SNAPPROCESS = 0x00000002
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-    class _ProcessEntry32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    try:
-        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
-        kernel32.Process32FirstW.restype = wintypes.BOOL
-        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
-        kernel32.Process32NextW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-    except (AttributeError, OSError):
-        return None
-    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-    if not snap or snap == INVALID_HANDLE_VALUE:
-        return None
-    try:
-        entry = _ProcessEntry32W()
-        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
-        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
-            return None
-        while True:
-            if int(entry.th32ProcessID) == pid:
-                return Path(entry.szExeFile).name.casefold()
-            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
-                return ""
-    finally:
-        kernel32.CloseHandle(snap)
+    return fast_launch_guard.windows_snapshot_exe_name(pid)
 
 
 def _windows_access_denied_state(pid: int) -> bool | None:
-    """Disprove a Copilot holder when OpenProcess returns ERROR_ACCESS_DENIED.
-
-    A stale ``inuse.<pid>.lock`` whose PID was recycled by a protected/elevated
-    non-Copilot process (e.g., ``svchost.exe``, ``MsMpEng.exe``) can be proved
-    non-Copilot via Toolhelp32 without opening the process. An inaccessible
-    ``copilot*.exe`` or ``node*.exe`` still fails closed (returns ``None``).
-    """
+    """Disprove a Copilot holder when OpenProcess returns ERROR_ACCESS_DENIED."""
     exe_name = _windows_snapshot_exe_name(pid)
     if exe_name is None:
         return None

@@ -245,7 +245,9 @@ def probe_single_mux_session_o1(
                 active = [pane.pane_id for pane in obs.panes if pane.active and not pane.dead]
                 return "present", active[0] if len(active) == 1 else None
             if obs.status == "absent":
-                return "absent", None
+                # Confirm the target's .pid file does not point to a live or uncertain server
+                # before accepting an absent result from an unreachable endpoint.
+                return ("absent", None) if _psmux_pid_live(pid_file) is False else ("unknown", None)
             return "unknown", None
         except Exception:
             return "unknown", None
@@ -379,6 +381,110 @@ def wait_for_native_ownership(
         if time.monotonic() >= deadline:
             return False, None
         time.sleep(0.025)
+
+
+def windows_snapshot_exe_name(pid: int) -> str | None:
+    """Look up a Windows PID's executable basename via Toolhelp32 without OpenProcess."""
+    import ctypes
+    from ctypes import wintypes
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    try:
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (AttributeError, OSError):
+        return None
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return None
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            return None
+        while True:
+            if int(entry.th32ProcessID) == pid:
+                return Path(entry.szExeFile).name.casefold()
+            if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                return ""
+    finally:
+        kernel32.CloseHandle(snap)
+
+
+def windows_handle_creation_filetime(
+    kernel32: Any, handle: Any, pid: int,
+) -> tuple[bool, int | None]:
+    """Return ``(probe_supported, filetime_100ns)`` for an already-open Windows handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    get_times = getattr(kernel32, "GetProcessTimes", None)
+    if get_times is not None:
+        created, exited, kernel, user = (
+            wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(),
+        )
+        try:
+            get_times.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+            ]
+            get_times.restype = wintypes.BOOL
+        except AttributeError:
+            pass
+        if not get_times(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(kernel), ctypes.byref(user),
+        ):
+            return True, None
+        filetime = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        return (True, filetime if filetime > 0 else None)
+    raw_start = locks.process_start_time(pid)
+    if isinstance(raw_start, str) and raw_start.isdigit():
+        return True, int(raw_start)
+    return False, None
+
+
+def fast_cold_refusal_message(
+    record: tracking.WorktreeRecord,
+    *,
+    planned_status: str | None = None,
+    native_resume_session: str | None = None,
+    own_pane: str | None = None,
+) -> str | None:
+    """Return a sanitized refusal message if fast cold admission fails, else None."""
+    try:
+        check_fast_cold_admission(
+            record,
+            planned_status=planned_status,
+            native_resume_session=native_resume_session,
+            own_pane=own_pane,
+            require_cold_stop=True,
+        )
+    except FastLaunchRefusal as exc:
+        return exc.message
+    return None
 
 
 def record_async_notifier_failure(

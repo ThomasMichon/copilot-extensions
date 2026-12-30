@@ -786,6 +786,10 @@ async def test_preadmitted_startup_manifest_consumes_once_binds_nonce_and_reject
 
     assert "<local-path>" in sanitize_refusal_reason(r"Failed reading C:\Users\alice\work\wt.yaml")
     assert "alice" not in sanitize_refusal_reason(r"Failed reading C:\Users\alice\work\wt.yaml")
+    spaced = sanitize_refusal_reason(r"Failed reading C:\Users\Example User\private\wt.yaml")
+    assert "Example User" not in spaced and "private" not in spaced and "<local-path>" in spaced
+    fwd = sanitize_refusal_reason("Failed reading C:/Users/example/private/wt.yaml")
+    assert "example" not in fwd and "private" not in fwd and "<local-path>" in fwd
 
     attempt = tmp_path / "attempt"
     attempt.mkdir()
