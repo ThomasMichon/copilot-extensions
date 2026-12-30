@@ -60,7 +60,9 @@ class _InflightFetch:
     sweep_bucket: _SweepBucket | None
     outcome: str = "aborted"
     reusable_wave: bool = False
+    wave_eligible: bool = False
     config_snapshot: Key | None = None
+    pre_config_snapshot: Key | None = None
     completed_seq: int = 0
 
 
@@ -564,6 +566,22 @@ def clear() -> None:
         _recent_generation += 1
 
 
+def _reserve_writer_locked(
+    write_key: WriteKey, fetch_key: FetchKey, sweep_bucket: _SweepBucket | None,
+) -> _InflightFetch:
+    """Reserve ``write_key`` under ``_fetch_lock`` and invalidate conflicting cached reuse."""
+    _write_seq[write_key] = _write_seq.get(write_key, 0) + 1
+    _evict_conflicting_locked(fetch_key, write_key[0])
+    flight = _InflightFetch(
+        event=threading.Event(),
+        fetch_key=fetch_key,
+        write_key=write_key,
+        sweep_bucket=sweep_bucket,
+    )
+    _inflight_fetches[write_key] = flight
+    return flight
+
+
 def _run_leader_fetch(
     flight: _InflightFetch,
     path: Path,
@@ -581,9 +599,14 @@ def _run_leader_fetch(
     leader_outcome = "aborted"
     cleanup_error: push_timeout.ObservationCleanupError | None = None
     reusable_wave = False
+    wave_eligible = False
     wave_config: Key | None = None
+    pre_config: Key | None = None
     try:
         pre_snap = _fetch_config_snapshot(worktree_path)
+        if pre_snap is not None and not pre_snap[1]:
+            wave_eligible = True
+            pre_config = pre_snap[0]
         fetch_r = run_fetch()
         if fetch_r.returncode == 0:
             post_key = fetch_scope_key(path, remote, default_branch)
@@ -627,7 +650,9 @@ def _run_leader_fetch(
         with _fetch_lock:
             flight.outcome = leader_outcome
             flight.reusable_wave = reusable_wave
+            flight.wave_eligible = wave_eligible
             flight.config_snapshot = wave_config
+            flight.pre_config_snapshot = pre_config
             flight.completed_seq = _write_seq.get(write_key, 0)
             if cleanup_error is not None and not getattr(cleanup_error, "_settled", False):
                 _pending_cleanup[write_key] = cleanup_error
@@ -673,13 +698,7 @@ def run_scoped_fetch(
                 else:
                     existing = _inflight_fetches.get(write_key)
                     if existing is None:
-                        flight = _InflightFetch(
-                            event=threading.Event(),
-                            fetch_key=fetch_key,
-                            write_key=write_key,
-                            sweep_bucket=None,
-                        )
-                        _inflight_fetches[write_key] = flight
+                        flight = _reserve_writer_locked(write_key, fetch_key, None)
                         is_leader = True
                     else:
                         flight = existing
@@ -707,13 +726,16 @@ def run_scoped_fetch(
 
         now = time.monotonic()
         with _fetch_lock:
-            if write_key not in _pending_cleanup:
+            writer_clear = (
+                write_key not in _pending_cleanup and write_key not in _inflight_fetches
+            )
+            if writer_clear:
                 if _fetch_backed_off_locked(fetch_key, now):
                     return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
                 if bucket is not None and fetch_key in bucket.entries:
                     return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
             has_recent = (
-                write_key not in _pending_cleanup
+                writer_clear
                 and reuse_seconds > 0.0
                 and fetch_key in _recent_fetches
             )
@@ -731,38 +753,36 @@ def run_scoped_fetch(
         flight = None
         retry_check = False
         with _fetch_lock:
-            if _fetch_backed_off_locked(fetch_key, now):
-                return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
-            if bucket is not None and fetch_key in bucket.entries and write_key not in _pending_cleanup:
-                return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
-            if reuse_seconds > 0.0 and fetch_key in _recent_fetches and write_key not in _pending_cleanup:
-                if sampled_gen == -1:
-                    retry_check = True
-                else:
-                    recent_status = _check_recent_fetch_locked(
-                        fetch_key,
-                        now=now,
-                        reuse_seconds=reuse_seconds,
-                        sampled_ctx=sampled_ctx,
-                        sampled_gen=sampled_gen,
-                    )
-                    if recent_status == "hit":
-                        return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
-                    if recent_status == "retry":
+            writer_clear = (
+                write_key not in _pending_cleanup and write_key not in _inflight_fetches
+            )
+            if writer_clear:
+                if _fetch_backed_off_locked(fetch_key, now):
+                    return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
+                if bucket is not None and fetch_key in bucket.entries:
+                    return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
+                if reuse_seconds > 0.0 and fetch_key in _recent_fetches:
+                    if sampled_gen == -1:
                         retry_check = True
+                    else:
+                        recent_status = _check_recent_fetch_locked(
+                            fetch_key,
+                            now=now,
+                            reuse_seconds=reuse_seconds,
+                            sampled_ctx=sampled_ctx,
+                            sampled_gen=sampled_gen,
+                        )
+                        if recent_status == "hit":
+                            return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
+                        if recent_status == "retry":
+                            retry_check = True
             if not retry_check:
                 if write_key in _pending_cleanup:
                     retry_check = True
                 else:
                     existing = _inflight_fetches.get(write_key)
                     if existing is None:
-                        flight = _InflightFetch(
-                            event=threading.Event(),
-                            fetch_key=fetch_key,
-                            write_key=write_key,
-                            sweep_bucket=bucket,
-                        )
-                        _inflight_fetches[write_key] = flight
+                        flight = _reserve_writer_locked(write_key, fetch_key, bucket)
                         is_leader = True
                     else:
                         flight = existing
@@ -780,7 +800,9 @@ def run_scoped_fetch(
             with _fetch_lock:
                 outcome = flight.outcome
                 reusable_wave = flight.reusable_wave
+                wave_eligible = flight.wave_eligible
                 wave_config = flight.config_snapshot
+                pre_wave_config = flight.pre_config_snapshot
                 wave_seq = flight.completed_seq
             if outcome == "aborted":
                 continue
@@ -789,12 +811,22 @@ def run_scoped_fetch(
             after_key = fetch_scope_key(path, remote, default_branch)
             if flight.fetch_key != after_key:
                 continue
+            same_sweep = bucket is not None and bucket is flight.sweep_bucket
             if outcome in ("timeout", "failed"):
-                return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
+                if (same_sweep or reuse_seconds > 0.0) and wave_eligible and pre_wave_config is not None:
+                    waiter_snap = _fetch_config_snapshot(worktree_path)
+                    if waiter_snap is not None and not waiter_snap[1] and waiter_snap[0] == pre_wave_config:
+                        return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
+                continue
             if outcome == "succeeded":
                 if bucket is not None and bucket is flight.sweep_bucket:
                     with _fetch_lock:
-                        if after_key in bucket.entries and write_key not in _pending_cleanup:
+                        if (
+                            after_key in bucket.entries
+                            and write_key not in _pending_cleanup
+                            and write_key not in _inflight_fetches
+                            and _write_seq.get(write_key, 0) == wave_seq
+                        ):
                             return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
                 elif reuse_seconds > 0.0 and reusable_wave and wave_config is not None:
                     waiter_snap = _fetch_config_snapshot(worktree_path)
@@ -802,6 +834,7 @@ def run_scoped_fetch(
                         with _fetch_lock:
                             if (
                                 write_key not in _pending_cleanup
+                                and write_key not in _inflight_fetches
                                 and _write_seq.get(write_key, 0) == wave_seq
                             ):
                                 return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
