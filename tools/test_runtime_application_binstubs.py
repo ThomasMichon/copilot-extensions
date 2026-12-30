@@ -3940,11 +3940,19 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         (slot / "install.ps1", run_ps1),
         (slot / "install.cmd", run_cmd),
     ):
-        # Unset -> app-local same-drive cache
+        # Unset -> app-local same-drive cache; existing .venv skips redundant --compile-bytecode
         unset = runner(entry, None)
         assert os.path.normcase(unset["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
         assert "--link-mode" in unset["args"] and "hardlink" in unset["args"]
-        assert "--compile-bytecode" in unset["args"]
+        assert "--compile-bytecode" not in unset["args"]
+
+        # Fresh slot without .venv/pyvenv.cfg still passes --compile-bytecode
+        (slot / ".venv" / "pyvenv.cfg").unlink()
+        try:
+            fresh = runner(entry, None)
+            assert "--compile-bytecode" in fresh["args"]
+        finally:
+            (slot / ".venv" / "pyvenv.cfg").write_text("", encoding="utf-8")
 
         # Cross-drive ambient UV_CACHE_DIR -> overridden to app-local same-drive cache
         cross = runner(entry, cross_drive_cache)
