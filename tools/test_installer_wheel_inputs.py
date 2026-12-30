@@ -320,6 +320,37 @@ def test_duplicate_members_refuse(wheel_path, limits):
         inspect(wheel_path, limits)
 
 
+def test_inventory_tree_closes_iterator_before_propagating_byte_limit_error(
+    tmp_path, monkeypatch,
+):
+    import runtime_application_artifacts as artifacts
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    for i in range(20):
+        (slot / f"f{i:02d}.bin").write_bytes(b"x" * 16)
+    monkeypatch.setattr(artifacts, "_MAX_TREE_BYTES", 32)
+    closed = []
+    real_inspect = artifacts._inspect_row_list
+
+    def tracked(rows, fn):
+        gen = real_inspect(rows, fn)
+        try:
+            yield from gen
+        finally:
+            gen.close()
+            closed.append(True)
+
+    monkeypatch.setattr(artifacts, "_inspect_row_list", tracked)
+    retained_exc = None
+    try:
+        artifacts._tree(slot, time.monotonic() + 30.0)
+    except ValueError as exc:
+        retained_exc = exc
+    assert retained_exc is not None and "byte bound" in str(retained_exc)
+    assert closed == [True]
+
+
 def test_link_member_refuses(wheel_path, limits):
     with zipfile.ZipFile(wheel_path, "a") as archive:
         link = zipfile.ZipInfo("link")

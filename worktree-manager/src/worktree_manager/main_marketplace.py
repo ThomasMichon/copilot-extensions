@@ -551,14 +551,14 @@ def _sync_tree_in_place(
         _ensure_directory(dst, deadline=deadline)
         resolved_dst = dst.resolve()
         for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
-            out_dir = dst / rel_dir
-            if not Path(os.path.normpath(out_dir.resolve(strict=False))).is_relative_to(resolved_dst):
+            out_dir = resolved_dst / rel_dir
+            if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
                 raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
             _ensure_directory(out_dir, deadline=deadline)
         items: list[tuple[bytes, bool, Path]] = []
         for rel_file, (data, executable) in files.items():
-            out_file = dst / rel_file
-            if not Path(os.path.normpath(out_file.resolve(strict=False))).is_relative_to(resolved_dst):
+            out_file = resolved_dst / rel_file
+            if not Path(os.path.normpath(out_file)).is_relative_to(resolved_dst):
                 raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
             items.append((data, executable, out_file))
         _run_bounded_sync(

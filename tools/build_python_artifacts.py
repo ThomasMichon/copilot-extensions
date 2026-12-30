@@ -26,7 +26,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile as tempfile
@@ -361,12 +360,9 @@ _PAYLOAD_IGNORE_DIR_NAMES = {
 _PAYLOAD_IGNORE_SUFFIXES = (".pyc", ".pyo")
 
 
-def directory_content_hash(
-    d: Path, *, _digest_out: dict[str, tuple[tuple[int, int, int, int], str]] | None = None,
-) -> str:
+def directory_content_hash(d: Path) -> str:
     """Hex digest over regular files under ``d`` (skipping VCS/cache/build noise), pre-build."""
     entries: list[tuple[str, str]] = []
-    local: dict[str, tuple[tuple[int, int, int, int], str]] | None = {} if _digest_out is not None else None
 
     def _walk(directory: str, prefix: str) -> None:
         with os.scandir(directory) as children:
@@ -379,32 +375,19 @@ def directory_content_hash(
                         _walk(e.path, f"{prefix}{n}/")
                 elif not n.endswith(_PAYLOAD_IGNORE_SUFFIXES) and e.is_file(follow_symlinks=True):
                     with open(e.path, "rb") as s:
-                        st0 = os.fstat(s.fileno()) if local is not None else None
                         h = hashlib.sha256(s.read()).hexdigest()
-                    if local is not None and st0 is not None:
-                        st1 = os.lstat(e.path)
-                        sig = (st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns)
-                        if (
-                            not stat.S_ISLNK(st1.st_mode)
-                            and sig == (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
-                        ):
-                            local[os.path.normcase(os.path.normpath(e.path))] = (sig, h)
                     entries.append((f"{prefix}{n}", h))
 
     _walk(os.fspath(d), "")
-    if _digest_out is not None and local:
-        _digest_out.update(local)
     return _hash_fields(*(f for pair in sorted(entries) for f in pair))
 
 
 def compute_payload_hash(
     dirs: list[Path], *, workers: int = 1, root: Path | None = None,
-    _digest_out: dict[str, tuple[tuple[int, int, int, int], str]] | None = None,
 ) -> str:
     """Single hash over repo-relative paths and working-tree digests of ``dirs``, pre-build."""
-    fn = (lambda p: directory_content_hash(p, _digest_out=_digest_out)) if _digest_out is not None else directory_content_hash
     return payload_hash_directories(dirs, root=REPO if root is None else root,
-        directory_hash=fn, hash_fields=_hash_fields, workers=workers)
+        directory_hash=directory_content_hash, hash_fields=_hash_fields, workers=workers)
 
 
 def parse_wheel_filename(path: Path) -> dict[str, str]:

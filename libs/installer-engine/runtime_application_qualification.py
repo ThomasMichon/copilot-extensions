@@ -259,18 +259,21 @@ def _inspect_application_wheels(
         with engine._open(slot / "wheels" / row["filename"]) as archive:
             return inspect_archive(archive, limits=limits, deadline=deadline)
 
+    from contextlib import closing
+
     expanded = 0
-    for row, facts in _inspect_row_list(rows, _inspect_row):
-        expanded += facts.unpacked_size
-        if (
-            expanded > limits.max_expanded_bytes
-            or _installer.re.sub("[-_.]+", "-", facts.name).lower() != row["name"]
-            or any(row[k] != receipt["distributions"][row["name"]][k] for k in ("version", "filename", "sha256"))
-            or facts.version != row["version"] or facts.requires_python != row["requires_python"]
-            or list(facts.requires_dist) != row["requires_dist"]
-            or list(facts.provides_extras) != row["provides_extras"]
-        ):
-            raise ValueError("application wheel metadata differs from its Source/profile")
+    with closing(_inspect_row_list(rows, _inspect_row)) as inspected:
+        for row, facts in inspected:
+            expanded += facts.unpacked_size
+            if (
+                expanded > limits.max_expanded_bytes
+                or _installer.re.sub("[-_.]+", "-", facts.name).lower() != row["name"]
+                or any(row[k] != receipt["distributions"][row["name"]][k] for k in ("version", "filename", "sha256"))
+                or facts.version != row["version"] or facts.requires_python != row["requires_python"]
+                or list(facts.requires_dist) != row["requires_dist"]
+                or list(facts.provides_extras) != row["provides_extras"]
+            ):
+                raise ValueError("application wheel metadata differs from its Source/profile")
 
 
 def qualify_installed_application(

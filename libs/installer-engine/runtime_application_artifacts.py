@@ -5,6 +5,7 @@ custody. These callbacks neither acquire that authority nor stop any process.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -152,11 +153,12 @@ def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dic
         if len(pending) >= 16
         else ((it, _state(it[1], deadline, _parent_verified=True)) for it in pending)
     )
-    for (rel, _path), value in rows:
-        entries[rel] = value
-        total += value["size"]
-        if total > _MAX_TREE_BYTES:
-            raise ValueError("application artifact inventory exceeds its byte bound")
+    with closing(rows):
+        for (rel, _path), value in rows:
+            entries[rel] = value
+            total += value["size"]
+            if total > _MAX_TREE_BYTES:
+                raise ValueError("application artifact inventory exceeds its byte bound")
 
     _plain(slot)
     for dpath, expected_id in dir_ids.items():

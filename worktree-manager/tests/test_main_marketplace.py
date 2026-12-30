@@ -445,6 +445,24 @@ def test_sync_main_marketplace_in_place_rejects_windows_escaping_members_and_dup
         )
 
 
+def test_sync_tree_in_place_replaces_existing_symlinked_leaf_pointing_outside(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external\n", encoding="utf-8")
+    dst = tmp_path / "marketplace"
+    dst.mkdir()
+    leaf = dst / "leaf.txt"
+    try:
+        leaf.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlinks require elevated privileges on this host")
+    main_marketplace._sync_tree_in_place((set(), {Path("leaf.txt"): (b"replaced\n", False)}), dst)
+    assert not leaf.is_symlink()
+    assert leaf.read_text(encoding="utf-8") == "replaced\n"
+    assert outside.read_text(encoding="utf-8") == "external\n"
+
+
 def test_sync_main_marketplace_from_checkout_resolves_tree_and_validates(
     tmp_path: Path,
 ) -> None:

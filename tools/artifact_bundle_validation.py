@@ -144,10 +144,8 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
             if (not core and plugin_wheels != 1) or set(names) != declared:
                 raise PromotionArtifactError(f"{path.name}: first-party wheel member set mismatch")
             validate_manifest(manifest)
-            file_digests: dict[str, tuple[tuple[int, int, int, int], str]] | None = None
             if candidate_root is not None:
-                file_digests = {}
-                validate_source_binding(manifest, candidate_root, _file_digests=file_digests)
+                validate_source_binding(manifest, candidate_root)
             for wheel in wheels:
                 digest = hashlib.sha256()
                 archive = io.BytesIO()
@@ -166,7 +164,6 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
                         if core else entry.get("component") if wheel["role"] == primary_role else None
                     ),
                     candidate_root=candidate_root,
-                    _file_digests=file_digests,
                 )
             return cast(dict[str, Any], manifest)
     except (
@@ -181,7 +178,6 @@ def validate_bundle(path: Path, entry: dict[str, Any], *, candidate_root: Path |
 def validate_wheel(
     archive: BinaryIO, wheel: dict[str, Any], *, source_dir: Path | None = None,
     component: str | None = None, candidate_root: Path | None = None,
-    _file_digests: Mapping[str, tuple[tuple[int, int, int, int], str]] | None = None,
 ) -> None:
     """Validate wheel bytes, metadata and RECORD without extracting package code."""
     if not isinstance(wheel["generator"], str) or not wheel["generator"]:
@@ -197,7 +193,6 @@ def validate_wheel(
             max_metadata_member_bytes=_MANIFEST_LIMIT,
         ),
         source_dir=source_dir, component=component, candidate_root=candidate_root,
-        _file_digests=_file_digests,
     )
 
 
@@ -209,7 +204,6 @@ def inspect_wheel(
     source_dir: Path | None = None, component: str | None = None,
     candidate_root: Path | None = None,
     limits: WheelLimits | None = None, deadline: float | None = None,
-    _file_digests: Mapping[str, tuple[tuple[int, int, int, int], str]] | None = None,
 ) -> tuple[Message, int]:
     """Inspect a wheel without execution; return actual metadata and unpacked size.
 
@@ -230,7 +224,6 @@ def inspect_wheel(
                     bundle, facts.member_hashes, source_dir=source_dir, prefix=facts.prefix,
                     metadata=facts.metadata,
                     component=component, candidate_root=candidate_root,
-                    _file_digests=_file_digests,
                 )
         return facts.metadata, facts.unpacked_size
     except (
@@ -246,7 +239,6 @@ def validate_wheel_sources(
     bundle: zipfile.ZipFile, hashes: Mapping[str, str], *, source_dir: Path, prefix: str,
     metadata: Message,
     component: str | None = None, candidate_root: Path | None = None,
-    _file_digests: Mapping[str, tuple[tuple[int, int, int, int], str]] | None = None,
 ) -> None:
     """Bind static setuptools payload bytes and generated entry points to source data."""
     try:
@@ -319,6 +311,7 @@ def validate_wheel_sources(
         if {name for name in payload - installed_data.keys() if name.endswith(".py")} != required_python:
             raise PromotionArtifactError("wheel Python member set differs from candidate source")
         ok_parents: dict[tuple[Path, Path], bool] = {}
+        to_hash: list[tuple[str, Path]] = []
         for name in payload:
             path = installed_data.get(name, injected.get(name, base / name))
             if os.name == "nt":
@@ -333,13 +326,14 @@ def validate_wheel_sources(
                 ok_parents[pkey] = path.parent.resolve().is_relative_to(bound)
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not ok_parents[pkey]:
                 raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
-            hit = _file_digests.get(os.path.normcase(os.path.normpath(path))) if _file_digests is not None else None
-            dig = (
-                hit[1] if hit is not None and hit[0] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                else _digest(path)
-            )
-            if dig != hashes[name]:
-                raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
+            to_hash.append((name, path))
+        from contextlib import closing
+        from installer_wheel_inputs import _inspect_row_list
+
+        with closing(_inspect_row_list(to_hash, lambda item: _digest(item[1]))) as hashed:
+            for (name, _path), dig in hashed:
+                if dig != hashes[name]:
+                    raise PromotionArtifactError(f"{name}: wheel payload differs from candidate source")
         package_data = settings.get("package-data", {})
         if not isinstance(package_data, dict) or settings.get("exclude-package-data"):
             raise PromotionArtifactError("invalid wheel package-data configuration")
@@ -520,10 +514,7 @@ def validate_manifest(manifest: dict[str, Any]) -> None:
         raise PromotionArtifactError(f"invalid manifest provenance: {exc}") from exc
 
 
-def validate_source_binding(
-    manifest: dict[str, Any], root: Path, *, core_hash_workers: int = 1,
-    _file_digests: dict[str, tuple[tuple[int, int, int, int], str]] | None = None,
-) -> None:
+def validate_source_binding(manifest: dict[str, Any], root: Path, *, core_hash_workers: int = 1) -> None:
     """Hash the trusted-discovered closure in candidate data, never import its code."""
     import build_python_artifacts as builder
     from build_toolchain_lock import ArtifactBuildError
@@ -535,10 +526,7 @@ def validate_source_binding(
     source_builder = SimpleNamespace(
         uer=builder.uer,
         resolve_vendored_libs=partial(builder.resolve_vendored_libs, root=root),
-        compute_payload_hash=(
-            partial(builder.compute_payload_hash, root=root, _digest_out=_file_digests)
-            if _file_digests is not None else partial(builder.compute_payload_hash, root=root)
-        ),
+        compute_payload_hash=partial(builder.compute_payload_hash, root=root),
     )
     label = _artifact_label(manifest)
     standalone = "component" in manifest

@@ -249,30 +249,32 @@ def wheel_inputs(
         max_snapshot_bytes=1 << 30, deadline=deadline, read_only=read_only,
         **({"retention_deadline": retention_deadline} if retention_deadline is not None else {}),
     ) as retained:
+        from contextlib import closing
         from installer_wheel_inputs import _inspect_row_list
 
         distributions: list[tuple[str, str, str, str]] = []
         seen_names: set[str] = set()
         expanded = 0
-        for row, facts in _inspect_row_list(
+        with closing(_inspect_row_list(
             rows, lambda r: inspect_archive(retained.archives[r["filename"]], limits=limits, deadline=deadline),
-        ):
-            expanded += facts.unpacked_size
-            if expanded > limits.max_expanded_bytes:
-                raise ValueError("project wheel closure exceeds its expanded byte budget")
-            pkg_name = _norm_pkg(facts.name)
-            if (
-                pkg_name != row.get("name")
-                or facts.version != row.get("version")
-                or facts.requires_python != row.get("requires_python")
-                or list(facts.requires_dist) != row.get("requires_dist")
-                or list(facts.provides_extras) != row.get("provides_extras")
-            ):
-                raise ValueError("project wheel metadata differs from its prepared profile")
-            if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", pkg_name) is None or pkg_name in seen_names:
-                raise ValueError("ambiguous wheel construction distribution set")
-            seen_names.add(pkg_name)
-            distributions.append((pkg_name, row["version"], row["filename"], row["sha256"]))
+        )) as inspected:
+            for row, facts in inspected:
+                expanded += facts.unpacked_size
+                if expanded > limits.max_expanded_bytes:
+                    raise ValueError("project wheel closure exceeds its expanded byte budget")
+                pkg_name = _norm_pkg(facts.name)
+                if (
+                    pkg_name != row.get("name")
+                    or facts.version != row.get("version")
+                    or facts.requires_python != row.get("requires_python")
+                    or list(facts.requires_dist) != row.get("requires_dist")
+                    or list(facts.provides_extras) != row.get("provides_extras")
+                ):
+                    raise ValueError("project wheel metadata differs from its prepared profile")
+                if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", pkg_name) is None or pkg_name in seen_names:
+                    raise ValueError("ambiguous wheel construction distribution set")
+                seen_names.add(pkg_name)
+                distributions.append((pkg_name, row["version"], row["filename"], row["sha256"]))
         inputs: WheelInstallInputs = engine.WheelInstallInputs(retained, _compact_json(profile), tuple(distributions))
         if not read_only:
             inputs.verify()
