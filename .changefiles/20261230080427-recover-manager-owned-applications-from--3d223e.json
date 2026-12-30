@@ -1,0 +1,13 @@
+{
+  "comment": "Recover Manager-owned applications from pinned Main without legacy origin re-adoption",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
