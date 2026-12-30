@@ -410,6 +410,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", \"\\\\Users\\\\Example\\\\private\", \\'../private-project/config.json\\', and \"/operator-private\" (https://example.com/a/b?sig=synthetic-sig&token=synthetic,private-secret#frag)\\n')\n"
         "sys.stderr.write('Download failed https://example.com/c?token=synthetic)private-paren\\n')\n"
         "sys.stderr.write('Download quoted https://example.com/d?token=\"quoted-secret\"\\n')\n"
+        "sys.stderr.write('Download dquoted \"https://example.com/d?token=\"dquoted-secret\"\"\\n')\n"
+        "sys.stderr.write(\"Download squoted 'https://example.com/d?token='squoted-secret''\\n\")\n"
+        "sys.stderr.write('Authorization:\\nAuthorization:\\nmultiline-secret\\n')\n"
         "sys.stderr.write('RuntimeError: {\"url\":\"https://example.com/a\",\"path\":\"/operator-private/slot\"}\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
@@ -482,6 +485,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "private-secret" not in diagnostic
     assert "private-paren" not in diagnostic
     assert "quoted-secret" not in diagnostic
+    assert "dquoted-secret" not in diagnostic
+    assert "squoted-secret" not in diagnostic
+    assert "multiline-secret" not in diagnostic
     assert '"url"' not in diagnostic
     assert "#frag" not in diagnostic
     assert "Alice Smith" not in diagnostic
@@ -594,8 +600,9 @@ def test_diagnostic_excerpt_respects_event_budget_and_omits_unsafe_only_stderr(
     assert "installer_diagnostics" in emitted_lines[-1]["details"]
     assert "diagnostic" in emitted_lines[-1]["details"]["installer_diagnostics"]["caller_output"]
 
-    # Unsafe/omission-only stderr (including standalone and split masked schemes): no excerpt invented.
+    # Unsafe/omission-only stderr (including repeated/split headers and masked schemes): no excerpt invented.
     unsafe_only = (
+        "Authorization:\nAuthorization:\nsynthetic-secret\n"
         "Authorization:\n" + "bea" + "rer synthetic-secret\n"
         + "bea" + "rer synthetic-secret\n"
         + "bea" + "rer\nsynthetic-secret\n"

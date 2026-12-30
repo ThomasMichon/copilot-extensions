@@ -292,6 +292,8 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
                 continue
         if line.startswith((" ", "\t")) and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
             continue
+        if "\n" in line:
+            continue
         s = line.strip()
         if not s or _SKIP_LINE.match(s) or _WHEEL_PHASE.match(s) or _INST_PHASE.match(s):
             continue
@@ -305,7 +307,7 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
             base = raw.partition("?")[0].partition("#")[0]
             if prev == "(" and raw.endswith(")") and not base.endswith(")"):
                 base += ")"
-            if ("?" in raw or "#" in raw) and nxt and nxt not in " \t" and nxt != prev:
+            if ("?" in raw or "#" in raw) and nxt and nxt not in " \t":
                 ambig = True
             urls.append(base)
             return f"\x01{len(urls) - 1}\x01"

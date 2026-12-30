@@ -150,7 +150,7 @@ def _open(path: Path, create: bool = False) -> int:
 
 
 def _uopen(path: Path, mode: str = "r", create: bool = False) -> TextIO:
-    return os.fdopen(_open(path, create), mode, encoding="utf-8")
+    return cast(TextIO, os.fdopen(_open(path, create), mode, encoding="utf-8"))
 
 
 def _pdir(path: Path, create: bool = False) -> Path:
