@@ -72,7 +72,12 @@ def supervisor_authority_target(args: argparse.Namespace) -> str:
 
 
 def locked_supervisor_status(
-    args: argparse.Namespace, scope: str, *, status: dict[str, Any] | None, holder: int | None, error: str | None,
+    args: argparse.Namespace,
+    scope: str,
+    *,
+    status: dict[str, Any] | None,
+    holder: int | None,
+    error: str | None,
 ) -> dict[str, Any]:
     if client_authority(args) == "legacy":
         return {"ensured": False, "reason": "already running"}

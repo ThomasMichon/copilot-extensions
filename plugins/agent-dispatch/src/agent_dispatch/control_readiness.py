@@ -93,7 +93,9 @@ def resolve_control_source(
     if isinstance(vault_ref, str) and vault_ref:
         token, reason = resolve_control_token_vault_ref(vault_ref)
         if token is not None:
-            return ControlSourceProbe(source="vault_ref", configured=True, present=True, token=token)
+            return ControlSourceProbe(
+                source="vault_ref", configured=True, present=True, token=token,
+            )
         return ControlSourceProbe(
             source="vault_ref", configured=True, present=False, token=None,
             diagnostic=reason or "control token vault reference failed",

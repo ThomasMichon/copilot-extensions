@@ -160,7 +160,9 @@ def register_status_routes(
             CLAIM_HELD_REARM_CAPABILITY: 1,
             "pool_cohort": {"version": 1, "revision": queue.pool_configured_cohort().revision},
             "task_recovery": RECOVERY_CONTRACT,
-            "task_relevance": relevance_contract(control_token, local_os_control=local_control_ipc),
+            "task_relevance": relevance_contract(
+                control_token, local_os_control=local_control_ipc,
+            ),
             "pool_starvation": 1,
             "pool_starvation_exact_task": 1,
             "control_readiness": 1,

@@ -965,11 +965,7 @@ def create_app(
             }
             for error in errors
         ]
-        return JSONResponse(
-            status_code=status,
-            content=jsonable_encoder({"detail": safe_errors}),
-        )
-
+        return JSONResponse(status_code=status, content=jsonable_encoder({"detail": safe_errors}))
 
     register_status_routes(
         app, queue, bus, control_token=control_token, data_auth_required=token is not None,
@@ -985,7 +981,8 @@ def create_app(
         app, queue, bus, control_token=control_token, restricted_ingress_authenticated=bool(token),
     )
     register_registry_routes(
-        app, queue, control_token=control_token, cohort_source=cohort_source, relevance_sources=cohort_sources,
+        app, queue, control_token=control_token,
+        cohort_source=cohort_source, relevance_sources=cohort_sources,
     )
     register_execution_scope_routes(app, queue, bus, control_token=control_token)
     register_execution_runtime_routes(app, queue, bus, control_token=control_token)

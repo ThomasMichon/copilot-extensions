@@ -335,13 +335,13 @@ def _client(
     if worker is not None:
         return worker.client()
     authority = client_authority(args)
-    eligible_local_ipc = (not read_only) and authority in {"local", "legacy"}
-    if eligible_local_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)) is not None:
+    use_ipc = (not read_only) and authority in {"local", "legacy"}
+    if use_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)):
         return DispatchClient("http://localhost", token=None, control_token=None, transport=lt)
     if ensure and not read_only:
         _ensure_local_coordinator(args)
-        if eligible_local_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)) is not None:
-            return DispatchClient("http://localhost", token=None, control_token=None, transport=lt)
+        if use_ipc and (lt := local_control_transport_for_args(args, use_shared_control=False)):
+            return DispatchClient("http://localhost", transport=lt)
     # SSH-transport failover: local coordinator down + a peer configured -> open
     # an SSH port-forward to the peer's loopback coordinator (per-machine key =
     # identity, tokenless) and run this command against it, keeping local context.

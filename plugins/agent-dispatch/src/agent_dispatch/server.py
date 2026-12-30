@@ -164,7 +164,9 @@ def build_app(
         cohort_sources=RegistrarSources(),
         pool_publication_enabled=cfg.pool_publication_enabled,
         periodic_relevance_interval=(
-            60.0 if (as_control_authority(cfg.control_token).configured or local_control_ipc) else 0.0
+            60.0
+            if (as_control_authority(cfg.control_token).configured or local_control_ipc)
+            else 0.0
         ),
         consumer_telemetry=telemetry_policy,
         local_control_ipc=local_control_ipc,

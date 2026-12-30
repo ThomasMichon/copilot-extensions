@@ -15,11 +15,11 @@ from __future__ import annotations
 import argparse
 import io
 import os
-from pathlib import Path
 import stat
 import sys
 import threading
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, cast
 
 from .client_errors import DispatchError
@@ -95,7 +95,10 @@ def read_control_token_file(path: str | Path) -> tuple[str | None, str | None]:
                 if actual.st_uid != getuid():
                     return None, "control token file is not owned by the current user"
                 if actual.st_mode & 0o077:
-                    return None, "control token file permissions must restrict group/other access (0600)"
+                    return (
+                        None,
+                        "control token file permissions must restrict group/other access (0600)",
+                    )
             elif sys.platform == "win32":
                 from .local_control_ipc_win import verify_windows_private_token_file_handle
 
@@ -145,6 +148,7 @@ def resolve_control_token_vault_ref(
     """Resolve a control bearer directly via ``agent-vault get <entry> password``."""
     import shutil
     import subprocess
+
     from agent_procutil import no_window_kwargs
 
     ref = entry_ref.strip()

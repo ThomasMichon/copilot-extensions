@@ -5,9 +5,10 @@ from __future__ import annotations
 import ctypes as c
 import hashlib
 import os
-from pathlib import Path
 import secrets
 import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,7 +34,7 @@ _WIN_ERROR_PIPE_NOT_CONNECTED = 233
 _WIN_PIPE_EOF_ERRORS = (_WIN_ERROR_BROKEN_PIPE, _WIN_ERROR_NO_DATA, _WIN_ERROR_PIPE_NOT_CONNECTED)
 _WIN_WAIT_OBJECT_0 = 0
 _WIN_INVALID_HANDLE = c.c_void_p(-1).value
-# PIPE_UNLIMITED_INSTANCES (255): Python's bounded control & stream semaphores enforce admission caps.
+# PIPE_UNLIMITED_INSTANCES (255): Python's control & stream semaphores enforce admission caps.
 _MAX_PIPE_INSTANCES = 255
 # SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544), and OWNER RIGHTS (S-1-3-4,
 # which applies strictly to the already-verified file owner and is emitted by Python 3.12+
@@ -74,17 +75,16 @@ def verify_windows_private_token_file_handle(fd: int) -> str | None:
 
     if sys.platform != "win32":
         return None
-    from ctypes import wintypes as w
     import msvcrt
+    from ctypes import wintypes as w
 
     try:
         handle = int(msvcrt.get_osfhandle(fd))
     except OSError:
         return "cannot inspect opened control token file handle"
 
-    win_dll = getattr(c, "WinDLL")
-    kernel: Any = win_dll("kernel32", use_last_error=True)
-    security: Any = win_dll("advapi32", use_last_error=True)
+    kernel: Any = c.WinDLL("kernel32", use_last_error=True)
+    security: Any = c.WinDLL("advapi32", use_last_error=True)
     kernel.GetCurrentProcess.restype = w.HANDLE
     kernel.CloseHandle.argtypes = (w.HANDLE,)
     kernel.LocalFree.argtypes = (w.LPVOID,)
@@ -217,7 +217,7 @@ class WinPipeAPI:
     """Minimal typed Win32 named-pipe bindings with owner-only SDDL and SID verification."""
 
     def __init__(self) -> None:
-        from zdd.private_windows_native import Native, OVERLAPPED, SECURITY_ATTRIBUTES
+        from zdd.private_windows_native import OVERLAPPED, SECURITY_ATTRIBUTES, Native
 
         self.native = Native()
         self.OVERLAPPED = OVERLAPPED
@@ -290,7 +290,9 @@ class WinPipeAPI:
             if wait == _WIN_WAIT_OBJECT_0 + 1:
                 transferred = c.c_uint32()
                 return bool(
-                    self.native.k.GetOverlappedResult(pipe, c.byref(ov), c.byref(transferred), False)
+                    self.native.k.GetOverlappedResult(
+                        pipe, c.byref(ov), c.byref(transferred), False,
+                    )
                 )
             return False
         finally:
@@ -374,12 +376,21 @@ class WinPipeAPI:
 
 class WinPipeStream:
     def __init__(
-        self, api: WinPipeAPI, handle: int, *, server_side: bool, stop_event: int | None = None,
+        self,
+        api: WinPipeAPI,
+        handle: int,
+        *,
+        server_side: bool,
+        stop_event: int | None = None,
+        drain_timeout: float = 2.0,
     ) -> None:
         self._api = api
         self._handle: int | None = handle
         self._server_side = server_side
         self._stop_event = stop_event
+        self._drain_timeout = max(0.05, drain_timeout)
+        self._wrote = False
+        self._peer_eof = False
 
     def _wait_io(self, ov: Any, io_event: int, timeout: float) -> int:
         ms = max(1, int(timeout * 1000))
@@ -393,12 +404,15 @@ class WinPipeStream:
                 ):
                     err = self._api.native.error()
                     if err in _WIN_PIPE_EOF_ERRORS:
+                        self._peer_eof = True
                         return 0
                     raise OSError(f"pipe overlapped I/O failed ({err})")
                 return int(transferred.value)
             self._api.native.k.CancelIoEx(self._handle, c.byref(ov))
             transferred = c.c_uint32()
-            self._api.native.k.GetOverlappedResult(self._handle, c.byref(ov), c.byref(transferred), True)
+            self._api.native.k.GetOverlappedResult(
+                self._handle, c.byref(ov), c.byref(transferred), True,
+            )
             if wait == _WIN_WAIT_OBJECT_0:
                 return 0
             raise TimeoutError("local control pipe I/O timed out")
@@ -410,12 +424,15 @@ class WinPipeStream:
             ):
                 err = self._api.native.error()
                 if err in _WIN_PIPE_EOF_ERRORS:
+                    self._peer_eof = True
                     return 0
                 raise OSError(f"pipe overlapped I/O failed ({err})")
             return int(transferred.value)
         self._api.native.k.CancelIoEx(self._handle, c.byref(ov))
         transferred = c.c_uint32()
-        self._api.native.k.GetOverlappedResult(self._handle, c.byref(ov), c.byref(transferred), True)
+        self._api.native.k.GetOverlappedResult(
+            self._handle, c.byref(ov), c.byref(transferred), True,
+        )
         raise TimeoutError("local control pipe I/O timed out")
 
     def read(self, size: int, timeout: float) -> bytes:
@@ -429,9 +446,12 @@ class WinPipeStream:
             ov.hEvent = io_event
             ok = self._api.native.k.ReadFile(self._handle, buf, size, c.byref(read_n), c.byref(ov))
             if ok:
+                if read_n.value == 0:
+                    self._peer_eof = True
                 return buf.raw[: read_n.value]
             err = self._api.native.error()
             if err in _WIN_PIPE_EOF_ERRORS:
+                self._peer_eof = True
                 return b""
             if err != _WIN_ERROR_IO_PENDING:
                 raise OSError(f"ReadFile failed ({err})")
@@ -465,21 +485,31 @@ class WinPipeStream:
                     n = self._wait_io(ov, io_event, timeout)
                 if n <= 0:
                     raise OSError("pipe closed during write")
+                self._wrote = True
                 offset += n
             finally:
                 self._api.native.k.CloseHandle(io_event)
 
+    def _drain_client_close(self) -> None:
+        """Bound-wait for client close so DisconnectNamedPipe never drops unread responses."""
+        deadline = time.monotonic() + self._drain_timeout
+        while not self._peer_eof:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            if not self.read(1, rem):
+                break
+
     def close(self) -> None:
         handle = self._handle
-        self._handle = None
         if handle is None:
             return
+        if self._server_side and self._wrote and not self._peer_eof:
+            with suppress(OSError, TimeoutError):
+                self._drain_client_close()
+        self._handle = None
         if self._server_side:
-            try:
+            with suppress(Exception):
                 self._api.native.k.DisconnectNamedPipe(handle)
-            except Exception:
-                pass
-        try:
+        with suppress(Exception):
             self._api.native.k.CloseHandle(handle)
-        except Exception:
-            pass

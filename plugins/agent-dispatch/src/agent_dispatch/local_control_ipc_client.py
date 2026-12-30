@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
 import os
-from pathlib import Path
 import socket
 import stat
 import sys
 import time
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import h11
@@ -89,8 +89,8 @@ class _AsyncLocalIPCByteStream(httpx.AsyncByteStream):
                 item = await asyncio.to_thread(next, it, sentinel)
                 if item is sentinel:
                     return
-                assert isinstance(item, bytes)
-                yield item
+                if isinstance(item, bytes):
+                    yield item
         finally:
             await self.aclose()
 
@@ -141,7 +141,7 @@ class LocalControlIPCTransport(httpx.BaseTransport):
         return eff
 
     def _open_stream(self, timeout: float) -> _ByteStream:
-        from .local_control_ipc import _UnixStream, _process_birth, _unix_peer_cred
+        from .local_control_ipc import _process_birth, _unix_peer_cred, _UnixStream
 
         if self.endpoint.transport == "pipe":
             if self._win_api is None:
@@ -168,15 +168,20 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             or bool(parent.st_mode & 0o077)
             or bool(sinfo.st_mode & 0o077)
         ):
-            raise httpx.ConnectError("local control socket permissions or ownership failed verification")
-        af_unix = getattr(socket, "AF_UNIX")
-        sock = socket.socket(af_unix, socket.SOCK_STREAM)
+            raise httpx.ConnectError(
+                "local control socket permissions or ownership failed verification",
+            )
+        if sys.platform == "win32":
+            raise httpx.ConnectError("unix domain sockets are unsupported on Windows")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(max(0.05, timeout))
         try:
             try:
                 sock.connect(str(sock_path))
             except TimeoutError as exc:
-                raise httpx.ConnectTimeout(f"local control socket connect timed out: {exc}") from exc
+                raise httpx.ConnectTimeout(
+                    f"local control socket connect timed out: {exc}",
+                ) from exc
             except OSError as exc:
                 raise httpx.ConnectError(f"cannot connect to local control socket: {exc}") from exc
             peer = _unix_peer_cred(sock)
@@ -223,7 +228,10 @@ class LocalControlIPCTransport(httpx.BaseTransport):
         # ONLY opening the stream before transmission may raise httpx.ConnectError
         # (so ConnectRetryClient never replays an already-transmitted mutation).
         eff_connect = self._effective_timeout(
-            connect_timeout, hard_deadline=hard_deadline, request=request, exc_cls=httpx.ConnectTimeout,
+            connect_timeout,
+            hard_deadline=hard_deadline,
+            request=request,
+            exc_cls=httpx.ConnectTimeout,
         )
         try:
             stream = self._open_stream(eff_connect)
@@ -234,20 +242,28 @@ class LocalControlIPCTransport(httpx.BaseTransport):
         keep_open = False
         try:
             conn = h11.Connection(h11.CLIENT)
+            req = h11.Request(
+                method=request.method.encode("ascii"), target=target, headers=headers,
+            )
             wire = (
-                conn.send(h11.Request(method=request.method.encode("ascii"), target=target, headers=headers))
+                conn.send(req)
                 + (conn.send(h11.Data(data=body)) if body else b"")
                 + conn.send(h11.EndOfMessage())
             )
             eff_write = self._effective_timeout(
-                write_timeout, hard_deadline=hard_deadline, request=request, exc_cls=httpx.WriteTimeout,
+                write_timeout,
+                hard_deadline=hard_deadline,
+                request=request,
+                exc_cls=httpx.WriteTimeout,
             )
             try:
                 stream.write_all(wire, eff_write)
             except TimeoutError as exc:
                 raise httpx.WriteTimeout(str(exc), request=request) from exc
             except OSError as exc:
-                raise httpx.WriteError(f"local control IPC write failed: {exc}", request=request) from exc
+                raise httpx.WriteError(
+                    f"local control IPC write failed: {exc}", request=request,
+                ) from exc
 
             # Phase 1: read response headers (clamping every read against the active deadline).
             status_code = 500
@@ -272,7 +288,8 @@ class LocalControlIPCTransport(httpx.BaseTransport):
                         raise httpx.ReadError(str(exc), request=request) from exc
                     if not chunk:
                         raise httpx.RemoteProtocolError(
-                            "local control peer closed connection before response", request=request,
+                            "local control peer closed connection before response",
+                            request=request,
                         )
                     conn.receive_data(chunk)
                     continue

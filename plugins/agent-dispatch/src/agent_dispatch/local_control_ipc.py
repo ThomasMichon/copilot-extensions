@@ -19,12 +19,9 @@ TCP endpoints (loopback, LAN, remote, ``--shared``, federated) never attach
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
 import functools
 import json
 import os
-from pathlib import Path
 import secrets
 import select
 import socket
@@ -34,6 +31,10 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import unquote, urlsplit
 
@@ -41,14 +42,26 @@ import h11
 
 from .client_control import (
     CONTROL_CREDENTIAL_ENV_KEYS as CONTROL_CREDENTIAL_ENV_KEYS,
+)
+from .client_control import (
     _ordinary_regular_file,
+)
+from .client_control import (
     read_control_token_file as read_control_token_file,
+)
+from .client_control import (
     read_control_token_stdin as read_control_token_stdin,
+)
+from .client_control import (
     resolve_control_token_vault_ref as resolve_control_token_vault_ref,
+)
+from .client_control import (
     strip_control_credential_env as strip_control_credential_env,
 )
 from .local_control_ipc_client import (
     AsyncLocalControlIPCTransport as AsyncLocalControlIPCTransport,
+)
+from .local_control_ipc_client import (
     LocalControlIPCTransport as LocalControlIPCTransport,
 )
 
@@ -205,7 +218,8 @@ def write_control_endpoint(
             "version": endpoint.version,
         }, sort_keys=True).encode("utf-8")
         with _endpoint_lock(run_directory):
-            tmp = run_directory / f".{CONTROL_ENDPOINT_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            suffix = f".{CONTROL_ENDPOINT_FILENAME}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            tmp = run_directory / suffix
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
                 with os.fdopen(fd, "wb") as handle:
@@ -301,11 +315,18 @@ def discover_local_control_endpoint(
             table = None
         if isinstance(table, dict):
             active_raw = table.get("active")
-            active = routing.Endpoint.from_dict(active_raw) if isinstance(active_raw, dict) else None
+            active = (
+                routing.Endpoint.from_dict(active_raw)
+                if isinstance(active_raw, dict)
+                else None
+            )
             if active is not None and active.pid:
                 if active.pid != ep.pid:
                     return None
-                if active.process_start_time and active.process_start_time != ep.process_start_time:
+                if (
+                    active.process_start_time
+                    and active.process_start_time != ep.process_start_time
+                ):
                     return None
     live_birth = _process_birth(ep.pid)
     if live_birth is None or live_birth != ep.process_start_time:
@@ -455,7 +476,9 @@ async def _invoke_asgi_streaming(
                 started = True
                 finished = True
                 try:
-                    await asyncio.to_thread(_send_stream_capacity_exhausted, conn, stream, write_timeout)
+                    await asyncio.to_thread(
+                        _send_stream_capacity_exhausted, conn, stream, write_timeout,
+                    )
                 except (OSError, TimeoutError):
                     pass
                 disconnect_event.set()
@@ -557,9 +580,21 @@ def _serve_h11_connection(
                     _send_stream_capacity_exhausted(conn, stream, idle_timeout)
                     return
             dispatch_stream(
-                conn, stream, method, target, req_headers, b"".join(body_parts), peer, idle_timeout, slot,
+                conn,
+                stream,
+                method,
+                target,
+                req_headers,
+                b"".join(body_parts),
+                peer,
+                idle_timeout,
+                slot,
             )
-            if slot.is_stream or conn.our_state is h11.MUST_CLOSE or conn.our_state is not h11.DONE:
+            if (
+                slot.is_stream
+                or conn.our_state is h11.MUST_CLOSE
+                or conn.our_state is not h11.DONE
+            ):
                 return
             conn.start_next_cycle()
     except (OSError, TimeoutError, h11.ProtocolError):
@@ -583,7 +618,9 @@ class LocalControlServer:
         max_streams: int = _MAX_CONCURRENT_STREAMS,
     ) -> None:
         if not local_control_ipc_supported():
-            raise RuntimeError("OS-authenticated local control IPC is unavailable on this platform")
+            raise RuntimeError(
+                "OS-authenticated local control IPC is unavailable on this platform",
+            )
         self._app = app
         self._run_dir = run_directory
         self._verify_peer = verify_peer
@@ -642,9 +679,8 @@ class LocalControlServer:
             )
             self._accept_thread.start()
         else:
-            af_unix = getattr(socket, "AF_UNIX")
             sock_path = _unix_socket_path(run_directory)
-            srv = socket.socket(af_unix, socket.SOCK_STREAM)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
             os.chmod(sock_path, 0o600)
             sinfo = sock_path.lstat()
@@ -748,7 +784,8 @@ class LocalControlServer:
         return True
 
     def _accept_unix_loop(self) -> None:
-        assert self._unix_sock is not None and self._wake_r is not None
+        if self._unix_sock is None or self._wake_r is None:
+            return
         while not self._stop.is_set():
             try:
                 ready, _, _ = select.select([self._unix_sock, self._wake_r], [], [], 1.0)
@@ -785,7 +822,8 @@ class LocalControlServer:
         )
 
     def _accept_windows_loop(self, first_pipe: int, pipe_name: str) -> None:
-        assert self._win_api is not None and self._win_stop_event is not None
+        if self._win_api is None or self._win_stop_event is None:
+            return
         pending: int | None = first_pipe
         while not self._stop.is_set():
             if pending is None:
@@ -804,16 +842,14 @@ class LocalControlServer:
                 if self._stop.is_set():
                     break
                 continue
-            # Immediately pre-create the next listening instance so concurrent lanes never see PIPE_BUSY.
+            # Pre-create the next listening instance so concurrent lanes never see PIPE_BUSY.
             try:
                 pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
             except OSError:
                 pending = None
             if not self._spawn_worker(functools.partial(self._handle_windows_client, pipe)):
-                try:
+                with suppress(Exception):
                     self._win_api.native.k.DisconnectNamedPipe(pipe)
-                except Exception:
-                    pass
                 self._win_api.native.k.CloseHandle(pipe)
         if pending is not None:
             self._win_api.native.k.CloseHandle(pending)
@@ -821,12 +857,13 @@ class LocalControlServer:
     def _handle_windows_client(self, pipe: int, slot: _WorkerSlot) -> None:
         from .local_control_ipc_win import WinPipeStream
 
-        assert self._win_api is not None
+        if self._win_api is None:
+            return
         stream = WinPipeStream(
             self._win_api, pipe, server_side=True, stop_event=self._win_stop_event,
         )
         try:
-            # Windows requires reading at least one byte from the pipe before ImpersonateNamedPipeClient.
+            # Windows requires reading >= 1 byte from the pipe before ImpersonateNamedPipeClient.
             first_chunk = stream.read(65536, 10.0)
             if not first_chunk:
                 stream.close()
@@ -864,7 +901,9 @@ class LocalControlServer:
                     loop.call_soon_threadsafe(ev.set)
             except RuntimeError:
                 pass
-        clear_control_endpoint(self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint)
+        clear_control_endpoint(
+            self._run_dir, pid=self.endpoint.pid, endpoint=self.endpoint.endpoint,
+        )
         if self._win_api is not None and self._win_stop_event is not None:
             self._win_api.native.k.SetEvent(self._win_stop_event)
         if self._wake_w is not None:

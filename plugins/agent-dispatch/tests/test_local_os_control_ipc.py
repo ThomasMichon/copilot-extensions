@@ -5,30 +5,34 @@ All tests use strictly inert fixtures (no real credentials, vaults, or live host
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-from fastapi.testclient import TestClient
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from agent_dispatch import (
     __main__ as main_cli,
+)
+from agent_dispatch import (
     client_control,
-    config as dispatch_config,
     control_readiness,
     install_paths,
     local_control_ipc,
     pr_service_client,
     procutil,
     supervisor_registration,
+)
+from agent_dispatch import (
+    config as dispatch_config,
 )
 from agent_dispatch.client import DispatchClient
 from agent_dispatch.control_authority import ControlAuthority
@@ -104,6 +108,7 @@ def _command_spec(emitter_id: str) -> dict[str, Any]:
 
 def _tc_transport(tc: TestClient) -> httpx.MockTransport:
     """Bridge Starlette's TestClient into an httpx.MockTransport (independent of httpx2)."""
+
     def _handle(request: httpx.Request) -> httpx.Response:
         resp = tc.request(
             request.method,
@@ -131,12 +136,14 @@ def _write_registrar_declarations(
     add_pointer("trusted", trusted, base=registrar_dir)
     for name, spec in entries:
         (trusted / f"{name}.json").write_text(
-            json.dumps({
-                "name": name,
-                "owner": "test-plugin",
-                "kind": RegistrationKind.EMITTER,
-                "spec": spec,
-            }),
+            json.dumps(
+                {
+                    "name": name,
+                    "owner": "test-plugin",
+                    "kind": RegistrationKind.EMITTER,
+                    "spec": spec,
+                }
+            ),
             encoding="utf-8",
         )
     return RegistrarSources(
@@ -151,7 +158,8 @@ def _write_registrar_declarations(
     reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
 )
 def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """All four emitter lanes (pr_service_reviewer, command, repository_issue_loop,
     effort_driver_loop) plus a 4-lane concurrent topology resolve the OS-authenticated
@@ -171,6 +179,7 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
 
     from agent_dispatch import remote_dispatch
+
     machine = remote_dispatch.local_machine() or "sentinel-host"
     monkeypatch.setattr(remote_dispatch, "local_machine", lambda: machine)
 
@@ -201,13 +210,16 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
         local_control_ipc=True,
     )
     server = local_control_ipc.LocalControlServer(
-        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+        app,
+        run_directory=run_dir,
+        version="0.1.0-test",
+        own_loop=True,
     )
     try:
         server.advertise()
         parser = main_cli.build_parser()
 
-        # Verify /health advertises local_os_control and task_relevance.control_authority_configured=True.
+        # Verify /health advertises local_os_control and task_relevance control authority.
         with main_cli._client(parser.parse_args(["health"]), ensure=False) as client:
             health = client.health()
             assert health["local_os_control"] is True
@@ -219,7 +231,7 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
             assert readiness["auth_mode"] == "local_os_peer"
             assert readiness["transport"] in {"unix", "pipe"}
 
-        # Lane 4 (command emitter with relevance): full run_tick() -> /task-relevance/* with zero env!
+        # Lane 4 (command emitter with relevance): run_tick() -> /task-relevance/* with zero env!
         lane4_reg_id = "declared:test-plugin:lane-4-cmd"
         with main_cli._client(parser.parse_args(["--local", "list"]), ensure=False) as client:
             created = client.create(
@@ -230,7 +242,9 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
                 origin_ref=lane4_spec["id"],
             )
             tid = created["id"]
-            emitter._append_receipts(lane4_spec["id"], [{"id": tid, "dedup_key": "lane4-dk-1", "status": "queued"}])
+            emitter._append_receipts(
+                lane4_spec["id"], [{"id": tid, "dedup_key": "lane4-dk-1", "status": "queued"}]
+            )
 
             def _lane4_runner(cmd: list[str], **kwargs: Any) -> Any:
                 seen_env = kwargs.get("env") or {}
@@ -240,15 +254,19 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
                 if "--reconcile" in cmd:
                     return SimpleNamespace(
                         returncode=0,
-                        stdout=json.dumps({
-                            "version": 1,
-                            "observations": [{
-                                "task_id": tid,
-                                "verdict": "needed",
-                                "reason": "still active",
-                                "observation_ref": "obs-lane4-1",
-                            }],
-                        }),
+                        stdout=json.dumps(
+                            {
+                                "version": 1,
+                                "observations": [
+                                    {
+                                        "task_id": tid,
+                                        "verdict": "needed",
+                                        "reason": "still active",
+                                        "observation_ref": "obs-lane4-1",
+                                    }
+                                ],
+                            }
+                        ),
                         stderr="",
                     )
                 return SimpleNamespace(returncode=0, stdout="[]", stderr="")
@@ -274,13 +292,16 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
             ("declared:test-plugin:lane-4-cmd", lane4_spec),
         ]
 
-        def _exercise_lane(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        def _exercise_lane(
+            item: tuple[str, dict[str, Any]],
+        ) -> tuple[str, dict[str, Any], dict[str, Any]]:
             reg_id, spec = item
             args = parser.parse_args(["--local", "health"])
             with main_cli._client(args, ensure=False) as lane_client:
                 cr = lane_client.control_readiness()
                 lease = lane_client.acquire_schedule_lease(
-                    emitter.lease_scope(spec), machine,
+                    emitter.lease_scope(spec),
+                    machine,
                 )
                 if spec.get("relevance") is not None:
                     # Also verify direct relevance contract access over local OS peer!
@@ -314,7 +335,8 @@ def test_all_four_emitter_lanes_resolve_local_os_control_without_env_inheritance
     reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
 )
 def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Inert fixtures proving unauthorized OS peers, task-scoped workers, mismatched bearers,
     and spoofed TCP headers are all rejected cleanly."""
@@ -342,21 +364,28 @@ def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
         transport = local_control_ipc.LocalControlIPCTransport(ep, timeout=5.0)
         try:
             with DispatchClient("http://localhost", transport=transport) as client:
-                with pytest.raises((httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+                with pytest.raises(
+                    (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)
+                ):
                     client.control_readiness()
         finally:
             transport.close()
     finally:
         rejecting_server.close()
 
-    # 2. Authorized OS peer STILL cannot smuggle task-scope header or mismatched bearer onto control routes.
+    # 2. Authorized OS peer cannot smuggle task-scope header or mismatched bearer onto control.
     server = local_control_ipc.LocalControlServer(
-        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+        app,
+        run_directory=run_dir,
+        version="0.1.0-test",
+        own_loop=True,
     )
     try:
         transport = local_control_ipc.LocalControlIPCTransport(server.endpoint, timeout=5.0)
         try:
-            with httpx.Client(base_url="http://localhost", transport=transport, trust_env=False) as hc:
+            with httpx.Client(
+                base_url="http://localhost", transport=transport, trust_env=False
+            ) as hc:
                 # Normal same-user local OS peer succeeds without bearer.
                 ok_resp = hc.get("/control-readiness")
                 assert ok_resp.status_code == 200
@@ -369,7 +398,7 @@ def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
                 )
                 assert ts_resp.status_code in {401, 403}
 
-                # Explicit worker/data bearer or wrong bearer over local OS IPC -> rejected (401/403)!
+                # Explicit worker/data or wrong bearer over local OS IPC -> rejected (401/403)!
                 bad_bearer = hc.get(
                     "/control-readiness",
                     headers={"Authorization": "Bear" + "er inert-data-token"},
@@ -401,7 +430,9 @@ def test_unauthorized_peer_and_task_scope_and_header_spoof_rejected(
 
 
 def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """TCP/remote/shared endpoints stay strictly authenticated with exact 403/503 classification,
     and support non-env CLI capabilities (--control-token-file, --control-token-stdin,
@@ -411,7 +442,7 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
     run_dir.mkdir()
     monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(run_dir))
 
-    # 1. Unconfigured control_token over TCP returns 503 (control_authority_not_configured, retryable=False),
+    # 1. Unconfigured control_token over TCP returns 503 (control_authority_not_configured),
     #    even when local_control_ipc=True!
     q1 = TaskQueue(str(tmp_path / "q1.db"))
     app_no_token = create_app(q1, token=None, control_token=None, local_control_ipc=True)
@@ -425,7 +456,9 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
 
     # 2. Temporarily failing ControlAuthority over TCP returns 503 (retryable=True).
     q2 = TaskQueue(str(tmp_path / "q2.db"))
-    failing_auth = ControlAuthority(command="inert-failing-cmd", fetch=lambda _c: (None, "vault locked"))
+    failing_auth = ControlAuthority(
+        command="inert-failing-cmd", fetch=lambda _c: (None, "vault locked")
+    )
     app_temp_fail = create_app(q2, token=None, control_token=failing_auth, local_control_ipc=True)
     with TestClient(app_temp_fail) as tc2:
         r503_temp = tc2.get("/control-readiness")
@@ -454,19 +487,42 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
 
     # --control-token-file
     parser = main_cli.build_parser()
-    args_file = parser.parse_args(["--url", "http://testserver", "--control-token-file", str(token_file), "control-readiness"])
-    assert client_control.local_control_transport_for_args(args_file, use_shared_control=False) is None
+    args_file = parser.parse_args(
+        [
+            "--url",
+            "http://testserver",
+            "--control-token-file",
+            str(token_file),
+            "control-readiness",
+        ]
+    )
+    assert (
+        client_control.local_control_transport_for_args(args_file, use_shared_control=False)
+        is None
+    )
     probe_file = control_readiness.resolve_control_source(args_file)
-    assert probe_file.source == "file" and probe_file.present and probe_file.token == "inert-remote-ctrl"
+    assert (
+        probe_file.source == "file"
+        and probe_file.present
+        and probe_file.token == "inert-remote-ctrl"
+    )
 
     # --control-token-stdin (STDIO pipe)
     monkeypatch.setattr(sys, "stdin", io.StringIO("inert-remote-ctrl\n"))
-    args_stdin = parser.parse_args(["--url", "http://testserver", "--control-token-stdin", "control-readiness"])
+    args_stdin = parser.parse_args(
+        ["--url", "http://testserver", "--control-token-stdin", "control-readiness"]
+    )
     probe_stdin = control_readiness.resolve_control_source(args_stdin)
-    assert probe_stdin.source == "stdin" and probe_stdin.present and probe_stdin.token == "inert-remote-ctrl"
+    assert (
+        probe_stdin.source == "stdin"
+        and probe_stdin.present
+        and probe_stdin.token == "inert-remote-ctrl"
+    )
 
     # --control-token-vault-ref (direct vault lookup, no env var!)
-    monkeypatch.setattr("shutil.which", lambda name: "/inert/agent-vault" if name == "agent-vault" else None)
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/inert/agent-vault" if name == "agent-vault" else None
+    )
     vault_calls: list[list[str]] = []
 
     def _fake_vault_run(cmd: list[str], **kwargs: Any) -> Any:
@@ -476,14 +532,20 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
         return SimpleNamespace(returncode=0, stdout="inert-remote-ctrl\n", stderr="")
 
     tok_v, err_v = local_control_ipc.resolve_control_token_vault_ref(
-        "Example/Inert Entry", runner=_fake_vault_run,
+        "Example/Inert Entry",
+        runner=_fake_vault_run,
     )
     assert tok_v == "inert-remote-ctrl" and err_v is None
-    assert vault_calls == [["/inert/agent-vault", "get", "Example/Inert Entry", "password", "--require-running"]]
+    assert vault_calls == [
+        ["/inert/agent-vault", "get", "Example/Inert Entry", "password", "--require-running"]
+    ]
 
     # --shared never routes to local OS IPC even if a local control endpoint exists.
     args_shared = parser.parse_args(["--shared", "control-readiness"])
-    assert client_control.local_control_transport_for_args(args_shared, use_shared_control=True) is None
+    assert (
+        client_control.local_control_transport_for_args(args_shared, use_shared_control=True)
+        is None
+    )
 
     # Explicit --token / --task-token / --task-token-file callers must never silently switch to
     # tokenless local OS-peer IPC even when a live local control endpoint IS discoverable.
@@ -494,7 +556,9 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
         process_start_time="inert-live-birth",
     )
     with monkeypatch.context() as mp:
-        mp.setattr(local_control_ipc, "discover_local_control_endpoint", lambda *_a, **_kw: live_ep)
+        mp.setattr(
+            local_control_ipc, "discover_local_control_endpoint", lambda *_a, **_kw: live_ep
+        )
         mp.delenv("AGENT_DISPATCH_URL", raising=False)
         mp.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
         plain_local = parser.parse_args(["list"])
@@ -511,7 +575,9 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
         ):
             parsed_tok = parser.parse_args(argv)
             assert (
-                client_control.local_control_transport_for_args(parsed_tok, use_shared_control=False)
+                client_control.local_control_transport_for_args(
+                    parsed_tok, use_shared_control=False
+                )
                 is None
             ), f"explicit credential argv {argv!r} unexpectedly selected local OS IPC"
 
@@ -523,9 +589,15 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
             "DispatchClient",
             lambda base_url, **kw: DispatchClient(base_url, transport=mock_t, **kw),
         )
-        rc = main_cli.main([
-            "--url", "http://testserver", "--control-token-file", str(token_file), "control-readiness",
-        ])
+        rc = main_cli.main(
+            [
+                "--url",
+                "http://testserver",
+                "--control-token-file",
+                str(token_file),
+                "control-readiness",
+            ]
+        )
         out = json.loads(capsys.readouterr().out)
         assert rc == 0
         assert out["ready"] is True and out["authorized"] is True and out["source"] == "file"
@@ -537,7 +609,9 @@ def test_tcp_remote_shared_403_503_classification_and_non_env_cli_capabilities(
     reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
 )
 def test_control_readiness_cli_uses_local_os_peer_with_zero_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """`agent-dispatch control-readiness` resolves local OS IPC with zero env vars or tokens."""
     _clear_control_and_policy_env(monkeypatch)
@@ -550,7 +624,10 @@ def test_control_readiness_cli_uses_local_os_peer_with_zero_env(
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     app = create_app(queue, token=None, control_token=None, local_control_ipc=True)
     server = local_control_ipc.LocalControlServer(
-        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+        app,
+        run_directory=run_dir,
+        version="0.1.0-test",
+        own_loop=True,
     )
     try:
         server.advertise()
@@ -566,7 +643,8 @@ def test_control_readiness_cli_uses_local_os_peer_with_zero_env(
 
 
 def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_scrub(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Ambient control-credential env vars are stripped from SubprocessLauncher children,
     emitter/helper subprocesses, and legacy Windows BOM / Linux semicolon service.env scrubs."""
@@ -595,7 +673,9 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         "spec": _pr_reviewer_spec("pr"),
     }
     cmd = supervisor_registration.build_command(
-        pr_reg, python=sys.executable, materialize=lambda _k, _s: str(tmp_path / "pr.json"),
+        pr_reg,
+        python=sys.executable,
+        materialize=lambda _k, _s: str(tmp_path / "pr.json"),
     )
     launcher.launch(pr_reg, cmd)
     child_env = spawned[-1].get("env")
@@ -603,7 +683,7 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
     assert not ({k.upper() for k in child_env} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS)
     assert child_env.get("SAFE_VAR") == "keep-me"
 
-    # 2. Emitter external commands, PRServiceClient credential_command, and agent_worktrees_environment strip them.
+    # 2. Emitter commands, PRServiceClient credential_command, and worktrees env strip them.
     captured_envs: list[dict[str, str]] = []
 
     def _runner(argv: list[str], **kw: Any) -> Any:
@@ -611,13 +691,19 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         if "--reconcile" in argv:
             return SimpleNamespace(
                 returncode=0,
-                stdout=json.dumps({
-                    "version": 1,
-                    "observations": [{
-                        "task_id": "t-1", "verdict": "needed",
-                        "reason": "active", "observation_ref": "obs-1",
-                    }],
-                }),
+                stdout=json.dumps(
+                    {
+                        "version": 1,
+                        "observations": [
+                            {
+                                "task_id": "t-1",
+                                "verdict": "needed",
+                                "reason": "active",
+                                "observation_ref": "obs-1",
+                            }
+                        ],
+                    }
+                ),
                 stderr="",
             )
         if argv and argv[0] == "sentinel-grant":
@@ -631,7 +717,11 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         "task_output": "json",
         "env": {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "spec-injected", "KEEP": "yes"},
         "side_load": {"command": ["sentinel-producer", "--side-load", "{change_ref}"]},
-        "relevance": {"command": ["sentinel-check", "--reconcile"], "batch_size": 5, "timeout_seconds": 30},
+        "relevance": {
+            "command": ["sentinel-check", "--reconcile"],
+            "batch_size": 5,
+            "timeout_seconds": 30,
+        },
         "managed_producer": {"grant_command": ["sentinel-grant"], "timeout_seconds": 15},
     }
 
@@ -642,14 +732,22 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         def create(self, title: str, **fields: Any) -> dict[str, Any]:
             return {"id": "t-1", "title": title, **fields}
 
-        def relevance_snapshots(self, task_ids: list[str], *, registration_id: str) -> dict[str, Any]:
+        def relevance_snapshots(
+            self, task_ids: list[str], *, registration_id: str
+        ) -> dict[str, Any]:
             return {
                 tid: {
                     "result": {
-                        "task_id": tid, "registration_id": registration_id,
-                        "source": "emitter", "origin_ref": "cmd-strip",
-                        "status": "queued", "closeout": False, "held": False,
-                        "generation": 1, "revision": 1, "registration_revision": 1,
+                        "task_id": tid,
+                        "registration_id": registration_id,
+                        "source": "emitter",
+                        "origin_ref": "cmd-strip",
+                        "status": "queued",
+                        "closeout": False,
+                        "held": False,
+                        "generation": 1,
+                        "revision": 1,
+                        "registration_revision": 1,
                         "effective_revision": "rev-1",
                         "emitter_spec_revision": emitter_spec_revision(spec),
                     }
@@ -660,16 +758,36 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         def report_task_relevance_batch(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
             return {
                 r["task_id"]: {
-                    "result": {"task_id": r["task_id"], "request_id": r["request_id"], "verdict": r["verdict"]}
+                    "result": {
+                        "task_id": r["task_id"],
+                        "request_id": r["request_id"],
+                        "verdict": r["verdict"],
+                    }
                 }
                 for r in reports
             }
 
-    fc = _FakeClient()
-    emitter.run_tick(fc, {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}}, holder="h", runner=_runner)  # type: ignore[arg-type]
-    emitter.run_side_load(fc, {"id": "reg-1", "kind": "emitter", "spec": {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}}}, "ref-1", runner=_runner)
+    fc = cast(Any, _FakeClient())
+    emitter.run_tick(
+        fc,
+        {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}},
+        holder="h",
+        runner=_runner,
+    )
+    emitter.run_side_load(
+        fc,
+        {
+            "id": "reg-1",
+            "kind": "emitter",
+            "spec": {k: v for k, v in spec.items() if k not in {"relevance", "managed_producer"}},
+        },
+        "ref-1",
+        runner=_runner,
+    )
     emitter._append_receipts("cmd-strip", [{"id": "t-1", "dedup_key": "dk-1", "status": "queued"}])
-    emitter_relevance.reconcile_receipts(fc, spec, registration_id="declared:test:cmd-strip", runner=_runner)  # type: ignore[arg-type]
+    emitter_relevance.reconcile_receipts(
+        fc, spec, registration_id="declared:test:cmd-strip", runner=_runner
+    )
     with pytest.raises(ValueError, match="grant resolution failed"):
         emitter_managed.load_grant(fc, spec, runner=_runner)
 
@@ -682,7 +800,8 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
     monkeypatch.setattr(subprocess, "run", _record_pr_run)
     pr_client = pr_service_client.PRServiceClient(
         pr_service_client.PRServiceConnectionConfig(
-            url="https://pr.example", credential_command=(str(tmp_path / "helper"), "--get"),
+            url="https://pr.example",
+            credential_command=(str(tmp_path / "helper"), "--get"),
         )
     )
     assert pr_client._bearer_token() == "inert-pr"
@@ -693,13 +812,15 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         assert not ({k.upper() for k in seen} & local_control_ipc.CONTROL_CREDENTIAL_ENV_KEYS)
         assert seen.get("SAFE_VAR") == "keep-me"
 
-    # 3. Legacy scrub_leaked_coordinator_env handles Windows UTF-8 BOM and Linux semicolon comments.
+    # 3. Legacy scrub_leaked_coordinator_env handles Windows UTF-8 BOM and semicolon comments.
     monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     (tmp_path / "service.env").write_bytes(
         "\ufeffAGENT_DISPATCH_CONTROL_TOKEN_COMMAND=inert-cmd\n".encode("utf-8"),
     )
     win_env = {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "inert-cmd"}
-    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(win_env, tmp_path)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(
+        win_env, tmp_path
+    )
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in win_env
 
     monkeypatch.setattr(install_paths, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
@@ -708,7 +829,9 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
         encoding="utf-8",
     )
     posix_env = {"AGENT_DISPATCH_CONTROL_TOKEN_COMMAND": "inert-cmd"}
-    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(posix_env, tmp_path)
+    assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" in install_paths.scrub_leaked_coordinator_env(
+        posix_env, tmp_path
+    )
     assert "AGENT_DISPATCH_CONTROL_TOKEN_COMMAND" not in posix_env
     monkeypatch.setattr(install_paths, "os", os)
 
@@ -718,7 +841,9 @@ def test_no_control_env_leakage_to_registration_or_helper_subprocesses_and_bom_s
     reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
 )
 def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Verify sync/async /events SSE streaming, percent-encoded path decoding, and
     IPC-before-TCP target selection (never calling TCP discovery when local IPC is live)."""
@@ -749,7 +874,10 @@ def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp
         return {"ident": ident}
 
     server = local_control_ipc.LocalControlServer(
-        app, run_directory=run_dir, version="0.1.0-test", own_loop=True,
+        app,
+        run_directory=run_dir,
+        version="0.1.0-test",
+        own_loop=True,
     )
     assert server._own_loop is not None
     app.state.bus.bind_loop(server._own_loop)
@@ -757,7 +885,7 @@ def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp
         server.advertise()
         parser = main_cli.build_parser()
 
-        # 1. Both _client() and control-readiness resolve via local IPC without calling client_url()!
+        # 1. Both _client() and control-readiness use local IPC without calling client_url()!
         rc = main_cli.main(["--local", "control-readiness"])
         cr_out = json.loads(capsys.readouterr().out)
         assert rc == 0 and cr_out["ready"] is True and cr_out["source"] == "local_os_peer"
@@ -794,7 +922,9 @@ def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp
                 async for ev in client.async_stream_events(read_timeout=5.0):
                     got.append(ev)
                     if ev.get("type") == "ready":
-                        app.state.bus.publish({"type": "task.updated", "task": {"id": "async-ev-1"}})
+                        app.state.bus.publish(
+                            {"type": "task.updated", "task": {"id": "async-ev-1"}}
+                        )
                     if len(got) >= 2:
                         break
                 return got
@@ -808,11 +938,13 @@ def test_local_ipc_streaming_events_and_percent_decoded_paths_and_ipc_before_tcp
 
 
 def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Premature EOF on an incomplete Content-Length response raises RemoteProtocolError,
     and post-send connection drops never trigger ConnectRetryClient mutation replay."""
-    from agent_dispatch import client_authority, server as dispatch_server
+    from agent_dispatch import client_authority
+    from agent_dispatch import server as dispatch_server
     from agent_dispatch.client_errors import DispatchError
     from agent_dispatch.rendezvous import _endpoint_lock
 
@@ -823,7 +955,7 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
         process_start_time="inert-birth",
     )
 
-    # 1. Premature EOF: 200 OK with Content-Length: 100 but only 10 bytes before EOF -> RemoteProtocolError!
+    # 1. Premature EOF: 200 OK with Content-Length 100 and 10 bytes -> RemoteProtocolError!
     class _TruncatedStream:
         def __init__(self) -> None:
             self._chunks = [b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789", b""]
@@ -863,15 +995,23 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
             dc.create("Non-replayable mutation", repo="example-org/example-repo")
     assert len(transmissions) == 1, "post-send drop must never replay a transmitted mutation"
 
-    # 3. target_cli_args forwards --control-token-file and --control-token-vault-ref and rejects stdin.
+    # 3. target_cli_args forwards --control-token-file / --control-token-vault-ref, rejects stdin.
     parser = main_cli.build_parser()
-    f_args = parser.parse_args(["--url", "http://remote.example", "--control-token-file", "/tmp/tok", "list"])
+    token_ref_path = str(tmp_path / "tok")
+    f_args = parser.parse_args(
+        ["--url", "http://remote.example", "--control-token-file", token_ref_path, "list"]
+    )
     assert client_authority.target_cli_args(f_args) == [
-        "--url", "http://remote.example", "--control-token-file", "/tmp/tok",
+        "--url",
+        "http://remote.example",
+        "--control-token-file",
+        token_ref_path,
     ]
     v_args = parser.parse_args(["--shared", "--control-token-vault-ref", "Example/Entry", "list"])
     assert client_authority.target_cli_args(v_args) == [
-        "--shared", "--control-token-vault-ref", "Example/Entry",
+        "--shared",
+        "--control-token-vault-ref",
+        "Example/Entry",
     ]
     s_args = parser.parse_args(["--url", "http://remote.example", "--control-token-stdin", "list"])
     with pytest.raises(DispatchError, match="--control-token-stdin"):
@@ -881,26 +1021,38 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
     run_dir = tmp_path / "cutover-run"
     run_dir.mkdir()
     pred = local_control_ipc.LocalControlEndpoint(
-        transport=ep.transport, endpoint="pred-ep", pid=1111, process_start_time="b1",
+        transport=ep.transport,
+        endpoint="pred-ep",
+        pid=1111,
+        process_start_time="b1",
     )
     succ = local_control_ipc.LocalControlEndpoint(
-        transport=ep.transport, endpoint="succ-ep", pid=2222, process_start_time="b2",
+        transport=ep.transport,
+        endpoint="succ-ep",
+        pid=2222,
+        process_start_time="b2",
     )
     local_control_ipc.write_control_endpoint(run_dir, pred)
     with _endpoint_lock(run_dir):
         # Successor replaces descriptor atomically while lock is held by cutover/advertisement.
         (run_dir / local_control_ipc.CONTROL_ENDPOINT_FILENAME).write_text(
-            json.dumps({
-                "schema": 1, "transport": succ.transport, "endpoint": succ.endpoint,
-                "pid": succ.pid, "process_start_time": succ.process_start_time, "version": "",
-            }),
+            json.dumps(
+                {
+                    "schema": 1,
+                    "transport": succ.transport,
+                    "endpoint": succ.endpoint,
+                    "pid": succ.pid,
+                    "process_start_time": succ.process_start_time,
+                    "version": "",
+                }
+            ),
             encoding="utf-8",
         )
     local_control_ipc.clear_control_endpoint(run_dir, pid=pred.pid, endpoint=pred.endpoint)
     retained = local_control_ipc.read_control_endpoint(run_dir)
     assert retained is not None and retained.pid == succ.pid and retained.endpoint == succ.endpoint
 
-    # 5. LocalControlServer constructor failure keeps local_control_ipc=False (no false advertisement).
+    # 5. LocalControlServer constructor failure keeps local_control_ipc=False.
     seen_apps: list[Any] = []
 
     def _boom_local_server(*_a: Any, **_kw: Any) -> Any:
@@ -923,7 +1075,10 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
     monkeypatch.setenv(dispatch_config.RUN_DIR_ENV, str(tmp_path / "fail-run"))
     monkeypatch.setenv(dispatch_config.ROUTING_DIR_ENV, str(tmp_path / "fail-routing"))
     cfg_fail = dispatch_config.Config(
-        host="127.0.0.1", port=0, db_path=str(tmp_path / "qfail-serve.db"), control_token=None,
+        host="127.0.0.1",
+        port=0,
+        db_path=str(tmp_path / "qfail-serve.db"),
+        control_token=None,
     )
     dispatch_server.serve(cfg_fail, passive=True)
     assert len(seen_apps) == 1
@@ -940,7 +1095,8 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
     reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
 )
 def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_deadlines(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cover malformed Authorization headers on data/control paths, tokenless evaluator
     registration & event-note, structured 503 on signing-key-less task-grant, missing-birth
@@ -952,45 +1108,63 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
     run_dir = tmp_path / "run"
     run_dir.mkdir()
 
-    # 1. Malformed Authorization headers (empty, "Bearer ", "Basic foo") rejected on BOTH data & control!
+    # 1. Malformed Authorization headers rejected on BOTH data & control paths!
     q_auth = TaskQueue(str(tmp_path / "qauth.db"))
-    app_auth = create_app(q_auth, token="inert-data-tok", control_token="inert-ctrl-tok", local_control_ipc=True)
-    srv_auth = local_control_ipc.LocalControlServer(app_auth, run_directory=run_dir, version="0.1.0", own_loop=True)
+    app_auth = create_app(
+        q_auth, token="inert-data-tok", control_token="inert-ctrl-tok", local_control_ipc=True
+    )
+    srv_auth = local_control_ipc.LocalControlServer(
+        app_auth, run_directory=run_dir, version="0.1.0", own_loop=True
+    )
     try:
         t_auth = local_control_ipc.LocalControlIPCTransport(srv_auth.endpoint, timeout=5.0)
         try:
-            with httpx.Client(base_url="http://localhost", transport=t_auth, trust_env=False) as hc:
+            with httpx.Client(
+                base_url="http://localhost", transport=t_auth, trust_env=False
+            ) as hc:
                 for bad_hdr in ("", "Bearer", "Basic dXNlcjpwYXNz"):
                     r_data = hc.get("/tasks", headers={"Authorization": bad_hdr})
-                    assert r_data.status_code == 401, f"data path accepted malformed header {bad_hdr!r}"
+                    assert r_data.status_code == 401, (
+                        f"data path accepted malformed header {bad_hdr!r}"
+                    )
                     r_ctrl = hc.get("/control-readiness", headers={"Authorization": bad_hdr})
-                    assert r_ctrl.status_code in {401, 403}, f"control path accepted malformed header {bad_hdr!r}"
+                    assert r_ctrl.status_code in {401, 403}, (
+                        f"control path accepted malformed header {bad_hdr!r}"
+                    )
         finally:
             t_auth.close()
     finally:
         srv_auth.close()
         q_auth.close()
 
-    # 2. Tokenless evaluator registration, event-note, and structured 503 on task-grant (no HTTP 500)!
+    # 2. Tokenless evaluator registration, event-note, and structured 503 on task-grant!
     q_notok = TaskQueue(str(tmp_path / "qnotok.db"))
     app_notok = create_app(q_notok, token=None, control_token=None, local_control_ipc=True)
-    srv_notok = local_control_ipc.LocalControlServer(app_notok, run_directory=run_dir, version="0.1.0", own_loop=True)
+    srv_notok = local_control_ipc.LocalControlServer(
+        app_notok, run_directory=run_dir, version="0.1.0", own_loop=True
+    )
     try:
         t_notok = local_control_ipc.LocalControlIPCTransport(srv_notok.endpoint, timeout=5.0)
         try:
-            with httpx.Client(base_url="http://localhost", transport=t_notok, trust_env=False) as hc:
+            with httpx.Client(
+                base_url="http://localhost", transport=t_notok, trust_env=False
+            ) as hc:
                 # Evaluator registration succeeds over tokenless local OS IPC!
                 r_eval = hc.post(
                     "/registrations",
                     json={
                         "kind": "evaluator",
                         "id": "local-eval-1",
-                        "spec": {"repo": "example-org/example-repo", "evaluator_ref": "eval-1", "evaluator_spec": {"rules": []}},
+                        "spec": {
+                            "repo": "example-org/example-repo",
+                            "evaluator_ref": "eval-1",
+                            "evaluator_spec": {"rules": []},
+                        },
                     },
                 )
                 assert r_eval.status_code == 200, r_eval.text
 
-                # Create & claim a task so we can test event-note (200) and task-grant (503, not 500)!
+                # Create & claim a task to test event-note (200) and task-grant (503, not 500)!
                 created = hc.post(
                     "/tasks",
                     json={
@@ -1010,7 +1184,7 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
                 claimed = r_claim.json()
                 assert claimed is not None and claimed["id"] == tid
                 q_notok.start(tid, "w-1", owner_session_id="sess-1")
-                # Register trusted-emitter so _require_trusted_emitter authorizes it (and still rejects untrusted-sender)!
+                # Register trusted-emitter so _require_trusted_emitter authorizes it.
                 q_notok.register_registration(
                     RegistrationKind.EMITTER,
                     {**_command_spec("trusted-emitter"), "repo": "example-org/example-repo"},
@@ -1029,7 +1203,7 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
                 )
                 assert r_bad_note.status_code in {403, 409}
 
-                # Task-grant without a configured signing key returns structured 503 (never HTTP 500)!
+                # Task-grant without a signing key returns structured 503 (never HTTP 500)!
                 r_grant = hc.post(
                     f"/tasks/{tid}/task-grant",
                     json={
@@ -1047,12 +1221,14 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
         srv_notok.close()
         q_notok.close()
 
-    # 3. Missing process birth (crashed coordinator) -> discover_local_control_endpoint returns None!
+    # 3. Missing process birth (crashed coordinator) -> discover returns None!
     crash_run = tmp_path / "crash-run"
     crash_run.mkdir()
     crashed_ep = local_control_ipc.LocalControlEndpoint(
         transport="pipe" if sys.platform == "win32" else "unix",
-        endpoint=str(crash_run / "dead.sock") if sys.platform != "win32" else r"\\.\pipe\dead-pipe",
+        endpoint=str(crash_run / "dead.sock")
+        if sys.platform != "win32"
+        else r"\\.\pipe\dead-pipe",
         pid=99999999,
         process_start_time="dead-birth",
     )
@@ -1063,7 +1239,9 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
     # 4. Worker capacity saturation returns False from _spawn_worker so accept loop closes socket!
     q_sat = TaskQueue(str(tmp_path / "qsat.db"))
     app_sat = create_app(q_sat, token=None, control_token=None, local_control_ipc=True)
-    srv_sat = local_control_ipc.LocalControlServer(app_sat, run_directory=run_dir, version="0.1.0", own_loop=True)
+    srv_sat = local_control_ipc.LocalControlServer(
+        app_sat, run_directory=run_dir, version="0.1.0", own_loop=True
+    )
     try:
         acquired = 0
         while srv_sat._sem.acquire(blocking=False):
@@ -1112,30 +1290,40 @@ def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_dead
 
 
 def test_control_token_file_toctou_and_windows_acl_validation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Credential-file reader enforces opened-handle dev/ino, fstat, and Windows owner/DACL checks."""
+    """Credential-file reader enforces handle dev/ino, fstat, and Windows owner/DACL checks."""
     from agent_dispatch.local_control_ipc_win import windows_dacl_is_private
 
     # 1. Pure DACL policy checks (run on both Linux and Windows).
     owner = "S-1-5-21-1000-2000-3000-1001"
     allowed = {owner}
-    assert windows_dacl_is_private(
-        owner,
-        allowed,
-        [
-            (0, 0, 0x001F01FF, owner),
-            (0, 0, 0x001F01FF, "S-1-5-18"),
-            (0, 0, 0x001F01FF, "S-1-5-32-544"),
-            (1, 0, 0x00120089, "S-1-1-0"),  # Deny ACE is harmless.
-            (0, 0x08, 0x00120089, "S-1-1-0"),  # INHERIT_ONLY_ACE does not apply.
-        ],
-    ) is None
-    assert windows_dacl_is_private("S-1-5-21-9999", allowed, [(0, 0, 0x001F01FF, owner)]) is not None
+    assert (
+        windows_dacl_is_private(
+            owner,
+            allowed,
+            [
+                (0, 0, 0x001F01FF, owner),
+                (0, 0, 0x001F01FF, "S-1-5-18"),
+                (0, 0, 0x001F01FF, "S-1-5-32-544"),
+                (1, 0, 0x00120089, "S-1-1-0"),  # Deny ACE is harmless.
+                (0, 0x08, 0x00120089, "S-1-1-0"),  # INHERIT_ONLY_ACE does not apply.
+            ],
+        )
+        is None
+    )
+    assert (
+        windows_dacl_is_private("S-1-5-21-9999", allowed, [(0, 0, 0x001F01FF, owner)]) is not None
+    )
     assert windows_dacl_is_private(owner, allowed, None) is not None
     assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120089, "S-1-1-0")]) is not None
-    assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120089, "S-1-5-32-545")]) is not None
-    assert windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120116, "S-1-5-21-other")]) is not None
+    assert (
+        windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120089, "S-1-5-32-545")]) is not None
+    )
+    assert (
+        windows_dacl_is_private(owner, allowed, [(0, 0, 0x00120116, "S-1-5-21-other")]) is not None
+    )
     assert windows_dacl_is_private(owner, allowed, [(9, 0, 0x001F01FF, owner)]) is not None
 
     # 2. Regular-file replacement between lstat() and os.open() must be rejected (TOCTOU).
@@ -1163,8 +1351,8 @@ def test_control_token_file_toctou_and_windows_acl_validation(
     assert tok is None and err is not None
     monkeypatch.setattr(os, "open", real_open)
 
-    # 3. Same-inode permission widening between lstat() and os.open() must be rejected on opened handle.
-    if os.name != "nt":
+    # 3. Same-inode permission widening between lstat() and os.open() must be rejected.
+    if sys.platform != "win32":
         widened = tmp_path / "widened-token"
         widened.write_text("widened-secret\n", encoding="utf-8")
         os.chmod(widened, 0o600)
@@ -1183,23 +1371,63 @@ def test_control_token_file_toctou_and_windows_acl_validation(
         assert tok_w is None and err_w is not None
         monkeypatch.setattr(os, "open", real_open)
     else:
-        import subprocess
-        from agent_procutil import no_window_kwargs
+        import ctypes as c
+        from ctypes import wintypes as w
 
         win_tok = tmp_path / "win-acl-token"
         win_tok.write_text("win-secret-bearer\n", encoding="utf-8")
         # Baseline private file inside user temp dir succeeds.
         ok_tok, ok_err = local_control_ipc.read_control_token_file(win_tok)
         assert ok_err is None and ok_tok == "win-secret-bearer"
-        # Grant Everyone read access: must be rejected on the opened handle.
-        grant = subprocess.run(
-            ["icacls", str(win_tok), "/grant", "*S-1-1-0:(R)"],
-            capture_output=True,
-            text=True,
-            check=False,
-            **no_window_kwargs(),
+        # Grant Everyone (WD) read access directly via Win32 DACL: must be rejected on open handle.
+        advapi = c.WinDLL("advapi32", use_last_error=True)
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+            w.LPCWSTR,
+            w.DWORD,
+            c.POINTER(w.LPVOID),
+            w.LPVOID,
         )
-        assert grant.returncode == 0, grant.stderr
+        advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = w.BOOL
+        advapi.GetSecurityDescriptorDacl.argtypes = (
+            w.LPVOID,
+            c.POINTER(w.BOOL),
+            c.POINTER(w.LPVOID),
+            c.POINTER(w.BOOL),
+        )
+        advapi.GetSecurityDescriptorDacl.restype = w.BOOL
+        advapi.SetNamedSecurityInfoW.argtypes = (
+            w.LPWSTR,
+            c.c_int,
+            w.DWORD,
+            w.LPVOID,
+            w.LPVOID,
+            w.LPVOID,
+            w.LPVOID,
+        )
+        advapi.SetNamedSecurityInfoW.restype = w.DWORD
+        kernel.LocalFree.argtypes = (w.LPVOID,)
+        kernel.LocalFree.restype = w.LPVOID
+        sd = w.LPVOID()
+        sddl = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)"
+        assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, c.byref(sd), None,
+        )
+        try:
+            dacl_present = w.BOOL()
+            dacl_ptr = w.LPVOID()
+            dacl_defaulted = w.BOOL()
+            assert advapi.GetSecurityDescriptorDacl(
+                sd, c.byref(dacl_present), c.byref(dacl_ptr), c.byref(dacl_defaulted),
+            )
+            rc_acl = int(
+                advapi.SetNamedSecurityInfoW(
+                    str(win_tok), 1, 0x80000004, None, None, dacl_ptr, None,
+                )
+            )
+            assert rc_acl == 0, f"SetNamedSecurityInfoW failed: {rc_acl}"
+        finally:
+            kernel.LocalFree(sd)
         bad_tok, bad_err = local_control_ipc.read_control_token_file(win_tok)
         assert bad_tok is None and bad_err is not None and "restrict" in bad_err.lower()
 
@@ -1215,9 +1443,14 @@ def test_long_lived_event_streams_do_not_starve_control_requests(tmp_path: Path)
     run_dir.mkdir()
     q = TaskQueue(str(tmp_path / "qstream.db"))
     app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
-    # Intentionally set max_connections < max_streams so filling streams proves they release control slots.
+    # Set max_connections < max_streams so filling streams proves they release control slots.
     srv = local_control_ipc.LocalControlServer(
-        app, run_directory=run_dir, version="0.1.0", own_loop=True, max_connections=2, max_streams=3,
+        app,
+        run_directory=run_dir,
+        version="0.1.0",
+        own_loop=True,
+        max_connections=2,
+        max_streams=3,
     )
     release_streams = threading.Event()
     ready_events = [threading.Event() for _ in range(3)]
@@ -1246,18 +1479,24 @@ def test_long_lived_event_streams_do_not_starve_control_requests(tmp_path: Path)
             th = threading.Thread(target=_hold_stream, args=(i,), daemon=True)
             threads.append(th)
             th.start()
-        for ev in ready_events:
-            assert ev.wait(timeout=5.0), f"stream did not become ready; errors={stream_errors}"
+            assert ready_events[i].wait(timeout=5.0), (
+                f"stream {i} did not become ready; errors={stream_errors}"
+            )
 
-        # With all 3 streaming slots occupied (> max_connections=2), control requests still succeed!
+        # With all 3 stream slots occupied (> max_connections=2), control requests succeed!
         ctrl_t = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=5.0)
         try:
-            with httpx.Client(base_url="http://localhost", transport=ctrl_t, trust_env=False) as hc:
+            with httpx.Client(
+                base_url="http://localhost", transport=ctrl_t, trust_env=False
+            ) as hc:
                 r_ready = hc.get("/control-readiness")
                 assert r_ready.status_code == 200, r_ready.text
                 r_create = hc.post(
                     "/tasks",
-                    json={"title": "Control while streams saturated", "repo": "example-org/example-repo"},
+                    json={
+                        "title": "Control while streams saturated",
+                        "repo": "example-org/example-repo",
+                    },
                 )
                 assert r_create.status_code == 200, r_create.text
                 # A 4th concurrent /events stream gets a clean 503 without blocking control slots!
@@ -1277,3 +1516,68 @@ def test_long_lived_event_streams_do_not_starve_control_requests(tmp_path: Path)
         q.close()
 
 
+def test_windows_named_pipe_preserves_response_for_delayed_reader(tmp_path: Path) -> None:
+    """Server waits boundedly for client close so delayed readers receive full responses."""
+    import time
+
+    if sys.platform != "win32":
+        pytest.skip("Windows Named Pipe disconnect drain is Windows-specific")
+
+    run_dir = tmp_path / "win-drain-run"
+    run_dir.mkdir()
+    q = TaskQueue(str(tmp_path / "qdrain.db"))
+    app = create_app(q, token="data-tok", control_token="ctrl-tok", local_control_ipc=True)
+    srv = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, version="0.1.0", own_loop=True,
+    )
+    try:
+        transport = local_control_ipc.LocalControlIPCTransport(srv.endpoint, timeout=5.0)
+        try:
+            # 1. Delayed reader: send a mutation, sleep 0.35s so the server finishes WriteFile
+            #    and enters close() BEFORE the client starts reading; full response must arrive!
+            stream = transport._open_stream(5.0)
+            try:
+                body = b'{"title":"Delayed read mutation","repo":"example-org/example-repo"}'
+                req = (
+                    b"POST /tasks HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                stream.write_all(req, 5.0)
+                time.sleep(0.35)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = stream.read(65536, 5.0)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b'"Delayed read mutation"' in b"".join(chunks):
+                        break
+                payload = b"".join(chunks)
+                assert payload.startswith(b"HTTP/1.1 200")
+                assert b'"Delayed read mutation"' in payload
+            finally:
+                stream.close()
+
+            # 2. Stalled client that never reads or closes must NOT block server.close()!
+            stalled = transport._open_stream(5.0)
+            try:
+                stalled.write_all(
+                    b"GET /control-readiness HTTP/1.1\r\nHost: localhost\r\n"
+                    b"Connection: close\r\n\r\n",
+                    5.0,
+                )
+                time.sleep(0.1)
+                t0 = time.monotonic()
+                srv.close()
+                assert time.monotonic() - t0 < 2.0
+            finally:
+                stalled.close()
+        finally:
+            transport.close()
+    finally:
+        srv.close()
+        q.close()

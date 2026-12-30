@@ -168,7 +168,9 @@ def register_registry_routes(
                             "code": "producer_control_unavailable",
                             "operation": "register",
                             "reason": "control_authority_not_configured",
-                            "message": "evaluator registrations require a configured control token",
+                            "message": (
+                                "evaluator registrations require a configured control token"
+                            ),
                             "retryable": False,
                         },
                     )
@@ -180,7 +182,9 @@ def register_registry_routes(
                             "code": "producer_control_forbidden",
                             "operation": "register",
                             "reason": "invalid_control_authority",
-                            "message": "invalid or missing control bearer for evaluator registration",
+                            "message": (
+                                "invalid or missing control bearer for evaluator registration"
+                            ),
                             "retryable": False,
                         },
                     )

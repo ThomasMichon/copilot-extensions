@@ -192,7 +192,9 @@ def register_verification_routes(
                         "retryable": False,
                     },
                 )
-                raise HTTPException(status_code=403, detail="invalid or missing producer control bearer")
+                raise HTTPException(
+                    status_code=403, detail="invalid or missing producer control bearer",
+                )
         task = queue.get(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"no such task {task_id!r}")
