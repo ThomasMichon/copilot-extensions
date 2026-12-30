@@ -176,6 +176,47 @@ class TerminalStartupMixin:
                  else " (released exclusive_key: run_waiter)"
                  if isinstance(cold_res, dict) and cold_res.get("exclusive_released") else ""),
             )
+        # Re-stop any already-COLD suspended reservation whose bridge body is still live
+        # (e.g., after an interrupted stop or host reboot skew).
+        try:
+            cold_list = self._pool_reservations(state=SpawnState.COLD, strict=True)
+        except _ReservationsUnavailable:
+            cold_list = []
+        for res in cold_list:
+            if attempted >= 10:
+                break
+            key = str(res.get("key") or "")
+            if not key or now < self._cold_retry_after.get(key, 0.0):
+                continue
+            try:
+                task = self.client.get(res["task_id"])
+            except DispatchError:
+                continue
+            if not self._matches_pool(task) or task.get("status") != Status.SUSPENDED:
+                continue
+            if task.get("resume_requested"):
+                continue
+            fleet = _parse_fleet_body_handle(res.get("session_handle"))
+            local_sid = _parse_local_body_handle(res.get("session_handle"))
+            if fleet is None and local_sid is None:
+                continue
+            attempted += 1
+            try:
+                if fleet is not None and self.fleet_verdict_fn(*fleet) == tracking.ALIVE:
+                    if self.fleet_cold_fn(*fleet):
+                        cooled += 1
+                        log.info("re-stopped still-live cold fleet body for task %s (%s)", task.get("id"), key)
+                    else:
+                        self._cold_retry_after[key] = now + 60.0
+                elif local_sid is not None and self.local_body_verdict_fn(local_sid) == tracking.ALIVE:
+                    if self.local_cold_fn(local_sid):
+                        cooled += 1
+                        log.info("re-stopped still-live cold local body for task %s (%s)", task.get("id"), key)
+                    else:
+                        self._cold_retry_after[key] = now + 60.0
+            except Exception:
+                log.exception("failed to re-stop still-live cold reservation %s", key)
+                self._cold_retry_after[key] = now + 60.0
         return cooled
 
     def _forget_dormant(self, key: str) -> None:

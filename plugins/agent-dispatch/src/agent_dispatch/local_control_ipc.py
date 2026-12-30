@@ -560,11 +560,23 @@ class LocalControlServer:
                 self._busy_streams.discard(stream)
                 self._busy_workers.discard(cur_thread)
 
-    def _spawn_worker(self, fn: Callable[[_WorkerSlot], None]) -> bool:
+    def _try_acquire_control_slot(self) -> _WorkerSlot | None:
         if not self._sem.acquire(blocking=False):
-            return False
-        slot = _WorkerSlot(self._sem, self._stream_sem)
+            return None
+        return _WorkerSlot(self._sem, self._stream_sem)
 
+    def _acquire_control_slot(self) -> _WorkerSlot | None:
+        while not self._stop.is_set():
+            if self._sem.acquire(timeout=0.05):
+                if self._stop.is_set():
+                    self._sem.release()
+                    return None
+                return _WorkerSlot(self._sem, self._stream_sem)
+        return None
+
+    def _spawn_worker_with_slot(
+        self, slot: _WorkerSlot, fn: Callable[[_WorkerSlot], None],
+    ) -> None:
         def _wrapped() -> None:
             try:
                 fn(slot)
@@ -577,29 +589,46 @@ class LocalControlServer:
         with self._workers_lock:
             self._workers.add(worker)
         worker.start()
+
+    def _spawn_worker(self, fn: Callable[[_WorkerSlot], None]) -> bool:
+        slot = self._try_acquire_control_slot()
+        if slot is None:
+            return False
+        self._spawn_worker_with_slot(slot, fn)
         return True
 
     def _accept_unix_loop(self) -> None:
         if self._unix_sock is None or self._wake_r is None:
             return
         while not self._stop.is_set():
-            try:
-                ready, _, _ = select.select([self._unix_sock, self._wake_r], [], [], 1.0)
-            except OSError:
+            # Hold kernel listen() backpressure while all control slots are occupied
+            # instead of accepting connections only to close them immediately.
+            slot = self._acquire_control_slot()
+            if slot is None:
                 break
-            if self._wake_r in ready or self._stop.is_set():
-                break
-            if self._unix_sock not in ready:
-                continue
+            accepted = False
             try:
-                conn, _ = self._unix_sock.accept()
-            except OSError:
-                continue
-            if not self._spawn_worker(functools.partial(self._handle_unix_client, conn)):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                while not self._stop.is_set():
+                    try:
+                        ready, _, _ = select.select([self._unix_sock, self._wake_r], [], [], 1.0)
+                    except OSError:
+                        return
+                    if self._wake_r in ready or self._stop.is_set():
+                        return
+                    if self._unix_sock not in ready:
+                        continue
+                    try:
+                        conn, _ = self._unix_sock.accept()
+                    except OSError:
+                        continue
+                    self._spawn_worker_with_slot(
+                        slot, functools.partial(self._handle_unix_client, conn),
+                    )
+                    accepted = True
+                    break
+            finally:
+                if not accepted:
+                    slot.release()
 
     def _register_stream(self, stream: _ByteStream) -> bool:
         with self._streams_lock:
@@ -637,34 +666,55 @@ class LocalControlServer:
         if self._win_api is None or self._win_accept_stop_event is None:
             return
         pending: int | None = first_pipe
-        while not self._stop.is_set():
-            if pending is None:
-                try:
-                    pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
-                except OSError:
+        pending_slot: _WorkerSlot | None = None
+        try:
+            while not self._stop.is_set():
+                slot = pending_slot
+                pending_slot = None
+                if slot is None:
+                    # Wait for control capacity before creating/accepting another pipe
+                    # instance so clients see ERROR_PIPE_BUSY (WaitNamedPipeW backpressure)
+                    # instead of immediate DisconnectNamedPipe / WriteFile(233) errors.
+                    slot = self._acquire_control_slot()
+                    if slot is None:
+                        break
+                if pending is None:
+                    try:
+                        pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
+                    except OSError:
+                        slot.release()
+                        if self._stop.is_set():
+                            break
+                        time.sleep(0.05)
+                        continue
+                connected = self._win_api.wait_connect(pending, self._win_accept_stop_event)
+                pipe = pending
+                pending = None
+                if not connected or self._stop.is_set():
+                    slot.release()
+                    self._win_api.native.k.CloseHandle(pipe)
                     if self._stop.is_set():
                         break
-                    time.sleep(0.05)
                     continue
-            connected = self._win_api.wait_connect(pending, self._win_accept_stop_event)
-            pipe = pending
-            pending = None
-            if not connected or self._stop.is_set():
-                self._win_api.native.k.CloseHandle(pipe)
-                if self._stop.is_set():
-                    break
-                continue
-            # Pre-create the next listening instance so concurrent lanes never see PIPE_BUSY.
-            try:
-                pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
-            except OSError:
-                pending = None
-            if not self._spawn_worker(functools.partial(self._handle_windows_client, pipe)):
-                with suppress(Exception):
-                    self._win_api.native.k.DisconnectNamedPipe(pipe)
-                self._win_api.native.k.CloseHandle(pipe)
-        if pending is not None:
-            self._win_api.native.k.CloseHandle(pending)
+                # Pre-create the next listening instance only when another control slot is
+                # immediately free, keeping zero PIPE_BUSY under normal load while preserving
+                # WaitNamedPipeW backpressure at saturation.
+                next_slot = self._try_acquire_control_slot()
+                if next_slot is not None:
+                    try:
+                        pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
+                        pending_slot = next_slot
+                    except OSError:
+                        next_slot.release()
+                        pending = None
+                self._spawn_worker_with_slot(
+                    slot, functools.partial(self._handle_windows_client, pipe),
+                )
+        finally:
+            if pending_slot is not None:
+                pending_slot.release()
+            if pending is not None:
+                self._win_api.native.k.CloseHandle(pending)
 
     def _handle_windows_client(self, pipe: int, slot: _WorkerSlot) -> None:
         from .local_control_ipc_win import WinPipeStream

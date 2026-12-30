@@ -490,17 +490,68 @@ class _SupervisorRoundsMixin:
         except Exception:
             report.auto_suspended.append(task.id)
 
+    def _maybe_dehydrate_parked_workspace(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        worktree_id: str | None,
+        *,
+        ts: float,
+    ) -> None:
+        """Aggressively dehydrate a clean parked workspace once suspended past the grace window."""
+        sup = cast("SupervisorV2", self)
+        threshold = sup._suspended_dehydrate_after_seconds
+        if threshold is None or not worktree_id or att_id in sup._dehydrated_attachments:
+            return
+        if sup._workspaces is None or not callable(getattr(sup._workspaces, "dehydrate_workspace", None)):
+            return
+        anchor = (
+            task.parked_at
+            if task.parked_at is not None
+            else (task.suspended_at if task.suspended_at is not None else None)
+        )
+        if anchor is None or (ts - anchor) < threshold:
+            return
+        if ts < sup._dehydrate_next_retry.get(att_id, 0.0):
+            return
+        try:
+            ok = sup._dehydrate_workspace_scoped(
+                worktree_id,
+                task_id=task.id,
+                repo=task.execution_project or task.repo,
+            )
+        except Exception as exc:
+            ok = False
+            log.debug("Suspended workspace dehydration deferred for %s (%s): %s", task.id, worktree_id, exc)
+        if ok:
+            sup._dehydrated_attachments.add(att_id)
+            sup._dehydrate_failures.pop(att_id, None)
+            sup._dehydrate_next_retry.pop(att_id, None)
+            log.info(
+                "Dehydrated long-suspended workspace %s for task %s (suspended %.0fs)",
+                worktree_id,
+                task.id,
+                ts - anchor,
+            )
+        else:
+            fails = sup._dehydrate_failures.get(att_id, 0) + 1
+            sup._dehydrate_failures[att_id] = fails
+            delay = min(1800.0, 60.0 * (2 ** min(fails - 1, 5)))
+            sup._dehydrate_next_retry[att_id] = ts + delay
+
     def _reconcile_suspended_attachment(
         self,
         task: TaskRecordV2,
         att_id: int,
         bridge_session_id: str,
         *,
+        worktree_id: str | None = None,
         ts: float,
         report: CycleReport,
     ) -> None:
         sup = cast("SupervisorV2", self)
         if task.parked_at is not None:
+            self._maybe_dehydrate_parked_workspace(task, att_id, worktree_id, ts=ts)
             next_probe = sup._suspended_next_probe.get(
                 att_id, task.parked_at + sup._suspended_probe_interval_seconds
             )
@@ -525,6 +576,9 @@ class _SupervisorRoundsMixin:
         if status is None or status.state.lower() in _TERMINAL_BRIDGE_STATES:
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
+            sup._dehydrated_attachments.discard(att_id)
+            sup._dehydrate_failures.pop(att_id, None)
+            sup._dehydrate_next_retry.pop(att_id, None)
             sup._store.reconcile_lost_suspended_attachment(
                 task.id,
                 expected_attachment_id=att_id,
@@ -542,6 +596,7 @@ class _SupervisorRoundsMixin:
                 sup._store.mark_suspended_parked(
                     task.id, expected_attempt=task.attempt, now=ts
                 )
+            self._maybe_dehydrate_parked_workspace(task, att_id, worktree_id, ts=ts)
             return
         if status.state.lower() in _LIVE_SESSION_STATES:
             # Probe receiver queue BEFORE rechecking local suspension state so a
@@ -571,6 +626,7 @@ class _SupervisorRoundsMixin:
                 ):
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe.pop(att_id, None)
+                    sup._dehydrated_attachments.discard(att_id)
                 return
             if task.parked_at is not None:
                 if not sup._store.clear_suspended_parked(
@@ -585,6 +641,7 @@ class _SupervisorRoundsMixin:
                     return
                 sup._park_failures.pop(att_id, None)
                 sup._suspended_next_probe.pop(att_id, None)
+                sup._dehydrated_attachments.discard(att_id)
             if queue_state is None:
                 fails = sup._park_failures.get(att_id, 0) + 1
                 sup._park_failures[att_id] = fails

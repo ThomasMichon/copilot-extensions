@@ -1536,3 +1536,186 @@ def test_supervisor_v2_keyed_workspace_cleanup_backs_off_and_bounds_per_cycle_wo
         bserver.shutdown()
         bserver.server_close()
 
+
+def test_worktrees_workspace_authority_dispatch_provenance_paired_finalize_and_dehydrate() -> None:
+    """WorktreesWorkspaceAuthority stamps delegate/pool/task flags, finalizes paired -k first, and dehydrates."""
+    seen: list[list[str]] = []
+    finalized: list[tuple[str, str]] = []
+    dehydrated: list[tuple[str, str]] = []
+    legacy_reconciled: list[list[str]] = []
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        seen.append(cmd)
+        if "create" in cmd:
+            if "--capabilities" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "schema": "agent-worktrees.create-capabilities.v1",
+                        "reconcile_pending": True,
+                    }),
+                    "",
+                )
+            if "--reconcile-pending" in cmd and cmd[cmd.index("--creation-key") + 1] == "dispatch:t-legacy:attempt:1":
+                if "--origin" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, json.dumps({"creation": {"status": "conflict"}}), "facts mismatch",
+                    )
+                legacy_reconciled.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "worktree": {"id": "wt-legacy"},
+                        "creation": {"version": 1, "status": "complete", "replayed": True},
+                    }),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "version": 1,
+                    "worktree": {
+                        "id": "wt-paired",
+                        "path": "/tmp/wt-paired",
+                        "pair_kind": "worktree",
+                        "pair_role": "harness",
+                        "pair_ref": "host-a/knowledge-repo/wt-paired-k",
+                    },
+                }),
+                "",
+            )
+        if "finalize" in cmd:
+            proj = cmd[cmd.index("-p") + 1]
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            assert "--abandon" not in cmd
+            if wt_id == "wt-paired" and ("knowledge-repo", "wt-paired-k") not in finalized:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    1,
+                    json.dumps({"success": False, "error": "held_claims"}),
+                    "paired knowledge worktree must be finalized first",
+                )
+            finalized.append((proj, wt_id))
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"success": True, "status": "finalized"}) + "\nDone.\n", "",
+            )
+        if "dehydrate" in cmd:
+            proj = cmd[cmd.index("-p") + 1]
+            wt_id = cmd[cmd.index("dehydrate") + 1]
+            dehydrated.append((proj, wt_id))
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"complete": True, "state": "dehydrated"}), "",
+            )
+        return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+    auth = WorktreesWorkspaceAuthority(
+        launch_prefix=["agent-worktrees"],
+        runner=_runner,
+        no_pair=False,
+        supervisor_id="declared:repo:example:review-workers",
+    )
+    wt = auth.ensure_workspace(
+        repo="my-project", task_id="task-123", dedup_key="dispatch:task-123:attempt:2",
+    )
+    assert wt == "wt-paired"
+    create_cmd = seen[0]
+    assert create_cmd[create_cmd.index("--origin") + 1] == "delegate"
+    assert create_cmd[create_cmd.index("--interface") + 1] == "acp"
+    assert create_cmd[create_cmd.index("--dispatch-task-id") + 1] == "task-123"
+    assert create_cmd[create_cmd.index("--dispatch-reservation-key") + 1] == "dispatch:task-123:attempt:2"
+    assert create_cmd[create_cmd.index("--dispatch-attempt") + 1] == "2"
+    assert create_cmd[create_cmd.index("--dispatch-driver") + 1] == "core-v2"
+    assert create_cmd[create_cmd.index("--dispatch-supervisor") + 1] == "declared:repo:example:review-workers"
+
+    # Dehydrating a paired workspace dehydrates both harness and paired -k sibling.
+    assert auth.dehydrate_workspace("wt-paired", task_id="task-123", repo="my-project") is True
+    assert dehydrated == [("my-project", "wt-paired"), ("knowledge-repo", "wt-paired-k")]
+
+    # Releasing a paired workspace safely finalizes the -k sibling first, then the harness.
+    assert auth.release_workspace("wt-paired", task_id="task-123", repo="my-project") is True
+    assert finalized == [("knowledge-repo", "wt-paired-k"), ("my-project", "wt-paired")]
+
+    # Reconciling a pre-fix pending creation key falls back cleanly to legacy reconcile argv.
+    assert auth.release_workspace_by_dedup_key(
+        "dispatch:t-legacy:attempt:1", task_id="t-legacy", repo="my-project",
+    ) is True
+    assert len(legacy_reconciled) == 1
+    assert "--origin" not in legacy_reconciled[0]
+    assert ("my-project", "wt-legacy") in finalized
+
+
+def test_supervisor_v2_dehydrates_parked_suspended_workspace_after_one_hour(tmp_path: Path) -> None:
+    """SupervisorV2 dehydrates a parked suspended workspace once suspended >= threshold."""
+    from agent_dispatch.core_v2 import BridgeSessionRef, BridgeSessionStatus, SupervisorV2, TaskStoreV2
+
+    class _FakeBridge:
+        def ensure_session(self, **_kw: Any) -> BridgeSessionRef:
+            return BridgeSessionRef(session_id="sid-1", state="idle")
+
+        def get_session_status(self, _sid: str) -> BridgeSessionStatus:
+            return BridgeSessionStatus(session_id="sid-1", state="stopped")
+
+        def stop_session(self, _sid: str, *, dedup_key: str) -> None:
+            _ = dedup_key
+
+        def stop_session_by_dedup_key(self, _dk: str, *, stop_dedup_key: str, **_kw: Any) -> bool:
+            _ = stop_dedup_key
+            return True
+
+    class _FakeWorkspaces:
+        def __init__(self) -> None:
+            self.dehydrated: list[tuple[str, str, str | None]] = []
+
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id, dedup_key)
+            return "wt-susp-1"
+
+        def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            _ = (worktree_id, task_id, repo)
+            return True
+
+        def release_workspace_by_dedup_key(self, dedup_key: str, *, task_id: str, repo: str | None = None) -> bool:
+            _ = (dedup_key, task_id, repo)
+            return True
+
+        def dehydrate_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            self.dehydrated.append((worktree_id, task_id, repo))
+            return True
+
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    try:
+        t = store.create_task(
+            title="Long suspended review", prompt="Review PR", repo="org/repo", now=1000.0,
+        ).task
+        store.claim_next("sup-1", lease_seconds=600.0, now=1001.0)
+        store.attach_session(t.id, bridge_session_id="sid-1", worktree_id="wt-susp-1", now=1002.0)
+        store.start_task(t.id, "sup-1", now=1003.0)
+        store.suspend_task(t.id, "sup-1", reason="waiting_on_pr", expected_attempt=1, now=1010.0)
+        store.mark_suspended_parked(t.id, expected_attempt=1, now=1010.0)
+
+        ws = _FakeWorkspaces()
+        sup = SupervisorV2(
+            store=store,
+            bridge=_FakeBridge(),
+            workspaces=ws,
+            supervisor_id="sup-1",
+            suspended_dehydrate_after_seconds=3600.0,
+        )
+        # Before 1 hour: do not dehydrate.
+        sup.run_cycle(now=1010.0 + 3599.0)
+        assert ws.dehydrated == []
+
+        # At >= 1 hour: dehydrate once.
+        sup.run_cycle(now=1010.0 + 3600.0)
+        assert ws.dehydrated == [("wt-susp-1", t.id, "org/repo")]
+
+        # Subsequent cycles do not redundantly re-dehydrate.
+        sup.run_cycle(now=1010.0 + 7200.0)
+        assert len(ws.dehydrated) == 1
+    finally:
+        store.close()
+

@@ -60,3 +60,82 @@ def test_actual_configured_registrar_is_consulted_before_relevance_effect(
         assert source_state in response.json()["detail"]
         assert q.get(t.id).status == Status.QUEUED
         assert q.relevance_receipt(t.id, "closed-object") is None
+
+
+def test_relevance_source_prepare_coalesces_concurrent_refreshes(monkeypatch, tmp_path) -> None:
+    """Concurrent RelevanceSource.prepare() calls coalesce onto one in-flight refresh."""
+    import threading
+    import time
+    from agent_dispatch.pool_source_snapshot import DeclarationRead
+    from agent_dispatch.relevance_source import RelevanceSource
+
+    calls = 0
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_read(_sources, *, legacy: bool = False):
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return DeclarationRead(declarations=(), complete=True)
+
+    monkeypatch.setattr("agent_dispatch.relevance_source.read_supervisor_declarations", _slow_read)
+    src = RelevanceSource(RegistrarSources(base=tmp_path / "reg", dropins=tmp_path / "dropins"))
+    outcomes: list[object] = []
+
+    def _worker() -> None:
+        outcomes.append(src.prepare())
+
+    first = threading.Thread(target=_worker)
+    first.start()
+    assert started.wait(timeout=2.0)
+    followers = [threading.Thread(target=_worker) for _ in range(5)]
+    for th in followers:
+        th.start()
+    time.sleep(0.05)
+    release.set()
+    first.join(timeout=5.0)
+    for th in followers:
+        th.join(timeout=5.0)
+    assert len(outcomes) == 6
+    assert calls == 1
+
+
+def test_registrar_sources_refresh_reuses_repository_root_snapshot(monkeypatch, tmp_path) -> None:
+    """Repeated lookups of the same registered repo within and across refreshes invoke lookup once."""
+    from agent_dispatch import repository_resources
+
+    repo_root = tmp_path / "exec-repo"
+    (repo_root / ".copilot-extensions" / "agent-dispatch" / "registrar").mkdir(parents=True)
+    for idx in range(3):
+        (repo_root / ".copilot-extensions" / "agent-dispatch" / "registrar" / f"source-{idx}.json").write_text(
+            json.dumps({
+                "name": f"emit-{idx}",
+                "owner": "example",
+                "kind": "emitter",
+                "spec": {
+                    **SPEC,
+                    "cwd": "repo:demo-repo:.",
+                },
+            }),
+            encoding="utf-8",
+        )
+    base = tmp_path / "registrar"
+    lookups: list[str] = []
+
+    def _fake_lookup(name: str, *, timeout: float):
+        lookups.append(name)
+        return repo_root, "worktree"
+
+    monkeypatch.setattr(repository_resources, "_registered_repository", _fake_lookup)
+    add_pointer("demo", repository="demo-repo", kind="repo", base=base)
+    lookups.clear()
+    sources = RegistrarSources(
+        base=base, dropins=tmp_path / "absent-dropins", activation_source=lambda: None,
+    )
+    rep1 = sources.refresh(emit_warnings=False)
+    rep2 = sources.refresh(emit_warnings=False)
+    assert len(rep1.combined.declarations) == 3
+    assert len(rep2.combined.declarations) == 3
+    assert lookups == ["demo-repo"]

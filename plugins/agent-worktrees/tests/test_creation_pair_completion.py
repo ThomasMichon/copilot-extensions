@@ -100,6 +100,38 @@ def test_bridge_kind_carves_and_stamps_paired_knowledge_while_system_skips() -> 
     )
 
 
+def test_complete_created_pair_propagates_delegate_origin_and_dispatch_attempt() -> None:
+    from agent_worktrees.tracking import DispatchAttempt
+
+    seen_kwargs: dict[str, object] = {}
+
+    def carve(*_args: object, **kwargs: object) -> dict[str, object]:
+        seen_kwargs.update(kwargs)
+        return {"pair_id": "disp-wt"}
+
+    attempt = DispatchAttempt(
+        task_id="task-42",
+        reservation_key="dispatch:task-42:attempt:1",
+        attempt=1,
+        driver="core-v2",
+        supervisor="declared:repo:example:review-workers",
+        creator_machine="host-a",
+    )
+    record = cast("WorktreeRecord", SimpleNamespace(
+        kind="session", worktree_id="disp-wt", platform="linux", machine_identity=None,
+        worktree_path="/synthetic/disp", receiving_allocation_present=False,
+        origin="delegate", interface="acp", dispatch_attempt=attempt,
+    ))
+    assert complete_created_pair(
+        _NO_CONFIG, record, timestamp="20261026-123456", suffix="abcd", no_pair=False,
+        carve=carve,
+        stamp=lambda *a, **k: {"action": "composed"},
+    )
+    assert seen_kwargs["origin"] == "delegate"
+    assert seen_kwargs["interface"] == "acp"
+    assert seen_kwargs["dispatch_attempt"] == attempt
+
+
 def test_legacy_pending_bridge_receiving_allocation_recovers_original_child_after_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

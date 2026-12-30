@@ -54,6 +54,7 @@ from .registrar_observations import (
 )
 from .repository_resources import (
     RepositoryResourceSnapshot,
+    active_repository_resource_snapshot,
     is_repository_resource,
     registered_repository_root,
 )
@@ -855,6 +856,37 @@ class RegistrarSources:
         self._trusted: list[ProfileDeclaration] = []
         self._plugin_entries: dict[str, RegistrarCandidate] = {}
         self.last_report: RegistrarDiscoveryReport | None = None
+        self._repo_root_cache: dict[str, tuple[Path, str, float]] = {}
+        self._repo_root_cache_sig: tuple[int, int] | None = None
+
+    def _pointers_stat_sig(self) -> tuple[int, int] | None:
+        try:
+            st = pointers_file(self.base).stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _build_refresh_snapshot(self) -> RepositoryResourceSnapshot:
+        sig = self._pointers_stat_sig()
+        if sig != self._repo_root_cache_sig:
+            self._repo_root_cache.clear()
+            self._repo_root_cache_sig = sig
+        now = time.monotonic()
+        preloaded: dict[str, tuple[Path, str]] = {}
+        expired: list[str] = []
+        for name, (root, repo_class, expires_at) in self._repo_root_cache.items():
+            if now < expires_at:
+                preloaded[name] = (root, repo_class)
+            else:
+                expired.append(name)
+        for name in expired:
+            self._repo_root_cache.pop(name, None)
+        return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
+
+    def _record_snapshot_roots(self, snapshot: RepositoryResourceSnapshot) -> None:
+        expires_at = time.monotonic() + 30.0
+        for name, (root, repo_class) in snapshot.resolved_roots().items():
+            self._repo_root_cache[name] = (root, repo_class, expires_at)
 
     def configured_supervisor_cohort(self) -> ConfiguredSupervisorCohort:
         """Read configured membership, never infer it from discovered/enrolled pools."""
@@ -918,41 +950,44 @@ class RegistrarSources:
         trusted_error: str | None = None
         trusted_findings: list[Finding] = []
         source_observations: tuple[RegistrarSourceObservation, ...] = ()
-        try:
-            discovery = (
-                discover_trusted(base=self.base)
-                if include_revision
-                else discover_trusted(base=self.base, include_revision=False)
-            )
-            trusted_authority, trusted = discovery
-            source_observations = getattr(discovery, "source_observations", ())
-        except RegistrarIndeterminateError as exc:
-            trusted = self._trusted
-            trusted_authority = ScanAuthority.INDETERMINATE
-            trusted_error = str(exc)
-            trusted_findings.append(
-                self._trusted_error_finding(exc, reason="registry-indeterminate")
-            )
-        except RegistrarError as exc:
-            trusted = self._trusted
-            trusted_authority = ScanAuthority.INDETERMINATE
-            trusted_error = str(exc)
-            reason = "invalid-entry"
-            if isinstance(exc, RegistrarObservationError):
-                source_observations = exc.source_observations
-                if exc.indeterminate:
-                    reason = "registry-indeterminate"
-            trusted_findings.append(
-                self._trusted_error_finding(exc, reason=reason)
-            )
-        else:
-            self._trusted = list(trusted)
+        snapshot = self._build_refresh_snapshot()
+        with active_repository_resource_snapshot(snapshot):
+            try:
+                discovery = (
+                    discover_trusted(base=self.base)
+                    if include_revision
+                    else discover_trusted(base=self.base, include_revision=False)
+                )
+                trusted_authority, trusted = discovery
+                source_observations = getattr(discovery, "source_observations", ())
+            except RegistrarIndeterminateError as exc:
+                trusted = self._trusted
+                trusted_authority = ScanAuthority.INDETERMINATE
+                trusted_error = str(exc)
+                trusted_findings.append(
+                    self._trusted_error_finding(exc, reason="registry-indeterminate")
+                )
+            except RegistrarError as exc:
+                trusted = self._trusted
+                trusted_authority = ScanAuthority.INDETERMINATE
+                trusted_error = str(exc)
+                reason = "invalid-entry"
+                if isinstance(exc, RegistrarObservationError):
+                    source_observations = exc.source_observations
+                    if exc.indeterminate:
+                        reason = "registry-indeterminate"
+                trusted_findings.append(
+                    self._trusted_error_finding(exc, reason=reason)
+                )
+            else:
+                self._trusted = list(trusted)
 
-        plugins = scan_registrar_registry(
-            self.dropins,
-            previous=self._plugin_entries,
-            activation_source=self.activation_source,
-        )
+            plugins = scan_registrar_registry(
+                self.dropins,
+                previous=self._plugin_entries,
+                activation_source=self.activation_source,
+            )
+        self._record_snapshot_roots(snapshot)
         self._plugin_entries = dict(plugins.entries)
         combined = combine_registrar_sources(trusted, plugins)
         report = RegistrarDiscoveryReport(

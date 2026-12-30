@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import sys
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -62,6 +63,8 @@ log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected", "stopping"})
 _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
+DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS = 60.0 if sys.platform == "win32" else 20.0
+DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS = 3600.0
 
 
 class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _SupervisorRoundsMixin):
@@ -107,7 +110,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         max_closeout_redeliveries: int | None = 5,
         workspace_key_cleanup_retry_base_seconds: float = 15.0,
         max_workspace_key_cleanups_per_cycle: int = 2,
-        workspace_key_cleanup_budget_seconds: float = 20.0,
+        workspace_key_cleanup_budget_seconds: float | None = None,
+        suspended_dehydrate_after_seconds: float | None = DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrent < 1:
@@ -157,7 +161,20 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._uncertain_cleanup_misses: dict[str, int] = {}
         self._ws_key_cleanup_retry_base = max(0.0, float(workspace_key_cleanup_retry_base_seconds))
         self._ws_key_cleanup_max_per_cycle = max(1, int(max_workspace_key_cleanups_per_cycle))
-        self._ws_key_cleanup_budget = max(1.0, float(workspace_key_cleanup_budget_seconds))
+        eff_ws_budget = (
+            DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS
+            if workspace_key_cleanup_budget_seconds is None
+            else float(workspace_key_cleanup_budget_seconds)
+        )
+        self._ws_key_cleanup_budget = max(1.0, eff_ws_budget)
+        self._suspended_dehydrate_after_seconds = (
+            max(0.0, float(suspended_dehydrate_after_seconds))
+            if suspended_dehydrate_after_seconds is not None
+            else None
+        )
+        self._dehydrated_attachments: set[int] = set()
+        self._dehydrate_failures: dict[int, int] = {}
+        self._dehydrate_next_retry: dict[int, float] = {}
         self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
         self._ws_key_cleanup_failures: dict[str, int] = {}
         self._ws_key_cleanup_next_retry: dict[str, float] = {}
@@ -218,6 +235,22 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         fn = self._workspaces.release_workspace
         if "repo" in inspect.signature(fn).parameters:
             return bool(fn(worktree_id, task_id=task_id, repo=repo))  # type: ignore[call-arg]
+        return bool(fn(worktree_id, task_id=task_id))
+
+    def _dehydrate_workspace_scoped(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None,
+    ) -> bool:
+        if self._workspaces is None:
+            return False
+        fn = getattr(self._workspaces, "dehydrate_workspace", None)
+        if not callable(fn):
+            return False
+        if "repo" in inspect.signature(fn).parameters:
+            return bool(fn(worktree_id, task_id=task_id, repo=repo))
         return bool(fn(worktree_id, task_id=task_id))
 
     def _release_workspace_by_key_scoped(
@@ -323,7 +356,12 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                 ):
                     continue
                 self._reconcile_suspended_attachment(
-                    task, att.id, att.bridge_session_id, ts=ts, report=report
+                    task,
+                    att.id,
+                    att.bridge_session_id,
+                    worktree_id=att.worktree_id,
+                    ts=ts,
+                    report=report,
                 )
                 continue
 

@@ -2372,3 +2372,57 @@ def test_stalled_event_stream_writes_do_not_starve_control_response_io(
             f.result(timeout=5.0)
         srv.close()
         q.close()
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="local OS-authenticated control IPC is only supported on Linux and Windows",
+)
+def test_local_control_ipc_backpressure_under_slot_saturation(tmp_path: Path) -> None:
+    """Clients exceeding max_connections wait cleanly instead of getting WriteFile(233)/EOF drops."""
+    import threading
+    import time
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/slow")
+    def _slow() -> dict[str, bool]:
+        time.sleep(0.25)
+        return {"ok": True}
+
+    run_dir = tmp_path / "run"
+    srv = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir, own_loop=True, max_connections=2,
+    )
+    try:
+        tr = local_control_ipc.LocalControlIPCTransport(
+            srv.endpoint, timeout=10.0, run_directory=run_dir,
+        )
+        try:
+            with httpx.Client(base_url=tr.base_url, transport=tr, trust_env=False, timeout=10.0) as hc:
+                results: list[tuple[int, int]] = []
+                errors: list[tuple[int, str]] = []
+                lock = threading.Lock()
+
+                def _call(idx: int) -> None:
+                    try:
+                        r = hc.get("/slow")
+                        with lock:
+                            results.append((idx, r.status_code))
+                    except Exception as exc:  # pragma: no cover - regression assertion
+                        with lock:
+                            errors.append((idx, f"{type(exc).__name__}: {exc}"))
+
+                threads = [threading.Thread(target=_call, args=(i,)) for i in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=15.0)
+                assert not errors, f"unexpected saturation errors: {errors}"
+                assert len(results) == 6
+                assert all(code == 200 for _, code in results)
+        finally:
+            tr.close()
+    finally:
+        srv.close()
