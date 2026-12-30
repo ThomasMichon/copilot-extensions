@@ -118,6 +118,20 @@ def test_resolve_live_exec_target_eliminates_duplicate_driver_inspect(
         for rec in caplog.records
     )
 
+    # Validation failure (unready member) logs result=error, never result=ok.
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["members"]["example-1"]["ready"] = False
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("INFO", logger="agent-containers"):
+        with pytest.raises(RuntimeError, match="is not ready"):
+            resolver.resolve_live_exec_target("example-1", config=config)
+    assert any(
+        "Container preflight timing: op=exec-resolve target=example-1 result=error" in rec.message
+        for rec in caplog.records
+    )
+    assert not any("result=ok" in rec.message for rec in caplog.records)
+
 
 def test_resolve_spec_ssh_driver_avoids_duplicate_inspect_before_ssh_prepare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -202,12 +216,24 @@ def test_persisted_non_default_docker_context_retains_collision_probe(
     (docker_cfg / "config.json").write_text("{not-json", encoding="utf-8")
     assert _docker_availability.local_docker_daemon_unavailable() is False
 
+    # PermissionError reading config.json fails safe (retains Docker probe, never aborts).
+    orig_read_text = Path.read_text
+
+    def _deny_config(self: Path, *a: Any, **kw: Any) -> str:
+        if self == docker_cfg / "config.json":
+            raise PermissionError("inaccessible docker config")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", _deny_config)
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+    monkeypatch.setattr(Path, "read_text", orig_read_text)
+
     # Explicit default context permits the local-endpoint absence shortcut.
     (docker_cfg / "config.json").write_text(
         json.dumps({"currentContext": "default"}), encoding="utf-8",
     )
     monkeypatch.setattr("os.path.exists", lambda _p: False)
-    monkeypatch.setattr(Path, "exists", lambda self: self == docker_cfg / "config.json")
+    monkeypatch.setattr(Path, "exists", lambda _self: False)
     assert _docker_availability.local_docker_daemon_unavailable() is True
 
 

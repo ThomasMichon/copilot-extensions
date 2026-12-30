@@ -522,22 +522,35 @@ def resolve_live_exec_target(
 ) -> LiveExecTarget:
     """Resolve one running fleet member and validate its live trust posture."""
     from ._preflight_progress import PreflightTimer
-    from .external_driver import ExternalDriver, is_member_ready
 
     timer = PreflightTimer(name, "exec-resolve")
+    with timer.track():
+        return _resolve_live_exec_target_timed(
+            name, timer, config=config,
+            dispatch_binding_id=dispatch_binding_id, dispatch_management=dispatch_management,
+        )
+
+
+def _resolve_live_exec_target_timed(
+    name: str,
+    timer: Any,
+    *,
+    config: ContainersConfig | None = None,
+    dispatch_binding_id: str | None = None,
+    dispatch_management: bool = False,
+) -> LiveExecTarget:
+    from .external_driver import ExternalDriver, is_member_ready
+
     config = config or load_config()
     try:
         with timer.stage("lookup"):
             info = _member(config, name, lifecycle.get_container)
     except RuntimeError as exc:
-        timer.log_summary(result="error")
         raise RuntimeError(f"Container lookup failed for '{name}'; refusing dispatch: {exc}") from exc
     if info is None:
-        timer.log_summary(result="not_found")
         raise RuntimeError(f"Container '{name}' is not a discovered fleet member; refusing dispatch")
     with timer.stage("inspect"):
         inspected = ExternalDriver.inspect_document(info) if getattr(info, "driver", None) else lifecycle.inspect_container(name)
-    timer.log_summary(result="ok")
     actual_profile = ((inspected.get("Config") or {}).get("Labels") or {}).get(SECURITY_PROFILE_LABEL)
     fleet = config.fleets.get(getattr(info, "fleet", "") or "")
     if fleet is None:
@@ -547,38 +560,25 @@ def resolve_live_exec_target(
     if fleet.security_profile != actual_profile:
         raise RuntimeError(
             f"Container '{name}' security profile does not match its fleet "
-            f"(configured={fleet.security_profile!r}, live={actual_profile!r}); "
-            "refusing dispatch"
+            f"(configured={fleet.security_profile!r}, live={actual_profile!r}); refusing dispatch"
         )
     validate_session_owner(fleet, (inspected.get("Config") or {}).get("Labels") or {})
-    discovered_id = getattr(info, "container_id", None)
-    inspected_id = inspected.get("Id")
+    discovered_id, inspected_id = getattr(info, "container_id", None), inspected.get("Id")
     if not discovered_id or not inspected_id or discovered_id != inspected_id:
-        raise RuntimeError(
-            f"Container '{name}' changed identity during validation; "
-            "refusing dispatch"
-        )
+        raise RuntimeError(f"Container '{name}' changed identity during validation; refusing dispatch")
     state = getattr(info, "state", "running")
-    is_running = bool(getattr(info, "is_running", state == "running"))
-    if not is_running or not is_member_ready(info):
-        raise RuntimeError(
-            f"Container '{name}' is not ready (state={state!r}); refusing dispatch"
-        )
+    if not bool(getattr(info, "is_running", state == "running")) or not is_member_ready(info):
+        raise RuntimeError(f"Container '{name}' is not ready (state={state!r}); refusing dispatch")
 
     workspace = fleet.workspace_folder or config.workspace_folder
     user = fleet.exec_user or config.exec_user
     if actual_profile == RESTRICTED_PROFILE:
         posture_errors = lifecycle.restricted_policy_errors(
-            info,
-            fleet,
-            workspace_folder=workspace,
-            exec_user=user,
-            inspected=inspected,
+            info, fleet, workspace_folder=workspace, exec_user=user, inspected=inspected,
         )
         if posture_errors:
             raise RuntimeError(
-                f"Container '{name}' does not satisfy the restricted "
-                f"security policy: {'; '.join(posture_errors)}"
+                f"Container '{name}' does not satisfy the restricted security policy: {'; '.join(posture_errors)}"
             )
     labels = (inspected.get("Config") or {}).get("Labels") or {}
     dedicated = labels.get(DISPATCH_ONLY_LABEL) == "true"

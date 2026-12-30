@@ -75,3 +75,13 @@ class PreflightTimer:
             result,
             self.summary(),
         )
+
+    @contextmanager
+    def track(self) -> Iterator[None]:
+        """Log ``result=ok`` only if the entire operation completes, else ``result=error``."""
+        try:
+            yield
+        except BaseException:
+            self.log_summary(result="error")
+            raise
+        self.log_summary(result="ok")

@@ -70,11 +70,15 @@ def _persisted_docker_context_is_default() -> bool:
     """True only when Docker CLI config selects the default context (or is absent)."""
     config_dir = Path(os.environ["DOCKER_CONFIG"]) if os.environ.get("DOCKER_CONFIG") else (Path.home() / ".docker")
     config_file = config_dir / "config.json"
-    if not config_file.exists():
-        return True
     try:
-        raw = json.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = config_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        raw = json.loads(text)
+    except ValueError:
         return False
     if not isinstance(raw, dict):
         return False
@@ -96,9 +100,12 @@ def local_docker_daemon_unavailable() -> bool:
         return False
     if not _persisted_docker_context_is_default():
         return False
-    if sys.platform == "win32":
-        return not (
-            os.path.exists(r"\\.\pipe\docker_engine")
-            or os.path.exists(r"\\.\pipe\dockerDesktopLinuxEngine")
-        )
-    return not Path("/var/run/docker.sock").exists()
+    try:
+        if sys.platform == "win32":
+            return not (
+                os.path.exists(r"\\.\pipe\docker_engine")
+                or os.path.exists(r"\\.\pipe\dockerDesktopLinuxEngine")
+            )
+        return not Path("/var/run/docker.sock").exists()
+    except OSError:
+        return False
