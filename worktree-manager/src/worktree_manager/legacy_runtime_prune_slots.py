@@ -40,8 +40,30 @@ from .legacy_runtime_prune_launchers import (
 from .legacy_runtime_prune_managed import _drain_detached_dir
 
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_SHORT_SLOT_RE = re.compile(r"^~s-[0-9a-f]{24}$")
 _PRUNE_LOCK_NAME = ".prune.lock"
 _PRUNING_DIR = ".pruning"
+
+
+def _resolve_logical_slot_dir(app_root: Path, version: str, runtime: Any) -> Path | None:
+    """Resolve ``version`` to its validated physical directory (ordinary or ``~s-*`` short slot)."""
+    try:
+        slot = runtime._read_version_dir(app_root, version)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not isinstance(slot, Path) or indirect(slot) or classify(slot) != "directory":
+        return None
+    return slot
+
+
+def _read_short_slot_logical_version(candidate: Path, runtime: Any) -> str | None:
+    """Return the validated logical version bound to a ``~s-*`` physical slot, or ``None``."""
+    try:
+        reader = runtime._runtime_component("_short_runtime_slot")
+        logical = reader.short_runtime_version_for_selection(candidate.absolute())
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        return None
+    return logical if isinstance(logical, str) and logical else None
 
 
 class _DeadlineExceeded(RuntimeError):
@@ -103,9 +125,8 @@ def _protected_app_versions(
         current = _read_selector_text(app_root / "current-version")
         if not current or not _VERSION_NAME_RE.fullmatch(current):
             return None
-        if classify(app_root / "versions" / current) != "directory":
-            return None
-        if not runtime.is_complete(app_root, current):
+        current_slot = _resolve_logical_slot_dir(app_root, current, runtime)
+        if current_slot is None or not runtime._complete_at(current_slot, current):
             return None
         protected.add(current.casefold())
         lkg = _read_selector_text(app_root / "last-known-good")
@@ -122,11 +143,13 @@ def _protected_app_versions(
                 value = claim_data.get(field)
                 if isinstance(value, str) and value:
                     protected.add(value.casefold())
-        versions = runtime.list_versions(app_root, check=check_deadline)
+        versions = runtime.list_versions(app_root, check=check_deadline, _read_short=True)
         for candidate in reversed(versions):
             check_deadline()
+            cand_slot = _resolve_logical_slot_dir(app_root, candidate, runtime)
             if (
-                runtime.is_complete(app_root, candidate)
+                cand_slot is not None
+                and runtime._complete_at(cand_slot, candidate)
                 and runtime.slot_python(app_root, candidate) is not None
             ):
                 protected.add(str(candidate).casefold())
@@ -170,15 +193,29 @@ def _prune_retired_version_slots(
             if not state.budget_exhausted:
                 state.skip(versions_dir, "unverifiable-selectors")
             return
-        candidates: list[tuple[float, str]] = []
+        candidates: list[tuple[float, str, str]] = []
         try:
             for entry in _iter_scandir_bounded(versions_dir, state):
-                name = entry.name
-                if name.startswith(".") or name.casefold() in protected:
+                phys_name = entry.name
+                if phys_name.startswith("."):
                     continue
-                if not _VERSION_NAME_RE.fullmatch(name) or name.endswith("."):
+                candidate = versions_dir / phys_name
+                if _SHORT_SLOT_RE.fullmatch(phys_name.casefold()):
+                    if indirect(candidate):
+                        state.skip(candidate, "indirect-path")
+                        continue
+                    if classify(candidate) != "directory":
+                        continue
+                    logical_name = _read_short_slot_logical_version(candidate, runtime)
+                    if logical_name is None:
+                        state.skip(candidate, "unverifiable-short-slot")
+                        continue
+                elif _VERSION_NAME_RE.fullmatch(phys_name) and not phys_name.endswith("."):
+                    logical_name = phys_name
+                else:
                     continue
-                candidate = versions_dir / name
+                if logical_name.casefold() in protected or phys_name.casefold() in protected:
+                    continue
                 if indirect(candidate):
                     state.skip(candidate, "indirect-path")
                     continue
@@ -187,29 +224,16 @@ def _prune_retired_version_slots(
                 latest = _latest_mtime(candidate, state)
                 if latest is None or state.now - latest < state.min_age_seconds:
                     continue
-                candidates.append((latest, name))
+                candidates.append((latest, phys_name, logical_name))
         except OSError as exc:
             state.error(versions_dir, exc)
             return
         if state.budget_exhausted or not candidates:
             return
-        # Ensure ``versions/.construction-leases`` exists before capturing O(1)
-        # ``versions_dir`` stat fingerprints so the first ``construction_lease``
-        # acquisition does not mutate ``versions_dir`` mtime under lock.
-        leases_dir = versions_dir / ".construction-leases"
-        if not os.path.lexists(leases_dir):
-            try:
-                leases_dir.mkdir(exist_ok=True)
-            except OSError as exc:
-                state.error(versions_dir, exc)
-                return
-        elif not _is_contained_ordinary(app_root, leases_dir) or classify(leases_dir) != "directory":
-            state.skip(versions_dir, "indirect-path")
-            return
-        for _mtime, name in sorted(candidates):
+        for _mtime, phys_name, logical_name in sorted(candidates):
             if state.exhausted():
                 return
-            candidate = versions_dir / name
+            candidate = versions_dir / phys_name
             fp_paths = (
                 candidate,
                 versions_dir,
@@ -233,12 +257,26 @@ def _prune_retired_version_slots(
             if pre_latest is None or state.now - pre_latest < state.min_age_seconds:
                 continue
             pre_protected = _protected_app_versions(app_root, runtime, state)
-            if pre_protected is None or name.casefold() in pre_protected:
+            if (
+                pre_protected is None
+                or logical_name.casefold() in pre_protected
+                or phys_name.casefold() in pre_protected
+            ):
                 continue
+            needles = (
+                (f"versions/{phys_name}", f"versions\\{phys_name}")
+                if phys_name == logical_name
+                else (
+                    f"versions/{phys_name}",
+                    f"versions\\{phys_name}",
+                    f"versions/{logical_name}",
+                    f"versions\\{logical_name}",
+                )
+            )
             in_use = _is_candidate_in_use(
                 app_root,
                 candidate,
-                (f"versions/{name}", f"versions\\{name}"),
+                needles,
                 state,
                 exact_component=True,
             )
@@ -255,8 +293,7 @@ def _prune_retired_version_slots(
                     if not install_ok:
                         state.skip(candidate, "active-install-lock")
                         continue
-                    held.enter_context(runtime.construction_lease(versions_dir, name, timeout=0))
-                    admitted = held.enter_context(runtime._cleanup_lease(app_root, name))
+                    admitted = held.enter_context(runtime._cleanup_lease(app_root, logical_name))
                     if not admitted:
                         state.skip(candidate, "active-runtime-lease")
                         continue

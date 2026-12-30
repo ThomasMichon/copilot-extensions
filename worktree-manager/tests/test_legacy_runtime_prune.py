@@ -1846,7 +1846,7 @@ def test_two_slot_auto_retention_respects_leases_incomplete_current_and_ssh_carr
 
     with (
         runtime.retention_lease(app, "1.50.13", require_installed=False, timeout=5),
-        runtime.construction_lease(app / "versions", "1.47.0", timeout=5),
+        runtime.construction_lease(app, "1.47.0", timeout=5),
     ):
         held_summary = prune_disposable_legacy_runtimes(
             home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
@@ -1859,6 +1859,8 @@ def test_two_slot_auto_retention_respects_leases_incomplete_current_and_ssh_carr
         home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
     )
     assert {slot_retained, slot_constructing} <= set(released_summary.removed)
+    assert not (app / "versions" / ".construction-leases").exists()
+    assert runtime.list_versions(app) == ["1.53.8", "1.53.11"]
 
     # 2. Incomplete current-version fails closed and preserves retired slots.
     broken = home / ".copilot-extensions" / "apps" / "agent-bridge"
@@ -1944,6 +1946,61 @@ def test_two_slot_auto_retention_prefix_launcher_single_census_and_refreshed_age
     )
     assert slot_refreshed.exists()
     assert summary2.removed == ()
+
+
+def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
+    runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert runtime is not None
+    short_mod = runtime._runtime_component("_short_runtime_slot")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".copilot-extensions" / "apps" / "agent-bridge"
+
+    def _write_short_slot(logical: str, ts: float) -> Path:
+        phys = short_mod.short_runtime_name(logical)
+        slot = app / "versions" / phys
+        py_dir = slot / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+        py_dir.mkdir(parents=True, exist_ok=True)
+        (py_dir / ("python.exe" if sys.platform == "win32" else "python")).write_bytes(b"py")
+        (slot / short_mod.SHORT_RUNTIME_OWNERSHIP_FILE).write_text(
+            json.dumps({
+                "schema": short_mod._SHORT_RUNTIME_SCHEMA,
+                "version": 1,
+                "runtime": {
+                    "version": logical,
+                    "root": str(slot.resolve()),
+                },
+            }),
+            encoding="utf-8",
+        )
+        (slot / ".install-complete.json").write_text(
+            json.dumps({"version": logical, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        _backdate(slot, ts)
+        return slot
+
+    v_curr = "0.25.8-dev1+source.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.1111111111111111"
+    v_lkg = "0.23.29-dev1+source.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.2222222222222222"
+    v_ret = "0.22.5-dev1+source.cccccccccccccccccccccccccccccccccccccccc.3333333333333333"
+
+    slot_curr = _write_short_slot(v_curr, old)
+    slot_lkg = _write_short_slot(v_lkg, old)
+    slot_ret = _write_short_slot(v_ret, old - 200)
+    (app / "current-version").write_text(v_curr + "\n", encoding="utf-8")
+    (app / "last-known-good").write_text(v_lkg + "\n", encoding="utf-8")
+
+    summary = prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert set(summary.removed) == {slot_ret}
+    assert slot_curr.exists()
+    assert slot_lkg.exists()
+    assert not slot_ret.exists()
 
 
 
