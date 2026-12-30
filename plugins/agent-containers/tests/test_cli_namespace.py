@@ -61,8 +61,12 @@ def test_namespace_list_empty_inventory_is_not_a_failed_query(
     "stderr",
     [
         "error during connect: open //./pipe/docker_engine: The system cannot find the file specified.",
+        'error during connect: Get "http://%2F%2F.%2Fpipe%2Fdocker_engine/v1.47/containers/json?all=1": '
+        "open //./pipe/docker_engine: The system cannot find the file specified.",
         r"error during connect: open \\.\pipe\docker_engine: The system cannot find the file specified.",
         "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        'error during connect: Get "http://%2Fvar%2Frun%2Fdocker.sock/v1.47/containers/json?all=1": '
+        "dial unix /var/run/docker.sock: connect: no such file or directory",
     ],
 )
 @pytest.mark.parametrize(
@@ -120,10 +124,12 @@ def test_namespace_list_fails_closed_when_docker_daemon_absent_for_explicit_dock
     "stderr",
     [
         "Cannot connect to the Docker daemon at tcp://10.0.0.5:2375. Is the docker daemon running?",
+        'error during connect: Get "http://10.0.0.5:2375/v1.47/containers/json?all=1": '
+        "dial tcp 10.0.0.5:2375: connect: connection refused",
         "Cannot connect to the Docker daemon at unix:///var/run/docker.sock: permission denied",
         "error during connect: open //./pipe/docker_engine: Access is denied.",
     ],
-    ids=["remote-tcp", "unix-permission-denied", "windows-pipe-access-denied"],
+    ids=["remote-tcp", "remote-http", "unix-permission-denied", "windows-pipe-access-denied"],
 )
 def test_namespace_list_propagates_remote_and_permission_docker_failures(
     capsys: pytest.CaptureFixture[str], stderr: str,
