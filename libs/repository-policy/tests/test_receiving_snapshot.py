@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from repository_policy import AgentHostingDenied, AgentHostingError, RepositoryPolicyError
+from repository_policy import AgentHostingDenied, RepositoryPolicyError
 from repository_policy.receiving import (
     build_receiving_policy_check,
     resolve_receiving_policy_output,
