@@ -823,3 +823,146 @@ def test_observe_profile_progress_stops_at_first_missing_milestone(
         profiles_root / "app-0",
         *(profiles_root / "app-0" / "pylock.toml" for _ in range(5)),
     ]
+
+
+def test_prepare_released_snapshots_discovers_once_extracts_wheels_and_batches_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-component release consumption discovers once, composes finalized Main once,
+    verifies every bundle, extracts wheels, and delegates to parallel prepare_applications."""
+    import hashlib
+    import zipfile
+    import local_install_profile as profiles
+    from types import SimpleNamespace
+
+    commit, main_head = "a" * 40, "b" * 40
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    output = tmp_path / "out"
+    discover_calls: list[str] = []
+    compose_calls: list[dict[str, Any]] = []
+    verified_components: list[str] = []
+    batch_calls: list[dict[str, Any]] = []
+
+    index = {
+        "artifacts": [
+            {"component": "worktree-manager", "version": "1.0.0", "filename": "wm.zip"},
+            {"plugin": "agent-worktrees", "version": "2.0.0", "filename": "aw.zip"},
+            {"plugin": "agent-bridge", "version": "3.0.0", "filename": "ab.zip"},
+        ]
+    }
+
+    def fake_discover(release_dir: Path, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        discover_calls.append(kwargs["main_commit"])
+        for zname, wname in (("wm.zip", "wm-1.0.0.whl"), ("aw.zip", "aw-2.0.0.whl"), ("ab.zip", "ab-3.0.0.whl")):
+            with zipfile.ZipFile(release_dir / zname, "w") as zf:
+                zf.writestr(wname, b"wheel-bytes-" + wname.encode("ascii"))
+        return index, {}
+
+    def fake_compose(
+        repo: Path, src_commit: str, mh: str | None, inputs: Path, **kwargs: Any,
+    ) -> dict[str, Any]:
+        compose_calls.append({"commit": src_commit, "main_head": mh, **kwargs})
+        (inputs / "source").mkdir(parents=True)
+        return {
+            "schema": "copilot-extensions.install-source", "version": 1,
+            "kind": "main" if kwargs.get("finalized_main") else "source",
+            "source_commit": src_commit, "source_tree": "c" * 40, "main_head": mh,
+            "projects": {},
+        }
+
+    def fake_read_artifact(
+        release_dir: Path, *, component: str, version: str, **kwargs: Any,
+    ) -> tuple[dict[str, Any], str]:
+        del release_dir, kwargs
+        verified_components.append(component)
+        wmap = {"standalone-worktree-manager": "wm-1.0.0.whl", "agent-worktrees": "aw-2.0.0.whl", "agent-bridge": "ab-3.0.0.whl"}
+        return {"version": version, "wheels": [{"filename": wmap[component]}]}, "sha256:" + "0" * 64
+
+    def fake_source_projects(
+        tree: Path, record: dict[str, Any], projects: tuple[str, ...],
+    ) -> tuple[dict[str, str], tuple[str, ...], dict[str, Path], dict[str, Any]]:
+        del record
+        payloads = {k: tree / k.removeprefix("standalone:") for k in projects}
+        vmap = {"standalone:worktree-manager": "1.0.0", "agent-worktrees": "2.0.0", "agent-bridge": "3.0.0"}
+        identities = {
+            k: SimpleNamespace(
+                package_version=vmap[k],
+                document=lambda comp=k.removeprefix("standalone:"), ver=vmap[k]: {
+                    "plugin": comp, "package_version": ver, "source_commit": commit, "source_tree": "c" * 40,
+                },
+            )
+            for k in projects
+        }
+        return vmap, projects, payloads, identities
+
+    def fake_prepare_apps(
+        snapshot: Path, out: Path, components: list[str], *,
+        extras: dict[str, list[str]], uv: str, deadline: float, source_record_sha256: str,
+    ) -> dict[str, str]:
+        del uv, deadline
+        record = json.loads((snapshot / source.MANIFEST).read_text(encoding="utf-8"))
+        assert hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest() == source_record_sha256
+        assert "worktree-manager" in record["projects"]
+        assert "agent-worktrees" in record["projects"]
+        assert "agent-bridge" in record["projects"]
+        assert (snapshot / "wheels" / "worktree-manager" / "wm-1.0.0.whl").is_file()
+        assert (snapshot / "wheels" / "agent-worktrees" / "aw-2.0.0.whl").is_file()
+        assert (snapshot / "wheels" / "agent-bridge" / "ab-3.0.0.whl").is_file()
+        batch_calls.append({"components": components, "extras": extras})
+        return {c: str(out / c / "snapshot") for c in components}
+
+    monkeypatch.setattr(discovery, "discover_promoted_source", fake_discover)
+    monkeypatch.setattr(source, "compose", fake_compose)
+    monkeypatch.setattr(discovery, "read_selected_source_artifact", fake_read_artifact)
+    monkeypatch.setattr(source, "_source_projects", fake_source_projects)
+    monkeypatch.setattr(profiles, "prepare_applications", fake_prepare_apps)
+
+    result = release.prepare_released_snapshots(
+        checkout, commit, "example/repository", output, tmp_path / "uv", time.monotonic() + 60,
+        components=("worktree-manager", "agent-worktrees", "agent-bridge"),
+        extras={"agent-bridge": ("extra-a",)},
+        main_head=main_head,
+    )
+    assert discover_calls == [commit]
+    assert len(compose_calls) == 1
+    assert compose_calls[0]["finalized_main"] is True
+    assert compose_calls[0]["main_head"] == main_head
+    assert set(verified_components) == {"standalone-worktree-manager", "agent-worktrees", "agent-bridge"}
+    assert batch_calls == [{"components": ["worktree-manager", "agent-worktrees", "agent-bridge"], "extras": {"agent-bridge": ["extra-a"]}}]
+    assert result == {
+        name: output / "profiles" / name / "snapshot"
+        for name in ("worktree-manager", "agent-worktrees", "agent-bridge")
+    }
+
+
+@pytest.mark.parametrize("mode", ["snapshots", "footprint"])
+@pytest.mark.parametrize("fault", ["absent", "tamper"])
+def test_released_snapshots_cli_returns_3_only_on_typed_absence_and_fails_closed_on_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    mode: str, fault: str,
+) -> None:
+    from artifact_source_build import PromotionArtifactError
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def fake_prepare_released(*_args: Any, **_kwargs: Any) -> dict[str, Path]:
+        if fault == "absent":
+            raise release.ReleaseInputsUnavailable("release not published")
+        raise PromotionArtifactError("tampered bundle digest")
+
+    monkeypatch.setattr(release, "prepare_released_snapshots", fake_prepare_released)
+    argv = [
+        "--checkout", str(checkout), "--commit", "a" * 40, "--main-head", "b" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "out"),
+        "--uv", str(tmp_path / "uv"), "--github-command", json.dumps(["engine", "repos", "gh", "--"]),
+        "--component", "worktree-manager",
+        *(["--snapshots"] if mode == "snapshots" else []),
+    ]
+    if fault == "absent":
+        assert release.main(argv) == 3
+        assert "unavailable" in capsys.readouterr().err
+    else:
+        with pytest.raises(PromotionArtifactError, match="tampered"):
+            release.main(argv)
