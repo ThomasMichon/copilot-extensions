@@ -81,11 +81,11 @@ def test_write_replaces_snapshot_while_reader_holds_previous_snapshot_open(area:
 
     location = store.installation_root(area)
     with files.installation(location) as directory:
-        with files.child(directory, status._NAME, read=True, share_delete=True) as entry:
+        with files.snapshot(directory, status._NAME) as snap:
             updated = observation()
             updated["summary"]["measured_bytes"] = 250
             status.write(area, updated)
-            old_payload = json.loads(entry.read(status._LIMIT))
+            old_payload = json.loads(snap.read(status._LIMIT))
             assert old_payload["summary"]["measured_bytes"] == 100
 
     latest = status.read(area)

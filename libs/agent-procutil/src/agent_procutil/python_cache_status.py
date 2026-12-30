@@ -11,7 +11,6 @@ from typing import Any, Sequence, cast
 
 from . import _daemon_instance_io as daemon_io
 from . import python_cache_files as files
-from . import python_cache_permissions as permissions
 from . import python_cache_store as store
 
 _NAME = "legacy-prefix-status.json"
@@ -24,9 +23,8 @@ def read(root: Path) -> dict[str, Any] | None:
         return None
     with files.installation(location) as directory:
         try:
-            with files.child(directory, _NAME, read=True, share_delete=True) as entry:
-                permissions.check_file(entry.path)
-                value = json.loads(entry.read(_LIMIT))
+            with files.snapshot(directory, _NAME) as snap:
+                value = json.loads(snap.read(_LIMIT))
         except FileNotFoundError:
             return None
     if (
@@ -71,9 +69,11 @@ def write(root: Path, report: dict[str, Any]) -> None:
             directory.verify()
             destination = location / _NAME
             if files.present(destination):
-                with files.child(directory, _NAME, read=True, share_delete=True) as entry:
-                    permissions.check_file(entry.path)
-                    entry.verify()
+                try:
+                    with files.snapshot(directory, _NAME):
+                        pass
+                except FileNotFoundError:
+                    pass
             daemon_io._replace_snapshot(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
