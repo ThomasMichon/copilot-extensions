@@ -884,9 +884,19 @@ class RegistrarSources:
         return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
 
     def _record_snapshot_roots(self, snapshot: RepositoryResourceSnapshot) -> None:
-        expires_at = time.monotonic() + 30.0
+        now = time.monotonic()
+        fresh_expires_at = now + 30.0
         for name, (root, repo_class) in snapshot.resolved_roots().items():
-            self._repo_root_cache[name] = (root, repo_class, expires_at)
+            existing = self._repo_root_cache.get(name)
+            if (
+                existing is not None
+                and existing[0] == root
+                and existing[1] == repo_class
+                and now < existing[2]
+            ):
+                # Preserve original TTL for reused preloaded entries; never extend without a lookup.
+                continue
+            self._repo_root_cache[name] = (root, repo_class, fresh_expires_at)
 
     def configured_supervisor_cohort(self) -> ConfiguredSupervisorCohort:
         """Read configured membership, never infer it from discovered/enrolled pools."""

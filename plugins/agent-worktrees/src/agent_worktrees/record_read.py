@@ -231,6 +231,10 @@ def read_exact_record(worktree_id: str, *, include_workspace: bool = False) -> d
             "caller_worktree",
             "parent_session",
             "checkout_managed",
+            "pair_id",
+            "pair_role",
+            "pair_ref",
+            "pair_kind",
         ):
             worktree[key] = data.get(key)
         worktree.update(record.machine_fields)

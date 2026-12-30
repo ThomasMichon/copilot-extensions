@@ -514,11 +514,19 @@ class _SupervisorRoundsMixin:
             return
         if ts < sup._dehydrate_next_retry.get(att_id, 0.0):
             return
+        if sup._dehydrate_cycle_attempts >= sup._max_dehydrations_per_cycle:
+            return
+        remaining = sup._dehydrate_cycle_deadline - sup._mono_clock()
+        if remaining <= 0.0:
+            return
+        sup._dehydrate_cycle_attempts += 1
+        sup._dehydrate_cursor = att_id
         try:
             ok = sup._dehydrate_workspace_scoped(
                 worktree_id,
                 task_id=task.id,
                 repo=task.execution_project or task.repo,
+                timeout_budget_s=remaining,
             )
         except Exception as exc:
             ok = False
@@ -803,6 +811,9 @@ class _SupervisorRoundsMixin:
                 )
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe.pop(att_id, None)
+            sup._dehydrated_attachments.discard(att_id)
+            sup._dehydrate_failures.pop(att_id, None)
+            sup._dehydrate_next_retry.pop(att_id, None)
             report.dispatched.append(claimed.id)
             report.resumed_tasks.append(claimed.id)
             return True, True

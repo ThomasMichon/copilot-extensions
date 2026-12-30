@@ -185,6 +185,10 @@ class RepositoryResourceSnapshot:
         preloaded_roots: Mapping[str, tuple[Path, str]] | None = None,
     ):
         self._execution = execution
+        self._roots: dict[str, tuple[Path, str]]
+        self._errors: dict[str, str]
+        self._budget: float
+        self._deadline: float
         active = _ACTIVE_SNAPSHOT.get() if preloaded_roots is None and budget is None else None
         if active is not None:
             self._roots = active._roots
@@ -192,7 +196,7 @@ class RepositoryResourceSnapshot:
             self._budget = active._budget
             self._deadline = active._deadline
             return
-        self._roots: dict[str, tuple[Path, str]] = {}
+        self._roots = {}
         if preloaded_roots:
             for name, (root, repo_class) in preloaded_roots.items():
                 try:
@@ -200,7 +204,7 @@ class RepositoryResourceSnapshot:
                         self._roots[name] = (root, repo_class)
                 except OSError:
                     pass
-        self._errors: dict[str, str] = {}
+        self._errors = {}
         self._budget = default_snapshot_budget() if budget is None else budget
         self._deadline = monotonic() + self._budget
 

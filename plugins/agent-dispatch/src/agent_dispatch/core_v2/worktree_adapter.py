@@ -84,7 +84,7 @@ def _default_runner(argv: Sequence[str], timeout_s: float) -> subprocess.Complet
 
 
 def _extract_last_json_object(text: str) -> dict[str, Any] | None:
-    """Parse a JSON object emitted by ``agent-worktrees --json`` (trailing or leading)."""
+    """Parse the last top-level JSON object emitted by ``agent-worktrees --json``."""
     stripped = text.strip()
     if not stripped:
         return None
@@ -96,17 +96,23 @@ def _extract_last_json_object(text: str) -> dict[str, Any] | None:
         pass
     decoder = json.JSONDecoder()
     fallback: dict[str, Any] | None = None
-    for idx, ch in enumerate(text):
-        if ch != "{":
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] != "{":
+            idx += 1
             continue
         try:
             val, end = decoder.raw_decode(text[idx:])
         except ValueError:
+            idx += 1
             continue
         if isinstance(val, dict):
             if not text[idx + end :].strip():
                 return val
             fallback = val
+        # Advance past the entire decoded top-level object so nested dicts never overwrite it.
+        idx += max(1, end)
     return fallback
 
 
@@ -650,14 +656,41 @@ class WorktreesWorkspaceAuthority:
         cache_key = (project, worktree_id)
         if cache_key in self._pair_map:
             return self._pair_map[cache_key]
-        eff_timeout = (
-            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
-            if timeout_budget_s is not None
-            else self._timeout_s
-        )
-        argv = [*self._prefix(), "-p", project, "list", "--json"]
+        started = self._clock()
+
+        def _rem() -> float:
+            if timeout_budget_s is None:
+                return self._timeout_s
+            left = float(timeout_budget_s) - max(0.0, self._clock() - started)
+            return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
+
+        # Prefer exact durable record lookup: O(1) and includes absent/dehydrated checkouts.
+        rec_timeout = _rem()
+        if rec_timeout <= 0.0:
+            return None
+        rec_argv = [*self._prefix(), "-p", project, "record", "--worktree-id", worktree_id, "--json"]
         try:
-            res = self._runner(argv, eff_timeout)
+            rec_res = self._runner(rec_argv, rec_timeout)
+        except Exception:
+            rec_res = None
+        if rec_res is not None and rec_res.returncode == 0:
+            rec_payload = _extract_last_json_object(rec_res.stdout or "")
+            wt_obj = rec_payload.get("worktree") if isinstance(rec_payload, dict) else None
+            if isinstance(wt_obj, dict) and "pair_ref" in wt_obj:
+                pair_target: tuple[str, str] | None = None
+                if wt_obj.get("pair_kind") == "worktree" and wt_obj.get("pair_role") == "harness":
+                    pair_target = _parse_local_pair_ref(wt_obj.get("pair_ref"))
+                self._pair_map[cache_key] = pair_target
+                return pair_target
+
+        # Fallback for older agent-worktrees runtimes without pair_ref in `record --json`:
+        # pass `--all` so absent/dehydrated checkouts are still included.
+        list_timeout = _rem()
+        if list_timeout <= 0.0:
+            return None
+        argv = [*self._prefix(), "-p", project, "list", "--all", "--json"]
+        try:
+            res = self._runner(argv, list_timeout)
         except Exception:
             return None
         if res.returncode != 0:
@@ -677,7 +710,7 @@ class WorktreesWorkspaceAuthority:
             raw_path = entry.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
                 self._path_map[(project, cleaned_id)] = raw_path.strip()
-            pair_target: tuple[str, str] | None = None
+            pair_target = None
             if entry.get("pair_kind") == "worktree" and entry.get("pair_role") == "harness":
                 pair_target = _parse_local_pair_ref(entry.get("pair_ref"))
             self._pair_map[(project, cleaned_id)] = pair_target
@@ -797,6 +830,8 @@ class WorktreesWorkspaceAuthority:
             project,
             "dehydrate",
             worktree_id,
+            "--automatic",
+            "--paired",
             "--json",
         ]
         eff_timeout = (
@@ -806,16 +841,23 @@ class WorktreesWorkspaceAuthority:
         )
         res = self._runner(argv, eff_timeout)
         payload = _extract_last_json_object(res.stdout or "")
-        if res.returncode == 0:
-            if payload is None:
-                return True
-            if (
+        if res.returncode == 0 and isinstance(payload, dict):
+            main_ok = (
                 payload.get("complete") is True
                 or payload.get("success") is True
                 or payload.get("already") is True
                 or payload.get("state") == "dehydrated"
-            ):
-                return True
+            )
+            paired_obj = payload.get("paired")
+            if isinstance(paired_obj, dict):
+                pair_ok = (
+                    paired_obj.get("complete") is True
+                    or paired_obj.get("success") is True
+                    or paired_obj.get("already") is True
+                    or paired_obj.get("state") == "dehydrated"
+                )
+                return bool(main_ok and pair_ok)
+            return bool(main_ok)
         if isinstance(payload, dict) and payload.get("error") in {
             "not_found",
             "worktree_not_found",
@@ -832,7 +874,7 @@ class WorktreesWorkspaceAuthority:
         repo: str | None = None,
         timeout_budget_s: float | None = None,
     ) -> bool:
-        """Safely dehydrate a clean, parked suspended worktree (and paired sibling if clean)."""
+        """Policy-gated, pair-aware dehydration of a clean, parked suspended worktree."""
         _ = task_id
         started = self._clock()
 
@@ -845,20 +887,7 @@ class WorktreesWorkspaceAuthority:
         rem_main = _remaining()
         if rem_main is not None and rem_main <= 0.0:
             return False
-        ok = self._run_safe_dehydrate(project, worktree_id, timeout_budget_s=rem_main)
-        if not ok:
-            return False
-        rem_pair = _remaining()
-        if rem_pair is None or rem_pair > 0.0:
-            sibling = self._lookup_paired_knowledge_sibling(
-                project, worktree_id, timeout_budget_s=rem_pair,
-            )
-            if sibling is not None:
-                pair_project, pair_wt_id = sibling
-                rem_sib = _remaining()
-                if rem_sib is None or rem_sib > 0.0:
-                    self._run_safe_dehydrate(pair_project, pair_wt_id, timeout_budget_s=rem_sib)
-        return True
+        return self._run_safe_dehydrate(project, worktree_id, timeout_budget_s=rem_main)
 
     def release_workspace_by_dedup_key(
         self,

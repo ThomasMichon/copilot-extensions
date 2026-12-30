@@ -2426,3 +2426,39 @@ def test_local_control_ipc_backpressure_under_slot_saturation(tmp_path: Path) ->
             tr.close()
     finally:
         srv.close()
+
+    # max_connections=1 exercises last-worker pipe close + replacement handoff on Windows.
+    run_dir_one = tmp_path / "run-one"
+    srv1 = local_control_ipc.LocalControlServer(
+        app, run_directory=run_dir_one, own_loop=True, max_connections=1,
+    )
+    try:
+        tr1 = local_control_ipc.LocalControlIPCTransport(
+            srv1.endpoint, timeout=10.0, run_directory=run_dir_one,
+        )
+        try:
+            with httpx.Client(base_url=tr1.base_url, transport=tr1, trust_env=False, timeout=10.0) as hc1:
+                results1: list[int] = []
+                errors1: list[str] = []
+                lock1 = threading.Lock()
+
+                def _call1() -> None:
+                    try:
+                        r = hc1.get("/slow")
+                        with lock1:
+                            results1.append(r.status_code)
+                    except Exception as exc:  # pragma: no cover - regression assertion
+                        with lock1:
+                            errors1.append(f"{type(exc).__name__}: {exc}")
+
+                ts1 = [threading.Thread(target=_call1) for _ in range(4)]
+                for t in ts1:
+                    t.start()
+                for t in ts1:
+                    t.join(timeout=15.0)
+                assert not errors1, f"unexpected max_connections=1 handoff errors: {errors1}"
+                assert results1 == [200, 200, 200, 200]
+        finally:
+            tr1.close()
+    finally:
+        srv1.close()

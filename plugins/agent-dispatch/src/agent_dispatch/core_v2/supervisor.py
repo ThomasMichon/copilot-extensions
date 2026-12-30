@@ -112,6 +112,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         max_workspace_key_cleanups_per_cycle: int = 2,
         workspace_key_cleanup_budget_seconds: float | None = None,
         suspended_dehydrate_after_seconds: float | None = DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS,
+        max_dehydrations_per_cycle: int = 1,
+        dehydration_cycle_budget_seconds: float = 15.0,
         monotonic_clock: Callable[[], float] | None = None,
     ) -> None:
         if max_concurrent < 1:
@@ -175,6 +177,11 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._dehydrated_attachments: set[int] = set()
         self._dehydrate_failures: dict[int, int] = {}
         self._dehydrate_next_retry: dict[int, float] = {}
+        self._max_dehydrations_per_cycle = max(1, int(max_dehydrations_per_cycle))
+        self._dehydration_cycle_budget_s = max(1.0, float(dehydration_cycle_budget_seconds))
+        self._dehydrate_cursor: int = 0
+        self._dehydrate_cycle_attempts: int = 0
+        self._dehydrate_cycle_deadline: float = 0.0
         self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
         self._ws_key_cleanup_failures: dict[str, int] = {}
         self._ws_key_cleanup_next_retry: dict[str, float] = {}
@@ -243,15 +250,20 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         *,
         task_id: str,
         repo: str | None,
+        timeout_budget_s: float | None = None,
     ) -> bool:
         if self._workspaces is None:
             return False
         fn = getattr(self._workspaces, "dehydrate_workspace", None)
         if not callable(fn):
             return False
-        if "repo" in inspect.signature(fn).parameters:
-            return bool(fn(worktree_id, task_id=task_id, repo=repo))
-        return bool(fn(worktree_id, task_id=task_id))
+        params = inspect.signature(fn).parameters
+        kw: dict[str, Any] = {"task_id": task_id}
+        if "repo" in params:
+            kw["repo"] = repo
+        if "timeout_budget_s" in params and timeout_budget_s is not None:
+            kw["timeout_budget_s"] = timeout_budget_s
+        return bool(fn(worktree_id, **kw))
 
     def _release_workspace_by_key_scoped(
         self, dedup_key: str, *, task_id: str, repo: str | None, timeout_budget_s: float | None = None,
@@ -278,18 +290,24 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         )
 
         # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
+        self._dehydrate_cycle_attempts = 0
+        self._dehydrate_cycle_deadline = self._mono_clock() + self._dehydration_cycle_budget_s
         self._drain_deferred_cleanups(ts=ts, report=report)
 
         # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
         # bridge session surviving a supervisor pause is adopted rather than duplicated.
-        for att in self._store.list_active_attachments(
+        active_attachments = self._store.list_active_attachments(
             repo=self._repo,
             target=self._scope_target,
             machine=self._machine,
             labels=self._labels,
             reject_labels=self._reject_labels,
             allow_owner=self._supervisor_id,
-        ):
+        )
+        # Rotate past the last dehydration cursor so bounded per-cycle dehydration advances fairly.
+        after_cursor = [att for att in active_attachments if att.id > self._dehydrate_cursor]
+        before_cursor = [att for att in active_attachments if att.id <= self._dehydrate_cursor]
+        for att in after_cursor + before_cursor:
             task = self._store.get_task(att.task_id)
             if task is None:
                 if att.worktree_id is not None:

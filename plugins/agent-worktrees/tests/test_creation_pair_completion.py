@@ -132,6 +132,49 @@ def test_complete_created_pair_propagates_delegate_origin_and_dispatch_attempt()
     assert seen_kwargs["dispatch_attempt"] == attempt
 
 
+def test_worktree_to_dict_exports_pair_ref_and_automatic_dehydrate_enforces_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import __main__ as main_mod
+    from agent_worktrees import checkout_hydration as hydration
+    from agent_worktrees import checkout_hydration_auto as auto_hydration
+    from agent_worktrees import checkout_hydration_cli as hydration_cli
+    from agent_worktrees import tracking
+
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-h",
+        branch="worktree/wt-h",
+        worktree_path="/tmp/wt-h",
+        repo="harness-repo",
+        machine="host-a",
+        platform="linux",
+        started_at="2026-12-30T00:00:00",
+        last_resumed_at="2026-12-30T00:00:00",
+        resume_count=0,
+        title="Pair test",
+        status="active",
+        completed_at=None,
+        pair_id="wt-h",
+        pair_role="harness",
+        pair_ref="host-a/knowledge-repo/wt-h-k",
+        pair_kind="worktree",
+    )
+    rendered = main_mod._worktree_to_dict(rec)
+    assert rendered["pair_ref"] == "host-a/knowledge-repo/wt-h-k"
+    assert rendered["pair_role"] == "harness"
+    assert rendered["pair_kind"] == "worktree"
+
+    monkeypatch.setattr(auto_hydration, "policy_mode", lambda _repo: auto_hydration.MODE_MANUAL)
+    with pytest.raises(hydration.HydrationRefused) as exc_info:
+        hydration_cli._run_dehydrate(
+            "wt-h",
+            SimpleNamespace(repo_name="harness-repo"),
+            automatic=True,
+            paired=True,
+        )
+    assert exc_info.value.code == "policy-manual"
+
+
 def test_legacy_pending_bridge_receiving_allocation_recovers_original_child_after_upgrade(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

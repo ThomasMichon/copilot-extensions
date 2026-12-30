@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from typing import Any
 
 import pytest
+from dropin_registry import ScanAuthority
 from fastapi.testclient import TestClient
+from plugin_activation import ActivationReport
 
 from agent_dispatch.coordinator import create_app
 from agent_dispatch.overrides import set_override
-from agent_dispatch.queue import Status
+from agent_dispatch.queue_records import Status
 from agent_dispatch.registrar_discovery import RegistrarSources, add_pointer
 from tests.test_pool_catalog_transport import _headers
 from tests.test_task_relevance_registration import SPEC, emitted, emitter, q as q
@@ -18,7 +22,7 @@ from tests.test_task_relevance_transport import body
 
 @pytest.mark.parametrize("source_state", ["empty", "superseded", "ambiguous", "incomplete"])
 def test_actual_configured_registrar_is_consulted_before_relevance_effect(
-    q, tmp_path, monkeypatch, source_state,
+    q: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_state: str,
 ) -> None:
     trusted = tmp_path / "trusted"
     trusted.mkdir()
@@ -36,7 +40,9 @@ def test_actual_configured_registrar_is_consulted_before_relevance_effect(
     base = tmp_path / "registrar"
     add_pointer("trusted", trusted, base=base)
     sources = RegistrarSources(
-        base=base, dropins=tmp_path / "absent-dropins", activation_source=lambda: None,
+        base=base,
+        dropins=tmp_path / "absent-dropins",
+        activation_source=lambda: ActivationReport(ScanAuthority.COMPLETE, {}),
     )
     override_path = tmp_path / "overrides.json"
     set_override(override_path, "declared:example:review-source", reason="source held")
@@ -62,7 +68,9 @@ def test_actual_configured_registrar_is_consulted_before_relevance_effect(
         assert q.relevance_receipt(t.id, "closed-object") is None
 
 
-def test_relevance_source_prepare_coalesces_concurrent_refreshes(monkeypatch, tmp_path) -> None:
+def test_relevance_source_prepare_coalesces_concurrent_refreshes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """Concurrent RelevanceSource.prepare() calls coalesce onto one in-flight refresh."""
     import threading
     import time
@@ -73,7 +81,7 @@ def test_relevance_source_prepare_coalesces_concurrent_refreshes(monkeypatch, tm
     started = threading.Event()
     release = threading.Event()
 
-    def _slow_read(_sources, *, legacy: bool = False):
+    def _slow_read(_sources: RegistrarSources, *, legacy: bool = False) -> DeclarationRead:
         nonlocal calls
         calls += 1
         started.set()
@@ -102,7 +110,9 @@ def test_relevance_source_prepare_coalesces_concurrent_refreshes(monkeypatch, tm
     assert calls == 1
 
 
-def test_registrar_sources_refresh_reuses_repository_root_snapshot(monkeypatch, tmp_path) -> None:
+def test_registrar_sources_refresh_reuses_repository_root_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     """Repeated lookups of the same registered repo within and across refreshes invoke lookup once."""
     from agent_dispatch import repository_resources
 
@@ -124,7 +134,8 @@ def test_registrar_sources_refresh_reuses_repository_root_snapshot(monkeypatch, 
     base = tmp_path / "registrar"
     lookups: list[str] = []
 
-    def _fake_lookup(name: str, *, timeout: float):
+    def _fake_lookup(name: str, *, timeout: float) -> tuple[Path, str]:
+        _ = timeout
         lookups.append(name)
         return repo_root, "worktree"
 
@@ -132,10 +143,25 @@ def test_registrar_sources_refresh_reuses_repository_root_snapshot(monkeypatch, 
     add_pointer("demo", repository="demo-repo", kind="repo", base=base)
     lookups.clear()
     sources = RegistrarSources(
-        base=base, dropins=tmp_path / "absent-dropins", activation_source=lambda: None,
+        base=base,
+        dropins=tmp_path / "absent-dropins",
+        activation_source=lambda: ActivationReport(ScanAuthority.COMPLETE, {}),
     )
     rep1 = sources.refresh(emit_warnings=False)
     rep2 = sources.refresh(emit_warnings=False)
     assert len(rep1.combined.declarations) == 3
     assert len(rep2.combined.declarations) == 3
     assert lookups == ["demo-repo"]
+
+    # Repeated refreshes must NOT extend expiry indefinitely: past 30s triggers a fresh lookup.
+    now_box = [1000.0]
+    monkeypatch.setattr("agent_dispatch.registrar_discovery.time.monotonic", lambda: now_box[0])
+    sources._repo_root_cache.clear()
+    lookups.clear()
+    sources.refresh(emit_warnings=False)
+    now_box[0] = 1020.0
+    sources.refresh(emit_warnings=False)
+    assert lookups == ["demo-repo"]
+    now_box[0] = 1031.0
+    sources.refresh(emit_warnings=False)
+    assert lookups == ["demo-repo", "demo-repo"]

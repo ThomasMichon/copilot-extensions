@@ -20,6 +20,14 @@ def add_parsers(sub: Any) -> None:
         p.add_argument("worktree_id", nargs="?")
         if name == "dehydrate":
             p.add_argument("--plan", action="store_true", help="Check admission only; change nothing")
+            p.add_argument(
+                "--automatic", action="store_true",
+                help="Enforce project checkout_dehydration.mode == automatic before and under removal locks",
+            )
+            p.add_argument(
+                "--paired", action="store_true",
+                help="Also dehydrate a paired knowledge sibling under joint pair admission",
+            )
         p.add_argument("--capabilities", action="store_true")
         p.add_argument("--json", action="store_true")
     p = sub.add_parser("hydration", help="Reconcile interrupted dehydration or recover tracking from the catalog")
@@ -92,6 +100,74 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any]) -> None:
     print(f"{payload.get('worktree_id')}: {state} {detail}".rstrip())
 
 
+def _run_dehydrate(
+    worktree_id: str,
+    config: Any,
+    *,
+    automatic: bool,
+    paired: bool,
+) -> dict[str, Any]:
+    from . import checkout_hydration as hydration
+    from . import checkout_hydration_auto as auto_hydration
+    from . import paired_cleanup, tracking
+
+    def _policy_gate(repo_name: str | None) -> str | None:
+        if not automatic:
+            return None
+        if auto_hydration.policy_mode(repo_name) != auto_hydration.MODE_AUTOMATIC:
+            return "policy-manual"
+        return None
+
+    if automatic and _policy_gate(config.repo_name) is not None:
+        raise hydration.HydrationRefused(
+            "policy-manual",
+            f"automatic dehydration is disabled for {config.repo_name} (checkout_dehydration.mode != automatic)",
+        )
+    harness_ledger = hydration._ledger(worktree_id, config)
+    harness_record = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
+    result = hydration.dehydrate(
+        worktree_id,
+        config,
+        final_check=(lambda: _policy_gate(config.repo_name)) if automatic else None,
+    )
+    if not paired or harness_record is None:
+        return result
+    if harness_record.pair_kind != "worktree" or harness_record.pair_role != "harness":
+        return result
+    pair_claim = harness_record.pair_claim_ref
+    if pair_claim is None or not pair_claim.project or not pair_claim.worktree_id:
+        return result
+    pair_config = cfg.load_project_config(pair_claim.project)
+    if automatic and _policy_gate(pair_config.repo_name) is not None:
+        raise hydration.HydrationRefused(
+            "policy-manual",
+            f"automatic dehydration is disabled for paired project {pair_config.repo_name}",
+        )
+    sibling_ledger = hydration._ledger(pair_claim.worktree_id, pair_config)
+    sibling_record = tracking.load_record(sibling_ledger)
+    if (
+        sibling_record.pair_id != harness_record.pair_id
+        or sibling_record.pair_role != "knowledge"
+        or sibling_record.pair_kind != "worktree"
+    ):
+        raise hydration.HydrationRefused(
+            "pair-mismatch",
+            f"paired companion {pair_claim.project}/{pair_claim.worktree_id} does not match {worktree_id}",
+        )
+    token = paired_cleanup._admitted.set(
+        frozenset({paired_cleanup._key(harness_record), paired_cleanup._key(sibling_record)})
+    )
+    try:
+        pair_result = hydration.dehydrate(
+            pair_claim.worktree_id,
+            pair_config,
+            final_check=(lambda: _policy_gate(pair_config.repo_name)) if automatic else None,
+        )
+    finally:
+        paired_cleanup._admitted.reset(token)
+    return {**result, "paired": pair_result}
+
+
 def cmd_hydration(args: argparse.Namespace) -> int:
     from yaml import YAMLError
 
@@ -107,7 +183,15 @@ def cmd_hydration(args: argparse.Namespace) -> int:
         if args.command == "dehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "dehydrate requires an exact worktree ID")
-            result = (hydration.plan if args.plan else hydration.dehydrate)(args.worktree_id, config)
+            if args.plan:
+                result = hydration.plan(args.worktree_id, config)
+            else:
+                result = _run_dehydrate(
+                    args.worktree_id,
+                    config,
+                    automatic=bool(getattr(args, "automatic", False)),
+                    paired=bool(getattr(args, "paired", False)),
+                )
         elif args.command == "rehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "rehydrate requires an exact worktree ID")
