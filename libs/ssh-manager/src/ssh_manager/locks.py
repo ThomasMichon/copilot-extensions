@@ -382,7 +382,7 @@ class TargetLock:
     ) -> None:
         self.target = target
         self.op = op
-        self._dir = directory or locks_dir()
+        self._dir = Path(os.path.realpath(directory or locks_dir()))
         self._held = False
         self._owned_stat: os.stat_result | None = None
         self._generation = 0
@@ -695,11 +695,12 @@ def drain_pending_releases(
 ) -> None:
     """Bounded, backed-off retry for previously failed guarded releases in this process."""
     now = time.monotonic()
+    exclude_key = Path(os.path.realpath(exclude)) if exclude is not None else None
     with _PENDING_LOCK:
         ready = [
             (path, entry)
             for path, entry in list(_PENDING_RELEASES.items())
-            if path != exclude and (ignore_backoff or now >= entry.next_attempt_at)
+            if path != exclude_key and (ignore_backoff or now >= entry.next_attempt_at)
         ]
     if not ready:
         return

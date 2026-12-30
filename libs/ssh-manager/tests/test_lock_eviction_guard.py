@@ -590,6 +590,49 @@ def test_failed_release_does_not_register_pending_after_other_instance_adopts_lo
     assert not second.path.exists()
 
 
+def test_aliased_directory_adoption_prevents_stale_drain_deletion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    aliased_dir = lock_dir / ".." / "locks"
+    first = _make("cs-alias-adopt", lock_dir, op="session-host")
+    first.acquire()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    orig_guard = first._mutation_guard
+    fail_guard = True
+
+    @contextmanager
+    def flaky_guard(*, timeout: float = 5.0) -> Any:
+        if fail_guard:
+            raise OSError("temporary guard failure")
+        with orig_guard(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(first, "_mutation_guard", flaky_guard)
+    with pytest.raises(OSError, match="temporary guard failure"):
+        first.release()
+    assert first.path in locks_mod._PENDING_RELEASES
+
+    # Another instance using an aliased path adopts the same-PID lock; both share
+    # the canonical path/generation key, so pending cleanup is cleared and a later
+    # drain cannot delete the active lock.
+    fail_guard = False
+    adopted = _make("cs-alias-adopt", aliased_dir, op="session-host")
+    assert adopted.path == first.path
+    adopted.acquire()
+    assert first.path not in locks_mod._PENDING_RELEASES
+    locks_mod.drain_pending_releases(guard_timeout=0.0)
+    assert adopted.path.exists()
+    assert adopted._held is True
+
+    adopted.release()
+    assert not adopted.path.exists()
+
+
 def test_release_retries_under_guard_and_never_deletes_unguarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
