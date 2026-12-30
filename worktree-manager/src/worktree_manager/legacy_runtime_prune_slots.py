@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -70,12 +71,23 @@ class _DeadlineExceeded(RuntimeError):
     """Internal signal raised when a versioned_runtime callback exceeds the sweep deadline."""
 
 
+def _is_ordinary_regular_file(path: Path) -> bool:
+    """True iff ``path`` exists and is a non-link regular file (never a FIFO/device/dir)."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        return False
+    return stat.S_ISREG(info.st_mode)
+
+
 def _running_version_protected(app_root: Path, state: _RunState) -> set[str] | None:
-    """Return casefolded version names held by live ``running-version.json`` entries, or ``None``."""
+    """Return raw version names held by live ``running-version.json`` entries, or ``None``."""
     running = app_root / "running-version.json"
     if not os.path.lexists(running):
         return set()
-    if indirect(running):
+    if not _is_ordinary_regular_file(running):
         return None
     try:
         data: Any = json.loads(running.read_text(encoding="utf-8"))
@@ -92,10 +104,29 @@ def _running_version_protected(app_root: Path, state: _RunState) -> set[str] | N
             return None
         try:
             if state.process_alive(pid) or state.group_exists(pid):
-                protected.add(version.casefold())
+                protected.add(version)
         except OSError:
             return None
     return protected
+
+
+def _add_protected(protected: set[str], value: str, norm_version: Callable[[str], str]) -> None:
+    protected.add(value.casefold())
+    try:
+        protected.add(norm_version(value).casefold())
+    except (ValueError, TypeError):
+        pass
+
+
+def _is_protected_slot(
+    phys_name: str, logical_name: str, protected: set[str], norm_version: Callable[[str], str],
+) -> bool:
+    if phys_name.casefold() in protected or logical_name.casefold() in protected:
+        return True
+    try:
+        return norm_version(logical_name).casefold() in protected
+    except (ValueError, TypeError):
+        return False
 
 
 def _protected_app_versions(
@@ -104,9 +135,27 @@ def _protected_app_versions(
     """Collect every version slot that MUST survive 2-slot auto-retention; fail closed -> ``None``."""
     if _any_lock_held(app_root / ".reference-transaction-leases", state):
         return None
+    # Validate selectors and metadata files as ordinary regular files BEFORE calling
+    # ``runtime._gc_protected_versions()`` so a FIFO or non-regular file cannot block.
+    for meta_name in ("runtime-references.json", "dev-claim.json", "running-version.json"):
+        meta_path = app_root / meta_name
+        if os.path.lexists(meta_path) and not _is_ordinary_regular_file(meta_path):
+            return None
+    try:
+        current = _read_selector_text(app_root / "current-version")
+        lkg = _read_selector_text(app_root / "last-known-good")
+    except (OSError, ValueError, _IndirectPathError):
+        return None
+    if not current or not _VERSION_NAME_RE.fullmatch(current):
+        return None
+    current_slot = _resolve_logical_slot_dir(app_root, current, runtime)
+    if current_slot is None or not runtime._complete_at(current_slot, current):
+        return None
     running_protected = _running_version_protected(app_root, state)
     if running_protected is None:
         return None
+
+    norm_version: Callable[[str], str] = getattr(runtime, "_norm_version", lambda v: v)
 
     def check_deadline() -> None:
         if state.expired():
@@ -119,30 +168,24 @@ def _protected_app_versions(
         canonical = runtime._gc_protected_versions(
             app_root, None, False, runtime.CURRENT_LINK, check=check_deadline,
         )
-        protected: set[str] = {str(v).casefold() for v in canonical}
-        protected.update(running_protected)
+        protected: set[str] = set()
+        for value in canonical:
+            _add_protected(protected, str(value), norm_version)
+        for value in running_protected:
+            _add_protected(protected, value, norm_version)
         protected.add("dev")
-        current = _read_selector_text(app_root / "current-version")
-        if not current or not _VERSION_NAME_RE.fullmatch(current):
-            return None
-        current_slot = _resolve_logical_slot_dir(app_root, current, runtime)
-        if current_slot is None or not runtime._complete_at(current_slot, current):
-            return None
-        protected.add(current.casefold())
-        lkg = _read_selector_text(app_root / "last-known-good")
+        _add_protected(protected, current, norm_version)
         if lkg:
-            protected.add(lkg.casefold())
+            _add_protected(protected, lkg, norm_version)
         dev_claim = app_root / "dev-claim.json"
         if os.path.lexists(dev_claim):
-            if indirect(dev_claim):
-                return None
             claim_data = json.loads(dev_claim.read_text(encoding="utf-8"))
             if not isinstance(claim_data, dict):
                 return None
             for field in ("previous_version", "selected_generation"):
                 value = claim_data.get(field)
                 if isinstance(value, str) and value:
-                    protected.add(value.casefold())
+                    _add_protected(protected, value, norm_version)
         versions = runtime.list_versions(app_root, check=check_deadline, _read_short=True)
         for candidate in reversed(versions):
             check_deadline()
@@ -152,7 +195,7 @@ def _protected_app_versions(
                 and runtime._complete_at(cand_slot, candidate)
                 and runtime.slot_python(app_root, candidate) is not None
             ):
-                protected.add(str(candidate).casefold())
+                _add_protected(protected, str(candidate), norm_version)
                 break
     except _DeadlineExceeded:
         return None
@@ -193,6 +236,7 @@ def _prune_retired_version_slots(
             if not state.budget_exhausted:
                 state.skip(versions_dir, "unverifiable-selectors")
             return
+        norm_version: Callable[[str], str] = getattr(runtime, "_norm_version", lambda v: v)
         candidates: list[tuple[float, str, str]] = []
         try:
             for entry in _iter_scandir_bounded(versions_dir, state):
@@ -214,7 +258,7 @@ def _prune_retired_version_slots(
                     logical_name = phys_name
                 else:
                     continue
-                if logical_name.casefold() in protected or phys_name.casefold() in protected:
+                if _is_protected_slot(phys_name, logical_name, protected, norm_version):
                     continue
                 if indirect(candidate):
                     state.skip(candidate, "indirect-path")
@@ -257,10 +301,8 @@ def _prune_retired_version_slots(
             if pre_latest is None or state.now - pre_latest < state.min_age_seconds:
                 continue
             pre_protected = _protected_app_versions(app_root, runtime, state)
-            if (
-                pre_protected is None
-                or logical_name.casefold() in pre_protected
-                or phys_name.casefold() in pre_protected
+            if pre_protected is None or _is_protected_slot(
+                phys_name, logical_name, pre_protected, norm_version,
             ):
                 continue
             needles = (

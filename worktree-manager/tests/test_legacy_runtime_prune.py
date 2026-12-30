@@ -2003,6 +2003,72 @@ def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
     assert not slot_ret.exists()
 
 
+def test_two_slot_auto_retention_normalizes_live_marker_and_rejects_nonregular_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    # 1. Live marker '1.2.3.dev1' protects slot '1.2.3-dev1' even with empty OS process census.
+    app = home / ".copilot-extensions" / "apps" / "agent-vault"
+    _write_complete_slot(app, "1.3.0", old)
+    _write_complete_slot(app, "1.2.9", old)
+    slot_norm = _write_complete_slot(app, "1.2.3-dev1", old - 200)
+    slot_ret = _write_complete_slot(app, "1.0.0", old - 300)
+    (app / "current-version").write_text("1.3.0\n", encoding="utf-8")
+    (app / "last-known-good").write_text("1.2.9\n", encoding="utf-8")
+    (app / "running-version.json").write_text(
+        json.dumps({"version": "1.2.3.dev1", "pid": 515151}),
+        encoding="utf-8",
+    )
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_alive=lambda pid: pid == 515151,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+    assert set(summary.removed) == {slot_ret}
+    assert slot_norm.exists()
+
+    # 2. Non-regular selector fails closed BEFORE invoking runtime._gc_protected_versions.
+    app_bad = home / ".copilot-extensions" / "apps" / "agent-mcp"
+    _write_complete_slot(app_bad, "2.0.0", old)
+    slot_keep = _write_complete_slot(app_bad, "1.0.0", old - 200)
+    (app_bad / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    (app_bad / "last-known-good").mkdir()  # non-regular file at selector path
+
+    real_runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert real_runtime is not None
+    gc_calls = {"count": 0}
+    orig_gc_protected = real_runtime._gc_protected_versions
+
+    def _spy_gc_protected(root: Path, *args: object, **kwargs: object) -> object:
+        if root == app_bad:
+            gc_calls["count"] += 1
+        return orig_gc_protected(root, *args, **kwargs)
+
+    monkeypatch.setattr(real_runtime, "_gc_protected_versions", _spy_gc_protected)
+    monkeypatch.setattr(legacy_runtime_prune, "_load_versioned_runtime", lambda: real_runtime)
+
+    summary_bad = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_alive=lambda pid: pid == 515151,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+    assert gc_calls["count"] == 0
+    assert slot_keep.exists()
+    assert summary_bad.removed == ()
+
+
 
 def test_engine_slot_defers_when_running_version_marker_appears_before_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
