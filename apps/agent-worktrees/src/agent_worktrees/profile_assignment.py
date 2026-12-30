@@ -10,7 +10,7 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import config as cfg
 from . import tracking
@@ -206,6 +206,10 @@ def _shuffled_bag(
 
 
 def _record_from_state(raw: dict[str, Any]) -> tracking.ProfileAssignment:
+    raw_disp = raw.get("disposition")
+    disposition: Literal["pending", "bound", "abandoned"] = (
+        raw_disp if raw_disp in ("pending", "bound", "abandoned") else "pending"
+    )
     return tracking.ProfileAssignment(
         policy=str(raw.get("policy") or ""),
         assignment_label=str(raw.get("assignment_label") or ""),
@@ -219,11 +223,7 @@ def _record_from_state(raw: dict[str, Any]) -> tracking.ProfileAssignment:
             field="assignment.bag_position",
         ),
         assigned_at=str(raw.get("assigned_at") or ""),
-        disposition=(
-            raw.get("disposition")
-            if raw.get("disposition") in ("pending", "bound", "abandoned")
-            else "pending"
-        ),
+        disposition=disposition,
         session_id=(
             str(raw["session_id"]) if raw.get("session_id") else None
         ),
@@ -300,10 +300,12 @@ def _compact_history(state: dict[str, Any], limit: int) -> bool:
         state["assignments"] = assignments
     else:
         pending = [
-            raw for raw in assignments if raw.get("disposition") == "pending"
+            raw for raw in assignments
+            if raw.get("disposition") == "pending" or raw.get("record_sync_pending") is True
         ]
         terminal = [
-            raw for raw in assignments if raw.get("disposition") != "pending"
+            raw for raw in assignments
+            if raw.get("disposition") != "pending" and raw.get("record_sync_pending") is not True
         ]
         terminal_limit = max(0, limit - len(pending))
         kept_terminal = terminal[-terminal_limit:] if terminal_limit else []
@@ -311,7 +313,7 @@ def _compact_history(state: dict[str, Any], limit: int) -> bool:
         state["assignments"].sort(
             key=lambda raw: str(raw.get("assigned_at") or "")
         )
-    return state["assignments"] != original
+    return bool(state["assignments"] != original)
 
 
 def _expire_pending_locked(
@@ -330,6 +332,7 @@ def _expire_pending_locked(
             continue
         raw["disposition"] = "abandoned"
         raw["abandoned_at"] = _timestamp(now)
+        raw["record_sync_pending"] = True
         _retire_token(raw)
         changed.append((
             str(raw.get("worktree_id") or ""),
@@ -338,13 +341,69 @@ def _expire_pending_locked(
     return changed
 
 
-def _sync_record(worktree_id: str, assignment: tracking.ProfileAssignment) -> None:
+def _pending_record_syncs_locked(
+    state: dict[str, Any],
+) -> list[tuple[str, tracking.ProfileAssignment]]:
+    pending: list[tuple[str, tracking.ProfileAssignment]] = []
+    for raw in state.get("assignments", []):
+        if not isinstance(raw, dict) or raw.get("record_sync_pending") is not True:
+            continue
+        pending.append((
+            str(raw.get("worktree_id") or ""),
+            _record_from_state(raw),
+        ))
+    return pending
+
+
+def _clear_record_sync_pending(
+    path: Path,
+    synced: list[tuple[str, tracking.ProfileAssignment]],
+    *,
+    history_limit: int = DEFAULT_HISTORY_LIMIT,
+    deadline: Any = None,
+) -> None:
+    if not synced or (deadline is not None and deadline.expired()):
+        return
+    synced_keys = {(wid, _assignment_identity(item)) for wid, item in synced}
+    try:
+        with tracking._RecordLock(path, require_sidecar=True, **_lock_kwargs(deadline)):
+            state = _load_state(path)
+            updated = False
+            for raw in state.get("assignments", []):
+                if not isinstance(raw, dict) or raw.get("record_sync_pending") is not True:
+                    continue
+                wid = str(raw.get("worktree_id") or "")
+                if (wid, _assignment_identity(_record_from_state(raw))) in synced_keys:
+                    raw.pop("record_sync_pending", None)
+                    updated = True
+            compacted = _compact_history(state, max(1, history_limit))
+            if updated or compacted:
+                _write_state(path, state)
+    except (OSError, OverflowError, TimeoutError, ProfileAssignmentStateError, TypeError, ValueError):
+        pass
+
+
+def _lock_kwargs(deadline: Any) -> dict[str, Any]:
+    if deadline is None:
+        return {}
+    rem = float(deadline.remaining())
+    if rem <= 0.0:
+        raise TimeoutError("profile assignment maintenance deadline expired")
+    return {"timeout": min(2.0, rem)}
+
+
+def _sync_record(
+    worktree_id: str,
+    assignment: tracking.ProfileAssignment,
+    *,
+    deadline: Any = None,
+) -> None:
     if not worktree_id or worktree_id == tracking.ANCHOR_ID:
         return
     path = cfg.tracking_dir() / f"{worktree_id}.yaml"
     if not path.exists():
         return
-    with tracking._RecordLock(path, require_sidecar=True):
+    with tracking._RecordLock(path, require_sidecar=True, **_lock_kwargs(deadline)):
         record = tracking.load_record(path)
         existing = next(
             (
@@ -378,15 +437,37 @@ def _sync_record(worktree_id: str, assignment: tracking.ProfileAssignment) -> No
 def _sync_record_best_effort(
     worktree_id: str,
     assignment: tracking.ProfileAssignment,
-) -> None:
+    *,
+    deadline: Any = None,
+) -> bool:
     try:
-        _sync_record(worktree_id, assignment)
+        _sync_record(worktree_id, assignment, deadline=deadline)
+        return True
     except (OSError, OverflowError, TimeoutError, TypeError, ValueError) as exc:
         _diagnostic(
             "record-sync",
             "record metadata could not be refreshed; continuing without "
             f"making assignment metadata load-bearing ({type(exc).__name__})",
         )
+        return False
+
+
+def _sync_and_clear_pending(
+    path: Path,
+    items: list[tuple[str, tracking.ProfileAssignment]],
+    *,
+    history_limit: int = DEFAULT_HISTORY_LIMIT,
+    deadline: Any = None,
+) -> None:
+    if not items:
+        return
+    synced: list[tuple[str, tracking.ProfileAssignment]] = []
+    for worktree_id, assignment in items:
+        if deadline is not None and deadline.expired():
+            break
+        if _sync_record_best_effort(worktree_id, assignment, deadline=deadline) is not False:
+            synced.append((worktree_id, assignment))
+    _clear_record_sync_pending(path, synced, history_limit=history_limit, deadline=deadline)
 
 
 def expire_pending(
@@ -394,13 +475,17 @@ def expire_pending(
     now: datetime | None = None,
     ttl_seconds: int = DEFAULT_PENDING_TTL_SECONDS,
     history_limit: int = DEFAULT_HISTORY_LIMIT,
+    deadline: Any = None,
 ) -> int:
     """Mark expired pending assignments abandoned and bound their history."""
+    if deadline is not None and deadline.expired():
+        return 0
     path = state_path()
     if not path.exists():
         return 0
     changed: list[tuple[str, tracking.ProfileAssignment]]
-    with tracking._RecordLock(path, require_sidecar=True):
+    to_sync: list[tuple[str, tracking.ProfileAssignment]]
+    with tracking._RecordLock(path, require_sidecar=True, **_lock_kwargs(deadline)):
         state = _load_state(path)
         changed = _expire_pending_locked(
             state,
@@ -410,8 +495,8 @@ def expire_pending(
         compacted = _compact_history(state, max(1, history_limit))
         if changed or compacted:
             _write_state(path, state)
-    for worktree_id, assignment in changed:
-        _sync_record_best_effort(worktree_id, assignment)
+        to_sync = _pending_record_syncs_locked(state)
+    _sync_and_clear_pending(path, to_sync, history_limit=history_limit, deadline=deadline)
     return len(changed)
 
 
@@ -420,6 +505,7 @@ def maintain(
     now: datetime | None = None,
     ttl_seconds: int = DEFAULT_PENDING_TTL_SECONDS,
     history_limit: int = DEFAULT_HISTORY_LIMIT,
+    deadline: Any = None,
 ) -> int:
     """Best-effort expiry/compaction for safe status and lifecycle paths."""
     try:
@@ -427,6 +513,7 @@ def maintain(
             now=now,
             ttl_seconds=ttl_seconds,
             history_limit=history_limit,
+            deadline=deadline,
         )
     except (
         OSError,
@@ -582,8 +669,7 @@ def allocate(
             _write_state(path, state)
             profile = profile_by_name[selected_name]
 
-    for changed_worktree, changed_assignment in changed:
-        _sync_record_best_effort(changed_worktree, changed_assignment)
+    _sync_and_clear_pending(path, changed, history_limit=history_limit)
     _sync_record_best_effort(worktree_id, assignment)
     return LaunchProfileSelection(
         profile=profile,
@@ -715,8 +801,7 @@ def bind(
             f"normally ({type(exc).__name__})",
         )
         return None
-    for changed_worktree, changed_assignment in changed:
-        _sync_record_best_effort(changed_worktree, changed_assignment)
+    _sync_and_clear_pending(path, changed, history_limit=DEFAULT_HISTORY_LIMIT)
     if bound is not None:
         _sync_record_best_effort(worktree_id, bound)
     return bound
@@ -729,7 +814,7 @@ def assignment_for_session(
     """Return the newest bound assignment for ``session_id`` from the record."""
     if not session_id:
         return None
-    for assignment in reversed(getattr(record, "profile_assignments", [])):
+    for assignment in reversed(record.profile_assignments):
         if (
             assignment.disposition == "bound"
             and assignment.session_id == session_id

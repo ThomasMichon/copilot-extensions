@@ -16,14 +16,24 @@ def classify(
         from .checkout_hydration_catalog import is_dehydrated_checkout
         held = is_dehydrated_checkout(path)
         return go.WorktreeStateInfo(state=go.WorktreeState.DEHYDRATED if held else go.WorktreeState.GONE)
-    actual = go._get_current_branch_safe(path)
-    drift = bool(actual and actual != branch)
-    norm = worktree_path.rstrip("/\\")
-    if active_paths is not None and norm in active_paths:
-        return go.WorktreeStateInfo(
-            state=go.WorktreeState.ACTIVE, current_branch=actual, branch_drift=drift,
-        )
+    from . import push_timeout
+
+    actual: str | None = None
+    drift = False
     try:
+        if push_timeout.probe_deadline() is not None:
+            branch_timeout = push_timeout.capped_timeout(
+                go._CLASSIFY_GIT_TIMEOUT, cmd=("git", "rev-parse"),
+            )
+            actual = go._get_current_branch_safe(path, timeout=branch_timeout)
+        else:
+            actual = go._get_current_branch_safe(path)
+        drift = bool(actual and actual != branch)
+        norm = worktree_path.rstrip("/\\")
+        if active_paths is not None and norm in active_paths:
+            return go.WorktreeStateInfo(
+                state=go.WorktreeState.ACTIVE, current_branch=actual, branch_drift=drift,
+            )
         return go._classify_git_state(
             path, actual if drift else branch, f"{remote}/{default_branch}",
             fetch=fetch, remote=remote, default_branch=default_branch,
