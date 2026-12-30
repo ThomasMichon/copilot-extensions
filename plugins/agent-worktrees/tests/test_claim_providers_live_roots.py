@@ -12,6 +12,7 @@ from dropin_registry import EntryDecision, Finding, ScanAuthority
 from plugin_activation import ActivationReport, ActivePlugin, ActivePluginRoot
 
 from agent_worktrees import claim_providers as cp
+from agent_worktrees import cleanup_task
 from agent_worktrees import config as cfg
 from agent_worktrees.claim_kinds_registry import PLUGINS_ROOT_ENV
 
@@ -414,3 +415,133 @@ def test_default_discovery_end_to_end_with_real_plugin_activation_directory_mark
     assert set(providers) == {"dispatch-task"}
     assert providers["dispatch-task"].plugin == "agent-dispatch@copilot-extensions"
     assert providers["dispatch-task"].plugin_root == str(plugin_root.resolve())
+
+
+def test_default_discovery_scopes_scan_directory_indeterminate_findings_to_plugin_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an unrelated active plugin's claim-providers path is a regular file
+    (making scan_directory emit an indeterminate finding without owner/target),
+    the finding is scoped to that plugin so healthy Dispatch reconciliation is
+    not blocked; the same failure on agent-dispatch still fails closed."""
+    home, _copilot_home = _isolate_home(tmp_path, monkeypatch)
+
+    dispatch_root = home / ".copilot-extensions" / "main-marketplace" / "plugins" / "agent-dispatch"
+    _write_binstub(dispatch_root, "agent-dispatch")
+    _write_manifest(
+        dispatch_root,
+        "dispatch-local-task",
+        status_command=["agent-dispatch", "--local"],
+        no_self_provision_env="AGENT_DISPATCH_NO_SELFPROVISION",
+    )
+
+    unrelated_root = home / ".copilot-extensions" / "main-marketplace" / "plugins" / "efforts"
+    unrelated_root.mkdir(parents=True)
+    # Regular file at claim-providers/ makes scan_directory emit an unscoped
+    # registry-indeterminate finding.
+    (unrelated_root / "claim-providers").write_text("not-a-directory", encoding="utf-8")
+
+    def fake_resolve(**_kw: Any) -> ActivationReport:
+        return ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={
+                "agent-dispatch@copilot-extensions": EntryDecision.active(
+                    ActivePlugin(
+                        source="agent-dispatch@copilot-extensions",
+                        name="agent-dispatch",
+                        marketplace="copilot-extensions",
+                        root=dispatch_root.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=dispatch_root.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+                "efforts@copilot-extensions": EntryDecision.active(
+                    ActivePlugin(
+                        source="efforts@copilot-extensions",
+                        name="efforts",
+                        marketplace="copilot-extensions",
+                        root=unrelated_root.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=unrelated_root.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+            },
+        )
+
+    monkeypatch.setattr(cp, "resolve_active_plugins", fake_resolve)
+
+    providers, findings = cp.discover_claim_providers()
+    assert set(providers) == {"dispatch-local-task"}
+    assert len(findings) == 1
+    assert findings[0].status == "indeterminate"
+    assert findings[0].owner == "efforts@copilot-extensions"
+    assert findings[0].target == "efforts@copilot-extensions"
+
+    verified, err = cleanup_task._verified_dispatch_providers()
+    assert err is None
+    assert verified is not None
+    assert set(verified) == {"dispatch-local-task"}
+
+    # Now a second agent-dispatch source with a non-directory claim-providers
+    # path must fail closed even though the first marketplace is healthy.
+    broken_dispatch_root = home / "other-marketplace" / "plugins" / "agent-dispatch"
+    broken_dispatch_root.mkdir(parents=True)
+    (broken_dispatch_root / "claim-providers").write_text("not-a-directory", encoding="utf-8")
+
+    def fake_resolve_broken_dispatch(**_kw: Any) -> ActivationReport:
+        return ActivationReport(
+            authority=ScanAuthority.COMPLETE,
+            decisions={
+                "agent-dispatch@copilot-extensions": EntryDecision.active(
+                    ActivePlugin(
+                        source="agent-dispatch@copilot-extensions",
+                        name="agent-dispatch",
+                        marketplace="copilot-extensions",
+                        root=dispatch_root.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=dispatch_root.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+                "agent-dispatch@other-marketplace": EntryDecision.active(
+                    ActivePlugin(
+                        source="agent-dispatch@other-marketplace",
+                        name="agent-dispatch",
+                        marketplace="other-marketplace",
+                        root=broken_dispatch_root.resolve(),
+                        scopes=("global",),
+                        roots=(
+                            ActivePluginRoot(
+                                root=broken_dispatch_root.resolve(),
+                                scopes=("global",),
+                                kind="directory",
+                            ),
+                        ),
+                    )
+                ),
+            },
+        )
+
+    monkeypatch.setattr(cp, "resolve_active_plugins", fake_resolve_broken_dispatch)
+    verified2, err2 = cleanup_task._verified_dispatch_providers()
+    assert verified2 is None
+    assert err2 is not None
+    assert "indeterminate" in err2

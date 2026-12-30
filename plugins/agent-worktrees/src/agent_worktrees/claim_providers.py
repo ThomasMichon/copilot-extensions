@@ -59,23 +59,22 @@ claims commands, exactly like the pivot and claim-kind registries.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from agent_procutil import no_window_kwargs
-from dropin_registry import EntryDecision, EntryStatus, Finding, scan_directory
+from dropin_registry import EntryDecision, EntryStatus, Finding
 from plugin_activation import ActivationReport, resolve_active_plugins
 
 from . import config as cfg
+from ._claim_provider_discovery import discover_active_claim_providers
 from ._peer_launch import ContextRefused, PEERS
 from .claim_kinds_registry import PLUGINS_ROOT_ENV, installed_plugins_dir
 from . import peer_launch_adapter
@@ -429,73 +428,6 @@ def _classify(
     return EntryDecision.active(resolved)
 
 
-def _call_resolve_active_plugins(
-    *,
-    user_home: Path,
-    copilot_home: Path,
-) -> ActivationReport:
-    params = inspect.signature(resolve_active_plugins).parameters
-    kwargs: dict[str, Any] = {}
-    if "home" in params:
-        kwargs["home"] = user_home
-    if "copilot_home" in params:
-        kwargs["copilot_home"] = copilot_home
-    return resolve_active_plugins(**kwargs)
-
-
-def _scan_claim_provider_targets(
-    targets: list[tuple[Path, str | None, Path | None]],
-    get_activation: Callable[[], ActivationReport],
-) -> tuple[dict[str, ClaimProviderManifest], list[Finding]]:
-    providers: dict[str, ClaimProviderManifest] = {}
-    findings: list[Finding] = []
-    for plugin_dir, expected_source, expected_root in targets:
-        claim_providers_dir = plugin_dir / CLAIM_PROVIDERS_SUBDIR
-
-        def _classify_entry(
-            path: Path,
-            root: Path = plugin_dir,
-            src: str | None = expected_source,
-            pinned: Path | None = expected_root,
-        ) -> EntryDecision[ClaimProviderManifest]:
-            return _classify(
-                path,
-                root,
-                get_activation(),
-                expected_source=src,
-                expected_root=pinned,
-            )
-
-        snapshot = scan_directory(
-            claim_providers_dir,
-            _classify_entry,
-            registry=REGISTRY_NAME,
-            suffixes={".json"},
-        )
-        findings.extend(snapshot.findings)
-        for entry, decision in sorted(snapshot.decisions.items()):
-            if decision.value is None:
-                continue
-            manifest = decision.value
-            prior = providers.get(manifest.namespace)
-            if prior is not None:
-                findings.append(
-                    Finding(
-                        registry=REGISTRY_NAME,
-                        entry=entry,
-                        status="inactive",
-                        reason="duplicate",
-                        target=manifest.namespace,
-                        owner=manifest.plugin,
-                        remedy=f"Remove {entry} or the conflicting {prior.source_path}.",
-                        detail=f"namespace already claimed by {prior.source_path}",
-                    )
-                )
-                continue
-            providers[manifest.namespace] = manifest
-    return providers, findings
-
-
 def discover_claim_providers(
     plugins_root: str | os.PathLike[str] | None = None,
 ) -> tuple[dict[str, ClaimProviderManifest], tuple[Finding, ...]]:
@@ -518,122 +450,17 @@ def discover_claim_providers(
     to declare a given namespace wins; a later duplicate is recorded as a
     finding rather than silently overriding the first.
     """
-    explicit_override = plugins_root is not None or bool(os.environ.get(PLUGINS_ROOT_ENV))
-    if explicit_override:
-        root = installed_plugins_dir(plugins_root)
-        if not root.is_dir():
-            return {}, ()
-        try:
-            plugin_dirs = sorted(p for p in root.glob("*/*") if p.is_dir())
-        except OSError:
-            return {}, ()
-
-        activation_report: ActivationReport | None = None
-
-        def current_activation() -> ActivationReport:
-            nonlocal activation_report
-            if activation_report is None:
-                user_home = cfg._home()
-                copilot_home = cfg.copilot_home(fallback_home=user_home)
-                activation_report = _call_resolve_active_plugins(
-                    user_home=user_home,
-                    copilot_home=copilot_home,
-                )
-            return activation_report
-
-        targets: list[tuple[Path, str | None, Path | None]] = [
-            (plugin_dir, None, None) for plugin_dir in plugin_dirs
-        ]
-        providers, findings = _scan_claim_provider_targets(targets, current_activation)
-        return providers, tuple(findings)
-
-    try:
-        user_home = cfg._home()
-        copilot_home = cfg.copilot_home(fallback_home=user_home)
-    except OSError as exc:
-        return (
-            {},
-            (
-                Finding(
-                    registry=REGISTRY_NAME,
-                    entry=REGISTRY_NAME,
-                    status="indeterminate",
-                    reason="entry-indeterminate",
-                    detail=f"plugin activation failed: {exc}",
-                ),
-            ),
-        )
-
-    try:
-        activation = _call_resolve_active_plugins(
-            user_home=user_home,
-            copilot_home=copilot_home,
-        )
-    except OSError as exc:
-        return (
-            {},
-            (
-                Finding(
-                    registry=REGISTRY_NAME,
-                    entry=str(copilot_home),
-                    status="indeterminate",
-                    reason="entry-indeterminate",
-                    detail=f"plugin activation failed: {exc}",
-                ),
-            ),
-        )
-
-    if activation.authority.value == "indeterminate":
-        return (
-            {},
-            (
-                Finding(
-                    registry=REGISTRY_NAME,
-                    entry=str(copilot_home),
-                    status="indeterminate",
-                    reason="entry-indeterminate",
-                    detail="plugin activation evidence is indeterminate",
-                ),
-            ),
-        )
-
-    source_findings: list[Finding] = []
-    targets = []
-    for source, decision in sorted(activation.decisions.items()):
-        if decision.status is EntryStatus.INDETERMINATE:
-            source_findings.append(
-                Finding(
-                    registry=REGISTRY_NAME,
-                    entry=source,
-                    status="indeterminate",
-                    reason="entry-indeterminate",
-                    target=source,
-                    owner=source,
-                    detail=f"{source} activation is indeterminate",
-                )
-            )
-            continue
-        if (
-            decision.status not in (EntryStatus.ACTIVE, EntryStatus.ACTIVE_WITH_ADVISORY)
-            or decision.value is None
-        ):
-            continue
-        active = decision.value
-        directory_roots = [
-            selected.root
-            for selected in active.live_roots
-            if selected.kind == "directory"
-        ]
-        chosen_roots = (
-            directory_roots
-            if directory_roots
-            else [selected.root for selected in active.live_roots]
-        )
-        for selected_root in sorted(dict.fromkeys(chosen_roots), key=str):
-            targets.append((selected_root, source, selected_root))
-
-    providers, scan_findings = _scan_claim_provider_targets(targets, lambda: activation)
-    return providers, tuple([*source_findings, *scan_findings])
+    return discover_active_claim_providers(
+        plugins_root,
+        plugins_root_env=PLUGINS_ROOT_ENV,
+        installed_plugins_dir_fn=installed_plugins_dir,
+        home_fn=cfg._home,
+        copilot_home_fn=cfg.copilot_home,
+        resolve_active_plugins_fn=resolve_active_plugins,
+        classify_fn=_classify,
+        registry_name=REGISTRY_NAME,
+        subdir=CLAIM_PROVIDERS_SUBDIR,
+    )
 
 
 def is_safe_argument(value: str) -> bool:
