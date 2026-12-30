@@ -301,3 +301,169 @@ def test_status_mux_bounded_uses_short_budget_and_sessions_platform_seam(
     assert not degraded and not timed_out
     assert set(mux_map) == {"wt-1", "wt-2"}
     assert mux_timeouts and all(0.0 < t <= 0.3 for t in mux_timeouts)
+
+
+def test_probe_timeout_before_command_deadline_marks_finalized_row_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [_make_record(tmp_path, "wt-final", status="finalized")]
+    emitted, _ = _setup_status(tmp_path, monkeypatch, records)
+    monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda _r: True)
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
+    # Simulate a per-probe timeout returning UNKNOWN while 20s remain on the command deadline.
+    monkeypatch.setattr(
+        git_ops, "classify_worktree",
+        lambda *_a, **_k: WorktreeStateInfo(state=WorktreeState.UNKNOWN),
+    )
+
+    plenty = list_watchdog.ListDeadline(deadline=time.monotonic() + 20.0)
+    args = argparse.Namespace(json=True, history=False, mux_details=False)
+    assert status_cli._cmd_status_fleet(args, deadline=plenty) == 0
+    payload = emitted[0]
+    assert payload["degraded"] is True
+    assert "deadline_exceeded" not in payload
+    row = payload["worktrees"][0]
+    assert row["state"] == "unknown"
+    assert row["classification_unavailable"] is True
+    assert "cleanup_bucket" not in row
+    assert "closure" not in row
+    assert "dirty" not in row
+
+
+def test_unresolved_cleanup_errors_propagate_and_settle_every_worker_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = [_make_record(tmp_path, "wt-1"), _make_record(tmp_path, "wt-2")]
+    _setup_status(tmp_path, monkeypatch, records)
+    monkeypatch.setattr(tracking, "is_repo_fetch_fresh", lambda _r: True)
+    monkeypatch.setattr(git_ops, "_windows_observation", lambda: True)
+    monkeypatch.setenv("AGENT_WORKTREES_CLASSIFY_WORKERS", "2")
+
+    settle_attempts: list[str] = []
+
+    class _TrackedError(push_timeout.ObservationCleanupError):
+        def __init__(self, label: str, *, settles: bool, op_err: BaseException | None = None) -> None:
+            super().__init__(label)
+            self._label = label
+            self._settles = settles
+            self._settled = False
+            self.operation_error = op_err
+
+        def try_settle(self) -> bool:
+            settle_attempts.append(self._label)
+            if self._settles:
+                self._settled = True
+                return True
+            return False
+
+    err1 = _TrackedError("e1", settles=False)
+    err2 = _TrackedError("e2", settles=True)
+    barrier = threading.Barrier(2, timeout=5.0)
+
+    def failing_classify(path: str, *_a: Any, **_k: Any) -> WorktreeStateInfo:
+        barrier.wait()
+        raise (err1 if Path(path).name == "wt-1" else err2)
+
+    monkeypatch.setattr(git_ops, "classify_worktree", failing_classify)
+    args = argparse.Namespace(json=True, history=False, mux_details=False)
+    tight = list_watchdog.ListDeadline(deadline=time.monotonic() + 6.0)
+    with pytest.raises(push_timeout.ObservationCleanupError) as caught:
+        status_cli._cmd_status_fleet(args, deadline=tight)
+    assert caught.value is err1
+    assert "e1" in settle_attempts and "e2" in settle_attempts
+
+
+def test_profile_assignment_maintain_bounds_lock_wait_and_stops_on_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    state_file = tmp_path / "profile-assignments.json"
+    monkeypatch.setattr(profile_assignment, "state_path", lambda: state_file)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    state_file.write_text(
+        '{"schema_version":1,"generation":0,"position":0,"assignments":['
+        '{"policy":"p","selected_profile":"a","worktree_id":"wt-1","lane":"l","generation_key":"g1","launch_token":"t1","disposition":"pending","bag_generation":0,"bag_position":0,"assigned_at":"' + old_ts + '"},'
+        '{"policy":"p","selected_profile":"a","worktree_id":"wt-2","lane":"l","generation_key":"g2","launch_token":"t2","disposition":"pending","bag_generation":0,"bag_position":0,"assigned_at":"' + old_ts + '"}'
+        "]}",
+        encoding="utf-8",
+    )
+    (tmp_path / "wt-1.yaml").write_text("", encoding="utf-8")
+    (tmp_path / "wt-2.yaml").write_text("", encoding="utf-8")
+
+    lock_timeouts: list[float | None] = []
+    synced: list[str] = []
+    expired_flag = [False]
+
+    class _FakeDeadline:
+        def expired(self) -> bool:
+            return expired_flag[0]
+
+        def remaining(self) -> float:
+            return 0.0 if expired_flag[0] else 0.4
+
+    class _RecordingLock(tracking._RecordLock):
+        def __init__(self, path: Path, *, timeout: float = 2.0, **kw: Any) -> None:
+            lock_timeouts.append(timeout)
+            super().__init__(path, timeout=timeout, **kw)
+
+    def _sync_first(wid: str, _a: Any, *, deadline: Any = None) -> None:
+        del deadline
+        synced.append(wid)
+        expired_flag[0] = True
+
+    monkeypatch.setattr(tracking, "_RecordLock", _RecordingLock)
+    monkeypatch.setattr(profile_assignment, "_sync_record_best_effort", _sync_first)
+    profile_assignment.maintain(deadline=_FakeDeadline())
+    assert lock_timeouts and all(t is not None and t <= 0.4 for t in lock_timeouts)
+    assert synced == ["wt-1"]
+
+
+def test_scan_sessions_fast_and_event_reads_stop_cooperatively_on_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import sessions_messages
+
+    sroot = tmp_path / "session-state"
+    (sroot / "s1").mkdir(parents=True)
+    (sroot / "s2").mkdir(parents=True)
+    (sroot / "s1" / "workspace.yaml").write_text("summary: First\nupdated_at: '2026-12-30T00:00:00Z'\n", encoding="utf-8")
+    (sroot / "s2" / "workspace.yaml").write_text("summary: Second\nupdated_at: '2026-12-30T00:00:00Z'\n", encoding="utf-8")
+    # Cold large events.jsonl for read_checked deadline test.
+    (sroot / "s2" / "events.jsonl").write_text(
+        '{"type":"user.message","timestamp":"2026-12-30T00:00:00Z"}\n' * 200,
+        encoding="utf-8",
+    )
+
+    rec1 = _make_record(tmp_path, "wt-1")
+    rec1.sessions = [tracking.SessionEntry(session_id="s1", started_at="2026-12-30T00:00:00Z")]
+    rec2 = _make_record(tmp_path, "wt-2")
+    rec2.sessions = [tracking.SessionEntry(session_id="s2", started_at="2026-12-30T00:00:00Z")]
+
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: sroot)
+    expired_flag = [False]
+    real_enrich = sessions._enrich_session_dir
+
+    def _enrich_then_expire(sdir: Path, sid: str, wt_path: str, ctx: sessions.SessionContext) -> None:
+        real_enrich(sdir, sid, wt_path, ctx)
+        if sid == "s1":
+            expired_flag[0] = True
+
+    class _StepDeadline:
+        def expired(self) -> bool:
+            return expired_flag[0]
+
+    monkeypatch.setattr(sessions, "_enrich_session_dir", _enrich_then_expire)
+    ctx = sessions.scan_sessions_fast([rec1, rec2], deadline=_StepDeadline())
+    norm1 = sessions._normalize_path(rec1.worktree_path)
+    norm2 = sessions._normalize_path(rec2.worktree_path)
+    assert ctx.latest_summary.get(norm1) == "First"
+    assert norm2 in ctx.unavailable_paths
+    assert norm2 not in ctx.latest_summary
+
+    # Expired probe_deadline_scope aborts read_checked cleanly without writing a partial sidecar.
+    with push_timeout.probe_deadline_scope(time.monotonic() - 1.0):
+        turns, last, ok = sessions_messages.read_checked(sroot / "s2")
+    assert ok is False and turns == 0 and last is None
+    assert not (sroot / "s2" / ".aw-turns.json").exists()

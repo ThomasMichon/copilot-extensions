@@ -418,14 +418,31 @@ def _cmd_status_fleet(
     degraded = False
     deadline_exceeded = False
 
-    if not deadline.expired():
-        profile_assignment.maintain()
+    if deadline.expired():
+        degraded = True
+        deadline_exceeded = True
+    else:
+        if _accepts_kwarg(profile_assignment.maintain, "deadline"):
+            profile_assignment.maintain(deadline=deadline)
+        else:
+            profile_assignment.maintain()
+        if deadline.expired():
+            degraded = True
+            deadline_exceeded = True
     tracking_path = cfg.tracking_dir()
 
     records = tracking.list_records(tracking_path)
     if not records:
         if args.json:
-            output._json_output({"worktrees": [], "python_cache": python_cache_diagnostics.report()})
+            empty_payload: dict[str, Any] = {
+                "worktrees": [],
+                "python_cache": python_cache_diagnostics.report(),
+            }
+            if degraded:
+                empty_payload["degraded"] = True
+            if deadline_exceeded:
+                empty_payload["deadline_exceeded"] = True
+            output._json_output(empty_payload)
             return 0
         print("No tracked worktrees.")
         python_cache_diagnostics.render()
@@ -440,7 +457,14 @@ def _cmd_status_fleet(
         degraded = True
         deadline_exceeded = True
     else:
-        session_ctx = sessions.scan_sessions_fast(records)
+        if _accepts_kwarg(sessions.scan_sessions_fast, "deadline"):
+            session_ctx = sessions.scan_sessions_fast(records, deadline=deadline)
+        else:
+            session_ctx = sessions.scan_sessions_fast(records)
+        if session_ctx.unavailable_paths:
+            degraded = True
+            if deadline.expired():
+                deadline_exceeded = True
     active_paths = _core()._build_active_paths(records, session_ctx)
 
     # Mux status (bounded batch query if requested)
@@ -493,10 +517,17 @@ def _cmd_status_fleet(
                             cast(Any, tracking).record_repo_fetch_confirmed(_r)
 
     skipped_lock = threading.Lock()
-    skipped_ids: set[str] = set()
+    unavailable_ids: set[str] = set()
+    deadline_skipped_ids: set[str] = set()
     completed_ids: set[str] = set()
+    cleanup_errors: list[push_timeout.ObservationCleanupError] = []
     windows_obs = git_ops._windows_observation()
     accepts_obs_deadline = _accepts_kwarg(git_ops.classify_worktree, "observation_deadline")
+
+    def _retain_cleanup_error(err: push_timeout.ObservationCleanupError) -> None:
+        with skipped_lock:
+            if not any(existing is err for existing in cleanup_errors):
+                cleanup_errors.append(err)
 
     def _classify_one(
         rec: tracking.WorktreeRecord,
@@ -510,7 +541,8 @@ def _cmd_status_fleet(
             windows_obs and deadline.remaining() <= push_timeout.OBSERVATION_CLEANUP_SECONDS
         ):
             with skipped_lock:
-                skipped_ids.add(rec.worktree_id)
+                unavailable_ids.add(rec.worktree_id)
+                deadline_skipped_ids.add(rec.worktree_id)
             return git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNKNOWN)
         classify_kwargs: dict[str, Any] = {
             "fetch": False,
@@ -522,11 +554,12 @@ def _cmd_status_fleet(
             classify_kwargs["observation_deadline"] = deadline.deadline
         info = git_ops.classify_worktree(rec.worktree_path, rec.branch, **classify_kwargs)
         with skipped_lock:
-            if info.state == git_ops.WorktreeState.UNKNOWN and (
-                deadline.expired()
-                or (windows_obs and deadline.remaining() <= push_timeout.OBSERVATION_CLEANUP_SECONDS)
-            ):
-                skipped_ids.add(rec.worktree_id)
+            if info.state == git_ops.WorktreeState.UNKNOWN:
+                unavailable_ids.add(rec.worktree_id)
+                if deadline.expired() or (
+                    windows_obs and deadline.remaining() <= push_timeout.OBSERVATION_CLEANUP_SECONDS
+                ):
+                    deadline_skipped_ids.add(rec.worktree_id)
             else:
                 completed_ids.add(rec.worktree_id)
         return info
@@ -541,27 +574,51 @@ def _cmd_status_fleet(
                 active_paths=active_paths,
                 classify_one=_classify_one,
                 deadline=deadline,
+                on_cleanup_error=_retain_cleanup_error,
             )
-        except (push_timeout.ObservationCleanupError, push_timeout.ObservationCleanupPending):
+        except push_timeout.ObservationCleanupError as exc:
+            _retain_cleanup_error(exc)
+            cancellation: BaseException | None = None
+            unresolved: push_timeout.ObservationCleanupError | None = None
+            settle_until = time.monotonic() + min(1.0, max(0.0, deadline.remaining()))
+            for err in cleanup_errors:
+                cause = getattr(err, "operation_error", None)
+                if cancellation is None and isinstance(cause, (KeyboardInterrupt, SystemExit)):
+                    cancellation = cause
+                settled = bool(getattr(err, "_settled", False))
+                while not settled:
+                    try:
+                        settled = err.try_settle() is True
+                    except Exception:
+                        settled = False
+                        break
+                    if settled or time.monotonic() >= settle_until:
+                        break
+                    time.sleep(0.05)
+                if not settled and unresolved is None:
+                    unresolved = err
+            if cancellation is not None:
+                raise cancellation from (unresolved or exc)
+            if unresolved is not None:
+                raise unresolved
             state_map = {}
             degraded = True
             for rec in records:
-                skipped_ids.add(rec.worktree_id)
+                unavailable_ids.add(rec.worktree_id)
 
         for rec in records:
             if rec.worktree_id not in completed_ids or rec.worktree_id not in state_map:
-                skipped_ids.add(rec.worktree_id)
+                unavailable_ids.add(rec.worktree_id)
+                if rec.worktree_id not in state_map or deadline.expired():
+                    deadline_skipped_ids.add(rec.worktree_id)
 
-        if skipped_ids:
+        if unavailable_ids:
             degraded = True
-            if deadline.expired() or (
-                windows_obs and deadline.remaining() <= push_timeout.OBSERVATION_CLEANUP_SECONDS
-            ):
-                deadline_exceeded = True
+        if deadline_skipped_ids:
+            deadline_exceeded = True
 
         for rec in records:
-            is_skipped = rec.worktree_id in skipped_ids
-            if is_skipped:
+            if rec.worktree_id in unavailable_ids:
                 result_entry = _core()._worktree_to_dict(
                     rec,
                     state_info=None,
@@ -646,8 +703,10 @@ def _cmd_status_fleet(
         if unused_count:
             parts.append(f"{unused_count} unused")
         print(f"{cleanable} worktree(s) can be cleaned up ({', '.join(parts)}).")
-    elif skipped_ids:
-        print(f"Status degraded: {len(skipped_ids)} worktree(s) skipped after deadline.")
+    elif deadline_skipped_ids:
+        print(f"Status degraded: {len(deadline_skipped_ids)} worktree(s) skipped after deadline.")
+    elif unavailable_ids:
+        print(f"Status degraded: {len(unavailable_ids)} worktree(s) could not be classified.")
     elif degraded:
         print("Status degraded: some observations were unavailable.")
     else:
