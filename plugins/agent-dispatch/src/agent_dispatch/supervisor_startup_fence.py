@@ -221,14 +221,15 @@ class TerminalStartupMixin:
                 log.exception("failed to probe cold reservation %s", key)
                 self._cold_retry_after[key] = now + 60.0
                 continue
+            cold_cooling_token: str | None = None
             if isinstance(existing_token, str) and existing_token:
                 # Reconcile an already-claimed cooling operation left behind by an
                 # ambiguous stop or failed record_cold() publication.
-                cooling_token: str | None = existing_token
+                cold_cooling_token = existing_token
             elif verdict == tracking.LIVE:
                 claimed = self._claim_cooling(res, task)
-                cooling_token = claimed if isinstance(claimed, str) else None
-                if cooling_token is None:
+                cold_cooling_token = claimed if isinstance(claimed, str) else None
+                if cold_cooling_token is None:
                     self._cold_retry_after[key] = now + 60.0
                     continue
             else:
@@ -259,7 +260,7 @@ class TerminalStartupMixin:
                     key,
                     release_exclusive=bool(task.get("awaiting_steer")),
                     startup_revision=res.get("startup_revision"),
-                    cooling_token=cooling_token,
+                    cooling_token=cold_cooling_token,
                 )
             except DispatchError:
                 log.exception("failed to clear cold cooling guard %s; guard retained", key)
