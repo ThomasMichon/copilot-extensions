@@ -36,6 +36,12 @@ class NativeUnit:
     fragment: Path
     working_directory: Path
     refusal_restart_prevented: bool = False
+    job: int = 0
+    restarts: int = 0
+    result: str = ""
+    exec_main_pid: int = 0
+    exec_code: int = 0
+    exec_status: int = 0
 
     def peer(self) -> PeerIdentity:
         group = PurePosixPath(self.cgroup)
@@ -59,6 +65,16 @@ class NativeUnit:
             raise NativePreparationError("selected native process is outside its reported cgroup")
         return PeerIdentity(self.main_pid, birth, str(linux_uid()))
 
+    def clean_exit_of(self, started: NativeUnit) -> bool:
+        return (
+            self.name == started.name and self.fragment == started.fragment
+            and self.working_directory == started.working_directory
+            and self.active_state == "inactive" and self.sub_state == "dead"
+            and self.main_pid == 0 and self.job == 0 and self.restarts == started.restarts
+            and self.exec_main_pid == started.main_pid and self.exec_code == 1
+            and self.exec_status == 0 and self.result == "success"
+        )
+
 
 def read_native_unit(name: str, timeout: float) -> NativeUnit:
     """Read the selected user-manager definition and invocation without mutation."""
@@ -69,6 +85,7 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
         "LoadState", "UnitFileState",
         "NeedDaemonReload", "ActiveState",
         "SubState", "MainPID", "ControlGroup", "InvocationID", "FragmentPath", "WorkingDirectory",
+        "Job", "NRestarts", "Result", "ExecMainPID", "ExecMainCode", "ExecMainStatus",
     )
     try:
         result = subprocess.run(
@@ -94,6 +111,8 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             values["ControlGroup"], values["InvocationID"], Path(values["FragmentPath"]),
             Path(values["WorkingDirectory"]),
             str(REFUSED_EXIT) in values["RestartPreventExitStatus"].split(),
+            int(values["Job"] or "0"), int(values["NRestarts"]), values["Result"],
+            int(values["ExecMainPID"]), int(values["ExecMainCode"]), int(values["ExecMainStatus"]),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise NativePreparationError("selected native service definition is unavailable") from None

@@ -18,6 +18,7 @@ import pytest
 
 from zdd import diagnostics, native_passive, routing
 from zdd.cutover_lock import CutoverLock
+from zdd.native_passive_runtime import RuntimeSupport, _signature
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
 from zdd.private_protocol import PeerIdentity
 
@@ -67,9 +68,25 @@ def _incumbent(root: Path, port: int) -> routing.Endpoint:
     return old
 
 
-@pytest.mark.parametrize("unit", ["agent-bridge.service", "agent-dispatch.service"])
+def _interpreter(_unit: NativeUnit) -> Path:
+    return Path(sys.executable)
+
+
+@pytest.fixture
+def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        native_passive, "probe_runtime",
+        lambda executable, *_args: RuntimeSupport(executable, _signature(executable)),
+    )
+
+
+@pytest.mark.parametrize("unit,queued_restart", [
+    ("agent-bridge.service", False), ("agent-dispatch.service", False),
+    ("agent-dispatch.service", True),
+])
 def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
-    short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str,
+    short_root: Path, monkeypatch: pytest.MonkeyPatch, unit: str, queued_restart: bool,
+    supported_runtime: None,
 ) -> None:
     root = short_root
     with socket.socket() as test_socket, socket.socket() as incumbent:
@@ -94,6 +111,14 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
             assert name == unit and timeout > 0
             if child is None:
                 return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root, True)
+            if child.poll() is not None:
+                return NativeUnit(
+                    unit, "activating" if queued_restart else "inactive",
+                    "auto-restart" if queued_restart else "dead", 0, "", "", root / unit, root, True,
+                    job=7 if queued_restart else 0, result="signal" if queued_restart else "success",
+                    exec_main_pid=child.pid, exec_code=2 if queued_restart else 1,
+                    exec_status=15 if queued_restart else 0,
+                )
             return NativeUnit(
                 unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root, True,
             )
@@ -113,9 +138,19 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 assert not (selected.stage / "readback-ready").exists()
 
         try:
+            if queued_restart:
+                with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="pending restart"):
+                    native_passive.prepare_native_unit(
+                        selected, old, port, lease=lease, verify_definition=_interpreter,
+                        start_selected=start, timeout=5, read_unit=inspect,
+                    )
+                assert (selected.stage / "request.json").is_file()
+                assert (selected.stage / "claim.json").is_file()
+                assert routing.routing_table_path(root).read_bytes() == before
+                return
             with CutoverLock(root) as lease:
                 result = native_passive.prepare_native_unit(
-                    selected, old, port, lease=lease, verify_definition=selected.verify_unit,
+                    selected, old, port, lease=lease, verify_definition=_interpreter,
                     start_selected=start, timeout=60 if unit == "agent-dispatch.service" else 5,
                     read_unit=inspect,
                 )
@@ -130,7 +165,9 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
                 child.wait(timeout=5)
 
 
-def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(short_root: Path) -> None:
+def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(
+    short_root: Path, supported_runtime: None,
+) -> None:
     root = short_root
     old = _incumbent(root, 9101)
     before = routing.routing_table_path(root).read_bytes()
@@ -148,7 +185,7 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(short
     for _ in range(2):
         with CutoverLock(root) as lease, pytest.raises(NativePreparationError):
             native_passive.prepare_native_unit(
-                selected, old, 9102, lease=lease, verify_definition=selected.verify_unit,
+                selected, old, 9102, lease=lease, verify_definition=_interpreter,
                 start_selected=start, timeout=5, read_unit=inspect,
             )
     assert starts == [unit]
@@ -194,7 +231,7 @@ def test_sibling_thread_cannot_use_cutover_lease_to_prepare(short_root: Path) ->
     with CutoverLock(root) as lease, ThreadPoolExecutor(max_workers=1) as executor:
         result = executor.submit(
             native_passive.prepare_native_unit, selected, old, 9102, lease=lease,
-            verify_definition=selected.verify_unit, start_selected=forbidden, timeout=5,
+            verify_definition=_interpreter, start_selected=forbidden, timeout=5,
             read_unit=forbidden,
         )
         with pytest.raises(NativePreparationError, match="another execution"):
@@ -217,7 +254,7 @@ def test_missing_restart_refusal_policy_prevents_request_and_unit_start(short_ro
 
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="non-restart policy"):
         native_passive.prepare_native_unit(
-            selected, old, 9102, lease=lease, verify_definition=selected.verify_unit,
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
             start_selected=start, timeout=5, read_unit=inspect,
         )
     assert not selected.stage.exists()
@@ -235,7 +272,28 @@ def test_long_socket_path_refuses_before_native_start_or_staging(short_root: Pat
 
     with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="path is too long"):
         native_passive.prepare_native_unit(
-            selected, old, 9102, lease=lease, verify_definition=selected.verify_unit,
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
             start_selected=forbidden, timeout=5, read_unit=forbidden,
         )
     assert not selected.stage.exists()
+
+
+def test_mixed_version_runtime_refuses_without_request_or_native_start(short_root: Path) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    selected = native_passive.SelectedService(root, root, "agent-dispatch.service", "unsupported")
+
+    def inspect(name: str, timeout: float) -> NativeUnit:
+        return NativeUnit(name, "inactive", "dead", 0, "", "", root / name, root, True)
+
+    def start(name: str, timeout: float) -> None:
+        pytest.fail("unqualified selected executable must not start")
+
+    before = routing.routing_table_path(root).read_bytes()
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="preparation support"):
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
+            start_selected=start, timeout=5, read_unit=inspect,
+        )
+    assert not selected.stage.exists()
+    assert routing.routing_table_path(root).read_bytes() == before

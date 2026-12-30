@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
 from argparse import Namespace
 from inspect import unwrap
@@ -10,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from zdd.native_passive import SelectedService
+from zdd.native_passive_runtime import probe_runtime
 from zdd.native_passive_unit import NativePreparationError
 
 from agent_dispatch import __version__, config, coordinator_cli, native_passive_start
@@ -55,3 +57,13 @@ def test_no_staging_does_not_read_selected_native_definition(
     monkeypatch.setattr(native_passive_start, "require_selected_generation", read)
     assert native_passive_start.run_if_pending() is False
     read.assert_not_called()
+
+
+def test_selected_executable_advertises_the_preparation_contract(tmp_path: Path) -> None:
+    executable = tmp_path / "bin/python"
+    executable.parent.mkdir()
+    shutil.copyfile(sys.executable, executable)
+    executable.chmod(0o700)
+    shutil.copyfile(Path(sys.prefix) / "pyvenv.cfg", tmp_path / "pyvenv.cfg")
+    (tmp_path / "lib").symlink_to(Path(sys.prefix) / "lib", target_is_directory=True)
+    assert probe_runtime(executable, "agent-dispatch.service", __version__, 3).executable == executable

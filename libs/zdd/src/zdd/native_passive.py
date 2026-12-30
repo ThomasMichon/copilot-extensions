@@ -19,6 +19,7 @@ from pathlib import Path
 from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
+from .native_passive_runtime import probe_runtime
 from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
@@ -294,11 +295,15 @@ def serve_requested_preparation(
 
 def prepare_native_unit(
     selected: SelectedService, predecessor: routing.Endpoint, port: int, *,
-    lease: CutoverLock, verify_definition: Callable[[NativeUnit], None],
+    lease: CutoverLock, verify_definition: Callable[[NativeUnit], Path],
     start_selected: Callable[[str, float], None], timeout: float,
     read_unit: ReadUnit | None = None,
 ) -> Preparation:
-    """Run bounded prepare/readback and release; this is not promotion authority."""
+    """Run bounded prepare/readback and release; this is not promotion authority.
+
+    The definition owner must return the exact interpreter the verified unit
+    selects. That interpreter must answer the read-only preparation probe.
+    """
     from .private_unix import connect
 
     if (
@@ -325,9 +330,14 @@ def prepare_native_unit(
     _private_directory(selected.root, private=False)
     initial = inspect(selected.unit, deadline.remaining())
     selected.verify_unit(initial)
-    verify_definition(initial)
-    if initial.active_state != "inactive" or initial.sub_state != "dead" or initial.main_pid != 0:
+    if (
+        initial.active_state != "inactive" or initial.sub_state != "dead"
+        or initial.main_pid != 0 or initial.job != 0
+    ):
         raise NativePreparationError("selected native service is not independently inactive")
+    runtime = probe_runtime(
+        verify_definition(initial), selected.unit, selected.generation, deadline.remaining(),
+    )
     try:
         lease.require_owned()
         selected.stage.mkdir(mode=0o700)
@@ -335,6 +345,10 @@ def prepare_native_unit(
         _verify_predecessor(selected, request)
         if inspect(selected.unit, deadline.remaining()) != initial:
             raise NativePreparationError("selected native service changed before preparation start")
+        if probe_runtime(
+            verify_definition(initial), selected.unit, selected.generation, deadline.remaining(),
+        ) != runtime:
+            raise NativePreparationError("selected native runtime changed before preparation start")
         # A failed or uncertain start retains the request. Never replay it or
         # remove the fence while the native manager may still execute it.
         lease.require_owned()
@@ -343,7 +357,7 @@ def prepare_native_unit(
             time.sleep(deadline.wait_slice())
         unit = inspect(selected.unit, deadline.remaining())
         selected.verify_unit(unit)
-        verify_definition(unit)
+        runtime.verify_unchanged(verify_definition(unit))
         peer = unit.peer()
         if peer.pid == predecessor.pid or peer.pid == request.owner.pid or unit.invocation == initial.invocation:
             raise NativePreparationError("passive start did not produce an independent native invocation")
@@ -366,6 +380,15 @@ def prepare_native_unit(
                     raise NativePreparationError("native preparation release is unconfirmed")
             while not process.wait(min(deadline.remaining(), 30.0)):
                 pass
+        while True:
+            settled = inspect(selected.unit, deadline.remaining())
+            selected.verify_unit(settled)
+            runtime.verify_unchanged(verify_definition(settled))
+            if settled.clean_exit_of(unit):
+                break
+            if settled != unit:
+                raise NativePreparationError("native preparation exit or pending restart is unconfirmed")
+            time.sleep(deadline.wait_slice())
         lease.require_owned()
         _verify_predecessor(selected, request)
         _release_matched_request(selected, request, peer, unit.invocation)

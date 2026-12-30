@@ -782,12 +782,16 @@ The scoped Bridge and Dispatch startup entrypoints can divert an explicitly
 requested selected-unit invocation into standby preparation before opening an
 application writer. The preparation owner must already hold the same
 installation's cutover lock and supply validated unit-definition and native start
-operations. The native peer proves its PID, birth, invocation, cgroup and
+operations. The definition owner identifies the exact interpreter selected by
+the unit, which must pass a read-only preparation protocol probe before start.
+The native peer proves its PID, birth, invocation, cgroup and
 reserved loopback listener over the existing authenticated Unix channel. Neither
 the incumbent publication nor the application database is changed.
 
 The finite preparation closes its own listener and ends before producing a
-settled receipt. It is not application readiness, activation authority, or a
+settled receipt. The request remains until the manager confirms a successful
+exit of that exact process with no queued replacement or restart. The receipt
+is not application readiness, activation authority, or a
 replacement for the cutover orchestrator's publication and rollback. Ordinary
 startup without a request is unchanged. An uncertain start retains the request
 and refuses replay or ordinary startup; a restarted unit cannot consume the
