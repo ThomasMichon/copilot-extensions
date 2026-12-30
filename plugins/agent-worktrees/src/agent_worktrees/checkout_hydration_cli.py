@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from . import config as cfg
@@ -132,16 +133,34 @@ def _run_dehydrate(
     harness_ledger = hydration._ledger(worktree_id, config)
     _harness_anchor, harness_root = hydration._repo(config)
     initial_harness = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
+    declares_worktree_pair = (
+        paired
+        and initial_harness is not None
+        and any((
+            initial_harness.pair_id,
+            initial_harness.pair_role,
+            initial_harness.pair_ref,
+            initial_harness.pair_kind,
+        ))
+        and not (initial_harness.pair_kind == "anchor" and initial_harness.pair_role == "harness")
+    )
     pair_claim = (
         initial_harness.pair_claim_ref
         if (
-            paired
+            declares_worktree_pair
             and initial_harness is not None
             and initial_harness.pair_kind == "worktree"
             and initial_harness.pair_role == "harness"
         )
         else None
     )
+    if declares_worktree_pair and (
+        pair_claim is None or not pair_claim.project or not pair_claim.worktree_id
+    ):
+        raise hydration.HydrationRefused(
+            "pair-mismatch",
+            f"worktree {worktree_id} declares a pair without a usable qualified pair_ref",
+        )
     if pair_claim is None or not pair_claim.project or not pair_claim.worktree_id:
         if plan_only:
             with hydration._locked(harness_ledger, harness_root):
@@ -282,12 +301,26 @@ def _run_dehydrate(
 def _run_rehydrate(worktree_id: str, config: Any, *, paired: bool) -> dict[str, Any]:
     from . import checkout_hydration as hydration
     from . import checkout_hydration_auto as auto_hydration
+    from . import tracking_lookup
 
     if not paired:
         return hydration.rehydrate(worktree_id, config)
     ledger = hydration._ledger(worktree_id, config)
     record = hydration._load_admitted(ledger, config)
     reports = auto_hydration.ensure_entry(record, config)
+    if not Path(record.worktree_path).is_dir():
+        raise hydration.HydrationRefused(
+            "missing-checkout",
+            f"worktree checkout is absent and has no dehydration catalog: {record.worktree_path}",
+        )
+    if record.pair_kind == "worktree" and record.pair_role == "harness":
+        sibling = tracking_lookup.find_paired_record(record)
+        if sibling is None or not Path(sibling.worktree_path).is_dir():
+            missing_path = sibling.worktree_path if sibling is not None else "unknown companion"
+            raise hydration.HydrationRefused(
+                "missing-checkout",
+                f"paired companion checkout is absent and has no dehydration catalog: {missing_path}",
+            )
     return {
         "schema": hydration.SCHEMA,
         "worktree_id": worktree_id,

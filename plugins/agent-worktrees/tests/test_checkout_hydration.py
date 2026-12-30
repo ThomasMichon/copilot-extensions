@@ -1338,3 +1338,44 @@ def test_direct_automatic_marker_is_invisible_to_pending_scan_and_cleans_up_on_p
     assert json.loads(capsys.readouterr().out)["code"] == "busy"
     assert len(arm_calls) == 2
     assert not arm_calls[0].exists() and env.checkout.exists() and pair.k_checkout.exists()
+
+
+def test_paired_dehydrate_refuses_broken_pair_ref_and_rehydrate_verifies_checkout_exists(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Unresolved declared pairs never fall through to single-worktree dehydration, and
+    rehydrate --paired refuses when a checkout is missing without a catalog entry."""
+    import argparse
+    import shutil
+
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+    pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+    pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+
+    # 1. Missing companion checkout without any catalog entry -> rehydrate --paired MUST refuse!
+    shutil.rmtree(pair.k_checkout)
+    assert cli.cmd_hydration(parser.parse_args(["rehydrate", WT_ID, "--paired", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "missing-checkout"
+    pair.k_checkout.mkdir()
+
+    # Missing primary checkout without any catalog entry -> rehydrate --paired MUST refuse!
+    shutil.rmtree(env.checkout)
+    assert cli.cmd_hydration(parser.parse_args(["rehydrate", WT_ID, "--paired", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "missing-checkout"
+    env.checkout.mkdir()
+
+    # 2. Declared worktree pair with missing/malformed pair_ref refuses both --plan and execution!
+    raw_yaml = "\n".join(
+        line for line in env.ledger.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("pair_ref:")
+    ) + "\n"
+    env.ledger.write_text(raw_yaml, encoding="utf-8")
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "pair-mismatch"
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "pair-mismatch"
+    assert env.checkout.exists()
