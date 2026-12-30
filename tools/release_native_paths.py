@@ -199,7 +199,7 @@ AMBIENT_READS = {
 PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
     "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
-    "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy",
+    "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy", "type",
 }
 
 
@@ -227,15 +227,35 @@ def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
 
 
 _PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib"}
+_PLATFORM_PATHS = {"posixpath", "ntpath"}
+
+
+def plain_type_reference(node: ast.Name | ast.Attribute, parent: ast.AST | None) -> bool:
+    return isinstance(node, ast.Name) and node.id == "type" and (
+        isinstance(parent, ast.Compare) or isinstance(parent, ast.Subscript) and parent.value is node
+    )
+
+
+def _ordinary_path_result(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    parent = parents.get(call)
+    if isinstance(parent, ast.Attribute):
+        if parent.attr.startswith("__"):
+            return False
+        use = parents.get(parent)
+        return not isinstance(use, ast.Call) or use.func is not parent or _ordinary_path_result(use, parents)
+    return not (
+        isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+        and parent.func.id in {"type", "vars", "getattr", "setattr", "delattr"}
+    )
 
 
 def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST], path: str) -> bool:
     parent = parents.get(node)
     if isinstance(parent, ast.Call) and parent.func is node:
-        return True
+        return _ordinary_path_result(parent, parents)
     if isinstance(parent, ast.Attribute) and parent.attr in {"cwd", "home"}:
         call = parents.get(parent)
-        return isinstance(call, ast.Call) and call.func is parent
+        return isinstance(call, ast.Call) and call.func is parent and _ordinary_path_result(call, parents)
     if isinstance(parent, ast.keyword):
         call = parents.get(parent)
         if not isinstance(call, ast.Call):
@@ -282,7 +302,12 @@ def native_namespace_allowed(
     bases = {origins.get(root.id, ""), *imports.get(root.id, ())}
     if path.startswith(CONTEXT + "_installation_context_") and root.id in COMPOSED_IMPORTS:
         bases.add(COMPOSED_IMPORTS[root.id])
-    targets = {".".join((base, *reversed(members))) for base in bases}
+    targets = set()
+    for base in bases:
+        module, separator, tail = base.partition(".")
+        if module in _PLATFORM_PATHS:
+            base = "os.path" + separator + tail
+        targets.add(".".join((base, *reversed(members))))
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False

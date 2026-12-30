@@ -165,6 +165,11 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "candidate_abspath = os.path.abspath",
     "from os.path import abspath as rooted\ncandidate_abspath = rooted",
     "import pathlib\npath_class = getattr(pathlib, 'Path')",
+    "type(Path()).with_name = replacement",
+    "path_class = Path().resolve().__class__",
+    "import posixpath\nposixpath.abspath = replacement",
+    "import ntpath as native_paths\nnative_paths.abspath = replacement",
+    "from ntpath import abspath as rooted\ncandidate_abspath = rooted",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
@@ -175,11 +180,12 @@ def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> Non
 
 @pytest.mark.parametrize(("relative", "body", "reason"), [
     (CONTEXT + "_installation_context_files.py", "from fixture_native_origin import *", "wildcard import"),
+    (RUNTIME + "versioned_runtime_construction.py", "from fixture_native_origin import *", "wildcard import"),
     (SLOT_OWNERSHIP, "os.path.abspath = replacement", "native loader namespace is mutated"),
     (SLOT_OWNERSHIP, "del sys.modules", "native loader namespace is mutated"),
     (SLOT_OWNERSHIP, "stat.S_ISREG = replacement", "native loader namespace is mutated"),
 ])
-def test_composed_context_fragment_cannot_replace_shared_bindings(relative: str, body: str, reason: str) -> None:
+def test_native_source_cannot_replace_shared_bindings(relative: str, body: str, reason: str) -> None:
     source = (ROOT / relative).read_text(encoding="utf-8")
     with pytest.raises(UnitEvidenceError, match=reason):
         dynamic_loads(ast.parse(source + "\n" + body), relative)

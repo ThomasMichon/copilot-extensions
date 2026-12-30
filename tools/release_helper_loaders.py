@@ -12,7 +12,7 @@ from typing import NoReturn, cast
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference, native_binding_allowed, native_namespace_allowed,
+    indirect_component_reference, native_binding_allowed, native_namespace_allowed, plain_type_reference,
 )
 from retained_actor_presentation import (
     legacy_guardian_projection,
@@ -541,6 +541,7 @@ class _Discovery:
             return {}
         operations = _DYNAMIC_OPERATIONS if native is None else _DYNAMIC_OPERATIONS | {
             "builtins.compile", "builtins.globals", "builtins.locals", "builtins.vars",
+            "builtins.type", "builtins.getattr", "builtins.setattr", "builtins.delattr",
         }
         origins = {
             name: set(targets) for name, targets in (
@@ -552,7 +553,8 @@ class _Discovery:
             ).items()
         }
         if native is not None:
-            origins.setdefault("compile", {"builtins.compile"})
+            for name in ("compile", "type", "getattr", "setattr", "delattr"):
+                origins.setdefault(name, {f"builtins.{name}"})
         for name, targets in imports.items():
             relevant = targets.intersection(_DYNAMIC_NAMESPACES | operations | _DYNAMIC_NAMESPACE_ESCAPES)
             if relevant:
@@ -585,6 +587,8 @@ class _Discovery:
             if native is not None:
                 if node in native and targets in ({"runpy"}, {"runpy.run_path"}):
                     continue
+                if targets == {"builtins.type"} and plain_type_reference(node, parent):
+                    continue
                 if (
                     self.relative == RUNTIME + "versioned_runtime_source.py"
                     and targets == {"importlib.import_module"} and not writes[root]
@@ -598,6 +602,11 @@ class _Discovery:
                 # In tools the parent guard owns direct exec. Native reads must match their own region.
                 if (native is None and direct_exec) or (
                     native is not None and node in native and (direct_exec or direct_compile)
+                ):
+                    continue
+                if (
+                    native is not None and node.id in {"type", "getattr", "setattr", "delattr"}
+                    and targets == {f"builtins.{node.id}"} and not writes[node.id]
                 ):
                     continue
             if (
@@ -727,11 +736,11 @@ class _Discovery:
             for name, expected in COMPOSED_IMPORTS.items():
                 if (writes[name] or self.relative == CONTEXT_BASE) and aliases.get(name) != expected:
                     self.fail(scope, "composed native context import is rebound")
-            if "*" in imports:
-                self.fail(scope, "wildcard import is unsupported in a composed native fragment")
             if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
                 self.fail(scope, "composed native context origin helper is rebound")
         if owned_native:
+            if "*" in imports:
+                self.fail(scope, "wildcard import is unsupported in an owned native source")
             if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
                 self.fail(scope, "native loader builtin is rebound")
             if scope is self.tree:
