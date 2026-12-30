@@ -66,6 +66,7 @@ _fetch_backoff: collections.OrderedDict[FetchKey, float] = collections.OrderedDi
 # FetchKey -> (recorded_monotonic, normalized_common_dir, ref_and_config_fingerprint)
 _recent_fetches: collections.OrderedDict[FetchKey, tuple[float, str, Key]] = collections.OrderedDict()
 _inflight_fetches: dict[WriteKey, _InflightFetch] = {}
+_pending_cleanup: dict[WriteKey, push_timeout.ObservationCleanupError] = {}
 _active_sweep_buckets: set[_SweepBucket] = set()
 _recent_generation: int = 0
 
@@ -140,17 +141,27 @@ def fetch_scope_key(path: Path, remote: str, default_branch: str) -> FetchKey:
     return (scope, remote, default_branch)
 
 
+def _canonical_dir(target: Path) -> str:
+    """Resolve relative paths, symlinks, and junctions to one canonical directory key."""
+    try:
+        resolved = Path(os.path.realpath(str(target)))
+    except OSError:
+        resolved = target
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
 def fetch_write_key(path: Path, remote: str, default_branch: str) -> WriteKey:
     """Key in-flight ``git fetch`` write serialization by canonical shared git common dir.
 
     Two checkouts sharing one common dir update the same ``refs/remotes/*``
-    namespace even when one has a per-worktree ``config.worktree`` override,
-    so they must serialize writes while keeping reuse keys separate.
+    namespace even when one has a per-worktree ``config.worktree`` override or
+    is addressed via a relative path, symlink, or junction, so they must
+    serialize writes while keeping reuse keys separate.
     """
     memo = _memo()
     dirs = memo._git_dirs(path) if memo._inherited_config() is not None else None
     target = dirs[1] if dirs is not None else path
-    return (os.path.normcase(os.path.normpath(str(target))), remote, default_branch)
+    return (_canonical_dir(target), remote, default_branch)
 
 
 def _fetch_backed_off_locked(fetch_key: FetchKey, now: float) -> bool:
@@ -277,7 +288,7 @@ def _fetch_context(
     upstream_ref = memo._resolve(f"{remote}/{default_branch}", git_dir, common, packed_entry[0])
     if upstream_ref is None:
         return None
-    common_key = os.path.normcase(os.path.normpath(str(common)))
+    common_key = _canonical_dir(common)
     return common_key, (inherited, config_stamps, upstream_ref)
 
 
@@ -394,7 +405,7 @@ def note_fetch_succeeded(
     if common_key_opt is None and worktree_path:
         dirs = memo._git_dirs(Path(worktree_path))
         if dirs is not None:
-            common_key_opt = os.path.normcase(os.path.normpath(str(dirs[1])))
+            common_key_opt = _canonical_dir(dirs[1])
     bucket = _SWEEP_FETCHED.get()
     now = time.monotonic()
     with _fetch_lock:
@@ -458,12 +469,41 @@ def clear_fetch_backoff(worktree_path: str | None = None) -> None:
             _fetch_backoff.pop(key_entry, None)
 
 
+def _try_clear_pending_cleanup(
+    write_key: WriteKey,
+) -> push_timeout.ObservationCleanupError | None:
+    """Return an unsettled cleanup error for ``write_key``, or ``None`` once settled."""
+    with _fetch_lock:
+        pending = _pending_cleanup.get(write_key)
+    if pending is None:
+        return None
+    if getattr(pending, "_settled", False):
+        with _fetch_lock:
+            if _pending_cleanup.get(write_key) is pending:
+                del _pending_cleanup[write_key]
+        return None
+    try:
+        settled = pending.try_settle() is True
+    except Exception:
+        settled = False
+    if settled:
+        with _fetch_lock:
+            if _pending_cleanup.get(write_key) is pending:
+                del _pending_cleanup[write_key]
+        return None
+    return pending
+
+
 def clear() -> None:
-    """Clear fetch backoff and reuse caches without removing live in-flight reservations."""
+    """Clear fetch backoff and reuse caches without removing live or unsettled reservations."""
     global _recent_generation
     with _fetch_lock:
         _fetch_backoff.clear()
         _recent_fetches.clear()
+        for key_entry in [
+            k for k, err in _pending_cleanup.items() if getattr(err, "_settled", False)
+        ]:
+            _pending_cleanup.pop(key_entry, None)
         for active_bucket in _active_sweep_buckets:
             active_bucket.entries.clear()
         _recent_generation += 1
@@ -506,14 +546,26 @@ def run_scoped_fetch(
         fetch_key = fetch_scope_key(path, remote, default_branch)
         write_key = fetch_write_key(path, remote, default_branch)
 
+        now = time.monotonic()
+        with _fetch_lock:
+            if write_key not in _pending_cleanup:
+                if _fetch_backed_off_locked(fetch_key, now):
+                    return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
+                if bucket is not None and fetch_key in bucket.entries:
+                    return ScopedFetchOutcome(fetch_failed=False, shared_attempt=True)
+            has_recent = (
+                write_key not in _pending_cleanup
+                and reuse_seconds > 0.0
+                and fetch_key in _recent_fetches
+            )
+            sampled_gen = _recent_generation if has_recent else -1
+
+        if _try_clear_pending_cleanup(write_key) is not None:
+            return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
+
         sampled_ctx: tuple[str, Key] | None = None
-        sampled_gen = -1
-        if reuse_seconds > 0.0:
-            with _fetch_lock:
-                has_recent = fetch_key in _recent_fetches
-                sampled_gen = _recent_generation
-            if has_recent:
-                sampled_ctx = _fetch_context(worktree_path, remote, default_branch)
+        if has_recent:
+            sampled_ctx = _fetch_context(worktree_path, remote, default_branch)
 
         now = time.monotonic()
         is_leader = False
@@ -540,18 +592,21 @@ def run_scoped_fetch(
                     if recent_status == "retry":
                         retry_check = True
             if not retry_check:
-                existing = _inflight_fetches.get(write_key)
-                if existing is None:
-                    flight = _InflightFetch(
-                        event=threading.Event(),
-                        fetch_key=fetch_key,
-                        write_key=write_key,
-                        sweep_bucket=bucket,
-                    )
-                    _inflight_fetches[write_key] = flight
-                    is_leader = True
+                if write_key in _pending_cleanup:
+                    retry_check = True
                 else:
-                    flight = existing
+                    existing = _inflight_fetches.get(write_key)
+                    if existing is None:
+                        flight = _InflightFetch(
+                            event=threading.Event(),
+                            fetch_key=fetch_key,
+                            write_key=write_key,
+                            sweep_bucket=bucket,
+                        )
+                        _inflight_fetches[write_key] = flight
+                        is_leader = True
+                    else:
+                        flight = existing
 
         if retry_check:
             continue
@@ -567,10 +622,12 @@ def run_scoped_fetch(
                 outcome = flight.outcome
             if outcome == "aborted":
                 continue
+            if outcome == "cleanup_pending":
+                return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
             after_key = fetch_scope_key(path, remote, default_branch)
             if flight.fetch_key != after_key:
                 continue
-            if outcome in ("timeout", "failed", "cleanup_pending"):
+            if outcome in ("timeout", "failed"):
                 return ScopedFetchOutcome(fetch_failed=True, shared_attempt=True)
             if outcome == "succeeded":
                 if bucket is not None and bucket is flight.sweep_bucket:
@@ -582,6 +639,7 @@ def run_scoped_fetch(
 
         pre_config = _fetch_config_snapshot(worktree_path)
         leader_outcome = "aborted"
+        cleanup_error: push_timeout.ObservationCleanupError | None = None
         try:
             fetch_r = run_fetch()
             if fetch_r.returncode == 0:
@@ -609,6 +667,7 @@ def run_scoped_fetch(
         except BaseException as exc:
             if isinstance(exc, push_timeout.ObservationCleanupError):
                 leader_outcome = "cleanup_pending"
+                cleanup_error = exc
             elif fetch_started():
                 leader_outcome = "failed"
             else:
@@ -617,6 +676,8 @@ def run_scoped_fetch(
         finally:
             with _fetch_lock:
                 flight.outcome = leader_outcome
+                if cleanup_error is not None and not getattr(cleanup_error, "_settled", False):
+                    _pending_cleanup[write_key] = cleanup_error
                 if _inflight_fetches.get(write_key) is flight:
                     del _inflight_fetches[write_key]
             flight.event.set()

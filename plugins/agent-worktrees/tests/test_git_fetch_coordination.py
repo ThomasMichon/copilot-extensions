@@ -400,42 +400,87 @@ def test_prespawn_abort_reelects_while_cleanup_error_does_not_spawn_second_write
                 out2 = f2.result(timeout=5.0)
                 assert out2.fetch_failed is False and calls == 2
 
-        # 2. ObservationCleanupError must NOT re-elect another writer.
+        # 2. ObservationCleanupError retains write reservation by WriteKey until settled:
+        #    neither a joined conflicting-key sibling nor a later scoped caller may start
+        #    another fetch until settlement is confirmed, and clear() preserves it.
         git_classification_memo.clear()
         entered.clear()
         release.clear()
         calls = 0
+        _, wts2, wt_gits2 = _make_linked_worktrees(tmp_path / "cleanup", ("wt-a", "wt-b"))
+        (wt_gits2["wt-b"] / "config.worktree").write_text(
+            '[remote "origin"]\n\turl = https://example.invalid/custom.git\n',
+            encoding="utf-8",
+        )
+        can_settle = [False]
+
+        class _TrackedCleanupError(push_timeout.ObservationCleanupError):
+            def __init__(self) -> None:
+                super().__init__("unconfirmed git cleanup")
+                self._settled = False
+
+            def try_settle(self) -> bool:
+                if can_settle[0]:
+                    self._settled = True
+                    return True
+                return False
+
+        tracked_err = _TrackedCleanupError()
 
         def cleanup_failing_fetch() -> subprocess.CompletedProcess[str]:
             nonlocal calls
             calls += 1
             entered.set()
             assert release.wait(timeout=5.0)
-            raise push_timeout.ObservationCleanupError("unconfirmed git cleanup")
+            raise tracked_err
 
-        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                import contextvars
+        try:
+            with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    import contextvars
 
-                c1, c2 = contextvars.copy_context(), contextvars.copy_context()
-                f1 = pool.submit(
-                    c1.run, git_fetch_coordination.run_scoped_fetch,
-                    wts["wt-a"], "origin", "dev",
-                    run_fetch=cleanup_failing_fetch, fetch_started=lambda: False,
-                )
-                assert entered.wait(timeout=5.0)
-                f2 = pool.submit(
-                    c2.run, git_fetch_coordination.run_scoped_fetch,
-                    wts["wt-b"], "origin", "dev",
+                    c1, c2 = contextvars.copy_context(), contextvars.copy_context()
+                    f1 = pool.submit(
+                        c1.run, git_fetch_coordination.run_scoped_fetch,
+                        wts2["wt-a"], "origin", "dev",
+                        run_fetch=cleanup_failing_fetch, fetch_started=lambda: False,
+                    )
+                    assert entered.wait(timeout=5.0)
+                    # Conflicting-key sibling (custom config.worktree) shares the same WriteKey.
+                    f2 = pool.submit(
+                        c2.run, git_fetch_coordination.run_scoped_fetch,
+                        wts2["wt-b"], "origin", "dev",
+                        run_fetch=succeeding_fetch, fetch_started=lambda: True,
+                    )
+                    time.sleep(0.05)
+                    release.set()
+                    with pytest.raises(push_timeout.ObservationCleanupError):
+                        f1.result(timeout=5.0)
+                    out2 = f2.result(timeout=5.0)
+                    assert out2.fetch_failed is True and out2.shared_attempt is True
+                    assert calls == 1
+
+                # clear() must not drop the unsettled WriteKey reservation.
+                git_classification_memo.clear()
+
+                # A later-arriving scoped caller is also blocked until cleanup settles.
+                later_blocked = git_fetch_coordination.run_scoped_fetch(
+                    wts2["wt-a"], "origin", "dev",
                     run_fetch=succeeding_fetch, fetch_started=lambda: True,
                 )
-                time.sleep(0.05)
-                release.set()
-                with pytest.raises(push_timeout.ObservationCleanupError):
-                    f1.result(timeout=5.0)
-                out2 = f2.result(timeout=5.0)
-                assert out2.fetch_failed is True and out2.shared_attempt is True
+                assert later_blocked.fetch_failed is True and later_blocked.shared_attempt is True
                 assert calls == 1
+
+                # Once cleanup confirms settlement, a subsequent caller can fetch again.
+                can_settle[0] = True
+                after_settled = git_fetch_coordination.run_scoped_fetch(
+                    wts2["wt-a"], "origin", "dev",
+                    run_fetch=succeeding_fetch, fetch_started=lambda: True,
+                )
+                assert after_settled.fetch_failed is False and calls == 2
+        finally:
+            can_settle[0] = True
+            tracked_err._settled = True
     finally:
         release.set()
         git_classification_memo.clear()
@@ -612,4 +657,51 @@ def test_waiter_subsequent_probe_timeout_preserves_fetch_requested_true(
         assert res_b.fetch_failed is True
     finally:
         release.set()
+        git_classification_memo.clear()
+
+
+def test_write_key_canonicalizes_relative_main_checkout_and_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, wts, _ = _make_linked_worktrees(tmp_path, ("wt-a",))
+    main_repo = tmp_path / "repo"
+    monkeypatch.chdir(tmp_path)
+    rel_key = git_fetch_coordination.fetch_write_key(Path("repo"), "origin", "dev")
+    abs_linked_key = git_fetch_coordination.fetch_write_key(wts["wt-a"], "origin", "dev")
+    abs_main_key = git_fetch_coordination.fetch_write_key(main_repo, "origin", "dev")
+    assert rel_key == abs_linked_key == abs_main_key
+
+
+def test_already_satisfied_sweep_sibling_skips_fetch_context_io_when_reuse_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, wts, _ = _make_linked_worktrees(tmp_path, ("wt-a", "wt-b"))
+    context_calls = 0
+    real_ctx = git_fetch_coordination._fetch_context
+
+    def counting_ctx(*args: Any, **kwargs: Any) -> Any:
+        nonlocal context_calls
+        context_calls += 1
+        return real_ctx(*args, **kwargs)
+
+    def ok_fetch() -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["git", "fetch"], 0, "", "")
+
+    monkeypatch.setattr(git_fetch_coordination, "_fetch_context", counting_ctx)
+    git_classification_memo.clear()
+    try:
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            first = git_fetch_coordination.run_scoped_fetch(
+                wts["wt-a"], "origin", "dev",
+                run_fetch=ok_fetch, fetch_started=lambda: True,
+            )
+            assert not first.fetch_failed
+            calls_after_first = context_calls
+            second = git_fetch_coordination.run_scoped_fetch(
+                wts["wt-b"], "origin", "dev",
+                run_fetch=ok_fetch, fetch_started=lambda: True,
+            )
+            assert not second.fetch_failed and second.shared_attempt
+            assert context_calls == calls_after_first
+    finally:
         git_classification_memo.clear()
