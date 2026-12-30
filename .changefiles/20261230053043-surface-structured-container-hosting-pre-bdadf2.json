@@ -1,0 +1,9 @@
+{
+  "comment": "Surface structured container hosting preflight stage timing and cancellation logging (#17852)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

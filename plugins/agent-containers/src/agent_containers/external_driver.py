@@ -426,7 +426,18 @@ class ExternalDriver(RuntimeDriver):
         bind_member(self, info, include_bare_id=False)
         return info
 
-    def inspect(self, name: str, *, instance_id: str | None = None) -> dict[str, object]:
+    @staticmethod
+    def inspect_document(info: DockerContainerInfo) -> dict[str, Any]:
+        """Build the Docker-inspect-shaped document from a validated driver snapshot."""
+        return {
+            "Id": info.container_id,
+            "Name": "/" + info.name,
+            "State": {"Status": info.state, "Running": info.is_running},
+            "Config": {"Image": info.image, "Labels": dict(info.labels)},
+            "HostConfig": {},
+        }
+
+    def inspect(self, name: str, *, instance_id: str | None = None) -> dict[str, Any]:
         info = self._inspect_member(name, instance_id)
         if info is None:
             from .lifecycle import ContainerNotFoundError
@@ -435,13 +446,7 @@ class ExternalDriver(RuntimeDriver):
                 f"No such container: {instance_id or name} "
                 f"(runtime driver '{self.name}')"
             )
-        return {
-            "Id": info.container_id,
-            "Name": "/" + info.name,
-            "State": {"Status": info.state, "Running": info.is_running},
-            "Config": {"Image": info.image, "Labels": dict(info.labels)},
-            "HostConfig": {},
-        }
+        return self.inspect_document(info)
 
     def state(self, name: str, *, instance_id: str | None = None) -> str | None:
         info = self._inspect_member(name, instance_id)
