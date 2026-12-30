@@ -407,12 +407,14 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('install progress\\n' * 400)\n"
         f"sys.stderr.write({markers!r})\n"
         "sys.stderr.write('Authorization:\\n' + 'bea' + 'rer synthetic-secret\\n')\n"
-        "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\" and \"/operator-private\" (https://example.com/a/b)\\n')\n"
+        "sys.stderr.write('RuntimeError: failed at \"C:\\\\Users\\\\Alice Smith\\\\slot\", \"\\\\Users\\\\Example\\\\private\", \\'../private-project/config.json\\', and \"/operator-private\" (https://example.com/a/b)\\n')\n"
         "sys.stderr.write('Probe1: /operator-private\\n')\n"
         "sys.stderr.write('Probe2: /\\u00e1l\\u00eece/private/f\\n')\n"
         "sys.stderr.write('Probe3: C:/Work/private/f\\n')\n"
         "sys.stderr.write('Probe4: //server-private/share-private/slot\\n')\n"
         "sys.stderr.write('Probe5: path:/operator-private/slot\\n')\n"
+        "sys.stderr.write(\"Ambiguous apostrophe '/home/example/O'Neil/private'\\n\")\n"
+        "sys.stderr.write(\"Ambiguous apostrophe2 '/home/example/O'Neil'\\n\")\n"
         "sys.stderr.write('Ambiguous final-component path C:\\\\Users\\\\Alice\\\\My Secret File\\n')\n"
         "sys.stderr.write('Ambiguous unquoted path C:\\\\Users\\\\Alice Secret Project\\\\slot\\n')\n"
         "sys.stderr.write('Ambiguous posix final path /Users/Alice/My Secret File\\n')\n"
@@ -459,7 +461,7 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert caller["phases"]["installer_tail"] == {"phase": "start", "state": "entered"}
     diagnostic = caller["diagnostic"]
     expected_msg = (
-        "RuntimeError: failed at <path> and <path> (https://example.com/a/b)\n"
+        "RuntimeError: failed at <path>, <path>, <path>, and <path> (https://example.com/a/b)\n"
         "Probe1: <path>\n"
         "Probe2: <path>\n"
         "Probe3: <path>\n"
@@ -469,6 +471,9 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert expected_msg in diagnostic
     assert "synthetic-secret" not in diagnostic
     assert "Alice Smith" not in diagnostic
+    assert "O'Neil" not in diagnostic
+    assert "Neil" not in diagnostic
+    assert "config.json" not in diagnostic
     assert "Secret File" not in diagnostic
     assert "Secret Project" not in diagnostic
     assert "server-private" not in diagnostic

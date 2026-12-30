@@ -238,13 +238,11 @@ def _tail_record_is_blank(record: str) -> bool:
 
 
 def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
-    """Omit the uncertain boundary record and split credentials anywhere in the tail."""
     records = iter(text.split("\n"))
     first = next((r for r in records if not _tail_record_is_blank(r)), "")
     compact = "".join(first.casefold().split()).lstrip("\ufffd")
-    markers = ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic")
     omit = split_header.search(first) is not None or (
-        bool(compact) and any(m.endswith(compact) for m in markers)
+        bool(compact) and any(m.endswith(compact) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic"))
     )
     kept = []
     for r in records:
@@ -274,13 +272,13 @@ _SKIP_LINE = re.compile(
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
 _HTTP_URL = re.compile(r"\bhttps?://[^\s\"'<>|),]+", re.I)
-_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|\\\\|//|/[^\s\"'<>|])"
+_QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|(?:~|\.{1,2})[/\\]|[/\\][^\s\"'<>|])"
 _QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
 _UPATH = re.compile(
     r"(?:\\\\\?\\|(?<![A-Za-z0-9_]))[A-Za-z]:[/\\][^\s\"'<>|,)(\]]+"
-    r"|(?:\\\\|//)[^\s\"'<>|,)(\]]+"
-    r"|(?<![A-Za-z0-9_.-])/[^\s\"'<>|,)(\]]+"
+    r"|(?<![A-Za-z0-9_.-])(?:~|\.{1,2})?[/\\][^\s\"'<>|,)(\]]+"
 )
+_LEAK_PATH = re.compile(r"[/\\]|<path>\w")
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -311,6 +309,8 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
         if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
         safe = _UPATH.sub("<path>", q)
+        if "<path>" in safe and _LEAK_PATH.search(safe):
+            continue
         for ui, u in enumerate(urls):
             safe = safe.replace(f"\x01{ui}\x01", u)
         if safe := " ".join(safe.split()):
@@ -331,8 +331,7 @@ def _attach_diagnostic(result: dict[str, Any], sources: tuple[list[str], ...]) -
             break
     sel: list[str] = []
     for item in reversed(kept):
-        cand = "\n".join([item, *sel])
-        if len(json.dumps(cand)) <= budget:
+        if len(json.dumps("\n".join([item, *sel]))) <= budget:
             sel.insert(0, item)
         elif not sel:
             item = item[:budget]
