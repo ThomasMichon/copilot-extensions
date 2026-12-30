@@ -32,10 +32,11 @@ def _core() -> ModuleType:
 
 
 def _cmd_gc(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
 
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=True))
     try:
         res = client.gc()
     except BridgeClientError as exc:
@@ -58,6 +59,9 @@ def _cmd_gc(args: argparse.Namespace) -> None:
 
 
 def _cmd_sessions(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
+
+    ensure = resolve_ensure(args, default=False)
     raw_fmt = getattr(args, "out_format", None)
     if raw_fmt is not None:
         from .cli_convergence import (
@@ -74,10 +78,10 @@ def _cmd_sessions(args: argparse.Namespace) -> None:
         ):
             from .target_resolution_cli import collect_target_catalog
 
-            catalog = collect_target_catalog(args, include_local=True, ensure=True)
+            catalog = collect_target_catalog(args, include_local=True, ensure=ensure)
             emit_catalog_formatted(catalog, raw_fmt)
             return
-        sessions = _core()._get_client().list_sessions(status=args.status)
+        sessions = _core()._get_client(ensure=ensure).list_sessions(status=args.status)
         emit_sessions_formatted(sessions, raw_fmt)
         return
     if not getattr(args, "owned_only", False) and (
@@ -85,10 +89,10 @@ def _cmd_sessions(args: argparse.Namespace) -> None:
     ):
         from .target_resolution_cli import command
 
-        command(args, include_local=True, ensure=True)
+        command(args, include_local=True, ensure=ensure)
         return
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=ensure)
     sessions = client.list_sessions(status=args.status)
     if args.json:
         core._json_out(sessions)
@@ -155,13 +159,15 @@ def _resolve_worktree_owner(
     target: str,
     sessions: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    from .client import BridgeClientError
+    from .client import BridgeClientError, BridgeConnectionError
 
     resolver = getattr(client, "resolve_bridge", None)
     if resolver is None:
         return None
     try:
         resolved = resolver(target, local_only=True, all_projects=True)
+    except BridgeConnectionError:
+        raise
     except BridgeClientError as exc:
         if exc.status == 404:
             return None
@@ -201,7 +207,7 @@ def _prefer_active_live(
 
 
 def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    from .client import BridgeClientError
+    from .client import BridgeClientError, BridgeConnectionError
     from .target_exec import codespace_name
 
     def lookup(method: str, *args: str) -> Any:
@@ -210,6 +216,8 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
             return None
         try:
             return read(*args)
+        except BridgeConnectionError:
+            raise
         except BridgeClientError as exc:
             if exc.status == 404:
                 return None
@@ -318,8 +326,9 @@ def _peek_target(args: argparse.Namespace) -> tuple[dict[str, Any], str, str, st
     """
     from . import peek_snapshot as ps
     from . import target_exec as tx
+    from .cli_ensure import resolve_ensure
 
-    client = _core()._get_client()
+    client = _core()._get_client(ensure=resolve_ensure(args, default=False))
     session, live = _resolve_peek_session(client, args.target)
     sid = _peek_session_id(session)
     agent = session.get("agent_name") or ""
@@ -524,8 +533,10 @@ def _cmd_undrain(args: argparse.Namespace) -> None:
 
 
 def _cmd_session_usage(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
+
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     usage = client.get_session_usage(args.session_id)
     if args.json:
         core._json_out(usage)
@@ -555,12 +566,14 @@ def _cmd_session_usage(args: argparse.Namespace) -> None:
 
 
 def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) -> None:
+    from .cli_ensure import add_ensure_arguments
     from .target_resolution_cli import command as targets_command
 
     targets_p = sub.add_parser(
         "targets", help="List registered sessions and every discovered workspace",
         allow_abbrev=False,
     )
+    add_ensure_arguments(targets_p, suppress_default=True)
     target_mode = targets_p.add_mutually_exclusive_group()
     target_mode.add_argument("--refresh", action="store_true", help="Refresh workspace discovery")
     target_mode.add_argument(
@@ -571,6 +584,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
     targets_p.set_defaults(func=targets_command)
 
     sessions_p = sub.add_parser("sessions", help="List sessions, Session Hosts and every discovered worktree")
+    add_ensure_arguments(sessions_p, suppress_default=True)
     sessions_p.add_argument("--status", help="Filter by status")
     session_mode = sessions_p.add_mutually_exclusive_group()
     session_mode.add_argument(
@@ -593,7 +607,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
     peek_p.add_argument("--message-chars", dest="message_chars", type=int, default=400, help="Max chars per surfaced message (default 400)")
     peek_p.add_argument("--timeout", type=float, default=90.0, help="Remote read timeout seconds for a codespace target (default 90)")
     peek_p.add_argument("--stale-hours", dest="stale_hours", type=float, default=6.0, help="Age past which a session is 'cold' in the verdict (default 6h)")
-    peek_p.add_argument("--json", action="store_true", help="Emit JSON.")
+    peek_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON.")
     peek_p.set_defaults(func=_cmd_peek)
 
     presence_p = sub.add_parser(
@@ -629,7 +643,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
     drain_p.add_argument("--timeout", type=float, default=300.0, metavar="SECONDS", help="Max seconds to wait for busy sessions to settle (default 300).")
     drain_p.add_argument("--poll", type=float, default=1.0, metavar="SECONDS", help="Poll interval while waiting (default 1.0).")
     drain_p.add_argument("--force", action="store_true", help="Proceed (exit 0) even if busy sessions remain at timeout.")
-    drain_p.add_argument("--json", action="store_true", help="Emit JSON.")
+    drain_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON.")
     drain_p.set_defaults(func=_cmd_drain)
 
     undrain_p = sub.add_parser("undrain", help="Release the drain gate -- resume accepting new work (cutover rollback)")

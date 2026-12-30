@@ -68,8 +68,10 @@ def read_current_attention(client: Any, refs: list[str]) -> list[dict[str, Any]]
 
 
 def _cmd_attention(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
+
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     entries = read_current_attention(client, list(args.sessions))
     if args.json:
         core._json_out({"schema": SCHEMA, "sessions": entries})
