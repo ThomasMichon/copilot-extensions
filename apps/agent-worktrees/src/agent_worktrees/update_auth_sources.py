@@ -24,7 +24,7 @@ def settings(context: Path | None) -> RepoPluginSettings:
     for filename in ("settings.json", "settings.local.json"):
         path = cfg.copilot_home() / filename
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             continue
         if not isinstance(data, dict):

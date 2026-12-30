@@ -19,10 +19,9 @@ from uuid import uuid4
 
 from agent_procutil import no_window_kwargs
 
-from . import embody_resume, installer, launch_admission, launch_seed_state, sessions
+from . import installer, launch_admission, launch_seed_state, sessions
 from . import tracking, tracking_write
 from . import launch_execution, launch_failure
-from . import worktree_lifecycle
 from .native_arguments import SETUP_VALUE_OPTIONS, VALUE_OPTIONS
 
 BOUNDARY_MARKER = "# agent-worktrees:launch-seed-boundary-v1"
@@ -818,6 +817,8 @@ def _prepare(
                 "Launch prompt was already handed off or superseded; refresh and retry.",
                 execution=execution,
             )
+        from . import embody_resume
+
         seed = receipt["seed"]["text"]
         argv = embody_resume.with_seed(command, seed)
         if execution:
@@ -856,6 +857,8 @@ def _launch(
     automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
+    from . import worktree_lifecycle
+
     started_at = time.time()
     # Head writers use this record lock, not the independent launch lease.
     with (

@@ -99,10 +99,8 @@ function Get-AwNativeSeedPhaseTimeout {
         elseif ($index + 1 -lt $Arguments.Count) { $phase = $Arguments[++$index] }
         else { break }
     }
-    # Cold Windows Python startup (e.g. ARM64 / Defender scan) and headed preparation
-    # (which copies the core and runs its own 15-second support probe) share a bounded
-    # 30-second budget for contract discovery and preparation.
-    if ($phase -ceq 'prepare') { return 30000 }
+    # Cold Windows Python startup (ARM64/Defender) and headed preparation share a 30s budget.
+    if ($phase -ceq 'prepare' -or $phase -ceq 'setup') { return 30000 }
     return 10000
 }
 
@@ -245,12 +243,12 @@ function Invoke-AwNativeSeedPhase {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
             }
-            Stop-AwNativeSeedPhaseProcess -Process $process
-            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
             Write-AwNativeSeedPhaseDiagnostic -Diagnostics $Diagnostics -Message (
                 "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
             )
+            Write-AwFailureTelemetry -Stage 'worktree_resume' -Reason 'native_seed_timeout' -Outcome 'timeout' -ConfigRoot $Root
+            Stop-AwNativeSeedPhaseProcess -Process $process
             return $null
         }
         if (-not [Threading.Tasks.Task]::WaitAll(
@@ -308,6 +306,12 @@ function Invoke-AwNativeSeedPhase {
                     $reply.headed.$name = $element.GetProperty($name).GetString()
                 }
             }
+            if (
+                $document.RootElement.TryGetProperty('contract', [ref]$element) -and
+                $element.ValueKind -eq [System.Text.Json.JsonValueKind]::Object
+            ) {
+                $null = Set-AwNativeSeedContract $runtime $reply.contract -OnlyValid
+            }
             return $reply
         } finally { $document.Dispose() }
     } catch {
@@ -319,6 +323,55 @@ function Invoke-AwNativeSeedPhase {
     finally {
         if ($process) { $process.Dispose() }
     }
+}
+
+function Set-AwNativeSeedContract {
+    param([hashtable]$Runtime, [object]$Contract, [hashtable]$Diagnostics, [switch]$OnlyValid)
+    $valid = [bool](
+        $Contract -and $Contract.contract -ceq 'agent-worktrees.native-seed' -and
+        ($Contract.version -is [int] -or $Contract.version -is [long]) -and $Contract.version -eq 1
+    )
+    if ($OnlyValid) {
+        $hasModes = [bool](
+            $valid -and
+            $Contract.PSObject.Properties['backend_preparation_modes'] -and
+            $Contract.backend_preparation_modes -is [array] -and
+            $Contract.PSObject.Properties['backend_process_receipts'] -and
+            $Contract.backend_process_receipts -is [array] -and (
+                -not $Contract.PSObject.Properties['backend_preadmission_modes'] -or
+                $Contract.backend_preadmission_modes -is [array]
+            )
+        )
+        if ($hasModes) {
+            foreach ($list in @($Contract.backend_preparation_modes, $Contract.backend_process_receipts, $Contract.backend_preadmission_modes)) {
+                if ($null -eq $list) { continue }
+                foreach ($item in $list) { if ($item -isnot [string]) { $hasModes = $false; break } }
+                if (-not $hasModes) { break }
+            }
+        }
+        if (-not $hasModes) { return $false }
+    }
+    if (-not $script:AwNativeSeedContracts) { $script:AwNativeSeedContracts = @{} }
+    if (-not $script:AwNativeSeedPreadmitContracts) { $script:AwNativeSeedPreadmitContracts = @{} }
+    $supported = [bool](
+        $valid -and $Contract.backend_preparation_modes -is [array] -and
+        $Contract.backend_process_receipts -is [array] -and
+        $Contract.backend_preparation_modes -ccontains 'headed-live-owner-v1' -and
+        $Contract.backend_process_receipts -ccontains 'headed-native-child-v1'
+    )
+    $preadmit = [bool](
+        $supported -and $Contract.PSObject.Properties['backend_preadmission_modes'] -and
+        $Contract.backend_preadmission_modes -is [array] -and
+        $Contract.backend_preadmission_modes -ccontains 'preadmitted-manifest-v1'
+    )
+    $key = $Runtime.Python + '|' + $Runtime.Bootstrap
+    $script:AwNativeSeedContracts[$key] = $supported
+    $script:AwNativeSeedPreadmitContracts[$key] = $preadmit
+    if ($null -ne $Diagnostics) {
+        $Diagnostics['status'] = if ($supported) { 'supported' } else { 'unsupported' }
+        $Diagnostics['preadmit_supported'] = $preadmit
+    }
+    return $supported
 }
 
 function Test-AwHeadedPreparation {
@@ -337,24 +390,7 @@ function Test-AwHeadedPreparation {
             $probeDiagnostics['status'] = 'timed_out'
             return $false
         }
-        $supported = [bool](
-            $contract -and $contract.contract -ceq 'agent-worktrees.native-seed' -and
-            ($contract.version -is [int] -or $contract.version -is [long]) -and $contract.version -eq 1 -and
-            $contract.backend_preparation_modes -is [array] -and
-            $contract.backend_process_receipts -is [array] -and
-            $contract.backend_preparation_modes -ccontains 'headed-live-owner-v1' -and
-            $contract.backend_process_receipts -ccontains 'headed-native-child-v1'
-        )
-        $preadmitSupported = [bool](
-            $supported -and
-            $contract.PSObject.Properties['backend_preadmission_modes'] -and
-            $contract.backend_preadmission_modes -is [array] -and
-            $contract.backend_preadmission_modes -ccontains 'preadmitted-manifest-v1'
-        )
-        $script:AwNativeSeedContracts[$key] = $supported
-        $script:AwNativeSeedPreadmitContracts[$key] = $preadmitSupported
-        $probeDiagnostics['status'] = if ($supported) { 'supported' } else { 'unsupported' }
-        $probeDiagnostics['preadmit_supported'] = $preadmitSupported
+        $null = Set-AwNativeSeedContract $Runtime $contract $probeDiagnostics
     } elseif ($null -ne $Diagnostics) {
         $Diagnostics['status'] = if ($script:AwNativeSeedContracts[$key]) { 'supported' } else { 'unsupported' }
         $Diagnostics['preadmit_supported'] = [bool]$script:AwNativeSeedPreadmitContracts[$key]
