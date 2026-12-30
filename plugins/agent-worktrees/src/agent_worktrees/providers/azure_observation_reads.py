@@ -143,6 +143,14 @@ class BuildTimelineResult:
     status: str = "available"
 
 
+def _header_values(headers: Any, name: str) -> list[Any]:
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return list(get_all(name) or ())
+    value = headers.get(name)
+    return [value] if value is not None else []
+
+
 def _validate_no_content_response(response: Any) -> None:
     """Validate that an HTTP 204 response carries no framing headers or exposed body.
 
@@ -152,18 +160,14 @@ def _validate_no_content_response(response: Any) -> None:
     exposed by the response object is the strongest check available.
     """
     headers = response.headers
-    if headers.get("x-ms-continuationtoken"):
+    if any(
+        not isinstance(value, str) or bool(value.strip())
+        for value in _header_values(headers, "x-ms-continuationtoken")
+    ):
         raise ProviderError("ADO observation returned unexpected continuation for HTTP 204")
-    transfer_encoding = headers.get("Transfer-Encoding")
-    if isinstance(transfer_encoding, str) and transfer_encoding.strip():
+    if _header_values(headers, "Transfer-Encoding"):
         raise ProviderError("ADO observation returned unexpected content for HTTP 204")
-    get_all = getattr(headers, "get_all", None)
-    raw_lengths: list[Any] = (
-        list(get_all("Content-Length") or ())
-        if callable(get_all)
-        else ([headers.get("Content-Length")] if headers.get("Content-Length") is not None else [])
-    )
-    for raw_length in raw_lengths:
+    for raw_length in _header_values(headers, "Content-Length"):
         if not isinstance(raw_length, str):
             raise ProviderError("ADO observation returned unexpected content for HTTP 204")
         stripped = raw_length.strip()

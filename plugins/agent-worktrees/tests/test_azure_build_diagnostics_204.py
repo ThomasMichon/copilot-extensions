@@ -35,13 +35,14 @@ class _FakeResponse:
         self,
         status: int,
         body: bytes = b"",
-        headers: dict[str, str] | None = None,
+        headers: dict[str, str] | list[tuple[str, str]] | None = None,
     ) -> None:
         self.status = status
         self._buf = BytesIO(body)
         msg = Message()
-        for key, value in (headers or {}).items():
-            msg[key] = value
+        items = headers.items() if isinstance(headers, dict) else (headers or ())
+        for key, value in items:
+            msg.add_header(key, value)
         self.headers = msg
 
     def read(self, size: int = -1) -> bytes:
@@ -256,17 +257,21 @@ def test_http_204_absent_timeline_retains_evidence_surfaces_validation_errors_an
 
 
 @pytest.mark.parametrize(("body", "headers"), [
-    (b"", {"Content-Length": "4"}),
-    (b"", {"Content-Length": "not-a-number"}),
-    (b"", {"Content-Length": "\u00b2"}),
-    (b"", {"Transfer-Encoding": "chunked"}),
-    (b"", {"x-ms-continuationtoken": "next-page"}),
-    (b" ", {}),
-    (b"{}", {}),
+    (b"", [("Content-Length", "4")]),
+    (b"", [("Content-Length", "not-a-number")]),
+    (b"", [("Content-Length", "\u00b2")]),
+    (b"", [("Content-Length", "0"), ("Content-Length", "4")]),
+    (b"", [("Transfer-Encoding", "")]),
+    (b"", [("Transfer-Encoding", "chunked")]),
+    (b"", [("Transfer-Encoding", ""), ("Transfer-Encoding", "chunked")]),
+    (b"", [("x-ms-continuationtoken", "next-page")]),
+    (b"", [("x-ms-continuationtoken", ""), ("x-ms-continuationtoken", "next-page")]),
+    (b" ", []),
+    (b"{}", []),
 ])
 def test_malformed_http_204_timeline_response_is_rejected_with_build_and_endpoint(
     body: bytes,
-    headers: dict[str, str],
+    headers: list[tuple[str, str]],
 ) -> None:
     evals = [_build_policy_eval(1, 205)]
     builds = {205: {"id": 205, "sourceVersion": MERGE}}
