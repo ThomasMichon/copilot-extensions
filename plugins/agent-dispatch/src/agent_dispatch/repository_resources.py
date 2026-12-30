@@ -186,22 +186,26 @@ class RepositoryResourceSnapshot:
     ):
         self._execution = execution
         self._roots: dict[str, tuple[Path, str]]
+        self._preloaded_names: set[str]
         self._errors: dict[str, str]
         self._budget: float
         self._deadline: float
         active = _ACTIVE_SNAPSHOT.get() if preloaded_roots is None and budget is None else None
         if active is not None:
             self._roots = active._roots
+            self._preloaded_names = active._preloaded_names
             self._errors = active._errors
             self._budget = active._budget
             self._deadline = active._deadline
             return
         self._roots = {}
+        self._preloaded_names = set()
         if preloaded_roots:
             for name, (root, repo_class) in preloaded_roots.items():
                 try:
                     if root.is_dir():
                         self._roots[name] = (root, repo_class)
+                        self._preloaded_names.add(name)
                 except OSError:
                     pass
         self._errors = {}
@@ -211,6 +215,14 @@ class RepositoryResourceSnapshot:
     def resolved_roots(self) -> dict[str, tuple[Path, str]]:
         """Return a shallow copy of repository roots successfully resolved in this snapshot."""
         return dict(self._roots)
+
+    def newly_resolved_roots(self) -> dict[str, tuple[Path, str]]:
+        """Return only repository roots freshly resolved via registry lookup in this snapshot."""
+        return {
+            name: val
+            for name, val in self._roots.items()
+            if name not in self._preloaded_names
+        }
 
     def with_execution(self, *, execution: bool) -> RepositoryResourceSnapshot:
         """Share this operation's cache/deadline, not its admission mode."""
@@ -257,6 +269,43 @@ class RepositoryResourceSnapshot:
     def is_read_only(self, name: str) -> bool:
         self.root(name, execution=False)
         return self._roots[name][1] in {"reference", "knowledge"}
+
+
+class RepoRootCache:
+    """Short-TTL per-instance cache of resolved registered repository roots."""
+
+    def __init__(self, *, ttl_seconds: float = 30.0) -> None:
+        self._ttl = ttl_seconds
+        self._entries: dict[str, tuple[Path, str, float]] = {}
+        self._sig: tuple[int, int] | None = None
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def build_snapshot(self, pointers_path: Path, *, now: float) -> RepositoryResourceSnapshot:
+        try:
+            st = pointers_path.stat()
+            sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        if sig != self._sig:
+            self._entries.clear()
+            self._sig = sig
+        preloaded: dict[str, tuple[Path, str]] = {}
+        expired: list[str] = []
+        for name, (root, repo_class, expires_at) in self._entries.items():
+            if now < expires_at:
+                preloaded[name] = (root, repo_class)
+            else:
+                expired.append(name)
+        for name in expired:
+            self._entries.pop(name, None)
+        return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
+
+    def record_fresh(self, snapshot: RepositoryResourceSnapshot, *, now: float) -> None:
+        fresh_expires_at = now + self._ttl
+        for name, (root, repo_class) in snapshot.newly_resolved_roots().items():
+            self._entries[name] = (root, repo_class, fresh_expires_at)
 
 
 def execution_root(

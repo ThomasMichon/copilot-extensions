@@ -178,13 +178,21 @@ class TerminalStartupMixin:
             )
         # Re-stop any already-COLD suspended reservation whose bridge body is still live
         # (e.g., after an interrupted stop or host reboot skew), guarded by a coordinator
-        # cooling claim so a concurrent resume cannot race the stop.
+        # cooling claim (reconciling any already-pending cooling_token before claiming a
+        # new one) and strictly bounded with rotating probes + non-live backoff.
         try:
             cold_list = self._pool_reservations(state=SpawnState.COLD, strict=True)
         except _ReservationsUnavailable:
             cold_list = []
-        for res in cold_list:
-            if attempted >= 10:
+        cold_cursor = getattr(self, "_cold_probe_cursor", "")
+        ordered_cold = sorted(cold_list, key=lambda item: str(item.get("key") or ""))
+        rotated_cold = (
+            [r for r in ordered_cold if str(r.get("key") or "") > cold_cursor]
+            + [r for r in ordered_cold if str(r.get("key") or "") <= cold_cursor]
+        )
+        cold_probes = 0
+        for res in rotated_cold:
+            if attempted >= 10 or cold_probes >= 3:
                 break
             key = str(res.get("key") or "")
             if not key or now < self._cold_retry_after.get(key, 0.0):
@@ -199,36 +207,49 @@ class TerminalStartupMixin:
             local_sid = _parse_local_body_handle(res.get("session_handle"))
             if fleet is None and local_sid is None:
                 continue
-            is_live = False
+            existing_token = res.get("cooling_token")
+            self._cold_probe_cursor = key
+            cold_probes += 1
+            attempted += 1
+            verdict: Any = tracking.UNKNOWN
             try:
                 if fleet is not None:
-                    is_live = self.fleet_verdict_fn(*fleet) == tracking.LIVE
+                    verdict = self.fleet_verdict_fn(*fleet)
                 elif local_sid is not None:
-                    is_live = self.local_body_verdict_fn(local_sid) == tracking.LIVE
+                    verdict = self.local_body_verdict_fn(local_sid)
             except Exception:
                 log.exception("failed to probe cold reservation %s", key)
                 self._cold_retry_after[key] = now + 60.0
                 continue
-            if not is_live:
+            if isinstance(existing_token, str) and existing_token:
+                # Reconcile an already-claimed cooling operation left behind by an
+                # ambiguous stop or failed record_cold() publication.
+                cooling_token: str | None = existing_token
+            elif verdict == tracking.LIVE:
+                claimed = self._claim_cooling(res, task)
+                cooling_token = claimed if isinstance(claimed, str) else None
+                if cooling_token is None:
+                    self._cold_retry_after[key] = now + 60.0
+                    continue
+            else:
+                # Confirmed non-live (GONE or UNKNOWN) with no pending cooling guard:
+                # back off so idle cold reservations do not re-probe every cycle.
+                self._cold_retry_after[key] = now + 300.0
                 continue
-            cooling_token = self._claim_cooling(res, task)
-            if not isinstance(cooling_token, str):
-                self._cold_retry_after[key] = now + 60.0
-                continue
-            attempted += 1
-            stopped = False
-            try:
-                if fleet is not None:
-                    stopped = (
-                        self.fleet_verdict_fn(*fleet) == tracking.GONE or self.fleet_cold_fn(*fleet)
-                    )
-                elif local_sid is not None:
-                    stopped = (
-                        self.local_body_verdict_fn(local_sid) == tracking.GONE
-                        or self.local_cold_fn(local_sid)
-                    )
-            except Exception:
-                log.exception("failed to re-stop still-live cold reservation %s", key)
+            stopped = verdict == tracking.GONE
+            if not stopped:
+                try:
+                    if fleet is not None:
+                        stopped = (
+                            self.fleet_verdict_fn(*fleet) == tracking.GONE or self.fleet_cold_fn(*fleet)
+                        )
+                    elif local_sid is not None:
+                        stopped = (
+                            self.local_body_verdict_fn(local_sid) == tracking.GONE
+                            or self.local_cold_fn(local_sid)
+                        )
+                except Exception:
+                    log.exception("failed to re-stop still-live cold reservation %s", key)
             if not stopped:
                 self._retain_terminal_startup(res, task, "cold re-stop outcome unproven; guard retained")
                 self._cold_retry_after[key] = now + 60.0
@@ -244,9 +265,9 @@ class TerminalStartupMixin:
                 log.exception("failed to clear cold cooling guard %s; guard retained", key)
                 self._cold_retry_after[key] = now + 60.0
                 continue
-            self._cold_retry_after.pop(key, None)
+            self._cold_retry_after[key] = now + 300.0
             cooled += 1
-            log.info("re-stopped still-live cold body for task %s (%s)", task.get("id"), key)
+            log.info("reconciled cold body for task %s (%s)", task.get("id"), key)
         return cooled
 
     def _forget_dormant(self, key: str) -> None:

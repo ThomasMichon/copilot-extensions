@@ -109,7 +109,7 @@ def _run_dehydrate(
 ) -> dict[str, Any]:
     from . import checkout_hydration as hydration
     from . import checkout_hydration_auto as auto_hydration
-    from . import paired_cleanup, tracking
+    from . import paired_cleanup, sessions, tracking
 
     def _policy_gate(repo_name: str | None) -> str | None:
         if not automatic:
@@ -125,18 +125,26 @@ def _run_dehydrate(
         )
     harness_ledger = hydration._ledger(worktree_id, config)
     harness_record = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
-    result = hydration.dehydrate(
-        worktree_id,
-        config,
-        final_check=(lambda: _policy_gate(config.repo_name)) if automatic else None,
+    pair_claim = (
+        harness_record.pair_claim_ref
+        if (
+            paired
+            and harness_record is not None
+            and harness_record.pair_kind == "worktree"
+            and harness_record.pair_role == "harness"
+        )
+        else None
     )
-    if not paired or harness_record is None:
-        return result
-    if harness_record.pair_kind != "worktree" or harness_record.pair_role != "harness":
-        return result
-    pair_claim = harness_record.pair_claim_ref
     if pair_claim is None or not pair_claim.project or not pair_claim.worktree_id:
-        return result
+        return hydration.dehydrate(
+            worktree_id,
+            config,
+            final_check=(lambda: _policy_gate(config.repo_name)) if automatic else None,
+        )
+
+    assert harness_record is not None
+    # Validate BOTH members, policies, reciprocal pair identity, and admission plans
+    # BEFORE removing either checkout so a companion refusal never leaves a half-dehydrated pair.
     pair_config = cfg.load_project_config(pair_claim.project)
     if automatic and _policy_gate(pair_config.repo_name) is not None:
         raise hydration.HydrationRefused(
@@ -145,26 +153,53 @@ def _run_dehydrate(
         )
     sibling_ledger = hydration._ledger(pair_claim.worktree_id, pair_config)
     sibling_record = tracking.load_record(sibling_ledger)
+    sibling_back = sibling_record.pair_claim_ref
     if (
         sibling_record.pair_id != harness_record.pair_id
         or sibling_record.pair_role != "knowledge"
         or sibling_record.pair_kind != "worktree"
+        or sibling_back is None
+        or sibling_back.project != harness_record.repo
+        or sibling_back.worktree_id != harness_record.worktree_id
     ):
         raise hydration.HydrationRefused(
             "pair-mismatch",
-            f"paired companion {pair_claim.project}/{pair_claim.worktree_id} does not match {worktree_id}",
+            f"paired companion {pair_claim.project}/{pair_claim.worktree_id} does not reciprocally match {worktree_id}",
         )
-    token = paired_cleanup._admitted.set(
-        frozenset({paired_cleanup._key(harness_record), paired_cleanup._key(sibling_record)})
-    )
-    try:
+
+    def _joint_final_check() -> str | None:
+        if automatic:
+            if _policy_gate(config.repo_name) is not None or _policy_gate(pair_config.repo_name) is not None:
+                return "policy-manual"
+        if auto_hydration.entry_lease_pending(harness_ledger) or auto_hydration.entry_lease_pending(sibling_ledger):
+            return "entry-pending"
+        try:
+            fresh_harness = tracking.load_record(harness_ledger)
+            verdict = sessions.verify_worktree_active(fresh_harness, strict=True)
+            if not getattr(verdict, "probes_ok", False):
+                return "probes-unavailable"
+            if getattr(verdict, "active", False) or getattr(verdict, "mux_live", False):
+                return "live-session"
+        except Exception:
+            return "record-unreadable"
+        return None
+
+    with paired_cleanup.admit_joint_dehydration(harness_record, sibling_record):
+        # Plan both members upfront before any destructive checkout removal.
+        hydration.plan(worktree_id, config)
+        hydration.plan(pair_claim.worktree_id, pair_config)
+        # Dehydrate the knowledge companion FIRST while the harness checkout is still intact
+        # (and re-verified inactive inside _joint_final_check), then dehydrate the harness.
         pair_result = hydration.dehydrate(
             pair_claim.worktree_id,
             pair_config,
-            final_check=(lambda: _policy_gate(pair_config.repo_name)) if automatic else None,
+            final_check=_joint_final_check,
         )
-    finally:
-        paired_cleanup._admitted.reset(token)
+        result = hydration.dehydrate(
+            worktree_id,
+            config,
+            final_check=_joint_final_check,
+        )
     return {**result, "paired": pair_result}
 
 

@@ -153,15 +153,25 @@ def test_registrar_sources_refresh_reuses_repository_root_snapshot(
     assert len(rep2.combined.declarations) == 3
     assert lookups == ["demo-repo"]
 
-    # Repeated refreshes must NOT extend expiry indefinitely: past 30s triggers a fresh lookup.
+    # Repeated refreshes must NOT extend expiry indefinitely, even when a refresh crosses the deadline.
     now_box = [1000.0]
     monkeypatch.setattr("agent_dispatch.registrar_discovery.time.monotonic", lambda: now_box[0])
     sources._repo_root_cache.clear()
     lookups.clear()
     sources.refresh(emit_warnings=False)
-    now_box[0] = 1020.0
+    # Simulate discovery starting at t=1029 (valid) and finishing at t=1031 (past 1030 expiry).
+    orig_discover = __import__("agent_dispatch.registrar_discovery", fromlist=["discover_trusted"]).discover_trusted
+
+    def _crossing_discover(*args: Any, **kwargs: Any) -> Any:
+        res = orig_discover(*args, **kwargs)
+        now_box[0] = 1031.0
+        return res
+
+    monkeypatch.setattr("agent_dispatch.registrar_discovery.discover_trusted", _crossing_discover)
+    now_box[0] = 1029.0
     sources.refresh(emit_warnings=False)
     assert lookups == ["demo-repo"]
-    now_box[0] = 1031.0
+    # Next refresh at t=1031 must NOT have been renewed to 1061: it MUST perform a fresh lookup.
+    monkeypatch.setattr("agent_dispatch.registrar_discovery.discover_trusted", orig_discover)
     sources.refresh(emit_warnings=False)
     assert lookups == ["demo-repo", "demo-repo"]

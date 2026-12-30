@@ -58,6 +58,7 @@ def capabilities() -> dict[str, Any]:
         # Automatic post-exit dehydration is supported but policy-gated (default manual);
         # managed entry always hydrates before resume.
         "trigger": ["manual", "automatic-post-exit"], "automatic": True,
+        "automatic_paired_dehydrate": True,
         "automatic_policy": {"key": "checkout_dehydration.mode", "default": "manual"},
         "entry_hydration": True,
         "holds": True,

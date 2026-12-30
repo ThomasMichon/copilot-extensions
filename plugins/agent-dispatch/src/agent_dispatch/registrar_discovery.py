@@ -53,6 +53,7 @@ from .registrar_observations import (
     observe_trusted, observed_repo_directories,
 )
 from .repository_resources import (
+    RepoRootCache,
     RepositoryResourceSnapshot,
     active_repository_resource_snapshot,
     is_repository_resource,
@@ -856,47 +857,7 @@ class RegistrarSources:
         self._trusted: list[ProfileDeclaration] = []
         self._plugin_entries: dict[str, RegistrarCandidate] = {}
         self.last_report: RegistrarDiscoveryReport | None = None
-        self._repo_root_cache: dict[str, tuple[Path, str, float]] = {}
-        self._repo_root_cache_sig: tuple[int, int] | None = None
-
-    def _pointers_stat_sig(self) -> tuple[int, int] | None:
-        try:
-            st = pointers_file(self.base).stat()
-        except OSError:
-            return None
-        return (st.st_mtime_ns, st.st_size)
-
-    def _build_refresh_snapshot(self) -> RepositoryResourceSnapshot:
-        sig = self._pointers_stat_sig()
-        if sig != self._repo_root_cache_sig:
-            self._repo_root_cache.clear()
-            self._repo_root_cache_sig = sig
-        now = time.monotonic()
-        preloaded: dict[str, tuple[Path, str]] = {}
-        expired: list[str] = []
-        for name, (root, repo_class, expires_at) in self._repo_root_cache.items():
-            if now < expires_at:
-                preloaded[name] = (root, repo_class)
-            else:
-                expired.append(name)
-        for name in expired:
-            self._repo_root_cache.pop(name, None)
-        return RepositoryResourceSnapshot(execution=False, preloaded_roots=preloaded)
-
-    def _record_snapshot_roots(self, snapshot: RepositoryResourceSnapshot) -> None:
-        now = time.monotonic()
-        fresh_expires_at = now + 30.0
-        for name, (root, repo_class) in snapshot.resolved_roots().items():
-            existing = self._repo_root_cache.get(name)
-            if (
-                existing is not None
-                and existing[0] == root
-                and existing[1] == repo_class
-                and now < existing[2]
-            ):
-                # Preserve original TTL for reused preloaded entries; never extend without a lookup.
-                continue
-            self._repo_root_cache[name] = (root, repo_class, fresh_expires_at)
+        self._repo_root_cache = RepoRootCache(ttl_seconds=30.0)
 
     def configured_supervisor_cohort(self) -> ConfiguredSupervisorCohort:
         """Read configured membership, never infer it from discovered/enrolled pools."""
@@ -936,31 +897,19 @@ class RegistrarSources:
                 doctor,
             )
         if batch.suppressed:
-            log.warning(
-                "%s additional registrar finding(s) suppressed; run `%s`",
-                batch.suppressed,
-                doctor,
-            )
+            log.warning("%s additional registrar finding(s) suppressed; run `%s`", batch.suppressed, doctor)
         if batch.recovered:
-            log.info(
-                "%s registrar entry finding(s) recovered; current state is active again",
-                batch.recovered,
-            )
+            log.info("%s registrar entry finding(s) recovered; current state is active again", batch.recovered)
 
-    def refresh(
-        self, *, emit_warnings: bool = True, include_revision: bool = True,
-    ) -> RegistrarDiscoveryReport:
+    def refresh(self, *, emit_warnings: bool = True, include_revision: bool = True) -> RegistrarDiscoveryReport:
         """Refresh both tiers while retaining uncertainty only within its tier."""
-        from .registrar_registry import (
-            combine_registrar_sources,
-            scan_registrar_registry,
-        )
+        from .registrar_registry import combine_registrar_sources, scan_registrar_registry
 
         trusted_authority = ScanAuthority.COMPLETE
         trusted_error: str | None = None
         trusted_findings: list[Finding] = []
         source_observations: tuple[RegistrarSourceObservation, ...] = ()
-        snapshot = self._build_refresh_snapshot()
+        snapshot = self._repo_root_cache.build_snapshot(pointers_file(self.base), now=time.monotonic())
         with active_repository_resource_snapshot(snapshot):
             try:
                 discovery = (
@@ -974,9 +923,7 @@ class RegistrarSources:
                 trusted = self._trusted
                 trusted_authority = ScanAuthority.INDETERMINATE
                 trusted_error = str(exc)
-                trusted_findings.append(
-                    self._trusted_error_finding(exc, reason="registry-indeterminate")
-                )
+                trusted_findings.append(self._trusted_error_finding(exc, reason="registry-indeterminate"))
             except RegistrarError as exc:
                 trusted = self._trusted
                 trusted_authority = ScanAuthority.INDETERMINATE
@@ -986,18 +933,14 @@ class RegistrarSources:
                     source_observations = exc.source_observations
                     if exc.indeterminate:
                         reason = "registry-indeterminate"
-                trusted_findings.append(
-                    self._trusted_error_finding(exc, reason=reason)
-                )
+                trusted_findings.append(self._trusted_error_finding(exc, reason=reason))
             else:
                 self._trusted = list(trusted)
 
             plugins = scan_registrar_registry(
-                self.dropins,
-                previous=self._plugin_entries,
-                activation_source=self.activation_source,
+                self.dropins, previous=self._plugin_entries, activation_source=self.activation_source,
             )
-        self._record_snapshot_roots(snapshot)
+        self._repo_root_cache.record_fresh(snapshot, now=time.monotonic())
         self._plugin_entries = dict(plugins.entries)
         combined = combine_registrar_sources(trusted, plugins)
         report = RegistrarDiscoveryReport(

@@ -43,6 +43,7 @@ from .dead_letter_recovery import (
     reconcile_superseded_dead_letters,
     run_dead_letter_recovery_pass,
 )
+from .supervisor_dehydration import _SupervisorDehydrationMixin
 from .supervisor_refresh import _SupervisorRefreshMixin
 from .supervisor_rounds import _SupervisorRoundsMixin
 from .supervisor_submitted import _SupervisorSubmittedMixin
@@ -67,7 +68,9 @@ DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS = 60.0 if sys.platform == "win32" e
 DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS = 3600.0
 
 
-class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _SupervisorRoundsMixin):
+class SupervisorV2(
+    _SupervisorDehydrationMixin, _SupervisorRefreshMixin, _SupervisorSubmittedMixin, _SupervisorRoundsMixin,
+):
     """Minimal poll-and-reconcile supervisor delegating sessions to ``agent-bridge``."""
 
     def __init__(
@@ -137,12 +140,8 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._governance = governance
         self._auto_suspend_on_idle = bool(auto_suspend_on_idle)
         self._idle_suspend_grace_seconds = max(0.0, float(idle_suspend_grace_seconds))
-        self._pickup_timeout_seconds = (
-            float(pickup_timeout_seconds) if pickup_timeout_seconds is not None else None
-        )
-        self._review_timeout_seconds = (
-            float(review_timeout_seconds) if review_timeout_seconds is not None else None
-        )
+        self._pickup_timeout_seconds = float(pickup_timeout_seconds) if pickup_timeout_seconds is not None else None
+        self._review_timeout_seconds = float(review_timeout_seconds) if review_timeout_seconds is not None else None
         self._max_attempts = int(max_attempts) if max_attempts is not None else None
         self._prompt_builder = prompt_builder
         self._only_v2_managed = bool(only_v2_managed)
@@ -163,45 +162,27 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
         self._uncertain_cleanup_misses: dict[str, int] = {}
         self._ws_key_cleanup_retry_base = max(0.0, float(workspace_key_cleanup_retry_base_seconds))
         self._ws_key_cleanup_max_per_cycle = max(1, int(max_workspace_key_cleanups_per_cycle))
-        eff_ws_budget = (
-            DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS
-            if workspace_key_cleanup_budget_seconds is None
-            else float(workspace_key_cleanup_budget_seconds)
+        self._ws_key_cleanup_budget = max(
+            1.0,
+            DEFAULT_WORKSPACE_KEY_CLEANUP_BUDGET_SECONDS if workspace_key_cleanup_budget_seconds is None else float(workspace_key_cleanup_budget_seconds),
         )
-        self._ws_key_cleanup_budget = max(1.0, eff_ws_budget)
-        self._suspended_dehydrate_after_seconds = (
-            max(0.0, float(suspended_dehydrate_after_seconds))
-            if suspended_dehydrate_after_seconds is not None
-            else None
+        self._init_dehydration_state(
+            suspended_dehydrate_after_seconds=suspended_dehydrate_after_seconds,
+            max_dehydrations_per_cycle=max_dehydrations_per_cycle,
+            dehydration_cycle_budget_seconds=dehydration_cycle_budget_seconds,
         )
-        self._dehydrated_attachments: set[int] = set()
-        self._dehydrate_failures: dict[int, int] = {}
-        self._dehydrate_next_retry: dict[int, float] = {}
-        self._max_dehydrations_per_cycle = max(1, int(max_dehydrations_per_cycle))
-        self._dehydration_cycle_budget_s = max(1.0, float(dehydration_cycle_budget_seconds))
-        self._dehydrate_cursor: int = 0
-        self._dehydrate_cycle_attempts: int = 0
-        self._dehydrate_cycle_deadline: float = 0.0
         self._mono_clock: Callable[[], float] = monotonic_clock or time.monotonic
         self._ws_key_cleanup_failures: dict[str, int] = {}
         self._ws_key_cleanup_next_retry: dict[str, float] = {}
         self._ws_key_cleanup_cursor: str = ""
         self._dead_letter_recovery_cooldown_seconds = (
-            float(dead_letter_recovery_cooldown_seconds)
-            if dead_letter_recovery_cooldown_seconds is not None
-            else None
+            float(dead_letter_recovery_cooldown_seconds) if dead_letter_recovery_cooldown_seconds is not None else None
         )
-        self._max_dead_letter_recoveries = (
-            int(max_dead_letter_recoveries) if max_dead_letter_recoveries is not None else None
-        )
+        self._max_dead_letter_recoveries = int(max_dead_letter_recoveries) if max_dead_letter_recoveries is not None else None
         self._closeout_retry_cooldown_seconds = (
-            float(closeout_retry_cooldown_seconds)
-            if closeout_retry_cooldown_seconds is not None
-            else None
+            float(closeout_retry_cooldown_seconds) if closeout_retry_cooldown_seconds is not None else None
         )
-        self._max_closeout_redeliveries = (
-            int(max_closeout_redeliveries) if max_closeout_redeliveries is not None else None
-        )
+        self._max_closeout_redeliveries = int(max_closeout_redeliveries) if max_closeout_redeliveries is not None else None
         self._dead_letter_health_next_probe: float = 0.0
         self._dead_letter_health_failures: int = 0
         self._closeout_scan_cursor: str = ""
@@ -244,27 +225,6 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
             return bool(fn(worktree_id, task_id=task_id, repo=repo))  # type: ignore[call-arg]
         return bool(fn(worktree_id, task_id=task_id))
 
-    def _dehydrate_workspace_scoped(
-        self,
-        worktree_id: str,
-        *,
-        task_id: str,
-        repo: str | None,
-        timeout_budget_s: float | None = None,
-    ) -> bool:
-        if self._workspaces is None:
-            return False
-        fn = getattr(self._workspaces, "dehydrate_workspace", None)
-        if not callable(fn):
-            return False
-        params = inspect.signature(fn).parameters
-        kw: dict[str, Any] = {"task_id": task_id}
-        if "repo" in params:
-            kw["repo"] = repo
-        if "timeout_budget_s" in params and timeout_budget_s is not None:
-            kw["timeout_budget_s"] = timeout_budget_s
-        return bool(fn(worktree_id, **kw))
-
     def _release_workspace_by_key_scoped(
         self, dedup_key: str, *, task_id: str, repo: str | None, timeout_budget_s: float | None = None,
     ) -> bool:
@@ -289,25 +249,13 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
             now=ts,
         )
 
-        # 1a/1b. Drain deferred session-teardown and workspace-cleanup obligations first.
-        self._dehydrate_cycle_attempts = 0
-        self._dehydrate_cycle_deadline = self._mono_clock() + self._dehydration_cycle_budget_s
+        self._begin_dehydration_cycle()
         self._drain_deferred_cleanups(ts=ts, report=report)
-
-        # 2. Reconcile active attachments in scope BEFORE expiring leases so a still-live
-        # bridge session surviving a supervisor pause is adopted rather than duplicated.
         active_attachments = self._store.list_active_attachments(
-            repo=self._repo,
-            target=self._scope_target,
-            machine=self._machine,
-            labels=self._labels,
-            reject_labels=self._reject_labels,
-            allow_owner=self._supervisor_id,
+            repo=self._repo, target=self._scope_target, machine=self._machine,
+            labels=self._labels, reject_labels=self._reject_labels, allow_owner=self._supervisor_id,
         )
-        # Rotate past the last dehydration cursor so bounded per-cycle dehydration advances fairly.
-        after_cursor = [att for att in active_attachments if att.id > self._dehydrate_cursor]
-        before_cursor = [att for att in active_attachments if att.id <= self._dehydrate_cursor]
-        for att in after_cursor + before_cursor:
+        for att in self._order_attachments_for_dehydration(active_attachments):
             task = self._store.get_task(att.task_id)
             if task is None:
                 if att.worktree_id is not None:
@@ -374,12 +322,7 @@ class SupervisorV2(_SupervisorRefreshMixin, _SupervisorSubmittedMixin, _Supervis
                 ):
                     continue
                 self._reconcile_suspended_attachment(
-                    task,
-                    att.id,
-                    att.bridge_session_id,
-                    worktree_id=att.worktree_id,
-                    ts=ts,
-                    report=report,
+                    task, att.id, att.bridge_session_id, worktree_id=att.worktree_id, ts=ts, report=report,
                 )
                 continue
 

@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import get_args
+from typing import cast, get_args
 
 import yaml
 
@@ -74,7 +74,7 @@ def _json_value(
     raise TypeError(f"Record contains a non-JSON value: {type(value).__name__}")
 
 
-def _validate_head_ledger(data: dict) -> None:
+def _validate_head_ledger(data: dict[str, object]) -> None:
     if "head_transitions" not in data:
         return
     transitions = data["head_transitions"]
@@ -252,7 +252,7 @@ def read_exact_record(worktree_id: str, *, include_workspace: bool = False) -> d
                     {"ordinal": handoff.ordinal} for handoff in record.pending_handoffs
                 ],
             }
-        return json.loads(json.dumps(_json_value(worktree), allow_nan=False))
+        return cast("dict[str, object]", json.loads(json.dumps(_json_value(worktree), allow_nan=False)))
     except RecordReadError:
         raise
     except (yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
@@ -301,7 +301,12 @@ def read_workspace_record(cwd: str) -> dict[str, object]:
         if len(matches) != 1:
             raise RecordReadError("workspace-ambiguous", "Checkout has multiple records in this project")
         worktree = read_exact_record(matches[0], include_workspace=True)
-        if worktree["repo"] != project or Path(worktree["path"]).resolve(strict=True) != root:
+        wt_path = worktree.get("path")
+        if (
+            worktree.get("repo") != project
+            or not isinstance(wt_path, str)
+            or Path(wt_path).resolve(strict=True) != root
+        ):
             raise RecordReadError("workspace-mismatch", "Recorded checkout does not match initialization")
         context["worktree"] = worktree
         return context
