@@ -67,8 +67,30 @@ for ARGUMENT in "$@"; do
             --format) EXPECT_FORMAT=1; continue ;;
             --format=json|--format=jsonl) JSON_OUTPUT=1; continue ;;
             --format=*) continue ;;
-            --e|--en|--ens|--ensu|--ensur|--ensure) ENSURE_OPT_IN=1; continue ;;
-            --n|--no|--no-|--no-e|--no-en|--no-ens|--no-ensu|--no-ensur|--no-ensure) ENSURE_OPT_OUT=1; continue ;;
+            --e|--en|--ens|--ensu|--ensur|--ensure)
+                if [[ -z "$VERB" ]]; then
+                    ENSURE_OPT_IN=1
+                elif [[ "$ARGUMENT" != --e ]]; then
+                    case "$VERB" in
+                        status|inspect|list|show|potential-targets|targets|sessions|result)
+                            ENSURE_OPT_IN=1
+                            ;;
+                    esac
+                fi
+                continue
+                ;;
+            --n|--no|--no-|--no-e|--no-en|--no-ens|--no-ensu|--no-ensur|--no-ensure)
+                if [[ -z "$VERB" ]]; then
+                    ENSURE_OPT_OUT=1
+                elif [[ "$ARGUMENT" != --n && "$ARGUMENT" != --no && "$ARGUMENT" != --no- ]]; then
+                    case "$VERB" in
+                        status|inspect|list|show|potential-targets|targets|sessions|result)
+                            ENSURE_OPT_OUT=1
+                            ;;
+                    esac
+                fi
+                continue
+                ;;
             --stream) HAS_STREAM=1; continue ;;
             --reconcile) HAS_RECONCILE=1; continue ;;
             -*) continue ;;

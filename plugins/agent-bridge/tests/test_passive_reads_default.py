@@ -545,6 +545,22 @@ def test_shipped_runtime_gate_never_provisions_on_passive_reads_and_emits_json(
         assert "LEAK=unset" in two_calls.stdout
         assert "PUBLICATION_SPY" in two_calls.stderr
 
+    # Post-verb --e on `resume` abbreviates `--effort`, NOT `--ensure`: must NOT exit 2.
+    calls.write_text("", encoding="utf-8")
+    resume_effort = subprocess.run(
+        [*base_cmd, "--no-ensure", "resume", "sess-1", "--e", "high"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        **no_window_kwargs(),
+    )
+    assert resume_effort.returncode == 1, resume_effort.stdout + resume_effort.stderr
+    assert not installer_marker.exists()
+    assert "mutually exclusive" not in resume_effort.stderr
+
     # Active lifecycle opt-out (--no-ensure service start) exits 2 before runtime lookup.
     bad_lifecycle = subprocess.run(
         [*base_cmd, "--no-ensure", "service", "start"],

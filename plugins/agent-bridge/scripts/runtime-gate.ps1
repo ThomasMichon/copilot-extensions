@@ -83,10 +83,22 @@ foreach ($argument in $forwardArgs) {
         } elseif ($argument -clike '--format=*') {
             continue
         } elseif ($argument -cin @('--e', '--en', '--ens', '--ensu', '--ensur', '--ensure')) {
-            $ensureOptIn = $true
+            if (-not $verb) {
+                $ensureOptIn = $true
+            } elseif ($argument -cne '--e' -and ($verb -cin @(
+                'status', 'inspect', 'list', 'show', 'potential-targets', 'targets', 'sessions', 'result'
+            ))) {
+                $ensureOptIn = $true
+            }
             continue
         } elseif ($argument -cin @('--n', '--no', '--no-', '--no-e', '--no-en', '--no-ens', '--no-ensu', '--no-ensur', '--no-ensure')) {
-            $ensureOptOut = $true
+            if (-not $verb) {
+                $ensureOptOut = $true
+            } elseif ($argument -cnotin @('--n', '--no', '--no-') -and ($verb -cin @(
+                'status', 'inspect', 'list', 'show', 'potential-targets', 'targets', 'sessions', 'result'
+            ))) {
+                $ensureOptOut = $true
+            }
             continue
         } elseif ($argument -ceq '--stream') {
             $hasStream = $true
