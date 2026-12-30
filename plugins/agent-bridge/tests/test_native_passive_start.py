@@ -1,0 +1,50 @@
+"""The selected Bridge start handles staging before any application writer."""
+
+from __future__ import annotations
+
+import sys
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from zdd.native_passive import SelectedService
+from zdd.native_passive_unit import NativePreparationError
+
+from agent_bridge import __version__, native_passive_start, service_start_cli
+from agent_bridge.install_paths import systemd_unit_name
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_staged_bridge_unit_never_constructs_ordinary_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool,
+) -> None:
+    (tmp_path / ".native-passive").mkdir(mode=0o700)
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        native_passive_start, "_selected_launcher", lambda _home: (tmp_path, tmp_path / "bridge"),
+    )
+    prepare = Mock(
+        return_value=True, side_effect=NativePreparationError("fixture refusal") if refusal else None,
+    )
+    monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
+    create_app = Mock(side_effect=AssertionError("preparation must never open the application"))
+    monkeypatch.setattr("agent_bridge.app.create_app", create_app)
+    service_start_cli._run_start(Namespace())
+    create_app.assert_not_called()
+    prepare.assert_called_once_with(SelectedService(
+        tmp_path, tmp_path, systemd_unit_name(tmp_path), __version__,
+    ))
+
+
+def test_no_staging_does_not_read_selected_native_definition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
+    read = Mock(side_effect=AssertionError("ordinary startup must not need a native observer"))
+    monkeypatch.setattr(native_passive_start, "_selected_launcher", read)
+    assert native_passive_start.run_if_pending() is False
+    read.assert_not_called()

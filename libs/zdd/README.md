@@ -776,6 +776,23 @@ strict publication and local-state rechecks, thread ownership and fence scope.
 This component does not enable automatic retirement or complete an application's
 capture/handoff contract.
 
+### `zdd.native_passive` -- selected Linux service preparation
+
+The scoped Bridge and Dispatch startup entrypoints can divert an explicitly
+requested selected-unit invocation into standby preparation before opening an
+application writer. The preparation owner must already hold the same
+installation's cutover lock and supply validated unit-definition and native start
+operations. The native peer proves its PID, birth, invocation, cgroup and
+reserved loopback listener over the existing authenticated Unix channel. Neither
+the incumbent publication nor the application database is changed.
+
+The finite preparation closes its own listener and ends before producing a
+settled receipt. It is not application readiness, activation authority, or a
+replacement for the cutover orchestrator's publication and rollback. Ordinary
+startup without a request is unchanged. An uncertain start retains the request
+and refuses replay or ordinary startup; a restarted unit cannot consume the
+same request again. The owner must resolve retained evidence before a retry.
+
 ### `zdd.diagnostics` -- daemon-health audit + repair
 
 Diagnostic apply validates canonical guards through `CutoverLock.borrow()`

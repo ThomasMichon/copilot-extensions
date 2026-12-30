@@ -227,6 +227,11 @@ def _run_start(
     required_runtime_environment: tuple[str, ...] | None = None,
     logging_initializer: Callable[[], None] | None = None,
 ) -> None:
+    if sys.platform == "linux":
+        from .native_passive_start import run_if_pending
+
+        if run_if_pending():
+            return
     from .app import create_app
     from .config import (
         config_dir,
