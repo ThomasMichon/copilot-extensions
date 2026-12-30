@@ -14,6 +14,7 @@ assert that boundary as real code/dependency edges (not the mere English word
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 import sys
 from pathlib import Path
 
@@ -28,7 +29,7 @@ _PLUGIN_RUNTIME_PREFIXES = ("agent_worktrees", "agent_bridge", "agent_codespaces
                             "agent_ssh", "agent_machines", "plugins")
 
 def _imported_roots(source: str) -> set[str]:
-    roots = set()
+    roots: set[str] = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             roots.update(alias.name.split(".")[0] for alias in node.names)
@@ -41,7 +42,7 @@ def _worktree_manager_pkg_dir() -> Path:
     return Path(worktree_manager.__file__).resolve().parent
 
 
-def _plugin_runtime_sources(plugins_dir: Path):
+def _plugin_runtime_sources(plugins_dir: Path) -> Iterator[Path]:
     for plugin in plugins_dir.iterdir():
         if not plugin.is_dir():
             continue
@@ -54,11 +55,11 @@ def _plugin_runtime_sources(plugins_dir: Path):
                 for py in child.rglob("*.py"):
                     # The generated toolkit owns a private Manager source copy,
                     # not a dependency on the standalone installed application.
-                    if not py.is_relative_to(plugin / "scripts" / "_runtime_admission"):
+                    if not py.is_relative_to(plugin / "_runtime_admission"):
                         yield py
 
 
-def test_worktree_manager_imports_no_plugin_code_statically():
+def test_worktree_manager_imports_no_plugin_code_statically() -> None:
     pkg = _worktree_manager_pkg_dir()
     offenders = []
     for py in pkg.rglob("*.py"):
@@ -67,7 +68,7 @@ def test_worktree_manager_imports_no_plugin_code_statically():
     assert not offenders, f"worktree-manager imports plugin code in: {offenders}"
 
 
-def test_loading_the_catalog_pulls_in_no_plugin_runtime():
+def test_loading_the_catalog_pulls_in_no_plugin_runtime() -> None:
     # Fresh: nothing plugin-side should be imported by exercising the model.
     before = set(sys.modules)
     load_catalog()
@@ -85,7 +86,7 @@ def test_loading_the_catalog_pulls_in_no_plugin_runtime():
     assert not leaked, f"loading the catalog imported plugin runtime modules: {leaked}"
 
 
-def test_no_plugin_imports_the_worktree_manager():
+def test_no_plugin_imports_the_worktree_manager() -> None:
     """No plugin's Python code imports the Worktree Manager (only meaningful inside a
     checkout that ships the plugins)."""
     root = find_repo_root(__file__)
@@ -98,11 +99,12 @@ def test_no_plugin_imports_the_worktree_manager():
     assert not offenders, f"plugins import the worktree-manager (dependency edge!): {offenders}"
 
 
-def test_runtime_scan_retains_production_edges_not_test_harness_imports(tmp_path):
+def test_runtime_scan_retains_production_edges_not_test_harness_imports(tmp_path: Path) -> None:
     plugin = tmp_path / "plugins" / "example"
     (plugin / "src").mkdir(parents=True)
     scripts = plugin / "scripts"
-    toolkit = scripts / "_runtime_admission" / "worktree-manager" / "src"
+    scripts.mkdir()
+    toolkit = scripts.parent / "_runtime_admission" / "worktree-manager" / "src"
     toolkit.mkdir(parents=True)
     (plugin / "tests" / "fixtures").mkdir(parents=True)
     runtime = plugin / "src" / "runtime.py"
@@ -118,7 +120,7 @@ def test_runtime_scan_retains_production_edges_not_test_harness_imports(tmp_path
     assert all("worktree_manager" in _imported_roots(path.read_text("utf-8")) for path in sources)
 
 
-def test_static_import_scan_distinguishes_process_programs_from_dependency_edges():
+def test_static_import_scan_distinguishes_process_programs_from_dependency_edges() -> None:
     source = (
         'program = """\nfrom agent_worktrees import cli\nimport worktree_manager\n"""\n'
         "# from agent_bridge import cli\n"
@@ -130,7 +132,7 @@ def test_static_import_scan_distinguishes_process_programs_from_dependency_edges
     assert _imported_roots(source) == {"os", "agent_dispatch", "agent_worktrees", "worktree_manager"}
 
 
-def test_no_plugin_declares_the_worktree_manager_as_a_dependency():
+def test_no_plugin_declares_the_worktree_manager_as_a_dependency() -> None:
     root = find_repo_root(__file__)
     assert root is not None, "test checkout not found"
     plugins_dir = root / "plugins"
@@ -143,7 +145,7 @@ def test_no_plugin_declares_the_worktree_manager_as_a_dependency():
     assert not offenders, f"plugins declare a dependency on the worktree-manager: {offenders}"
 
 
-def test_worktree_manager_stays_out_of_the_plugin_pipe():
+def test_worktree_manager_stays_out_of_the_plugin_pipe() -> None:
     """The Worktree Manager is delivered outside the plugin pipe: it is not a plugin
     (no plugin.json) and is not listed in the marketplace."""
     root = find_repo_root(__file__)
