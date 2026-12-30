@@ -1157,7 +1157,13 @@ def test_github_runner_mints_scoped_token_once_and_reuses_direct_gh(
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
     monkeypatch.setenv("GITHUB_TOKEN", "ambient-gh-tok")
     monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "ambient-ghe-tok")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "ambient-ghe2-tok")
     monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "ambient-verify-tok")
+    monkeypatch.setenv("GH_HTTP_UNIX_SOCKET", "/tmp/evil.sock")
+    monkeypatch.setenv("GH_REPO", "other/repo")
+    monkeypatch.setenv("GH_DEBUG", "api")
+    monkeypatch.setenv("GH_FORCE_TTY", "1")
+    monkeypatch.setenv("AGENT_WORKTREES_IDENTITY_VAULT_SECRET", "vault-secret")
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
         seen.append((list(cmd), dict(kwargs["env"])))
@@ -1180,9 +1186,13 @@ def test_github_runner_mints_scoped_token_once_and_reuses_direct_gh(
         assert env["GH_TOKEN"] == "ghp_scopedtoken123456"
         assert env["GH_HOST"] == "github.com"
         assert env["GH_PROMPT_DISABLED"] == "1"
-        assert "GITHUB_TOKEN" not in env
-        assert "GITHUB_ENTERPRISE_TOKEN" not in env
-        assert "ARTIFACT_VERIFY_TOKEN" not in env
+        assert env["GH_PAGER"] == "cat"
+        for blocked in (
+            "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "ARTIFACT_VERIFY_TOKEN", "GH_HTTP_UNIX_SOCKET", "GH_REPO",
+            "GH_DEBUG", "GH_FORCE_TTY", "AGENT_WORKTREES_IDENTITY_VAULT_SECRET",
+        ):
+            assert blocked not in env
     err = runner(["api", "fail"])
     assert err.returncode == 1
     assert "ghp_scopedtoken123456" not in err.stderr

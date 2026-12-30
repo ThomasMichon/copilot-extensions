@@ -462,14 +462,19 @@ _UNAVAILABLE_GH_MARKERS = (
 )
 
 
+_STRIP_GH_ENV = frozenset(
+    "ARTIFACT_VERIFY_TOKEN GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN "
+    "GH_HOST GH_REPO GH_DEBUG GH_FORCE_TTY GH_HTTP_UNIX_SOCKET".split()
+)
+
+
 def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
     lock, resolved, direct = threading.Lock(), [False], ["", ""]
     scoped = len(command) >= 6 and command[-5:-2] == ["repos", "gh", "--require-account"] and command[-1] == "--"
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     def _chk(res: subprocess.CompletedProcess[Any], *, binary: bool) -> None:
-        streams = [res.stderr, *([res.stdout[:8192] if binary else res.stdout] if res.returncode else [])]
-        for s in streams:
+        for s in (res.stderr, *([res.stdout[:8192] if binary else res.stdout] if res.returncode else [])):
             low = s.lower()
             if any((m.encode("ascii") if isinstance(low, bytes) else m) in low for m in _UNAVAILABLE_GH_MARKERS):
                 raise ReleaseInputsUnavailable("Repository-scoped GitHub authentication is unavailable")
@@ -490,14 +495,13 @@ def _github_runner(command: list[str]) -> discovery.ReleaseRunner:
                         if 1 <= len(t) <= 512 and not any(c.isspace() or ord(c) < 32 for c in t):
                             direct[0], direct[1] = gh, t
                     resolved[0] = True
-        env = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
         tok = direct[1]
         if tok:
-            for k in ("GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
-                env.pop(k, None)
-            env.update(GH_TOKEN=tok, GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+            env = {k: v for k, v in os.environ.items() if k.upper() not in _STRIP_GH_ENV and not k.upper().startswith("AGENT_WORKTREES_IDENTITY_VAULT_")}
+            env.update(GH_TOKEN=tok, GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_PAGER="cat")
             cmd = [direct[0], *argv]
         else:
+            env = {k: v for k, v in os.environ.items() if k != "ARTIFACT_VERIFY_TOKEN"}
             cmd = [*command, *argv]
         try:
             res = subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)

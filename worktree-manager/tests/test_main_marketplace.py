@@ -461,7 +461,7 @@ def test_footprint_migration_receiver_refreshes_promoted_overlays_post_switch(
     assert skip == {"status": "skipped", "reason": "launcher-missing", "side": "new"}
 
 
-def test_sync_main_marketplace_fsyncs_boundaries_only_not_every_tree_file(
+def test_sync_main_marketplace_skips_unchanged_and_durably_writes_changed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
@@ -471,59 +471,25 @@ def test_sync_main_marketplace_fsyncs_boundaries_only_not_every_tree_file(
         ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
     )
 
-    recorded: list[tuple[str, bool]] = []
+    written: list[str] = []
     real_write = main_marketplace._write_atomic
 
     def traced_write(
         path: Path, data: bytes, *, executable: bool = False,
-        deadline: float | None = None, fsync: bool = True,
+        deadline: float | None = None,
     ) -> None:
-        recorded.append((path.name, fsync))
-        real_write(path, data, executable=executable, deadline=deadline, fsync=fsync)
+        written.append(path.name)
+        real_write(path, data, executable=executable, deadline=deadline)
 
     monkeypatch.setattr(main_marketplace, "_write_atomic", traced_write)
     main_marketplace.sync_main_marketplace(
         ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
     )
-    boundary = {main_marketplace.IN_PROGRESS_MARKER_NAME, main_marketplace.MAIN_MARKETPLACE_STATE_NAME}
-    assert any(name == main_marketplace.IN_PROGRESS_MARKER_NAME and flag for name, flag in recorded)
-    assert any(name == main_marketplace.MAIN_MARKETPLACE_STATE_NAME and flag for name, flag in recorded)
-    tree_writes = [(name, flag) for name, flag in recorded if name not in boundary]
-    assert tree_writes and all(flag is False for _name, flag in tree_writes)
-
-
-def test_sync_main_marketplace_repairs_non_durable_mirror_after_reboot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
-    suite_root = tmp_path / "suite"
-    selection = RuntimeSource("main", repo="https://example.invalid/repo.git")
-    boot = ["windows:11111111-1111-1111-1111-111111111111"]
-    monkeypatch.setattr(os, "sync", None, raising=False)
-    monkeypatch.setattr(main_marketplace, "_kernel_boot_id", lambda: boot[0])
-
-    main_marketplace.sync_main_marketplace(
-        ResolvedSource(selection, repo, c1, t1, c1, c1), suite_root=suite_root,
-    )
-    target = main_marketplace.sync_main_marketplace(
-        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
-    )
-    state = json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))
-    assert state["boot_id"] == boot[0]
-
-    # Simulate an un-flushed plugin file lost across a crash/reboot.
-    plugin_file = next((target / "plugins").rglob("*.json"))
-    expected = plugin_file.read_bytes()
-    plugin_file.write_bytes(b"corrupted-after-crash")
-
-    # Same boot trusts the fast-path receipt; a new boot invalidates it and repairs the tree.
-    boot[0] = "windows:22222222-2222-2222-2222-222222222222"
-    main_marketplace.sync_main_marketplace(
-        ResolvedSource(selection, repo, c2, t2, c2, c2), suite_root=suite_root,
-    )
-    assert plugin_file.read_bytes() == expected
-    repaired_state = json.loads((suite_root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME).read_text(encoding="utf-8"))
-    assert repaired_state["boot_id"] == boot[0]
+    assert main_marketplace.IN_PROGRESS_MARKER_NAME in written
+    assert main_marketplace.MAIN_MARKETPLACE_STATE_NAME in written
+    # Unchanged files (like marketplace.json) are skipped without rewriting.
+    assert "marketplace.json" not in written
+    assert "release-pipeline-state.json" in written
 
 
 
