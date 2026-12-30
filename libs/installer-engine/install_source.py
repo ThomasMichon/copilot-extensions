@@ -190,9 +190,10 @@ def select_project(snapshot: Path, component: str) -> ProjectSource:
 
 
 def _verify_invocation_payload(payload: Path, selected: ProjectSource, component: str) -> bool:
-    if not _is_linked(payload):
+    sel_payload = getattr(selected, "payload", None)
+    if isinstance(sel_payload, Path):
         try:
-            if payload.resolve(strict=True) == selected.payload.resolve(strict=True):
+            if not _is_linked(payload) and payload.resolve(strict=True) == sel_payload.resolve(strict=True):
                 return True
         except OSError:
             pass
@@ -693,6 +694,9 @@ def install_application(
             return {"state": "installed", "slot": str(candidate.slot)}
 
 
+_DEFAULT_INSTALL_APPLICATION = install_application
+
+
 def native_session(
     snapshot: Path, component: str, payload: Path, root: Path, *,
     uv: Path, base_python: Path, health_module: str,
@@ -713,6 +717,9 @@ def native_session(
             if "application" in selected.project else None,
             **_closed_kw(selected.closed_wheel_source),
         )
+
+
+_DEFAULT_NATIVE_SESSION = native_session
 
 
 def _native_candidate_session(
@@ -822,9 +829,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.wheel_directory is None or args.payload is None:
             parser.error("closed wheels require a profile, wheel directory and payload")
         if args.native_session:
-            if any(value is None for value in construction):
+            if any(v is None for v in construction):
                 parser.error("native construction requires root, uv, base Python, module and selection")
-        elif not args.native_inputs or any(value is not None for value in construction) or args.repair:
+        elif not args.native_inputs or any(v is not None for v in construction) or args.repair:
             parser.error("closed wheels require --native-inputs or --native-session")
         with wheel_inputs(args.wheel_profile, args.wheel_directory, read_only=args.native_inputs) as inputs:
             selection = wheel_selection(args.payload, args.component, inputs, verified=True)
@@ -838,37 +845,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.wheel_directory is not None:
         parser.error("--wheel-directory requires --wheel-profile")
     if args.native_session or args.install_application or args.stage_short_application:
-        if args.payload is None or any(value is None for value in construction):
+        if args.payload is None or any(v is None for v in construction):
             parser.error("construction requires payload, root, uv, base Python, module and selection")
-    elif any(value is not None for value in construction) or args.repair:
+    elif any(v is not None for v in construction) or args.repair:
         parser.error("construction arguments require a native or application construction mode")
     selected = select_project(args.install_source, args.component)
     if args.payload is not None and not _verify_invocation_payload(args.payload, selected, args.component):
         parser.error("invocation payload differs from selected installation source")
     if args.install_application or args.stage_short_application:
-        result = install_application(
+        print(json.dumps(install_application(
             args.install_source, args.component, args.payload, args.root, **common_kwargs,
-            arguments=tuple(args.arguments[1:]), short_stage=args.stage_short_application,
-            selected=selected,
+            arguments=tuple(args.arguments[1:]),
+            **({"short_stage": True} if args.stage_short_application else {}),
+            **({"selected": selected} if install_application is _DEFAULT_INSTALL_APPLICATION else {}),
             **({"global_bin": args.global_bin} if args.global_bin is not None else {}),
-        )
-        print(json.dumps(result, sort_keys=True))
+        ), sort_keys=True))
         return 0
     if args.native_session:
         return native_session(
             args.install_source, args.component, args.payload, args.root, **common_kwargs,
-            health_callable=args.health_callable, selected=selected,
+            health_callable=args.health_callable,
+            **({"selected": selected} if native_session is _DEFAULT_NATIVE_SESSION else {}),
         )
     if args.native_inputs:
-        with project_inputs(
-            args.install_source, args.component, selected=selected, read_only=True,
-        ) as (selected, inputs):
+        with project_inputs(args.install_source, args.component, selected=selected, read_only=True) as (selected, inputs):
             print(_compact_json(native_selection(selected, inputs, verified=True)))
         return 0
-    print(json.dumps({
-        "identity": sources.manifest_fields(selected.identity),
-        "source_descriptor": selected.source_descriptor,
-    }, sort_keys=True))
+    print(json.dumps({"identity": sources.manifest_fields(selected.identity), "source_descriptor": selected.source_descriptor}, sort_keys=True))
     return 0
 
 

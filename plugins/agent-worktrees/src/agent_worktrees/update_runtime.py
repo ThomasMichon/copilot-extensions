@@ -705,7 +705,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
                 assert step.project_root is not None
                 from . import _update_parallel
 
-                with _update_parallel.phase_heartbeat(f"validating {step.name}", emit=output.info):
+                with _update_parallel.phase_heartbeat(f"validating {step.name}"):
                     step.source.validate(step.name, step.payload, step.environment)
                     if step.source.application is not None:
                         step.source.application.validate(step.payload, step.runtime_root, step.environment, profile_owner=step.profile_owner)

@@ -886,3 +886,70 @@ def test_prepared_application_current_step_avoids_duplicate_deployed_version_pro
     assert step.status == "SKIPPED (current)"
     assert probe_calls == 1
 
+
+def test_phase_heartbeat_emits_during_locked_probe_and_stops_on_teardown() -> None:
+    import io
+    import sys
+    import time
+    from agent_worktrees import _preflight_inprocess, _update_parallel
+
+    captured = io.StringIO()
+    redirected = io.StringIO()
+    orig_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        with _update_parallel.phase_heartbeat("runtime_preflight", interval_s=0.03):
+            with _preflight_inprocess._INPROCESS_LOCK:
+                sys.stdout = redirected
+                try:
+                    time.sleep(0.11)
+                finally:
+                    sys.stdout = captured
+        count_after_exit = len(captured.getvalue().splitlines())
+        time.sleep(0.08)
+    finally:
+        sys.stdout = orig_stdout
+    assert count_after_exit >= 2
+    assert len(captured.getvalue().splitlines()) == count_after_exit
+    assert redirected.getvalue() == ""
+
+
+def test_application_profile_probe_cancels_promptly_under_parallel_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import json
+    import time
+    from agent_worktrees import _update_parallel, update_runtime_target
+
+    owner = tmp_path / "owner"
+    (owner / "scripts").mkdir(parents=True)
+    planner = owner / "scripts" / "planner.py"
+    planner.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    (owner / "runtime-source-target.json").write_text(
+        json.dumps({"schema": "copilot-extensions.runtime-source-target-provider", "version": 1, "planner": "scripts/planner.py"}),
+        encoding="utf-8",
+    )
+    started = threading.Event()
+    real_run = _update_parallel.run_cancellable_subprocess
+
+    def _observed(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(_update_parallel, "run_cancellable_subprocess", _observed)
+
+    def _interrupt(_fs: Any) -> Any:
+        assert started.wait(timeout=5.0)
+        raise KeyboardInterrupt("Ctrl-C during profile probe")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_update_parallel, "as_completed", _interrupt)
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        _update_parallel.run_parallel_tasks([
+            lambda: update_runtime_target.application_profile("agent-containers", owner, tmp_path / "rt-a", {}),
+            lambda: update_runtime_target.application_profile("agent-containers", owner, tmp_path / "rt-b", {}),
+        ], max_workers=2)
+    assert time.monotonic() - t0 < 8.0
+
+

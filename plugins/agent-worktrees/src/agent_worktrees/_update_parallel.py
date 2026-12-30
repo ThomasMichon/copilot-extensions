@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import contextvars
 import os
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, TypeVar
@@ -201,28 +202,43 @@ def reconcile_max_workers() -> int:
     return config_acquisition.parse_update_parallelism(raw)
 
 
+def _capture_heartbeat_sink() -> Callable[[str], None]:
+    """Capture a non-redirected progress sink before starting the heartbeat thread."""
+    from . import output
+
+    output._load_human_adapter()
+    operation = output.current_operation()
+    if operation is not None:
+        return operation.progress
+    stream = sys.stdout
+
+    def _write(message: str) -> None:
+        stream.write(message + "\n")
+        stream.flush()
+
+    return _write
+
+
 @contextmanager
 def phase_heartbeat(
-    label: str, *, emit: Callable[[str], None], interval_s: float = 15.0,
+    label: str, *, emit: Callable[[str], None] | None = None, interval_s: float = 15.0,
 ) -> Iterator[None]:
-    """Emit periodic progress lines in the caller's context for log-liveness bounds."""
+    """Emit periodic progress lines without blocking on probe locks or emitting after exit."""
     if interval_s <= 0:
         yield
         return
-    from . import _preflight_inprocess
-
+    sink = emit if emit is not None else _capture_heartbeat_sink()
     stop = threading.Event()
     started = time.monotonic()
     ctx = contextvars.copy_context()
 
     def _beat() -> None:
         while not stop.wait(interval_s):
+            if stop.is_set():
+                return
             elapsed = time.monotonic() - started
             try:
-                # Serialize with in-process preflight probes so heartbeat writes
-                # never land inside a temporarily redirected stdout buffer.
-                with _preflight_inprocess._INPROCESS_LOCK:
-                    emit(f"{label}: still working ({elapsed:.0f}s elapsed)")
+                sink(f"{label}: still working ({elapsed:.0f}s elapsed)")
             except Exception:
                 pass
 
@@ -234,7 +250,7 @@ def phase_heartbeat(
         yield
     finally:
         stop.set()
-        thread.join(timeout=1.0)
+        thread.join(timeout=5.0)
 
 
 def run_parallel_tasks(
