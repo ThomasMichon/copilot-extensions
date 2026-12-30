@@ -412,6 +412,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
         "sys.stderr.write('Download quoted https://example.com/d?token=\"quoted-secret\"\\n')\n"
         "sys.stderr.write('Download dquoted \"https://example.com/d?token=\"dquoted-secret\"\"\\n')\n"
         "sys.stderr.write(\"Download squoted 'https://example.com/d?token='squoted-secret''\\n\")\n"
+        "sys.stderr.write('Download spaced \"https://example.com/a?token=synthetic sensitive-suffix\"\\n')\n"
+        "sys.stderr.write('Download bslash https://example.com/artifact,path=C:\\\\Users\\\\Example\\\\private\\\\slot\\n')\n"
         "sys.stderr.write('Authorization:\\nAuthorization:\\nmultiline-secret\\n')\n"
         "sys.stderr.write('Bea' + 'rer \\x1b[31mansi-secret\\x1b[0m\\n')\n"
         "sys.stderr.write('RuntimeError: {\"url\":\"https://example.com/a\",\"path\":\"/operator-private/slot\"}\\n')\n"
@@ -488,6 +490,8 @@ def test_reconcile_native_exit_without_receipt_preserves_terminal_phase_and_safe
     assert "quoted-secret" not in diagnostic
     assert "dquoted-secret" not in diagnostic
     assert "squoted-secret" not in diagnostic
+    assert "sensitive-suffix" not in diagnostic
+    assert "artifact" not in diagnostic
     assert "multiline-secret" not in diagnostic
     assert "ansi-secret" not in diagnostic
     assert '"url"' not in diagnostic

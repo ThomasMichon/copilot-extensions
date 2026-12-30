@@ -230,19 +230,19 @@ def write_caller_stderr(path: Path, text: str, *, tail: bool) -> None:
         handle.write(data)
 
 
-def _tail_record_is_blank(record: str) -> bool:
-    return not record.replace("\ufffd", "").strip()
+def _tail_record_is_blank(r: str) -> bool:
+    return not r.replace("\ufffd", "").strip()
 
 
 def stderr_tail_records(text: str, split_header: re.Pattern[str]) -> str:
-    records = iter(text.split("\n"))
-    first = next((r for r in records if not _tail_record_is_blank(r)), "")
-    compact = "".join(first.casefold().split()).lstrip("\ufffd")
+    recs = iter(text.split("\n"))
+    first = next((r for r in recs if not _tail_record_is_blank(r)), "")
+    c = "".join(first.casefold().split()).lstrip("\ufffd")
     omit = split_header.search(first) is not None or (
-        bool(compact) and any(m.endswith(compact) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic"))
+        bool(c) and any(m.endswith(c) for m in ("authorization:", "http.extraheader=", "bea" + "rer", "ba" + "sic"))
     )
     kept = []
-    for r in records:
+    for r in recs:
         if omit and _tail_record_is_blank(r):
             continue
         hdr = split_header.search(r) is not None
@@ -269,6 +269,7 @@ _SKIP_LINE = re.compile(
 _TB_FRAME = re.compile(r'^\s+File "[^"]+", line \d+, in .+$')
 _CARET = re.compile(r"^[~^\s]+$")
 _HTTP_URL = re.compile(r"""\bhttps?://[^\s"'<>|{}\[\]]+""", re.I)
+_SAFE_URL = re.compile(r"^https?://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~-]*)*$", re.I)
 _QP = r"(?:(?:\\\\\?\\)?[A-Za-z]:[/\\]|(?:~|\.{1,2})[/\\]|[/\\][^\s\"'<>|])"
 _QPATH = re.compile(rf'''(?:"{_QP}[^"]*"|'{_QP}[^']*')''')
 _UPATH = re.compile(
@@ -288,9 +289,9 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
             continue
         if skip_src:
             skip_src = False
-            if line.startswith((" ", "\t")):
+            if line[:1] in " \t":
                 continue
-        if line.startswith((" ", "\t")) and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
+        if line[:1] in " \t" and idx + 1 < len(lines) and _CARET.match(lines[idx + 1]):
             continue
         if "\n" in line or "\x1b" in line:
             continue
@@ -303,13 +304,12 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
 
         def _stash(m: re.Match[str]) -> str:
             nonlocal ambig
-            raw, prev, nxt = m.group(0), src[m.start() - 1 : m.start()], src[m.end() : m.end() + 1]
-            base = raw.partition("?")[0].partition("#")[0]
-            if prev == "(" and raw.endswith(")") and not base.endswith(")"):
-                base += ")"
-            if ("?" in raw or "#" in raw) and nxt and nxt not in " \t":
+            raw, prev = m.group(0), src[m.start() - 1 : m.start()]
+            cl = ")" if prev == "(" and raw.endswith(")") else ""
+            base = (raw[:-1] if cl else raw).partition("?")[0].partition("#")[0]
+            if not _SAFE_URL.fullmatch(base) or (("?" in raw or "#" in raw) and (prev in "'\"" or src[m.end():].strip(" )"))):
                 ambig = True
-            urls.append(base)
+            urls.append(base + cl)
             return f"\x01{len(urls) - 1}\x01"
 
         clean = _HTTP_URL.sub(_stash, src)
