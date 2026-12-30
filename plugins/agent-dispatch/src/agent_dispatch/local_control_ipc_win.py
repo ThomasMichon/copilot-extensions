@@ -194,7 +194,7 @@ class WinPipeAPI:
             if server_sid != self.current_sid:
                 raise httpx.ConnectError("local control pipe server principal mismatch")
             live_birth = birth_fn(server_pid)
-            if live_birth is not None and live_birth != expected_birth:
+            if live_birth is None or live_birth != expected_birth:
                 raise httpx.ConnectError("local control pipe server generation mismatch")
             return WinPipeStream(self, handle, server_side=False)
         except BaseException:

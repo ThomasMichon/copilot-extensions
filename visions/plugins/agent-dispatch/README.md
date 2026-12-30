@@ -83,32 +83,24 @@ bespoke per-role daemons, absorbing static markdown charters over time
 ### OS-authenticated local control boundary & non-env capability passing
 
 Local same-user control operations (such as emitter relevance reconciliation and
-local `control-readiness` checks) authenticate through a dedicated, mutually
-OS-authenticated local IPC channel rather than propagating control tokens or
-token-fetching commands through process environment variables:
-
-- **Linux / POSIX:** an `AF_UNIX` stream socket inside a `0700` user-owned
-  directory (`0600` socket) with kernel `SO_PEERCRED` verification on both ends.
-- **Windows:** an owner-only DACL Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`) with
-  client impersonation-token SID and process-token SID verification on both ends.
+local readiness probes) authenticate mutually through an OS-authenticated local
+control channel within the user's permission boundary, rather than propagating
+control tokens or token-fetching commands across process environment variables.
 
 Loopback TCP alone does not prove same-user identity. TCP, cross-user, remote,
 and shared/federated endpoints stay explicitly bearer-authenticated, task-scoped
 workers never gain control authority, and every control route continues to
 enforce its specific operation authorization (such as registered, enabled
 emitter scope). Where a non-local boundary still requires a capability, callers
-pass a protected file (`--control-token-file`), STDIO pipe
-(`--control-token-stdin`), or direct vault reference
-(`--control-token-vault-ref`) -- never raw credentials in logs or inter-process
-environment variables.
+pass a protected file, STDIO pipe, or direct vault reference rather than raw
+credentials in logs or inter-process environment variables.
 
 ## Non-Goals / Boundaries
 
 - **No inter-process environment variables for config, auth, or state:**
   Environment variables are restricted to debug control, test hooks, and
   optional debug overrides; supervisors, launchers, and emitters do not pass
-  control tokens or `AGENT_DISPATCH_CONTROL_TOKEN_COMMAND` across process
-  boundaries.
+  control credentials or credential-fetching commands across process boundaries.
 - **No ad-hoc workflow DSL in the queue:** Deterministic multi-step pipelines
   belong in ordinary scripts invoking `[DATA]`/`[PROC]` CLIs under `wt job`,
   using `agent-dispatch` only where durable async queuing or worker pooling is needed.

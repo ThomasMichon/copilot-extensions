@@ -231,7 +231,7 @@ def discover_local_control_endpoint(
                 if active.process_start_time and active.process_start_time != ep.process_start_time:
                     return None
     live_birth = _process_birth(ep.pid)
-    if live_birth is not None and live_birth != ep.process_start_time:
+    if live_birth is None or live_birth != ep.process_start_time:
         return None
     if ep.transport == "unix":
         try:
@@ -614,9 +614,9 @@ class LocalControlServer:
         )
         fut.result()
 
-    def _spawn_worker(self, fn: Callable[[], None]) -> None:
+    def _spawn_worker(self, fn: Callable[[], None]) -> bool:
         if not self._sem.acquire(blocking=False):
-            return
+            return False
 
         def _wrapped() -> None:
             try:
@@ -630,6 +630,7 @@ class LocalControlServer:
         with self._workers_lock:
             self._workers.add(worker)
         worker.start()
+        return True
 
     def _accept_unix_loop(self) -> None:
         assert self._unix_sock is not None and self._wake_r is not None
@@ -646,7 +647,11 @@ class LocalControlServer:
                 conn, _ = self._unix_sock.accept()
             except OSError:
                 continue
-            self._spawn_worker(functools.partial(self._handle_unix_client, conn))
+            if not self._spawn_worker(functools.partial(self._handle_unix_client, conn)):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def _handle_unix_client(self, conn: socket.socket) -> None:
         peer = _unix_peer_cred(conn)
@@ -688,7 +693,12 @@ class LocalControlServer:
                 pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
             except OSError:
                 pending = None
-            self._spawn_worker(functools.partial(self._handle_windows_client, pipe))
+            if not self._spawn_worker(functools.partial(self._handle_windows_client, pipe)):
+                try:
+                    self._win_api.native.k.DisconnectNamedPipe(pipe)
+                except Exception:
+                    pass
+                self._win_api.native.k.CloseHandle(pipe)
         if pending is not None:
             self._win_api.native.k.CloseHandle(pending)
 

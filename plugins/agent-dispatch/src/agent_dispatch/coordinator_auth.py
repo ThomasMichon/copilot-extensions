@@ -109,7 +109,11 @@ def _make_auth(token: str | None, control_token: str | ControlAuthority | None) 
                 )
             return
         peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
-        if isinstance(peer, LocalOSPeer) and peer.authenticated and creds is None:
+        if (
+            isinstance(peer, LocalOSPeer)
+            and peer.authenticated
+            and "authorization" not in request.headers
+        ):
             request.state.local_os_peer = peer
             request.state.data_token_match_v1 = False
             return
@@ -158,7 +162,11 @@ def _make_control_auth(
                 },
             )
         peer = request.scope.get(LOCAL_OS_PEER_SCOPE_KEY)
-        if isinstance(peer, LocalOSPeer) and peer.authenticated and creds is None:
+        if (
+            isinstance(peer, LocalOSPeer)
+            and peer.authenticated
+            and "authorization" not in request.headers
+        ):
             request.state.local_os_peer = peer
             return
         control = authority.current() if authority.configured else None

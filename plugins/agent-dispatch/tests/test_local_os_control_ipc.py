@@ -526,7 +526,7 @@ def test_control_readiness_cli_uses_local_os_peer_with_zero_env(
         server.advertise()
         rc = main_cli.main(["--local", "control-readiness"])
         out = json.loads(capsys.readouterr().out)
-        assert rc == 0
+        assert rc == 0, out
         assert out["ready"] is True
         assert out["authorized"] is True
         assert out["source"] == "local_os_peer"
@@ -903,4 +903,181 @@ def test_local_ipc_rejects_premature_eof_and_never_retries_post_send_mutations(
         assert h["local_os_control"] is False
         assert h["task_relevance"]["local_os_control"] is False
         assert h["task_relevance"]["control_authority_configured"] is False
+
+
+@pytest.mark.skipif(
+    not local_control_ipc.local_control_ipc_supported(),
+    reason="OS-authenticated local control IPC requires Linux AF_UNIX or Windows Named Pipe",
+)
+def test_local_ipc_malformed_auth_evaluator_event_note_task_grant_crash_and_deadlines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover malformed Authorization headers on data/control paths, tokenless evaluator
+    registration & event-note, structured 503 on signing-key-less task-grant, missing-birth
+    crashed endpoint recovery, worker saturation close, connect error translation, and
+    ConnectRetryClient.deadline_scope() enforcement across trickling IPC reads."""
+    import time
+
+    _clear_control_and_policy_env(monkeypatch)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+
+    # 1. Malformed Authorization headers (empty, "Bearer ", "Basic foo") rejected on BOTH data & control!
+    q_auth = TaskQueue(str(tmp_path / "qauth.db"))
+    app_auth = create_app(q_auth, token="inert-data-tok", control_token="inert-ctrl-tok", local_control_ipc=True)
+    srv_auth = local_control_ipc.LocalControlServer(app_auth, run_directory=run_dir, version="0.1.0", own_loop=True)
+    try:
+        t_auth = local_control_ipc.LocalControlIPCTransport(srv_auth.endpoint, timeout=5.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=t_auth, trust_env=False) as hc:
+                for bad_hdr in ("", "Bearer", "Basic dXNlcjpwYXNz"):
+                    r_data = hc.get("/tasks", headers={"Authorization": bad_hdr})
+                    assert r_data.status_code == 401, f"data path accepted malformed header {bad_hdr!r}"
+                    r_ctrl = hc.get("/control-readiness", headers={"Authorization": bad_hdr})
+                    assert r_ctrl.status_code in {401, 403}, f"control path accepted malformed header {bad_hdr!r}"
+        finally:
+            t_auth.close()
+    finally:
+        srv_auth.close()
+        q_auth.close()
+
+    # 2. Tokenless evaluator registration, event-note, and structured 503 on task-grant (no HTTP 500)!
+    q_notok = TaskQueue(str(tmp_path / "qnotok.db"))
+    app_notok = create_app(q_notok, token=None, control_token=None, local_control_ipc=True)
+    srv_notok = local_control_ipc.LocalControlServer(app_notok, run_directory=run_dir, version="0.1.0", own_loop=True)
+    try:
+        t_notok = local_control_ipc.LocalControlIPCTransport(srv_notok.endpoint, timeout=5.0)
+        try:
+            with httpx.Client(base_url="http://localhost", transport=t_notok, trust_env=False) as hc:
+                # Evaluator registration succeeds over tokenless local OS IPC!
+                r_eval = hc.post(
+                    "/registrations",
+                    json={
+                        "kind": "evaluator",
+                        "id": "local-eval-1",
+                        "spec": {"repo": "example-org/example-repo", "evaluator_ref": "eval-1", "evaluator_spec": {"rules": []}},
+                    },
+                )
+                assert r_eval.status_code == 200, r_eval.text
+
+                # Create & claim a task so we can test event-note (200) and task-grant (503, not 500)!
+                created = hc.post(
+                    "/tasks",
+                    json={
+                        "title": "Tokenless local task",
+                        "repo": "example-org/example-repo",
+                        "source": "emitter",
+                        "origin_ref": "trusted-emitter",
+                        "dedup_key": "tok-dk-1",
+                    },
+                ).json()
+                tid = created["id"]
+                r_claim = hc.post(
+                    "/claim",
+                    json={"worker_id": "w-1", "repo": "example-org/example-repo"},
+                )
+                assert r_claim.status_code == 200, r_claim.text
+                claimed = r_claim.json()
+                assert claimed is not None and claimed["id"] == tid
+                q_notok.start(tid, "w-1", owner_session_id="sess-1")
+                # Register trusted-emitter so _require_trusted_emitter authorizes it (and still rejects untrusted-sender)!
+                q_notok.register_registration(
+                    RegistrationKind.EMITTER,
+                    {**_command_spec("trusted-emitter"), "repo": "example-org/example-repo"},
+                    reg_id="trusted-emitter",
+                )
+                # Event-note from trusted emitter succeeds over tokenless local OS IPC!
+                r_note = hc.post(
+                    f"/tasks/{tid}/event-note",
+                    json={"sender": "trusted-emitter", "note": "updated"},
+                )
+                assert r_note.status_code == 200, r_note.text
+                # Event-note from untrusted sender is STILL rejected (403/409)!
+                r_bad_note = hc.post(
+                    f"/tasks/{tid}/event-note",
+                    json={"sender": "untrusted-sender", "note": "spoof"},
+                )
+                assert r_bad_note.status_code in {403, 409}
+
+                # Task-grant without a configured signing key returns structured 503 (never HTTP 500)!
+                r_grant = hc.post(
+                    f"/tasks/{tid}/task-grant",
+                    json={
+                        "worker_id": "w-1",
+                        "owner_session_id": "sess-1",
+                        "expected_generation": claimed["generation"],
+                        "expected_epoch": 0,
+                    },
+                )
+                assert r_grant.status_code == 503, r_grant.text
+                assert r_grant.json()["detail"]["reason"] == "control_authority_not_configured"
+        finally:
+            t_notok.close()
+    finally:
+        srv_notok.close()
+        q_notok.close()
+
+    # 3. Missing process birth (crashed coordinator) -> discover_local_control_endpoint returns None!
+    crash_run = tmp_path / "crash-run"
+    crash_run.mkdir()
+    crashed_ep = local_control_ipc.LocalControlEndpoint(
+        transport="pipe" if sys.platform == "win32" else "unix",
+        endpoint=str(crash_run / "dead.sock") if sys.platform != "win32" else r"\\.\pipe\dead-pipe",
+        pid=99999999,
+        process_start_time="dead-birth",
+    )
+    local_control_ipc.write_control_endpoint(crash_run, crashed_ep)
+    monkeypatch.setattr(local_control_ipc, "_process_birth", lambda _pid: None)
+    assert local_control_ipc.discover_local_control_endpoint(crash_run) is None
+
+    # 4. Worker capacity saturation returns False from _spawn_worker so accept loop closes socket!
+    q_sat = TaskQueue(str(tmp_path / "qsat.db"))
+    app_sat = create_app(q_sat, token=None, control_token=None, local_control_ipc=True)
+    srv_sat = local_control_ipc.LocalControlServer(app_sat, run_directory=run_dir, version="0.1.0", own_loop=True)
+    try:
+        acquired = 0
+        while srv_sat._sem.acquire(blocking=False):
+            acquired += 1
+        try:
+            assert srv_sat._spawn_worker(lambda: None) is False
+        finally:
+            for _ in range(acquired):
+                srv_sat._sem.release()
+    finally:
+        srv_sat.close()
+        q_sat.close()
+
+    # 5. ConnectRetryClient.deadline_scope() bounds trickling IPC headers and buffered bodies!
+    class _TrickleBodyStream:
+        def __init__(self) -> None:
+            self._header_sent = False
+
+        def read(self, _size: int, timeout: float) -> bytes:
+            if not self._header_sent:
+                self._header_sent = True
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"
+            time.sleep(min(0.05, max(0.01, timeout)))
+            return b"x"
+
+        def write_all(self, _data: bytes, _timeout: float) -> None:
+            return
+
+        def close(self) -> None:
+            return
+
+    trickle_ep = local_control_ipc.LocalControlEndpoint(
+        transport="pipe" if sys.platform == "win32" else "unix",
+        endpoint="inert-trickle",
+        pid=os.getpid(),
+        process_start_time="inert-birth",
+    )
+    trickle_transport = local_control_ipc.LocalControlIPCTransport(trickle_ep, timeout=5.0)
+    monkeypatch.setattr(trickle_transport, "_open_stream", lambda _t: _TrickleBodyStream())
+    with DispatchClient("http://localhost", transport=trickle_transport) as dc:
+        started = time.monotonic()
+        with cast(Any, dc._http).deadline_scope(started + 0.15):
+            with pytest.raises(httpx.ReadTimeout):
+                dc._http.get("/health")
+        assert time.monotonic() - started < 0.8
+
 

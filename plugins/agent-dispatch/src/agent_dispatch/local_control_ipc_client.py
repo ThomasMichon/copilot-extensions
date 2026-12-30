@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 import os
 from pathlib import Path
 import socket
 import stat
 import sys
+import time
 from typing import TYPE_CHECKING
 
 import h11
@@ -103,12 +104,41 @@ class LocalControlIPCTransport(httpx.BaseTransport):
     def __init__(self, endpoint: LocalControlEndpoint, *, timeout: float = 30.0) -> None:
         self.endpoint = endpoint
         self._timeout = timeout
+        self._remaining_deadline: Callable[[], float | None] | None = None
         self._win_api: WinPipeAPI | None = None
         if sys.platform == "win32":
             from .local_control_ipc_win import WinPipeAPI
 
             self._win_api = WinPipeAPI()
         self._closed = False
+
+    def set_remaining_deadline(self, fn: Callable[[], float | None] | None) -> None:
+        """Bind ``ConnectRetryClient.remaining_deadline`` so IPC I/O honors ``deadline_scope``."""
+        self._remaining_deadline = fn
+
+    def _effective_timeout(
+        self,
+        phase_timeout: float | None,
+        *,
+        hard_deadline: float | None,
+        request: httpx.Request,
+        exc_cls: type[httpx.TimeoutException],
+    ) -> float:
+        candidates: list[float] = []
+        if phase_timeout is not None:
+            candidates.append(float(phase_timeout))
+        if hard_deadline is not None:
+            candidates.append(hard_deadline - time.monotonic())
+        if self._remaining_deadline is not None:
+            rem = self._remaining_deadline()
+            if rem is not None:
+                candidates.append(float(rem))
+        if not candidates:
+            return self._timeout
+        eff = min(candidates)
+        if eff <= 0.0:
+            raise exc_cls("dispatch request deadline exceeded", request=request)
+        return eff
 
     def _open_stream(self, timeout: float) -> _ByteStream:
         from .local_control_ipc import _UnixStream, _process_birth, _unix_peer_cred
@@ -141,14 +171,19 @@ class LocalControlIPCTransport(httpx.BaseTransport):
             raise httpx.ConnectError("local control socket permissions or ownership failed verification")
         af_unix = getattr(socket, "AF_UNIX")
         sock = socket.socket(af_unix, socket.SOCK_STREAM)
-        sock.settimeout(max(0.2, timeout))
+        sock.settimeout(max(0.05, timeout))
         try:
-            sock.connect(str(sock_path))
+            try:
+                sock.connect(str(sock_path))
+            except TimeoutError as exc:
+                raise httpx.ConnectTimeout(f"local control socket connect timed out: {exc}") from exc
+            except OSError as exc:
+                raise httpx.ConnectError(f"cannot connect to local control socket: {exc}") from exc
             peer = _unix_peer_cred(sock)
             if peer is None or peer.pid != self.endpoint.pid:
                 raise httpx.ConnectError("local control socket server OS peer verification failed")
             live_birth = _process_birth(peer.pid)
-            if live_birth is not None and live_birth != self.endpoint.process_start_time:
+            if live_birth is None or live_birth != self.endpoint.process_start_time:
                 raise httpx.ConnectError("local control socket server generation mismatch")
             return _UnixStream(sock)
         except BaseException:
@@ -165,6 +200,9 @@ class LocalControlIPCTransport(httpx.BaseTransport):
         read_timeout: float | None = (
             None if (has_read_key and ext_timeout["read"] is None)
             else float(ext_timeout.get("read") or self._timeout)
+        )
+        hard_deadline = (
+            None if read_timeout is None else time.monotonic() + read_timeout
         )
         body = request.read()
         target = request.url.raw_path or b"/"
@@ -184,7 +222,15 @@ class LocalControlIPCTransport(httpx.BaseTransport):
 
         # ONLY opening the stream before transmission may raise httpx.ConnectError
         # (so ConnectRetryClient never replays an already-transmitted mutation).
-        stream = self._open_stream(connect_timeout)
+        eff_connect = self._effective_timeout(
+            connect_timeout, hard_deadline=hard_deadline, request=request, exc_cls=httpx.ConnectTimeout,
+        )
+        try:
+            stream = self._open_stream(eff_connect)
+        except httpx.ConnectTimeout as exc:
+            raise httpx.ConnectTimeout(str(exc), request=request) from exc
+        except httpx.ConnectError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
         keep_open = False
         try:
             conn = h11.Connection(h11.CLIENT)
@@ -193,25 +239,33 @@ class LocalControlIPCTransport(httpx.BaseTransport):
                 + (conn.send(h11.Data(data=body)) if body else b"")
                 + conn.send(h11.EndOfMessage())
             )
+            eff_write = self._effective_timeout(
+                write_timeout, hard_deadline=hard_deadline, request=request, exc_cls=httpx.WriteTimeout,
+            )
             try:
-                stream.write_all(wire, write_timeout)
+                stream.write_all(wire, eff_write)
             except TimeoutError as exc:
                 raise httpx.WriteTimeout(str(exc), request=request) from exc
             except OSError as exc:
                 raise httpx.WriteError(f"local control IPC write failed: {exc}", request=request) from exc
 
-            # Phase 1: read response headers.
+            # Phase 1: read response headers (clamping every read against the active deadline).
             status_code = 500
             resp_headers: list[tuple[bytes, bytes]] = []
-            header_timeout = self._timeout if read_timeout is None else read_timeout
             while True:
                 try:
                     event = conn.next_event()
                 except h11.ProtocolError as exc:
                     raise httpx.RemoteProtocolError(str(exc), request=request) from exc
                 if event is h11.NEED_DATA:
+                    eff_read = self._effective_timeout(
+                        self._timeout if read_timeout is None else read_timeout,
+                        hard_deadline=hard_deadline,
+                        request=request,
+                        exc_cls=httpx.ReadTimeout,
+                    )
                     try:
-                        chunk = stream.read(65536, header_timeout)
+                        chunk = stream.read(65536, eff_read)
                     except TimeoutError as exc:
                         raise httpx.ReadTimeout(str(exc), request=request) from exc
                     except OSError as exc:
@@ -243,7 +297,7 @@ class LocalControlIPCTransport(httpx.BaseTransport):
                     request=request,
                 )
 
-            # Phase 2: ordinary response -> require complete h11.EndOfMessage (reject truncated EOF).
+            # Phase 2: ordinary response -> require complete h11.EndOfMessage within deadline.
             resp_chunks: list[bytes] = []
             saw_end = False
             while True:
@@ -252,8 +306,14 @@ class LocalControlIPCTransport(httpx.BaseTransport):
                 except h11.ProtocolError as exc:
                     raise httpx.RemoteProtocolError(str(exc), request=request) from exc
                 if event is h11.NEED_DATA:
+                    eff_read = self._effective_timeout(
+                        self._timeout if read_timeout is None else read_timeout,
+                        hard_deadline=hard_deadline,
+                        request=request,
+                        exc_cls=httpx.ReadTimeout,
+                    )
                     try:
-                        chunk = stream.read(65536, header_timeout)
+                        chunk = stream.read(65536, eff_read)
                     except TimeoutError as exc:
                         raise httpx.ReadTimeout(str(exc), request=request) from exc
                     except OSError as exc:
