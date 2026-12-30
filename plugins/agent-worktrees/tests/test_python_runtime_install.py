@@ -3274,7 +3274,7 @@ def native_admission_layout(tmp_path: Path, native_runtime_source: tuple[Path, s
         )
     payload = tmp_path / "payload"
     shutil.copytree(source, payload)
-    toolkit = payload / "scripts" / "_runtime_admission"
+    toolkit = payload / "_runtime_admission"
     for relative, content in toolkit_files.items():
         path = toolkit / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3336,7 +3336,7 @@ def test_native_admission_layout_has_independent_repository(native_admission_lay
     preparation = subprocess.check_output(
         [
             sys.executable, "-I", "-B",
-            str(native_admission_layout.payload / "scripts/_runtime_admission/tools/prepare_runtime_source.py"),
+            str(native_admission_layout.payload / "_runtime_admission/tools/prepare_runtime_source.py"),
             "--source", str(acquired), "--commit", head, "--plugin", "agent-worktrees",
             "--output", str(tmp_path / "prepared"), "--branch", "main",
         ],

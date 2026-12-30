@@ -10,13 +10,31 @@ import re
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from . import launch_admission, locks, status_monitor_runtime, tracking, tracking_write
-from . import terminal_pair_progress
+from . import launch_admission, locks, tracking, tracking_write
 from .execution_spaces import ExecutionSpaceError, require_project_record_mutation
-from .worktree_status_daemon import _is_safe_identity_token
+
+_UNSAFE_TOKEN = re.compile(r"[/\\]|\.\.|\x00")
+_UNSAFE_EXACT = frozenset({".", ".."})
+
+
+def _is_safe_identity_token(value: str) -> bool:
+    return bool(value) and value not in _UNSAFE_EXACT and not _UNSAFE_TOKEN.search(value)
+
+_local_launch_custody: ContextVar[bool] = ContextVar("local_launch_custody", default=False)
+
+
+@contextmanager
+def local_launch_custody() -> Iterator[None]:
+    """Execute launch-critical CAS/receipt verbs directly under local file locks."""
+    token = _local_launch_custody.set(True)
+    try:
+        yield
+    finally:
+        _local_launch_custody.reset(token)
 
 
 class NativeSeedTransportError(ValueError):
@@ -281,6 +299,8 @@ def _remove_record_state(path: Path, target: Path, receipt: Path) -> None:
 
 
 def _apply_remove(args: dict[str, Any]) -> dict[str, Any]:
+    from . import terminal_pair_progress
+
     path = Path(args["yaml_path"])
     target = state_path(path)
     receipt = terminal_pair_progress.receipt_path(path)
@@ -367,6 +387,18 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
         min_version = max(min_version, 7)
     if verb == "launch_seed_stage" and args.get("creation_snapshot") is not None:
         min_version = max(min_version, 8)
+    if _local_launch_custody.get():
+        result = tracking_write.run_direct(verb, args, reason="launch-critical-local-custody")
+        if result.get("error") in {
+            "execution_space", "launch_admission",
+            "repository-agent-exposure-invalid", "repository-agent-exposure-denied",
+        }:
+            raise ValueError(result["message"])
+        if result.get("error") == "native_transport":
+            raise NativeSeedTransportError(result["message"])
+        return result
+    from . import status_monitor_runtime
+
     enabled = status_monitor_runtime._status_monitor_enabled()
 
     def _is_live_incompatible(data: dict[str, Any] | None) -> bool:

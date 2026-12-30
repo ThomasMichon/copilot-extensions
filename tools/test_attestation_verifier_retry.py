@@ -298,3 +298,116 @@ def test_subprocess_timeout_is_not_retried_or_converted_to_success(
     with pytest.raises(subprocess.TimeoutExpired):
         publisher.verify_attestation_subject(subject, **IDENTITY)
     assert gh.call_count == (3 if initializes_first else 1)
+
+
+def test_run_win_serialized_prevents_overlapping_calls_and_enforces_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    guard = threading.Lock()
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [
+            pool.submit(
+                attestation._run_win_serialized,
+                lock, ["gh", "attestation", "verify"], binary=False, env={}, timeout=5.0, flags=0,
+            )
+            for _ in range(3)
+        ]
+        assert all(f.result(timeout=5.0).returncode == 0 for f in futs)
+    assert max_active == 1
+
+    with lock:
+        with pytest.raises(subprocess.TimeoutExpired):
+            attestation._run_win_serialized(
+                lock, ["gh", "attestation", "verify"], binary=False, env={}, timeout=0.02, flags=0,
+            )
+
+
+def test_inventory_tree_closes_iterator_and_rejects_type_flips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from collections.abc import Callable, Generator
+    from typing import Any
+
+    engine_dir = str(Path(__file__).resolve().parents[1] / "libs" / "installer-engine")
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+    import installer_wheel_inputs as wheel_inputs
+    import runtime_application_artifacts as artifacts
+
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    for i in range(20):
+        (slot / f"f{i:02d}.bin").write_bytes(b"x" * 16)
+    monkeypatch.setattr(artifacts, "_MAX_TREE_BYTES", 32)
+    closed: list[bool] = []
+    real_inspect = wheel_inputs._inspect_row_list
+
+    def tracked(rows: list[Any], fn: Callable[[Any], Any]) -> Generator[tuple[Any, Any], None, None]:
+        gen = real_inspect(rows, fn)
+        try:
+            yield from gen
+        finally:
+            gen.close()
+            closed.append(True)
+
+    monkeypatch.setattr(artifacts, "_inspect_row_list", tracked)
+    retained_exc: ValueError | None = None
+    try:
+        artifacts._tree(slot, time.monotonic() + 30.0)
+    except ValueError as exc:
+        retained_exc = exc
+    assert retained_exc is not None and "byte bound" in str(retained_exc)
+    assert closed == [True]
+
+    monkeypatch.setattr(artifacts, "_inspect_row_list", real_inspect)
+    monkeypatch.setattr(artifacts, "_MAX_TREE_BYTES", 4 << 30)
+
+    # File queued during scandir that becomes a directory before _state() must be rejected.
+    slot_f2d = tmp_path / "f2d"
+    slot_f2d.mkdir()
+    target = slot_f2d / "entry"
+    target.write_bytes(b"abc")
+    real_state = artifacts._state
+
+    def flip_file_to_dir(path: Path, deadline: float, *, _parent_verified: bool = False) -> dict[str, Any]:
+        if path == target and target.is_file():
+            target.unlink()
+            target.mkdir()
+        return real_state(path, deadline, _parent_verified=_parent_verified)
+
+    monkeypatch.setattr(artifacts, "_state", flip_file_to_dir)
+    with pytest.raises(RuntimeError, match="changed type"):
+        artifacts._tree(slot_f2d, time.monotonic() + 30.0)
+
+    # Directory seen during scandir that becomes a regular file before _state() must be rejected.
+    slot_d2f = tmp_path / "d2f"
+    slot_d2f.mkdir()
+    target_dir = slot_d2f / "entry"
+    target_dir.mkdir()
+
+    def flip_dir_to_file(path: Path, deadline: float, *, _parent_verified: bool = False) -> dict[str, Any]:
+        if path == target_dir and target_dir.is_dir():
+            target_dir.rmdir()
+            target_dir.write_bytes(b"now-a-file")
+        return real_state(path, deadline, _parent_verified=_parent_verified)
+
+    monkeypatch.setattr(artifacts, "_state", flip_dir_to_file)
+    with pytest.raises(RuntimeError, match="changed type"):
+        artifacts._tree(slot_d2f, time.monotonic() + 30.0)
+

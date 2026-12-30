@@ -16,7 +16,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, ParamSpec, TypeVar, cast
 
-from . import bare_anchor_files, bare_anchor_sync, git_ops, output, update_events
+from . import _update_parallel, bare_anchor_files, bare_anchor_sync, git_ops, output, update_events
 from . import update_runtime_plan
 from . import update_auth_context as _auth
 from . import config as cfg
@@ -485,6 +485,15 @@ def _module_names(plugin_dir: Path) -> set[str]:
     return out
 
 
+_reconcile_max_workers = _update_parallel.reconcile_max_workers
+
+
+def _execute_planned_steps(
+    plan: tuple[update_runtime_plan.RuntimeUpdateStep, ...], *, parallel: bool = True,
+) -> tuple[dict[int, tuple[str, float]], BaseException | None]:
+    return _update_parallel.execute_planned_steps(plan, _execute_runtime_step, parallel=parallel)
+
+
 def _reconcile_registered_runtimes(
     plugin_dir: Path,
     platform_name: str,
@@ -500,23 +509,9 @@ def _reconcile_registered_runtimes(
         return True
 
     if plan is not None:
-        planned_results: list[str] = []
-        for step in plan:
-            started = time.monotonic()
-            status = _execute_runtime_step(step)
-            update_events.record(
-                step.phase, f"{step.name}@copilot-extensions", status,
-                changed=status.startswith("OK"), started=started,
-            )
-            planned_results.append(status)
-            if status not in ("SKIPPED (current)", "payload-only"):
-                report = output.ok if status.startswith("OK") else (
-                    output.info if status.startswith("SKIPPED") else output.warn
-                )
-                report(f"{step.name}: {status}")
-        return all(
-            status.startswith(("OK", "SKIPPED")) or status == "payload-only"
-            for status in planned_results
+        return _update_parallel.run_planned_reconcile(
+            plan, _execute_runtime_step, update_events.record,
+            report_ok=output.ok, report_info=output.info, report_warn=output.warn,
         )
 
     targets = (
@@ -708,9 +703,13 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             if step.source is not None:
                 assert step.runtime_root is not None
                 assert step.project_root is not None
-                step.source.validate(step.name, step.payload, step.environment)
+                from . import _update_parallel
+
+                with _update_parallel.phase_heartbeat(f"validating {step.name}"):
+                    step.source.validate(step.name, step.payload, step.environment)
+                    if step.source.application is not None:
+                        step.source.application.validate(step.payload, step.runtime_root, step.environment, profile_owner=step.profile_owner)
                 if step.source.application is not None:
-                    step.source.application.validate(step.payload, step.runtime_root, step.environment, profile_owner=step.profile_owner)
                     if _is_application_footprint_step(step):
                         step.source.application.verify_global_commands(
                             step.runtime_root, step.environment,
@@ -928,6 +927,7 @@ def _update_modules(
     plan: tuple[update_runtime_plan.RuntimeUpdateStep, ...] | None = None,
 ) -> bool:
     """Update sibling modules registered in modules.json."""
+    caller_supplied_plan = plan is not None
     if plan is None:
         if targets is None:
             # Standalone callers still own payload acquisition. The unified
@@ -940,24 +940,12 @@ def _update_modules(
             plugin_dir, platform_name, skip_modules, force=force,
             targets=targets, force_runtimes=force_runtimes,
         )
-    results = [(step.name, _execute_runtime_step(step)) for step in plan]
-
-    for step, (name, status) in zip(plan, results, strict=True):
-        update_events.record("module_update", f"{name}@copilot-extensions", status,
-                             changed=status.startswith("OK"),
-                             required=step.required)
-    if results:
-        output.header("Module Update Summary")
-        for name, status in results:
-            if status.startswith("OK"):
-                output.ok(f"{name} ({status})")
-            elif status == "SKIPPED":
-                output.info(f"{name} (skipped)")
-            elif status.startswith("SKIPPED"):
-                output.info(f"{name} ({status})")
-            else:
-                output.warn(f"{name}: {status}")
-    return all(status.startswith("OK") or status.startswith("SKIPPED") for _, status in results)
+    return _update_parallel.run_planned_modules(
+        plan, _execute_runtime_step, update_events.record,
+        parallel=caller_supplied_plan,
+        report_header=output.header, report_ok=output.ok,
+        report_info=output.info, report_warn=output.warn,
+    )
 
 
 def _refresh_module_payload(name: str) -> None:

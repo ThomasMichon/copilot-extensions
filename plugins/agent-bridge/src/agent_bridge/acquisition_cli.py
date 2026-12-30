@@ -76,7 +76,7 @@ def command(args: argparse.Namespace) -> None:
                     "caller_session_id": core._get_caller_session_id(),
                 }
             else:
-                context = prior.get("caller_context", {})
+                context = (prior or {}).get("caller_context", {})
             request = request.model_copy(update={
                 field: value for field, value in context.items()
                 if field in {"caller_worktree", "caller_owner_ref", "caller_session_id"}
@@ -108,7 +108,11 @@ def register(subparsers: Any) -> None:
 
 def readiness_command(args: argparse.Namespace) -> None:
     from . import __main__ as core
-    supported = core._get_client().daemon_supports(PLUGIN_READINESS_PROTOCOL_VERSION)
+    from .cli_ensure import resolve_ensure
+
+    supported = core._get_client(ensure=resolve_ensure(args, default=False)).daemon_supports(
+        PLUGIN_READINESS_PROTOCOL_VERSION
+    )
     print(json.dumps({"supported": supported, "required_protocol": PLUGIN_READINESS_PROTOCOL_VERSION}))
     if not supported:
         raise SystemExit(1)
@@ -116,7 +120,9 @@ def readiness_command(args: argparse.Namespace) -> None:
 
 def inspect_command(args: argparse.Namespace) -> None:
     from . import __main__ as core
-    client = core._get_client()
+    from .cli_ensure import resolve_ensure
+
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     if not client.daemon_supports(ACQUISITION_PROTOCOL_VERSION):
         raise BridgeClientError(426, "acquisition inspection unsupported")
     from urllib.parse import quote
@@ -138,7 +144,8 @@ def inspect_command(args: argparse.Namespace) -> None:
 
         observed = result.get("worktree_writer_observation") if isinstance(result, dict) else None
         if not (
-            isinstance(observed, dict) and observed.get("schema") == SCHEMA
+            isinstance(result, dict)
+            and isinstance(observed, dict) and observed.get("schema") == SCHEMA
             and type(observed.get("version")) is int and observed["version"] == 1
             and observed.get("delivery_id") == args.delivery_id == result.get("delivery_id")
             and observed.get("worktree_id") == result.get("worktree_id")

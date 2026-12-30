@@ -614,33 +614,38 @@ def _enrich_session_dir(
 
 def scan_sessions_fast(
     records: list[tracking.WorktreeRecord],
+    *,
+    deadline: Any = None,
 ) -> SessionContext:
-    """Targeted session scan using the per-worktree session registry.
-
-    Routine reads random-access only registered session IDs (GH #198).
-    Empty/pre-registry records remain un-enriched; explicit backfill or doctor
-    owns registry repair, never an on-every-list session-state sweep.
-    Unavailable ownership stays distinct from a confirmed inactive worktree.
-    """
+    """Targeted session scan using the per-worktree session registry."""
     ctx = SessionContext()
     session_dir = _session_state_dir()
-
     if not session_dir.exists():
         return ctx
 
-    for rec in records:
+    for index, rec in enumerate(records):
+        if deadline is not None and deadline.expired():
+            for rem_rec in records[index:]:
+                if rem_rec.worktree_path:
+                    ctx.unavailable_paths.add(_normalize_path(rem_rec.worktree_path))
+            return ctx
         if not rec.worktree_path:
             continue
-
-        sessions = getattr(rec, "sessions", None)
-        if not sessions:
+        rec_sessions = getattr(rec, "sessions", None)
+        if not rec_sessions:
             continue
-
-        # Fast path -- random-access only the known session IDs.
-        for entry in sessions:
-            _enrich_session_dir(
-                session_dir, entry.session_id, rec.worktree_path, ctx,
-            )
+        for entry in rec_sessions:
+            if deadline is not None and deadline.expired():
+                for rem_rec in records[index:]:
+                    if rem_rec.worktree_path:
+                        ctx.unavailable_paths.add(_normalize_path(rem_rec.worktree_path))
+                return ctx
+            _enrich_session_dir(session_dir, entry.session_id, rec.worktree_path, ctx)
+            if deadline is not None and deadline.expired():
+                for rem_rec in records[index:]:
+                    if rem_rec.worktree_path:
+                        ctx.unavailable_paths.add(_normalize_path(rem_rec.worktree_path))
+                return ctx
 
     return ctx
 
@@ -1872,17 +1877,20 @@ def mux_new_session(
     bridge (Phase 1), which is how the spawn is later verified and viewed.
     """
     import subprocess
+    from . import windows_worktree_mux
 
     sess = mux_session_name(worktree_id)
     argv: list[str] = []
     try:
-        r = mux_creation.run_or_join(
+        r = windows_worktree_mux.create(
             argv, binary=_mux_bin(mux), session=sess,
             prepare=lambda: build_mux_new_session_argv(
                 worktree_id, mux_creation.pane_work_dir(work_dir), cmd, env, mux=mux,
             ),
         )
         if r is None:
+            if argv:
+                cleanup_mux_pane_args(argv)
             return {
                 "ok": True, "session": sess, "new_pane": None, "error": None, "created": False,
             }

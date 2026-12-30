@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field, replace
-from typing import Literal
+from typing import Any, Literal
 
 from .providers.observation_credentials import CredentialSource
 
@@ -73,7 +73,18 @@ class Policy:
     stale: bool = False
     build_id: int | None = None
     url: str = ""
-    failed_tasks: tuple[dict, ...] = ()
+    failed_tasks: tuple[dict[str, Any], ...] = ()
+    diagnostics_status: str = ""
+    diagnostics_detail: str = ""
+    validation_errors: tuple[str, ...] = ()
+
+
+def _policy_fingerprint_row(policy: Policy) -> dict[str, Any]:
+    row = asdict(policy)
+    for key in ("diagnostics_status", "diagnostics_detail", "validation_errors"):
+        if not row.get(key):
+            row.pop(key, None)
+    return row
 
 
 def fingerprint(value: object) -> str:
@@ -101,7 +112,7 @@ class Observation:
     schema: str = field(default="agent-worktrees.pr-observation", init=False)
     version: int = field(default=1, init=False)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
         required = [gate for gate in self.gates if gate.required]
         human = [gate.id for gate in required if gate.owner == "human" and gate.state != "satisfied"]
@@ -125,7 +136,7 @@ class Observation:
                 "votes": fingerprint([asdict(v) for v in self.votes]),
                 "approvals": fingerprint([asdict(e) for e in self.approval_events]),
                 "discussions": fingerprint([asdict(t) for t in self.discussions]),
-                "policies": fingerprint([asdict(p) for p in self.policies]),
+                "policies": fingerprint([_policy_fingerprint_row(p) for p in self.policies]),
                 "gates": fingerprint([asdict(g) for g in self.gates]),
             },
         )
@@ -133,10 +144,16 @@ class Observation:
 
 
 def configured_snapshot(
-    provider, repo, number, *, prcfg, api_base="", token=None,
+    provider: Any,
+    repo: str,
+    number: int,
+    *,
+    prcfg: Any,
+    api_base: str = "",
+    token: str | None = None,
     credential_source: CredentialSource | None = None,
-):
-    credentials = {}
+) -> Any:
+    credentials: dict[str, Any] = {}
     if credential_source is not None:
         from .providers.base import ProviderError
         if token is not None or provider.name not in ("github", "gitea", "azure-devops"):

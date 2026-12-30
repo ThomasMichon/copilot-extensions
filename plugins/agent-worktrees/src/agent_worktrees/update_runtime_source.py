@@ -306,14 +306,15 @@ class PreparedRuntimeSource:
             if app_managed and self.application is not None
             else owner / "scripts" / "versioned_runtime_source.py"
         )
+        from ._update_parallel import run_cancellable_subprocess
+
         try:
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 [sys.executable, "-I", "-B", str(validator),
                  "--payload", str(self.payload), "--package-version", self.package_version,
                  "--plugin", name, "--expected-runtime-version", json.loads(self.identity)["runtime_version"],
                  "--expected-source-identity", self.identity, "--format", "json"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                env=dict(environment), timeout=SOURCE_VALIDATION_TIMEOUT_S, check=False, **no_window_kwargs(),
+                env=environment, timeout=SOURCE_VALIDATION_TIMEOUT_S, **no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as error:
             raise ValueError(
@@ -332,12 +333,11 @@ class PreparedRuntimeSource:
                     "Prepared wheel inputs cannot bypass a package's independent source target policy"
                 )
             try:
-                result = subprocess.run(
+                result = run_cancellable_subprocess(
                     [sys.executable, "-I", "-B", str(owner / "scripts/install_source.py"),
                      "--install-source", str(self.install_source), "--component", name,
                      "--payload", str(self.payload), "--native-inputs"],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    env=dict(environment), timeout=NATIVE_INPUTS_TIMEOUT_S, check=False, **no_window_kwargs(),
+                    env=environment, timeout=NATIVE_INPUTS_TIMEOUT_S, **no_window_kwargs(),
                 )
             except subprocess.TimeoutExpired as error:
                 raise ValueError(
@@ -415,12 +415,13 @@ class PreparedRuntimeSource:
             if digest is None:
                 return None
             hash_arguments = ["--expect-hash", digest]
+        from ._update_parallel import run_cancellable_subprocess
+
         try:
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 [sys.executable, "-I", "-B", str(owner / "scripts" / "versioned_runtime.py"),
                  "--root", str(root), "--json", "is-complete", selected, *hash_arguments],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=SOURCE_COMPLETION_TIMEOUT_S, check=False, **no_window_kwargs(),
+                env=os.environ, timeout=SOURCE_COMPLETION_TIMEOUT_S, **no_window_kwargs(),
             )
         except subprocess.SubprocessError as error:
             raise ValueError(f"Source completion probe failed: {error}") from error

@@ -64,7 +64,17 @@ def register_task_grant_route(
         if epoch != body.expected_epoch:
             raise HTTPException(status_code=409, detail="task grant coordinator epoch changed")
         control = current_control_or_503(control_token)
-        assert control is not None  # enforced by control_auth
+        if control is None:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "task_grant_unavailable",
+                    "operation": "task_grant",
+                    "reason": "control_authority_not_configured",
+                    "message": "task grant minting requires a configured signing key",
+                    "retryable": False,
+                },
+            )
         now = time.time()
         token = mint_task_scope_token(
             control, task_id=task_id, worker_id=body.worker_id,

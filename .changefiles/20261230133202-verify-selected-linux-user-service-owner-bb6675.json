@@ -1,0 +1,9 @@
+{
+  "comment": "Verify selected Linux user service ownership without changing the serving Bridge.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

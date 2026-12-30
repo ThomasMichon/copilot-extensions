@@ -7,6 +7,25 @@ import sys
 from typing import Any
 
 
+def _format_peer_mismatch(mismatch: dict[str, Any]) -> str:
+    reason = mismatch.get("reason")
+    missing = mismatch.get("missing_capabilities")
+    parts: list[str] = []
+    if isinstance(reason, str) and reason:
+        parts.append(reason)
+    required = mismatch.get("required_version")
+    hosting = mismatch.get("hosting_version")
+    if type(required) is int and type(hosting) is int:
+        parts.append(f"hosting protocol {hosting} < required {required}")
+    elif type(required) is int:
+        parts.append(f"required protocol {required}")
+    if isinstance(missing, list) and missing:
+        names = [str(item) for item in missing if isinstance(item, str) and item]
+        if names:
+            parts.append(f"missing capabilities ({', '.join(names)})")
+    return "; ".join(parts) or "version_or_capability_mismatch"
+
+
 def _scope(args: argparse.Namespace) -> dict[str, Any]:
     from . import __main__ as core
 
@@ -31,6 +50,7 @@ def _scope(args: argparse.Namespace) -> dict[str, Any]:
 
 def command(args: argparse.Namespace) -> None:
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope: dict[str, Any] = {
         **_scope(args),
@@ -48,7 +68,7 @@ def command(args: argparse.Namespace) -> None:
         scope["excluded_hosts"] = args.excluded_hosts
     if getattr(args, "archived", False):
         scope["archived"] = True
-    result = core._get_client().list_bridges(**scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
         result = {
@@ -96,6 +116,34 @@ def command(args: argparse.Namespace) -> None:
             f"(last seen: {evidence['last_seen'] or 'unknown'}).",
             file=sys.stderr,
         )
+    for host, evidence in sorted(((result.get("sources") or {}).get("hosts") or {}).items()):
+        if not isinstance(evidence, dict):
+            continue
+        mismatch = evidence.get("peer_mismatch")
+        reason = evidence.get("reason")
+        if isinstance(mismatch, dict):
+            detail = _format_peer_mismatch(mismatch)
+        elif reason in ("unsupported_operation", "unsupported_version"):
+            detail = reason
+        elif evidence.get("availability") == "available":
+            missing_caps: list[str] = []
+            if evidence.get("identity_complete") is False:
+                missing_caps.append("bridge_inventory_v2")
+            if scope.get("active") and evidence.get("activity_reason") == "native_activity_unsupported":
+                missing_caps.append("bridge_activity")
+            detail = (
+                f"missing capabilities ({', '.join(missing_caps)})"
+                if missing_caps
+                else ""
+            )
+        else:
+            detail = ""
+        if detail:
+            print(
+                f"[WARN] Bridge host {host} version/capability mismatch: {detail} "
+                f"(inspect 'agent-bridge status' or run 'worktree-manager update' on {host}).",
+                file=sys.stderr,
+            )
     if excluded_hosts := result.get("excluded_hosts"):
         print(f"[INFO] Excluded Bridge hosts: {', '.join(excluded_hosts)}.", file=sys.stderr)
     if result.get("fleet_summary", {}).get("discovery_complete") is False:
@@ -118,11 +166,12 @@ def command(args: argparse.Namespace) -> None:
 def show(args: argparse.Namespace) -> None:
     """Inspect one conversation through the same inventory and project scope as list."""
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope = _scope(args)
     if getattr(args, "hosts", None):
         scope["hosts"] = args.hosts
-    result = core._get_client().resolve_bridge(args.target, **scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).resolve_bridge(args.target, **scope)
     if args.json:
         core._json_out(result)
         return
@@ -157,9 +206,10 @@ def _display_wait(row: dict[str, Any]) -> str:
 def potential_targets(args: argparse.Namespace) -> None:
     """Potential placements are not conversation handles or allocation permission."""
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
     scope = _scope(args)
-    result = core._get_client().list_potential_targets(**scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).list_potential_targets(**scope)
     if args.json:
         core._json_out(result)
         return
@@ -194,8 +244,11 @@ result cannot establish absence.
 
 
 def _add_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    from .cli_ensure import add_ensure_arguments
+
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="Output in JSON format")
+    add_ensure_arguments(parser, suppress_default=True)
     parser.add_argument(
         "--project", "-p", dest="project", metavar="REPO", default=argparse.SUPPRESS,
         help="Scope to project REPO instead of the current directory's project",

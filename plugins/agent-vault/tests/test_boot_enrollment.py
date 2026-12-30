@@ -6,11 +6,13 @@ import os
 import runpy
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +24,8 @@ from agent_vault._peer_launch import _vault_service_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux user systemd enrollment")
 _real_boot_entry = boot._boot_entry
+_DISTRO_POLICY = Path("/usr/lib/systemd/user/service.d/10-timeout-abort.conf")
+_POLICY_BYTES = b"# Distribution policy\n[Service]\nTimeoutStopFailureMode=abort\n"
 
 
 @pytest.fixture
@@ -117,6 +121,106 @@ def test_enrollment_requires_exact_held_preimage_and_never_restarts(
     assert (path.parent / "default.target.wants" / name).resolve(strict=True) == selected
     assert not (path.parent / "default.target.wants" / path.name).exists()
     assert set(calls) == {"show", "verify", "daemon-reload", "enable"}
+
+
+def _with_policy(
+    monkeypatch: pytest.MonkeyPatch, *, legacy: str = "", selected: str = "",
+    content: bytes = _POLICY_BYTES, owner_verifies: bool = True,
+) -> None:
+    native, read = boot._native, boot._read
+
+    def observe(*args: str) -> str:
+        result = native(*args)
+        if args[2] != "show" or "LoadState=loaded" not in result:
+            return result
+        drop_ins = legacy if args[-1] == boot.UNIT else selected
+        return result.replace("DropInPaths=\n", f"DropInPaths={drop_ins}\n")
+
+    def read_policy(path: Path, *, owner: int | None = None) -> bytes:
+        if path == _DISTRO_POLICY:
+            assert owner == 0
+            if not owner_verifies:
+                raise ValueError("Unverified distributor file")
+            return content
+        return read(path)
+
+    monkeypatch.setattr(boot, "_native", observe)
+    monkeypatch.setattr(boot, "_read", read_policy)
+    monkeypatch.setattr(boot, "_directory", lambda path, **options: None)
+
+
+@pytest.mark.parametrize("legacy_policy", [False, True])
+def test_distribution_policy_preserves_exact_disabled_legacy_and_selected_unit(
+    deployed: tuple[Path, Path, bytes, list[str]], monkeypatch: pytest.MonkeyPatch, legacy_policy: bool,
+) -> None:
+    root, legacy, original, calls = deployed
+    _with_policy(monkeypatch, legacy=str(_DISTRO_POLICY) if legacy_policy else "", selected=str(_DISTRO_POLICY))
+    expected = hashlib.sha256(original).hexdigest()
+    preview = boot.enroll(dry_run=True, expect_sha256=None)
+    assert preview.startswith(f"Legacy unit SHA-256: {expected}\n")
+    assert boot.enroll(dry_run=False, expect_sha256=expected).endswith("(no daemon restart).\n")
+    unit = legacy.with_name(f"agent-vault-{_vault_service_suffix(str(root))}.service")
+    assert unit.read_text() == preview.split("\n", 1)[1]
+    assert legacy.read_bytes() == original
+    assert set(calls) == {"show", "verify", "daemon-reload", "enable"}
+    calls.clear()
+    assert boot.enroll(dry_run=True, expect_sha256=None) == preview
+    assert set(calls) == {"show"}
+
+
+@pytest.mark.parametrize(
+    ("listed", "content", "owner_verifies"),
+    [
+        (str(_DISTRO_POLICY), _POLICY_BYTES + b"ExecStart=/foreign\n", True),
+        (str(_DISTRO_POLICY), _POLICY_BYTES, False),
+        (f"{_DISTRO_POLICY} /etc/systemd/user/agent-vault.service.d/override.conf", _POLICY_BYTES, True),
+        ("/etc/systemd/user/service.d/10-timeout-abort.conf", _POLICY_BYTES, True),
+    ],
+)
+def test_foreign_legacy_policy_does_not_publish_a_unit(
+    deployed: tuple[Path, Path, bytes, list[str]], monkeypatch: pytest.MonkeyPatch,
+    listed: str, content: bytes, owner_verifies: bool,
+) -> None:
+    root, legacy, original, calls = deployed
+    _with_policy(monkeypatch, legacy=listed, content=content, owner_verifies=owner_verifies)
+    with pytest.raises(ValueError, match="disabled and unambiguous"):
+        boot.enroll(dry_run=False, expect_sha256=hashlib.sha256(original).hexdigest())
+    assert calls == ["show"]
+    assert not (root / boot.BOOT_SCRIPT).exists()
+    assert legacy.read_bytes() == original
+
+
+@pytest.mark.parametrize(("uid", "mode", "accepted"), [(0, 0o644, True), (1001, 0o644, False), (0, 0o664, False)])
+def test_distribution_policy_requires_a_root_owned_nonwritable_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uid: int, mode: int, accepted: bool,
+) -> None:
+    policy = tmp_path / "10-timeout-abort.conf"
+    policy.write_bytes(_POLICY_BYTES)
+    monkeypatch.setattr(boot, "_DISTRO_STOP_POLICY", policy)
+    monkeypatch.setattr(boot, "_directory", lambda path, **options: None)
+    monkeypatch.setattr(os, "fstat", lambda fd: SimpleNamespace(
+        st_uid=uid, st_mode=stat.S_IFREG | mode, st_size=len(_POLICY_BYTES),
+    ))
+    assert boot._supported_drop_ins(str(policy)) is accepted
+
+
+def test_refuses_success_if_a_foreign_drop_in_appears_during_enablement(
+    deployed: tuple[Path, Path, bytes, list[str]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, legacy, original, calls = deployed
+    native = boot._native
+
+    def observe(*args: str) -> str:
+        result = native(*args)
+        if args[2] == "show" and args[-1] != boot.UNIT and "enable" in calls:
+            return result.replace("DropInPaths=\n", "DropInPaths=/etc/systemd/user/override.conf\n")
+        return result
+
+    monkeypatch.setattr(boot, "_native", observe)
+    with pytest.raises(ValueError, match="not verified in default.target"):
+        boot.enroll(dry_run=False, expect_sha256=hashlib.sha256(original).hexdigest())
+    assert set(calls) == {"show", "verify", "daemon-reload", "enable"}
+    assert legacy.read_bytes() == original
 
 
 def test_refuses_enablement_if_selection_changes_during_reload(

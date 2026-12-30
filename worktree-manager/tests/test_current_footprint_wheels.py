@@ -1,7 +1,7 @@
 """Published inputs keep Manager's existing installation and activation owners."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from collections.abc import Iterator
 import json
 import os
@@ -21,6 +21,7 @@ from worktree_manager import runtime_source_release as release
 from worktree_manager import runtime_source_self_update as update
 from worktree_manager import self_install, source_config
 from worktree_manager import engine_client
+from worktree_manager.runtime_build_toolkit import MANAGER_WHEEL_BUILDERS
 from worktree_manager.runtime_source import ResolvedSource, SourceAcquisitionError
 from worktree_manager.runtime_source_config import RuntimeSource
 
@@ -62,6 +63,8 @@ def release_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Si
 
     def run(command: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
         assert calls == ["source-held"]
+        if hasattr(state, "expected_provider"):
+            assert command[command.index("--checkout") - 1] == str(state.expected_provider)
         assert command[command.index("--commit") + 1] == resolved.commit
         assert command[command.index("--repository") + 1] == "ThomasMichon/copilot-extensions"
         assert "--snapshot" in command
@@ -95,7 +98,8 @@ def release_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Si
     )
 
     @contextmanager
-    def preparation_python(*_args: Any) -> Iterator[Path]:
+    def preparation_python(*_args: Any, cache_dir: Path) -> Iterator[Path]:
+        assert cache_dir == root / "manager-source/uv-cache"
         yield Path(sys.executable)
 
     monkeypatch.setattr(release, "_preparation_python", preparation_python)
@@ -129,6 +133,53 @@ def test_released_wheels_stay_held_without_selecting_application_layout(
         assert state.calls == ["source-held", "prepared", "source-released", "wheels-held"]
         state.calls.append("consumed")
     assert state.calls[-2:] == ["consumed", "wheels-released"]
+
+
+def test_released_wheel_update_uses_the_admitted_provider_on_compatibility_miss(
+    release_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    state = release_case
+    state.expected_provider = tmp_path / "admitted-toolkit/tools/bootstrap_manager_release.py"
+    selected_providers: list[Path] = []
+
+    @contextmanager
+    def select(
+        provider: Path, source: ResolvedSource, parent: Path, *, deadline: float,
+        owners: tuple[str, ...],
+    ) -> Iterator[Path]:
+        assert provider == tmp_path / "own-tools/bootstrap_manager_release.py"
+        assert source is state.resolved and state.calls == ["source-held"]
+        assert parent == state.root / "manager-source/runtime-sources/released"
+        assert deadline > state.now and owners == MANAGER_WHEEL_BUILDERS
+        selected_providers.append(provider)
+        yield state.expected_provider
+
+    monkeypatch.setattr(release, "release_preparer", select)
+    with release.prepared(
+        RuntimeSource().repo, state.root, environment={"APPROVED_AUTH": "fixture"},
+    ) as candidate:
+        assert candidate is not None and candidate[0] == state.selected.payload
+    assert len(selected_providers) == 1
+    assert state.calls[-1] == "wheels-released"
+
+
+def test_released_wheel_update_never_runs_provider_when_authority_refuses(
+    release_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = release_case
+
+    @contextmanager
+    def refuse(*_args: Any, **_kwargs: Any) -> Iterator[Path]:
+        raise SourceAcquisitionError("Independent release toolkit selects different source bytes")
+        yield Path(".")
+
+    monkeypatch.setattr(release, "release_preparer", refuse)
+    with pytest.raises(SourceAcquisitionError, match="different source bytes"):
+        with release.prepared(
+            RuntimeSource().repo, state.root, environment={"APPROVED_AUTH": "fixture"},
+        ):
+            pytest.fail("unverified release was prepared")
+    assert state.calls == ["source-held", "source-released"]
 
 
 def test_release_preparation_uses_bootstraps_qualified_uv(
@@ -427,3 +478,166 @@ def test_ordinary_main_update_consumes_wheels_at_original_root(
     assert installed == [payload]
     assert not held
     assert (root / "config.toml").read_bytes() == before
+
+
+@pytest.mark.parametrize("outcome", [
+    "hit", "absent-fallback", "tamper-fail-closed", "dev-skip", "older-provider", "missing-gh",
+])
+def test_prepare_applications_prefers_released_wheels_on_main_and_fails_closed_on_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    from worktree_manager import runtime_source_prepare as rsp
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    tool = tools_dir / "prepare_runtime_source.py"
+    tool.write_text("", encoding="utf-8")
+    provider_text = (
+        "# older bootstrap without batch release support\n"
+        if outcome == "older-provider"
+        else "# --main-head prepare_released_snapshots\n"
+    )
+    (tools_dir / "bootstrap_manager_release.py").write_text(provider_text, encoding="utf-8")
+    (tools_dir / "local_install_source.py").write_text("", encoding="utf-8")
+
+    output = tmp_path / "out" / "apps"
+    branch = "dev" if outcome == "dev-skip" else "main"
+    selection = RuntimeSource(branch, allow_dev=branch == "dev")
+    resolved = ResolvedSource(selection, tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "c" * 40)
+    invoked: list[str] = []
+
+    def fake_run(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        script = Path(command[5]).name
+        invoked.append(script)
+        if script == "bootstrap_manager_release.py":
+            assert "--snapshots" in command
+            assert "--main-head" in command
+            assert "--github-command" in command
+            output.mkdir(parents=True, exist_ok=True)
+            if outcome == "absent-fallback":
+                raise subprocess.CalledProcessError(3, command, stderr="unavailable")
+            if outcome == "tamper-fail-closed":
+                raise subprocess.CalledProcessError(1, command, stderr="PromotionArtifactError: digest mismatch")
+            return subprocess.CompletedProcess(command, 0, json.dumps({
+                "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
+                "agent-bridge": str(output / "profiles" / "agent-bridge" / "snapshot"),
+            }))
+        assert script == "local_install_source.py"
+        assert not output.exists()
+        return subprocess.CompletedProcess(command, 0, json.dumps({
+            "agent-worktrees": str(output / "profiles" / "agent-worktrees" / "snapshot"),
+            "agent-bridge": str(output / "profiles" / "agent-bridge" / "snapshot"),
+        }))
+
+    installer = SimpleNamespace(
+        engine=SimpleNamespace(
+            run_owned=fake_run,
+            _native_retained_path=str,
+            _select_uv_executable=lambda v: v,
+        )
+    )
+    monkeypatch.setattr(rsp, "_runtime_installer", lambda: installer)
+    if outcome == "missing-gh":
+        monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["engine"])
+        monkeypatch.setattr(release, "_scoped_client", lambda client, repo: [*client, "repos", "gh", "--require-account", repo, "--"])
+        monkeypatch.setattr(shutil, "which", lambda name: None if name == "gh" else str(tmp_path / name))
+    else:
+        monkeypatch.setattr(release, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
+    monkeypatch.setattr("worktree_manager.runtime_build_toolkit.release_preparer", lambda t, *_a, **_k: nullcontext(t))
+
+    if outcome == "tamper-fail-closed":
+        with pytest.raises(ValueError, match="digest mismatch"):
+            rsp.prepare_applications(
+                tool, resolved, ("agent-worktrees", "agent-bridge"), output,
+                deadline=time.monotonic() + 60, uv=tmp_path / "uv",
+            )
+        assert invoked == ["bootstrap_manager_release.py"]
+        assert not output.exists()
+    else:
+        snaps = rsp.prepare_applications(
+            tool, resolved, ("agent-worktrees", "agent-bridge"), output,
+            deadline=time.monotonic() + 60, uv=tmp_path / "uv",
+        )
+        assert set(snaps) == {"agent-worktrees", "agent-bridge"}
+        expected_calls = {
+            "hit": ["bootstrap_manager_release.py"],
+            "absent-fallback": ["bootstrap_manager_release.py", "local_install_source.py"],
+            "dev-skip": ["local_install_source.py"],
+            "older-provider": ["local_install_source.py"],
+            "missing-gh": ["local_install_source.py"],
+        }[outcome]
+        assert invoked == expected_calls
+
+
+@pytest.mark.parametrize("outcome", [
+    "hit", "absent-fallback", "tamper-fail-closed", "older-provider", "missing-gh",
+])
+def test_prepare_footprint_prefers_released_manager_wheel_on_main_and_fails_closed_on_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    from worktree_manager import runtime_source_prepare as rsp
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    tool = tools_dir / "prepare_runtime_source.py"
+    tool.write_text("", encoding="utf-8")
+    provider_text = (
+        "# older bootstrap without batch release support\n"
+        if outcome == "older-provider"
+        else "# --main-head prepare_released_snapshots\n"
+    )
+    (tools_dir / "bootstrap_manager_release.py").write_text(provider_text, encoding="utf-8")
+    (tools_dir / "application_footprint.py").write_text("", encoding="utf-8")
+
+    output = tmp_path / "out" / "fp"
+    resolved = ResolvedSource(RuntimeSource("main"), tmp_path / "checkout", "a" * 40, "b" * 40, "a" * 40, "c" * 40)
+    invoked: list[str] = []
+
+    def fake_run(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        script = Path(command[5]).name
+        invoked.append(script)
+        if script == "bootstrap_manager_release.py":
+            assert "--component" in command and "worktree-manager" in command
+            assert "--main-head" in command and "--github-command" in command
+            output.mkdir(parents=True, exist_ok=True)
+            if outcome == "absent-fallback":
+                raise subprocess.CalledProcessError(3, command, stderr="unavailable")
+            if outcome == "tamper-fail-closed":
+                raise subprocess.CalledProcessError(1, command, stderr="PromotionArtifactError: bad sig")
+            return subprocess.CompletedProcess(command, 0, str(output / "footprint") + "\n")
+        assert script == "application_footprint.py"
+        assert not output.exists()
+        return subprocess.CompletedProcess(command, 0, json.dumps({"footprint": str(output / "footprint")}))
+
+    installer = SimpleNamespace(
+        engine=SimpleNamespace(
+            run_owned=fake_run,
+            _native_retained_path=str,
+            _select_uv_executable=lambda v: v,
+        )
+    )
+    monkeypatch.setattr(rsp, "_runtime_installer", lambda: installer)
+    if outcome == "missing-gh":
+        monkeypatch.setattr(engine_client, "engine_base_command", lambda: ["engine"])
+        monkeypatch.setattr(release, "_scoped_client", lambda client, repo: [*client, "repos", "gh", "--require-account", repo, "--"])
+        monkeypatch.setattr(shutil, "which", lambda name: None if name == "gh" else str(tmp_path / name))
+    else:
+        monkeypatch.setattr(release, "_release_access", lambda repo: ("example/repository", ["engine", "repos", "gh", "--"]))
+        monkeypatch.setattr(shutil, "which", lambda _name: str(tmp_path / "uv"))
+    monkeypatch.setattr("worktree_manager.runtime_build_toolkit.release_preparer", lambda t, *_a, **_k: nullcontext(t))
+
+    if outcome == "tamper-fail-closed":
+        with pytest.raises(RuntimeError, match="bad sig"):
+            rsp.prepare_footprint(tool, resolved, output, deadline=time.monotonic() + 60)
+        assert invoked == ["bootstrap_manager_release.py"]
+        assert not output.exists()
+    else:
+        fp = rsp.prepare_footprint(tool, resolved, output, deadline=time.monotonic() + 60)
+        assert fp == output / "footprint"
+        expected_calls = {
+            "hit": ["bootstrap_manager_release.py"],
+            "absent-fallback": ["bootstrap_manager_release.py", "application_footprint.py"],
+            "older-provider": ["application_footprint.py"],
+            "missing-gh": ["application_footprint.py"],
+        }[outcome]
+        assert invoked == expected_calls

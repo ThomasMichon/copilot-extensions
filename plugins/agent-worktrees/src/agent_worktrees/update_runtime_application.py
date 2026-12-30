@@ -561,7 +561,9 @@ class PreparedApplication:
                 )
         if not supported:
             raise ValueError("Selected source lacks canonical application installation support")
-        result = subprocess.run(
+        from ._update_parallel import run_cancellable_subprocess
+
+        result = run_cancellable_subprocess(
             [
                 sys.executable,
                 "-I",
@@ -575,14 +577,8 @@ class PreparedApplication:
                 str(self.payload),
                 "--native-inputs",
             ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=600,
-            env=dict(environment),
-            check=False,
+            env=environment,
             **no_window_kwargs(),
         )
         if result.returncode:
@@ -724,8 +720,10 @@ class PreparedApplication:
                 return None
         except (FileNotFoundError, UnicodeError, ValueError):
             return None
+        from ._update_parallel import run_cancellable_subprocess
+
         try:
-            result = subprocess.run(
+            result = run_cancellable_subprocess(
                 [
                     sys.executable,
                     "-I",
@@ -739,11 +737,8 @@ class PreparedApplication:
                     "--expect-hash",
                     json.loads(self.selection)["payload_hash"],
                 ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
                 timeout=120 if os.name == "nt" else 30,
-                check=False,
+                env=os.environ,
                 **no_window_kwargs(),
             )
         except subprocess.SubprocessError as error:

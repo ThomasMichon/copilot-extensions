@@ -142,6 +142,19 @@ promised retry time. An admitted stale-pending recovery can report
 Neither is a credential-budget deferral or a promise that the provider will
 be reached at that time. The next ordinary observation still owns the retry.
 
+For selected GitHub targets with stale-pending recovery enabled, passive
+`coverage` also includes `snapshot_recovery_slots_remaining`: the number of
+unused active-journal receipts before accounting for in-flight queries. A
+shrinking count is an early warning, not a readiness signal. When existing
+pending scopes reserve all active headroom, or a full active journal is awaiting
+cooldown archival, the limiting reason is `snapshot_recovery_capacity` with no
+retry time. Once the pending scope passes `stale_pending_cooldown_seconds`,
+automatic recovery archives the full active ledger into the next immutable
+generation (advancing the `MAX_ARCHIVE_GENERATIONS` sliding window and pruning
+superseded older files post-commit when full), restoring active slots after the
+post-recovery backoff without manual intervention. The diagnostic does not
+change readiness or restart observation.
+
 Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
 --target example-github` (optionally `--number`) for
 `{facts, observed_at, freshness, complete, generation, retry_at, more, next_after}`.
@@ -174,22 +187,30 @@ current-owner proof and effect authority. Owners that opt into bounded
 cooldown-gated recovery of stale `pending` fences may additionally set
 top-level `stale_pending_cooldown_seconds` (`60`..`86400`, requiring
 `github_snapshot_batches: true`), which records `outcome-unknown` provenance in
-`recoveries`, enforces `MAX_RECOVERIES`, and applies an explicit `secondary_until`
-backoff window before re-probing.
+`recoveries`, automatically archives a full active ledger (`MAX_RECOVERIES`) into
+the next immutable generation file — advancing a bounded sliding window of the
+latest `MAX_ARCHIVE_GENERATIONS` generations and pruning superseded older
+archive files after commit so neither ledger nor archive capacity stalls
+observation — and applies an explicit `secondary_until` backoff window before
+re-probing.
 
-When that history is full, the stopped-owner recovery API can explicitly
-archive it before recording a new `outcome-unknown` receipt. Generation 1 uses
+When that history is full, both opt-in automatic stale-pending recovery and the
+stopped-owner recovery API (`archive_full_history=True`) archive it before
+recording a new `outcome-unknown` receipt. Generation 1 uses
 `snapshot-query-recoveries.json` and keeps the active ledger at metadata
 version 2 for legacy rollback compatibility. Once a second or subsequent full
-ledger is archived (`snapshot-query-recoveries.2.json` ..
-`snapshot-query-recoveries.64.json`, up to `MAX_ARCHIVE_GENERATIONS`), each
+ledger is archived (`snapshot-query-recoveries.<N>.json`), each
 generation is published without clobbering earlier archives and committed in
 `watch-replay.json` at metadata version 3 with per-generation SHA-256 digests so
-missing or tampered archives fail closed and older v2-only images refuse rather
-than silently missing generation 2+ receipts. Neither automatic recovery nor
-ordinary explicit recovery archives history. An interrupted replacement may
-leave the original receipts in both the active ledger and the newest archive;
-only the identical full retained archive may be reused on retry.
+missing or tampered archives in the retained window fail closed and older
+v2-only images refuse rather than silently missing generation 2+ receipts.
+Automatic stale-pending recovery retains at most `MAX_ARCHIVE_GENERATIONS`
+committed generations on a sliding window and unlinks superseded pre-window
+generations after `watch-replay.json` commits (tolerating any leftover
+pre-window file from an interrupted prune). Ordinary explicit recovery without
+`archive_full_history=True` still refuses a full active ledger. An interrupted
+replacement may leave the original receipts in both the active ledger and the
+newest archive; only the identical full retained archive may be reused on retry.
 
 ### Optional read allowance
 

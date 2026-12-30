@@ -4375,7 +4375,13 @@ This is the required layering, not a qualification of current cold-entry paths.
   slot-scoped `-X pycache_prefix=...` (falling back to `-B` outside a
   `versions/` parent, and falling back to `uv run --no-sync` in PowerShell
   only for Windows executable paths of 250+ characters where `.NET
-  Process.Start` enforces `MAX_PATH`). Never assume a system Python path,
+  Process.Start` enforces `MAX_PATH`). On the direct-interpreter path, slot
+  launchers never prepend the slot's versioned `.venv/Scripts` or `.venv/bin`
+  directory onto `PATH`, so inherited child processes resolve bare CLI commands
+  through the stable global shims even after `current-version` advances (on the
+  rare Windows PowerShell `uv run --no-sync` fallback for interpreter paths of
+  250+ characters, `uv run` itself may still prepend `.venv/Scripts` onto
+  `PATH`). Never assume a system Python path,
   reverse-engineer `uv`'s storage layout or select Python from PATH, a
   launcher registry or a sibling runtime. A discovered path recorded as
   evidence is not a hardcoded deployment location. Different projects can use
@@ -4714,8 +4720,18 @@ replace protocol stdout or native process ownership.
 Module and runtime reconciliation also reserve private, per-app caller
 attempts. Non-Worktrees installers are not given a producer identity by this
 reservation. On the Windows runtime path, the caller collects at most 4 KiB
-per stream before presentation. It retains recognized phase labels and a
-redacted stderr log from complete lines; it does not archive opaque stdout.
+per stream before presentation, plus the last 4 KiB of stderr. It retains
+recognized phase labels and a redacted stderr log from complete lines.
+For a failed or interrupted launch that exceeds the stderr prefix, it also
+retains a separate redacted stderr tail from complete lines. It treats the
+first nonblank tail record as a possible fragment or credential continuation.
+The capture retains the leading fragment for this decision; the caller omits
+it once. At the boundary and throughout the tail, the caller omits split
+credential headers and their possible values, including chains of headers
+separated by blank records. Records containing only Unicode whitespace or
+replacement characters do not end a credential chain.
+It drops the oldest complete records if redaction exceeds the 4 KiB limit.
+The caller does not archive opaque stdout.
 This evidence is not an
 installer-owned log or proof that the installer entered. The terminal record
 keeps relay exit, native installer exit observed before cleanup, and a matched
@@ -6163,6 +6179,28 @@ trusted builder comes only from the bundled toolkit, never fetched source or
 publisher tooling. Candidate-root resolution and hashing use explicit root-bound
 calls without reconfiguring the imported builder's module globals. This preserves
 independent candidate inputs and the release loader's namespace-mutation refusal.
+
+For source-backed suite preparation, Manager self-update, and Manager's
+released-wheel verifier, matching the incumbent toolkit's executable build
+inputs permits its reuse. When a published Main candidate changes those inputs,
+Manager acquires the same commit and tree independently from the canonical
+release repository and runs that release's toolkit in a private checkout. The
+producer's byte comparisons still verify candidate helpers and mirrors against
+their independently acquired counterparts. Wheel attestation, member hashes,
+and the selected source closure remain required. A source that cannot be
+independently admitted does not supply its own trusted builder. The fallback
+does not alter source selection, installation authority, or the existing child
+environment contract. When the PR service is selected, the verifier includes
+its build hooks in toolkit selection without adding them to the Manager wheel.
+
+An offline local promotion still verifies retained wheel contents against the
+bundled builder. Its lease and manifests bind the selected generation and its
+bytes; they do not authorize a new executable builder or a network fallback.
+
+The first-hop release keeps its build helper byte-compatible with the earlier
+Manager. Worktrees keeps its cold-bootstrap toolkit outside the wheel's
+`scripts/` resource scan, so the earlier helper does not package it into slots.
+
 `artifact_release_discovery.read_selected_source_artifact`
 checks actual artifact entries, the selected bundle's attestation and source
 binding, and its raw manifest digest. A missing component is absence; conflicting

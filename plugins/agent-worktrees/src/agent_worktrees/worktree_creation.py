@@ -122,6 +122,9 @@ def _carve_paired_knowledge(
     retained_pair_path: Path | None = None,
     prepared_source: tuple[str, str, str, git_ops.WorktreeBaseResult] | None = None,
     retained_branch_head: str | None = None,
+    origin: tracking.WorktreeOrigin | None = None,
+    interface: tracking.WorktreeInterface | None = None,
+    dispatch_attempt: tracking.DispatchAttempt | None = None,
 ) -> dict[str, Any] | None:
     """Allocate and cross-stamp the stateless harness's bound companion.
 
@@ -336,6 +339,9 @@ def _carve_paired_knowledge(
             platform_name=plat,
             machine_identity=machine_identity,
             tracking_path=knowledge_tracking_path,
+            origin=origin,
+            interface=interface,
+            dispatch_attempt=dispatch_attempt,
             pair_id=pair_id,
             pair_role="knowledge",
             pair_ref=harness_ref,

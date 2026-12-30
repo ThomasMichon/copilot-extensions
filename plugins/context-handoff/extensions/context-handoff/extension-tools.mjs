@@ -144,8 +144,20 @@ export function createExtensionTools(ctx) {
           };
         }
         const sid = state.sessionId || invocation?.sessionId || "unknown";
+        const intentContinuity = await ctx.getIntentObservation().facts();
+        if (observedRevision !== state.windowRevision) {
+          ctx.warnOnce(
+            "generate-native-revision-drift",
+            "[Context Handoff] Native observation changed repeatedly; retry generation before choosing continuity.",
+          );
+          return {
+            textResultForLlm:
+              "Continuity observation changed during generation. Retry generate_handoff_prompt; no handoff state was latched.",
+            resultType: "error",
+          };
+        }
         const { data: handoffData, modifiedEntries } = collectHandoffData(sid, args);
-        handoffData.intentContinuity = await ctx.getIntentObservation().facts();
+        handoffData.intentContinuity = intentContinuity;
         state.authorizationEvidence = handoffData.authorizationEvidence;
 
         if (!nativeObservation.native) state.handoffGenerated = true;
@@ -154,7 +166,7 @@ export function createExtensionTools(ctx) {
           textResultForLlm: [
             nativeObservation.native
               ? nativePressurePrompt(
-                formatContextUsage(state.currentTokens, state.tokenLimit),
+                formatContextUsage(handoffData.currentTokens, handoffData.tokenLimit),
                 "requested",
                 nativeObservation,
               ) +

@@ -191,6 +191,13 @@ async def read_observation(
                 client.list_bridges, all_projects=True, local_only=True, **options,
             )
         except BridgeClientError as error:
+            if error.status == 426:
+                raise RemoteBridgeError(
+                    426,
+                    "unsupported_version",
+                    "the hosting Bridge does not support the required inventory protocol or capability",
+                    details={"bridge_inventory_answered": True},
+                ) from error
             raise RemoteBridgeError(
                 error.status, "remote_bridge_error", "the remote Bridge inventory read failed",
                 details={"bridge_inventory_answered": True},

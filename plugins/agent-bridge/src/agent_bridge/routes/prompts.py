@@ -92,6 +92,11 @@ async def accept_managed_message(
     session = manager._sessions.get(session_id)
 
     def _legacy_reject_reason() -> str | None:
+        if isinstance(getattr(manager, "_in_flight_legacy_starts", None), dict):
+            from ..core_v2.legacy_inflight import phase_a_input_reject_reason
+
+            if (pre_reject := phase_a_input_reject_reason(cast("Any", manager), session_id)) is not None:
+                return pre_reject
         if session is None:
             return None
         if end_fence_active(session):
@@ -109,7 +114,7 @@ async def accept_managed_message(
             manager.db,
             session_id,
             req,
-            reject_reason=_legacy_reject_reason if session is not None else None,
+            reject_reason=_legacy_reject_reason,
             allow_starting=(
                 session is not None
                 and session.status in (SessionStatus.CREATED, SessionStatus.STARTING)

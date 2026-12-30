@@ -101,12 +101,28 @@ def require_exec_hosting(target: LiveExecTarget) -> bool:
             workspace_folder=effective_dir,
         )
 
+    from ._preflight_progress import PreflightTimer
+
+    timer = PreflightTimer(getattr(target, "name", None) or target.container_id, "exec-hosting")
     context = os.environ.get(AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV)
-    if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
-        require_portable_hosting(effective_target, context, containment_root=containment_root)
-        return True
-    require_container_hosting(effective_target, containment_root=containment_root)
-    return False
+    try:
+        with timer.stage("hosting_policy"):
+            if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
+                require_portable_hosting(
+                    effective_target,
+                    context,
+                    containment_root=containment_root,
+                    allow_shell_snapshot=True,
+                )
+                portable = True
+            else:
+                require_container_hosting(effective_target, containment_root=containment_root)
+                portable = False
+    except BaseException:
+        timer.log_summary(result="error")
+        raise
+    timer.log_summary(result="ok")
+    return portable
 
 
 def guarded_launch(
@@ -180,24 +196,36 @@ def require_portable_hosting(
     policy_context: str,
     *,
     containment_root: str | None = None,
+    allow_shell_snapshot: bool = False,
 ) -> None:
     """Run the Bridge-bound portable receiver; the guest needs no agent-worktrees."""
-    from repository_policy.receiving import build_receiving_policy_check
+    from repository_policy.receiving import (
+        build_receiving_policy_check,
+        resolve_receiving_policy_output,
+    )
 
     from .config import _installation_owner
     from .exec_subdir import subdir_containment_check
 
     _installation_owner()
     command, payload = build_receiving_policy_check(
-        target.workspace_folder, policy_context, text_transport=True,
+        target.workspace_folder,
+        policy_context,
+        text_transport=True,
+        allow_shell_snapshot=allow_shell_snapshot,
     )
     if containment_root and containment_root != target.workspace_folder:
         command = f"{subdir_containment_check(containment_root, target.workspace_folder)} && {command}"
     result = _run(target, command, input_text=payload.decode("ascii"))
     try:
-        validate_hosting_result(json.loads(result.stdout))
+        if allow_shell_snapshot:
+            validate_hosting_result(
+                resolve_receiving_policy_output(result.stdout, policy_context, operation="launch")
+            )
+        else:
+            validate_hosting_result(json.loads(result.stdout))
     except (AgentHostingError, TypeError, ValueError) as exc:
-        raise RuntimeError("Portable receiving policy returned invalid admission") from exc
+        raise RuntimeError(f"Portable receiving policy returned invalid admission: {exc}") from exc
 
 
 def session_host_launch_inputs(
@@ -253,8 +281,12 @@ def _run(
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"Required guest repository hosting check is unavailable: {exc}") from exc
     if result.returncode:
+        from repository_policy.receiving import summarize_receiving_policy_error
+
         raise RuntimeError(
             "Guest repository hosting refused or receiver unsupported: "
-            + (result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}")
+            + summarize_receiving_policy_error(
+                result.stdout or "", result.stderr or "", result.returncode,
+            )
         )
     return result

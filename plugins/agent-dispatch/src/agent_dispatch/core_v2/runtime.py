@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -13,13 +14,39 @@ from typing import Any
 from .bridge_adapter import HttpKeyedBridgeClient
 from .models import TaskRecordV2
 from .store import TaskStoreV2
-from .supervisor import CycleReport, KeyedBridgeClient, SupervisorV2, WorkspaceAuthority
+from .supervisor import (
+    DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS,
+    CycleReport,
+    KeyedBridgeClient,
+    SupervisorV2,
+    WorkspaceAuthority,
+)
 from .worktree_adapter import WorktreesWorkspaceAuthority
 
 log = logging.getLogger("agent-dispatch.core-v2.runtime")
 
 CORE_V2_ENV = "AGENT_DISPATCH_CORE_V2"
+SUSPENDED_DEHYDRATE_ENV = "AGENT_DISPATCH_SUSPENDED_DEHYDRATE_SECONDS"
 _FALSY = frozenset({"0", "false", "no", "off"})
+
+
+def suspended_dehydrate_seconds_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> float | None:
+    """Resolve the >1h suspended-agent dehydration threshold from env (default 3600s)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get(SUSPENDED_DEHYDRATE_ENV, "") or "").strip().lower()
+    if not raw:
+        return DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS
+    if raw in {"off", "none", "disable", "disabled", "false"}:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS
+    if not math.isfinite(val) or val < 0.0:
+        return DEFAULT_SUSPENDED_DEHYDRATE_AFTER_SECONDS
+    return val
 
 
 def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
@@ -69,6 +96,7 @@ def create_supervisor_v2(
     max_dead_letter_recoveries: int | None = 5,
     closeout_retry_cooldown_seconds: float | None = 120.0,
     max_closeout_redeliveries: int | None = 5,
+    suspended_dehydrate_after_seconds: float | None = None,
     bridge: KeyedBridgeClient | None = None,
     workspaces: WorkspaceAuthority | None = None,
     with_workspaces: bool = True,
@@ -97,7 +125,14 @@ def create_supervisor_v2(
     eff_workspaces: WorkspaceAuthority | None = (
         workspaces
         if workspaces is not None
-        else (WorktreesWorkspaceAuthority(no_pair=workspace_no_pair) if with_workspaces else None)
+        else (
+            WorktreesWorkspaceAuthority(
+                no_pair=workspace_no_pair,
+                supervisor_id=supervisor_id,
+            )
+            if with_workspaces
+            else None
+        )
     )
     eff_project_resolver = execution_project_resolver
     if eff_project_resolver is None and bridge is None:
@@ -110,6 +145,11 @@ def create_supervisor_v2(
 
         eff_project_resolver = _resolve_venue_project
 
+    eff_dehydrate_after = (
+        suspended_dehydrate_seconds_from_env()
+        if suspended_dehydrate_after_seconds is None
+        else suspended_dehydrate_after_seconds
+    )
     supervisor = SupervisorV2(
         store=store,
         bridge=eff_bridge,
@@ -142,6 +182,7 @@ def create_supervisor_v2(
         max_dead_letter_recoveries=max_dead_letter_recoveries,
         closeout_retry_cooldown_seconds=closeout_retry_cooldown_seconds,
         max_closeout_redeliveries=max_closeout_redeliveries,
+        suspended_dehydrate_after_seconds=eff_dehydrate_after,
     )
     return store, supervisor
 

@@ -553,7 +553,7 @@ async def test_carrier_reaches_real_native_client_api_without_cursor_writes(
             from agent_bridge import __main__ as cli
 
             def get_client(**kwargs: Any) -> BridgeClient:
-                assert kwargs == {}
+                assert kwargs == {"ensure": False}
                 return observer_client
 
             monkeypatch.setattr(cli, "_get_client", get_client)

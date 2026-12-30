@@ -157,7 +157,7 @@
         "_windows_caller_owned.py", "_windows_job_types.py", "_windows_low_integrity.py",
         "_windows_low_integrity_io.py", "_windows_parent_job.py", "_windows_owned_output.py",
         "cleanup_diagnostics.py",
-        "daemon_broker.py", "daemon_instance_runtime.pyz", "daemon_instances.ps1",
+        "daemon_broker.py", "daemon_instances.ps1",
         "daemon_instances.py", "daemon_instances.sh", "daemon.py", "diagnostics.py",
         "footprint.py", "footprint_paths.ps1", "footprint_paths.sh",
         "interactive.py", "job_activity.py", "linux_daemon_scope.py", "log_rotation.py", "metrics_accounting.py",
@@ -177,11 +177,6 @@
       "canonicalDir": "worktree-manager",
       "payloadDir": "scripts/runtime-input-provider/worktree-manager",
       "files": ["setup.py"]
-    },
-    {
-      "canonicalDir": "worktree-manager/scripts",
-      "payloadDir": "scripts/runtime-input-provider/worktree-manager/scripts",
-      "files": ["install_source.py"]
     },
     {
       "canonicalDir": "fleet-manager/src/fleet_manager",
@@ -246,7 +241,6 @@
         "agent-procutil/src/agent_procutil/async_foreground.py",
         "agent-procutil/src/agent_procutil/cleanup_diagnostics.py",
         "agent-procutil/src/agent_procutil/daemon_broker.py",
-        "agent-procutil/src/agent_procutil/daemon_instance_runtime.pyz",
         "agent-procutil/src/agent_procutil/daemon_instances.ps1",
         "agent-procutil/src/agent_procutil/daemon_instances.py",
         "agent-procutil/src/agent_procutil/daemon_instances.sh",
@@ -495,8 +489,7 @@
       "canonicalDir": "worktree-manager",
       "payloadDir": "scripts/runtime-source-tools/worktree-manager",
       "files": [
-        "setup.py",
-        "scripts/install_source.py"
+        "setup.py"
       ]
     }
   ]

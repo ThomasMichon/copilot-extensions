@@ -43,7 +43,7 @@ def test_dispatch_observation_config_preserves_wait_across_project_boundaries(
         return {"session_id": handle, "status": "idle"}
 
     client = SimpleNamespace(get_session=session)
-    monkeypatch.setattr(cli, "_get_client", lambda: client)
+    monkeypatch.setattr(cli, "_get_client", lambda **_kw: client)
     argv = ["wait", "worker-a", "--json"]
     cli.main(argv)
     assert observed == ["worker-a"] and "already idle" in capsys.readouterr().out
@@ -126,7 +126,7 @@ def client_for(
         client.resolve_remote_live_session = registration
 
     def get_client(**kwargs: Any) -> SimpleNamespace:
-        assert kwargs == {}
+        assert kwargs == {"ensure": False}
         return client
 
     monkeypatch.setattr(cli, "_get_client", get_client)
@@ -209,7 +209,7 @@ def test_explicit_legacy_selector_preserves_existing_observation_owner(
     )
 
     def get_client(**kwargs: Any) -> SimpleNamespace:
-        assert kwargs == ({"ensure": False} if command == "read" else {})
+        assert kwargs == {"ensure": False}
         return client
 
     monkeypatch.setattr(cli, "_get_client", get_client)
@@ -1017,7 +1017,7 @@ def test_bridge_wait_shares_deadline_with_real_http_and_protocol_requests(
     monkeypatch.setattr(bridge, "resolve_bridge", client.resolve_bridge)
 
     def get_client(**kwargs: Any) -> BridgeClient:
-        assert kwargs == {}
+        assert kwargs == {"ensure": False}
         if phase == "client":
             bridge.assert_client_supported()
         return bridge

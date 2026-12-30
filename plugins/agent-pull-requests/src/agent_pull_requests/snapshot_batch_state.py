@@ -18,7 +18,7 @@ from .native_command import NativeCommandNotStarted
 from .repository_contract import RepositoryIdentity
 
 if TYPE_CHECKING:
-    from .watch_replay_store import ReplayStore
+    from .watch_replay_store import Commit, ReplayStore
 
 PROTOCOL = "agent-worktrees.pr-snapshot-batch/v1"
 VERSION_FIELD = "github_snapshot_batches_version"
@@ -35,6 +35,7 @@ class BatchDeferral:
 
     reason: Literal[
         "native-admission-pending",
+        "native-admission-recovery-capacity",
         "native-admission-recovery-cooldown",
         "provider_retry_after_cooldown",
     ]
@@ -153,6 +154,10 @@ def adopt(
         return {"status": "adopted"}
 
 
+class _NeedsArchiveRecovery(Exception):
+    """Internal sentinel to exit the replay lock before archiving a full ledger."""
+
+
 class BatchAdmission:
     """An interrupted/undecodable query remains unresolved, never an expired lease."""
 
@@ -199,19 +204,22 @@ class BatchAdmission:
         cooldown = self.store.stale_pending_cooldown_seconds
 
         def check(document: Document) -> tuple[bool, bool]:
-            rows = document[STATE_FIELD]["scopes"]
+            state = document[STATE_FIELD]
+            rows = state["scopes"]
             row = next((r for r in rows if r["key"] == key), None)
-            if row is None:
-                return True, False
             now = self.store.clock()
-            is_allowed = bool(
+            is_allowed = row is None or bool(
                 row["pending"] is None and now >= row["observed_at"]
                 and now >= row["secondary_until"]
                 and (not query or now >= row["primary_until"])
             )
-            if is_allowed or row["pending"] is None or cooldown is None:
+            if cooldown is None:
                 return is_allowed, False
-            from .snapshot_batch_recovery import stale_pending_eligible
+            from .snapshot_batch_recovery import recovery_capacity_withholds_admission, stale_pending_eligible
+            if is_allowed:
+                return not query or not recovery_capacity_withholds_admission(state), False
+            if row is None or row["pending"] is None:
+                return False, False
             return False, (
                 stale_pending_eligible(document, key, now, cooldown_seconds=cooldown) is not None
             )
@@ -248,8 +256,37 @@ class BatchAdmission:
         def reserve(document: Document) -> str | BatchDeferral:
             nonlocal reserved, recovered_at
             admitted()
-            rows = document[STATE_FIELD]["scopes"]
+            state = document[STATE_FIELD]
+            rows = state["scopes"]
             row = next((r for r in rows if r["key"] == key), None)
+            now = self.store.clock()
+            if row is not None and row["pending"] is not None:
+                if cooldown is not None:
+                    from .snapshot_batch_recovery import (
+                        apply_stale_pending_recovery,
+                        recovery_slots_remaining,
+                        stale_pending_eligible,
+                    )
+                    stale = stale_pending_eligible(document, key, now, cooldown_seconds=cooldown)
+                    if stale is not None:
+                        if not recovery_slots_remaining(state):
+                            raise _NeedsArchiveRecovery
+                        recovered_at = now
+                        apply_stale_pending_recovery(document, key, stale, now)
+                if row["pending"] is not None:
+                    return BatchDeferral("native-admission-pending")
+            if row is not None:
+                backoff_until = max(row["primary_until"], row["secondary_until"])
+                if now < backoff_until:
+                    if recovery_owns_cooldown(row, state.get("recoveries", ())):
+                        return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
+                    return BatchDeferral("provider_retry_after_cooldown", backoff_until)
+                if recovered_at is not None or now < row["observed_at"]:
+                    return BatchDeferral("native-admission-pending")
+            if cooldown is not None:
+                from .snapshot_batch_recovery import recovery_capacity_withholds_admission
+                if recovery_capacity_withholds_admission(state):
+                    return BatchDeferral("native-admission-recovery-capacity")
             if row is None:
                 if len(rows) == MAX_SCOPES:
                     raise ValueError("snapshot batch admission capacity exhausted")
@@ -258,36 +295,44 @@ class BatchAdmission:
                     "secondary_until": 0, "observed_at": 0,
                 }
                 rows.append(row)
-            now = self.store.clock()
-            if row["pending"] is not None:
-                if cooldown is not None:
-                    from .snapshot_batch_recovery import (
-                        apply_stale_pending_recovery,
-                        stale_pending_eligible,
-                    )
-                    stale = stale_pending_eligible(document, key, now, cooldown_seconds=cooldown)
-                    if stale is not None:
-                        recovered_at = now
-                        apply_stale_pending_recovery(document, key, stale, now)
-                if row["pending"] is not None:
-                    return BatchDeferral("native-admission-pending")
-            backoff_until = max(row["primary_until"], row["secondary_until"])
-            if now < backoff_until:
-                if recovery_owns_cooldown(row, document[STATE_FIELD].get("recoveries", ())):
-                    return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
-                return BatchDeferral("provider_retry_after_cooldown", backoff_until)
-            if recovered_at is not None or now < row["observed_at"]:
-                return BatchDeferral("native-admission-pending")
             reserved = uuid.uuid4().hex
             row["pending"] = reserved
             row["observed_at"] = now
             return reserved
 
+        def reserve_and_commit(document: Document, commit: Commit) -> str | BatchDeferral:
+            result = reserve(document)
+            if reserved is not None or recovered_at is not None:
+                commit()
+            return result
+
         try:
             return self.store._review_transaction(
-                reserve, expires_at=expires_at, checkpoint=admitted, persist=True,
+                reserve_and_commit, expires_at=expires_at, checkpoint=admitted,
+                persist=False, staged=True,
                 before_replace=admitted if cooldown is not None else None,
             )
+        except _NeedsArchiveRecovery:
+            if cooldown is None:
+                return BatchDeferral("native-admission-pending")
+            from .snapshot_batch_recovery import (
+                DEFAULT_STALE_PENDING_BACKOFF_SECONDS,
+                recover_stale_pending,
+            )
+            recovered = recover_stale_pending(
+                self.store, key, cooldown_seconds=cooldown,
+                expires_at=expires_at, checkpoint=admitted,
+            )
+            if recovered is None:
+                return BatchDeferral("native-admission-pending")
+            prior_backoff = max(recovered["primary_until"], recovered["secondary_until"])
+            recovery_until = recovered["recorded_at"] + DEFAULT_STALE_PENDING_BACKOFF_SECONDS
+            backoff_until = max(prior_backoff, recovery_until)
+            if self.store.clock() < backoff_until:
+                if recovery_until > prior_backoff:
+                    return BatchDeferral("native-admission-recovery-cooldown", backoff_until)
+                return BatchDeferral("provider_retry_after_cooldown", backoff_until)
+            return BatchDeferral("native-admission-pending")
         except NativeCommandNotStarted:
             if reserved is not None:
                 self.cancel_prelaunch(key, reserved, expires_at=expires_at, checkpoint=checkpoint)

@@ -80,11 +80,11 @@ def test_admission_imports_and_uses_retained_process_owner_in_each_toolkit(
     repo = Path(__file__).resolve().parents[1]
     plugins = repo / "plugins"
     declared = {
-        manifest.parent / "scripts/_runtime_admission"
+        manifest.parent / "_runtime_admission"
         for manifest in plugins.glob("*/payload-invocation.json")
         if json.loads(manifest.read_text(encoding="utf-8")).get("runtimeAdmissionToolkit") is True
     }
-    packaged = {manifest.parent for manifest in plugins.glob("*/scripts/_runtime_admission/toolkit.json")}
+    packaged = {manifest.parent for manifest in plugins.glob("*/_runtime_admission/toolkit.json")}
     assert declared and declared == packaged
 
     payload = tmp_path / "retained-source"

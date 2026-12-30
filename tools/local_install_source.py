@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from standalone_python_artifacts import ArtifactBuilder as _Builder
     from versioned_runtime_source import SourceIdentity
 preparation, materialization, preparation_process = prepare_runtime_source, materialize_main, source_preparation_process
+_PROFILE_PYTHON: list[str] = globals().get("_PROFILE_PYTHON", [sys.executable])
 
 
 _Execution = TypedDict("_Execution", {"uv": str | Path, "deadline": float}, total=False)
@@ -98,7 +99,7 @@ def compose(
     deadline = started + 600 if deadline is None else deadline
     preparation._remaining(deadline)
     if type(closed_wheel_source) is not bool or closed_wheel_source and (
-        projects is None or finalized_main or main_head is not None
+        projects is None or (not finalized_main and main_head is not None)
     ):
         raise ValueError("closed-wheel source requires explicit projects from one uncomposed Git source")
     if type(published_applications) is not bool or published_applications and (
@@ -285,7 +286,11 @@ def _application_export_paths(
     for key in projects:
         if key == "composition:core":
             continue
-        if not (canonical_application(source, key) / "pyproject.toml").is_file():
+        proj_dir = (
+            (source / COMPONENTS[key[11:]] if key[11:] in COMPONENTS else None)
+            if key.startswith("standalone:") else canonical_application(source, key)
+        )
+        if proj_dir is None or not (proj_dir / "pyproject.toml").is_file():
             raise ValueError("local source requires unique declared Python projects")
     builder_view = cast("_Builder", _load_module(Path(builder.__file__), "_local_install_export_builder"))
     builder_view.REPO, builder_view.PLUGINS_DIR, builder_view.LIBS_DIR = source, source / "plugins", source / "libs"
@@ -644,7 +649,7 @@ def _prepare_profiles(
     preparation._remaining(deadline)
     result = preparation_process.run(
         [
-            sys.executable, str(Path(__file__).with_name("local_install_profile.py")),
+            *_PROFILE_PYTHON, str(Path(__file__).with_name("local_install_profile.py")),
             "--install-source", str(built), "--output", str(output / "profiles"),
             "--uv", uv, "--deadline", str(deadline),
             "--application-components", json.dumps(components),
@@ -776,13 +781,8 @@ def prepare_applications(
     adopter_ref: str | None = None,
     reuse_root: Path | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners.
-
-    Suite mode admits a commit of this suite's fetched dev/main branch and composes it with
-    the selected Main head. Adopter mode (``adopter_ref``) admits an exact commit merged into
-    another repository's fetched remote-tracking ref and archives that commit alone: no Main
-    seed, no finalized-Main ancestry, and only declared ordinary (non-component) projects.
-    """
+    """Prepare applications from a fetched suite commit and Main seed, or declared adopter projects
+    from an exact commit merged into the adopter's fetched ref (no suite Main seed)."""
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)

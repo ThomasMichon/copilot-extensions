@@ -552,15 +552,42 @@ def native_suite(project: str | None, packet: Document) -> int:
     ])
 
 
+def prepare_application_suite(
+    project: str | None, resolved: ResolvedSource, workspace: Path, report: Document,
+    *, tool_dependencies: Path,
+) -> Document:
+    from worktree_manager import runtime_source_update as suite
+    from worktree_manager.runtime_source_prepare import prepare_applications
+
+    report["stage"] = "suite-preparation"
+    inventory = native_inventory(project)
+    names = suite._targets(inventory, [])
+    deadline = time.monotonic() + suite._preparation_budget_seconds(len(names))
+    names = suite._active_source_targets(names, resolved, deadline=deadline)
+    profiles, extras = suite._profiles_and_extras(inventory, names)
+    snapshots = prepare_applications(
+        REPOSITORY / "tools/prepare_runtime_source.py", resolved, tuple(names),
+        workspace / "applications", deadline=deadline, extras=extras,
+        source_descriptor=descriptor(report["repository"]),
+        tool_dependencies=tool_dependencies,
+    )
+    report["targets"] = dict.fromkeys(names, "prepared-application")
+    return {
+        "schema": suite.SCHEMA, "version": suite.CONTRACT,
+        "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
+        "sources": {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names},
+    }
+
+
 def apply(
     request: Document, resolved: ResolvedSource, workspace: Path, source: Path,
-    rows: dict[str, Document], report: Document,
+    rows: dict[str, Document], report: Document, *, tool_dependencies: Path | None = None,
 ) -> int:
     """Compose the native participant, repair, inventory and execution APIs."""
     from agent_worktrees.update_runtime_source import PreparedRuntimeSource
     from worktree_manager import update_bootstrap
     from worktree_manager.runtime_source_repair import qualify_engine, fresh_engine_plan
-    from worktree_manager.runtime_source_update import _targets
+    from worktree_manager.runtime_source_update import _on_profile_new_footprint, _targets
 
     report["stage"] = "native-preparation"
     if "COPILOT_EXTENSIONS_CONTEXT" in os.environ:
@@ -571,7 +598,15 @@ def apply(
     manager_root = Path(report["manager_root"])
     os.environ["WORKTREE_MANAGER_ROOT"] = str(manager_root)
     records = {}
-    initial = ["worktree-manager", "agent-worktrees"]
+    application_packet = None
+    if _on_profile_new_footprint():
+        if tool_dependencies is None:
+            raise ValueError("Application recovery requires admitted tool dependencies")
+        application_packet = prepare_application_suite(
+            request["project"], resolved, workspace, report, tool_dependencies=tool_dependencies,
+        )
+    report["stage"] = "native-preparation"
+    initial = ["worktree-manager"] if application_packet is not None else ["worktree-manager", "agent-worktrees"]
     new = [
         name for name in initial
         if entry(source / ("worktree-manager" if name == "worktree-manager" else "plugins/" + name))
@@ -584,6 +619,20 @@ def apply(
     for name in initial:
         if name not in new:
             records[name] = prepare_legacy(resolved, workspace, name)
+    if application_packet is not None:
+        if not _on_profile_new_footprint():
+            raise ValueError("Application footprint changed before recovery installation")
+        report["stage"] = "manager-installation"
+        rc = install_manager(records["worktree-manager"], manager_root)
+        report["effects"].append({"stage": report["stage"], "exit_code": rc})
+        if rc:
+            return rc
+        if not _on_profile_new_footprint():
+            raise ValueError("Application footprint changed before recovery suite execution")
+        report["stage"] = "suite-execution"
+        rc = native_suite(request["project"], application_packet)
+        report["effects"].append({"stage": report["stage"], "exit_code": rc})
+        return rc
     engine_record = records["agent-worktrees"]
     qualify_engine(
         Path(engine_record["payload"]),
@@ -784,7 +833,7 @@ def execute_plan(path: Path, digest: str, report: Document) -> int:
         value = plan["resolved"]
         resolved = ResolvedSource(
             RuntimeSource(**value["selection"]), Path(value["checkout"]),
-            value["commit"], value["tree"], value["branch_tip"],
+            value["commit"], value["tree"], value["branch_tip"], value.get("main_head"),
         )
         tools = Path(plan["workspace"]) / "tool-dependencies"
         _ordinary(tools)
@@ -794,6 +843,7 @@ def execute_plan(path: Path, digest: str, report: Document) -> int:
         return apply(
             plan["request"], resolved, Path(plan["workspace"]),
             Path(plan["source"]), plan["rows"], report,
+            tool_dependencies=tools,
         )
 
 
@@ -818,7 +868,11 @@ def recover(request: Document, workspace: Path, report: Document) -> int:
         report["repository_policy"] = declaration
     report["repository"] = repository
     report["stage"] = "source-acquisition"
-    with acquire(selected, root=workspace / "acquisition", branch_repository=repository) as resolved:
+    # Recovery retains inputs under Manager's root, leaving less room for Git's Windows paths.
+    with acquire(
+        selected, root=workspace / "acquisition", branch_repository=repository,
+        compact=os.name == "nt",
+    ) as resolved:
         output = workspace / "selected"
         report["stage"] = "source-materialization"
         record = compose(

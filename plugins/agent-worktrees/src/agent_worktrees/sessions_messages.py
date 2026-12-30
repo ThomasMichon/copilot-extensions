@@ -58,6 +58,12 @@ def read(entry: Path) -> tuple[int, str | None]:
 
 def read_checked(entry: Path) -> tuple[int, str | None, bool]:
     """Like :func:`read`, also returning whether all present files read cleanly."""
+    import time
+    from . import push_timeout
+
+    limit = push_timeout.probe_deadline()
+    if limit is not None and time.monotonic() >= limit:
+        return 0, None, False
     events, sidecar = entry / "events.jsonl", entry / ".aw-turns.json"
     ok = True
     previous: dict[str, Any] = {}
@@ -94,10 +100,17 @@ def read_checked(entry: Path) -> tuple[int, str | None, bool]:
                 last = newest(previous.get("last_message_at"))
             handle.seek(offset)
             remaining = size - offset
+            lines_read = 0
+            aborted = False
             while remaining:
+                if limit is not None and (lines_read & 63) == 0 and time.monotonic() >= limit:
+                    aborted = True
+                    ok = False
+                    break
                 line = handle.readline(remaining)
                 if not line or not line.endswith(b"\n"):
                     break
+                lines_read += 1
                 remaining -= len(line)
                 offset += len(line)
                 if b'"user.message"' not in line and b'"assistant.message"' not in line:
@@ -118,7 +131,7 @@ def read_checked(entry: Path) -> tuple[int, str | None, bool]:
                 "size": offset, "turns": turns, "message_activity_version": 1,
                 "last_message_at": last, "identity": identity, "mtime_ns": modified,
             }
-        if value != previous and not _NO_PERSIST_SIDECAR.get():
+        if not aborted and value != previous and not _NO_PERSIST_SIDECAR.get():
             try:
                 sidecar.write_text(json.dumps(value), encoding="utf-8")
             except OSError:

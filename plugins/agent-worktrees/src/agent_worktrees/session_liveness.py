@@ -30,6 +30,7 @@ _MAX_PROMPT_MARKER_BYTES = 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _MAX_BINDING_DESCRIPTORS = 1024
 
+_ERROR_ACCESS_DENIED = 5
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess on a PID that doesn't exist
 _WINDOWS_EPOCH_DIFF_100NS = 116444736000000000
 _LOCK_BIRTH_TOLERANCE_SECONDS = 5.0
@@ -561,41 +562,9 @@ def _windows_image_is_copilot_cli(image_path: str, pid: int) -> bool | None:
 def _windows_handle_creation_filetime(
     kernel32: Any, handle: Any, pid: int,
 ) -> tuple[bool, int | None]:
-    """Return ``(probe_supported, filetime_100ns)`` for an already-open Windows handle."""
-    import ctypes
-    from ctypes import wintypes
+    from . import fast_launch_guard
 
-    get_times = getattr(kernel32, "GetProcessTimes", None)
-    if get_times is not None:
-        created = wintypes.FILETIME()
-        exited = wintypes.FILETIME()
-        kernel = wintypes.FILETIME()
-        user = wintypes.FILETIME()
-        try:
-            get_times.argtypes = [
-                wintypes.HANDLE,
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-                ctypes.POINTER(wintypes.FILETIME),
-            ]
-            get_times.restype = wintypes.BOOL
-        except AttributeError:
-            pass
-        if not get_times(
-            handle,
-            ctypes.byref(created),
-            ctypes.byref(exited),
-            ctypes.byref(kernel),
-            ctypes.byref(user),
-        ):
-            return True, None
-        filetime = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
-        return (True, filetime if filetime > 0 else None)
-    raw_start = locks.process_start_time(pid)
-    if isinstance(raw_start, str) and raw_start.isdigit():
-        return True, int(raw_start)
-    return False, None
+    return fast_launch_guard.windows_handle_creation_filetime(kernel32, handle, pid)
 
 
 def _windows_birth_matches(
@@ -639,6 +608,24 @@ def _windows_birth_matches(
     return True
 
 
+def _windows_snapshot_exe_name(pid: int) -> str | None:
+    from . import fast_launch_guard
+
+    return fast_launch_guard.windows_snapshot_exe_name(pid)
+
+
+def _windows_access_denied_state(pid: int) -> bool | None:
+    """Disprove a Copilot holder when OpenProcess returns ERROR_ACCESS_DENIED."""
+    exe_name = _windows_snapshot_exe_name(pid)
+    if exe_name is None:
+        return None
+    if exe_name == "":
+        return False
+    if _is_windows_copilot_cli_exe(exe_name) or exe_name in _WINDOWS_NODE_EXES:
+        return None
+    return False
+
+
 def copilot_pid_state(
     pid: int,
     *,
@@ -657,7 +644,11 @@ def copilot_pid_state(
         if not handle:
             get_last_error = getattr(ctypes, "get_last_error", None)
             err = get_last_error() if callable(get_last_error) else None
-            return False if err == _ERROR_INVALID_PARAMETER else None
+            if err == _ERROR_INVALID_PARAMETER:
+                return False
+            if err == _ERROR_ACCESS_DENIED:
+                return _windows_access_denied_state(pid)
+            return None
         try:
             query_exit = kernel32.GetExitCodeProcess
             query_exit.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
@@ -667,16 +658,22 @@ def copilot_pid_state(
                 return None
             if code.value != 259:  # STILL_ACTIVE
                 return False
+            # Verify birth before image/cmdline inspection so a recycled PID
+            # (e.g., an unrelated node.exe with unreadable cmdline) born after
+            # a stale lock is proved dead immediately.
+            birth_ok = _windows_birth_matches(
+                kernel32, handle, pid, lock_path=lock_path, expected_birth=expected_birth,
+            )
+            if birth_ok is False:
+                return False
             buf = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(len(buf))
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                return None
+                return _windows_access_denied_state(pid)
             image_ok = _windows_image_is_copilot_cli(buf.value, pid)
             if image_ok is not True:
                 return image_ok
-            return _windows_birth_matches(
-                kernel32, handle, pid, lock_path=lock_path, expected_birth=expected_birth,
-            )
+            return birth_ok
         finally:
             kernel32.CloseHandle(handle)
     if platform.system() == "Darwin":
@@ -752,11 +749,18 @@ def session_liveness(
     excluded = {pid for pid in exclude_pids if _positive_pid(pid)}
     unknown = False
     for lock in lock_files:
-        try:
-            pid = int(lock.stem.split(".")[1])
-        except (IndexError, ValueError):
+        parts = lock.name.split(".")
+        if not (
+            len(parts) == 3
+            and parts[0] == "inuse"
+            and parts[2] == "lock"
+            and parts[1].isascii()
+            and parts[1].isdigit()
+            and not parts[1].startswith("0")
+        ):
             unknown = True
             continue
+        pid = int(parts[1])
         if pid in excluded:
             continue
         birth = expected_births.get(pid) if expected_births else None

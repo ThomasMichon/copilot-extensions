@@ -2165,9 +2165,16 @@ Unmeasured prefixes and incomplete process visibility remain explicit holds.
 
 Normal update GC can schedule the same planner as a finite Windows worker.
 `status`, `doctor` and `python-cache status` report cached measurements,
-reasons, observation age and the exact inspection command without recursively
-scanning the cache. Before the first completed pass, size is **unknown**, not
-zero. The [shared contract](../../../libs/agent-procutil/README.md#qualified-whole-prefix-relief)
+reasons, observation age and the exact inspection command for the active
+runtime root (`cfg.install_dir()`) without recursively scanning the cache.
+Before the first completed pass, size is **unknown**, not zero. When running
+from a standalone app-footprint installation whose `cfg.install_dir()` differs
+from the legacy runtime root (`~/.agent-worktrees`), the report also includes
+an additive `legacy_root` entry whenever `<legacy-root>/cache/python` is
+detected (`present`, `linked`, or `inaccessible`): it reports only that live
+directory state (not size or eligibility) alongside a dry-run
+`agent-worktrees python-cache collect --root <legacy-root> --drain --json`
+command targeting the legacy root. The [shared contract](../../../libs/agent-procutil/README.md#qualified-whole-prefix-relief)
 describes custody, budget, interruption and process-visibility limits.
 
 The older `prune` command remains a separate compatibility interface:

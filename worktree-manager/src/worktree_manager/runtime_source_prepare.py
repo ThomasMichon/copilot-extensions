@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 from typing import TYPE_CHECKING, Any, Callable
@@ -227,6 +228,41 @@ def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> No
         return
 
 
+_HEARTBEAT_INTERVAL_S = 15.0
+
+
+@contextmanager
+def _preparation_heartbeat(
+    label: str, *, interval_s: float = _HEARTBEAT_INTERVAL_S,
+) -> Iterator[None]:
+    """Emit periodic human-operation progress lines during long preparation children."""
+    try:
+        from update_telemetry.human import current_operation
+    except ImportError:
+        yield
+        return
+    operation = current_operation()
+    if operation is None or interval_s <= 0:
+        yield
+        return
+    operation.progress(f"{label} starting", state="running")
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(interval_s):
+            operation.progress(f"{label} still working", state="running")
+
+    thread = threading.Thread(
+        target=_beat, name=f"update-heartbeat-{label}", daemon=True,
+    )
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+
+
 def prepare_footprint(
     tool: Path, resolved: ResolvedSource, output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
@@ -234,7 +270,28 @@ def prepare_footprint(
     extras: Mapping[str, tuple[str, ...]] | None = None,
     reuse_root: Path | None = None,
 ) -> Path:
-    """Export a complete footprint with the running payload's producer.
+    """Export a complete footprint with its compatible or fresh release producer."""
+    from .runtime_build_toolkit import application_builders, release_preparer
+
+    if not output.is_absolute():
+        raise ValueError("Application footprint preparation requires an absolute output")
+    with release_preparer(
+        tool, resolved, output.parent, deadline=deadline, owners=application_builders(applications),
+    ) as selected_tool:
+        return _prepare_footprint(
+            selected_tool, resolved, output, deadline=deadline, environment=environment,
+            applications=applications, extras=extras, reuse_root=reuse_root,
+        )
+
+
+def _prepare_footprint(
+    tool: Path, resolved: ResolvedSource, output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None,
+    applications: tuple[str, ...] = (),
+    extras: Mapping[str, tuple[str, ...]] | None = None,
+    reuse_root: Path | None = None,
+) -> Path:
+    """Export a complete footprint with the selected producer.
 
     ``applications`` names the applications to prepare with their first-party
     closure; none prepares the Manager alone.
@@ -251,6 +308,15 @@ def prepare_footprint(
     if not provider.is_file() or resolved.main_head is None or not output.is_absolute():
         raise ValueError("Manager application footprint preparation assets or Main seed are unavailable")
     engine = _runtime_installer().engine
+    if resolved.selection.branch == "main" and (tool.parent / "bootstrap_manager_release.py").is_file():
+        from .runtime_source_release import try_prepare_released_footprint
+
+        released_footprint = try_prepare_released_footprint(
+            tool, resolved, output, engine=engine, deadline=deadline,
+            environment=environment, applications=applications, extras=validated_extras,
+        )
+        if released_footprint is not None:
+            return released_footprint
     native: Callable[[Path], str] = engine._native_retained_path
     command = [
         native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
@@ -280,11 +346,12 @@ def prepare_footprint(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-footprint"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
                 _format_preparer_failure(
@@ -459,11 +526,12 @@ def prepare_local_footprint(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-local-footprint"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
                 _format_preparer_failure(
@@ -532,11 +600,12 @@ def prepare_local_applications(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider),
-                env=child_env,
-                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-local-applications"):
+                result = engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider),
+                    env=child_env,
+                    timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise ValueError(
                 _format_preparer_failure(
@@ -618,13 +687,65 @@ def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> di
     }
 
 
+_ISOLATED_PROVIDER = (
+    "import runpy,sys;sys.path.append(sys.argv[1]);"
+    "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')"
+)
+_RECOVERY_PROVIDER = (
+    "import json,runpy,sys;prefix=json.loads(sys.argv[1]);sys.path.append(prefix[-1]);"
+    "sys.argv=sys.argv[2:];"
+    "runpy.run_path(sys.argv[0],run_name='__main__',init_globals={'_PROFILE_PYTHON':prefix})"
+)
+
+
+def _application_provider_command(
+    native: Callable[[Path], str], provider: Path, tool_dependencies: Path | None,
+) -> list[str]:
+    python = native(Path(sys.executable))
+    script = native(provider)
+    if tool_dependencies is None:
+        return [python, "-I", "-B", "-X", "utf8", script]
+    from .runtime_source import _ordinary
+
+    _ordinary(tool_dependencies)
+    if not tool_dependencies.is_absolute() or not tool_dependencies.is_dir():
+        raise ValueError("Application producer requires an ordinary recovery tool dependency directory")
+    prefix = [python, "-I", "-S", "-B", "-X", "utf8", "-c"]
+    worker = [*prefix, _ISOLATED_PROVIDER, native(tool_dependencies)]
+    return [*prefix, _RECOVERY_PROVIDER, json.dumps(worker), script]
+
+
 def prepare_applications(
     tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
+    source_descriptor: dict[str, Any] | None = None,
+    tool_dependencies: Path | None = None,
 ) -> dict[str, Path]:
-    """Run the packaged canonical portfolio provider under existing process custody."""
+    """Run the compatible or fresh release provider under existing custody."""
+    from .runtime_build_toolkit import application_builders, release_preparer
+
+    if not output.is_absolute():
+        raise ValueError("Application preparation requires an absolute output")
+    with release_preparer(
+        tool, resolved, output.parent, deadline=deadline, owners=application_builders(names),
+    ) as selected_tool:
+        return _prepare_applications(
+            selected_tool, resolved, names, output,
+            deadline=deadline, environment=environment, extras=extras, uv=uv,
+            source_descriptor=source_descriptor, tool_dependencies=tool_dependencies,
+        )
+
+
+def _prepare_applications(
+    tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None,
+    extras: dict[str, tuple[str, ...]] | None = None,
+    uv: Path | None = None,
+    source_descriptor: dict[str, Any] | None = None,
+    tool_dependencies: Path | None = None,
+) -> dict[str, Path]:
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
         or not math.isfinite(deadline) or deadline <= time.monotonic()
@@ -650,9 +771,19 @@ def prepare_applications(
     if selected_uv is None:
         raise ValueError("uv is required for complete-application preparation")
     selected_uv = installer.engine._select_uv_executable(selected_uv)
+    if resolved.selection.branch == "main" and (tool.parent / "bootstrap_manager_release.py").is_file():
+        from .runtime_source_release import try_prepare_released_applications
+
+        released = try_prepare_released_applications(
+            tool, resolved, names, output, installer=installer, selected_uv=selected_uv,
+            deadline=deadline, environment=environment, extras=extras,
+            tool_dependencies=tool_dependencies,
+        )
+        if released is not None:
+            return released
     native: Callable[[Path], str] = installer.engine._native_retained_path
     command = [
-        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        *_application_provider_command(native, provider, tool_dependencies),
         "--source-checkout", str(resolved.checkout), "--source-commit", resolved.commit,
         "--main-head", resolved.main_head, "--branch", resolved.selection.branch,
         "--output", native(output), "--prepare-applications", "--uv", selected_uv,
@@ -662,6 +793,8 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    if source_descriptor is not None:
+        command.extend(["--source-descriptor", json.dumps(source_descriptor, sort_keys=True)])
     return _run_application_preparer(
         installer, provider, command, names, output, deadline=deadline, environment=environment,
     )
@@ -680,11 +813,12 @@ def _run_application_preparer(
     child_env = _engine_environment(environment)
     try:
         try:
-            result = installer.engine.run_owned(
-                command, cwd=_windows_safe_cwd(provider), env=child_env,
-                timeout=deadline - time.monotonic(), deadline=deadline,
-                procutil=agent_procutil, construction_fd=None,
-            )
+            with _preparation_heartbeat("prepare-applications"):
+                result = installer.engine.run_owned(
+                    command, cwd=_windows_safe_cwd(provider), env=child_env,
+                    timeout=deadline - time.monotonic(), deadline=deadline,
+                    procutil=agent_procutil, construction_fd=None,
+                )
         except subprocess.CalledProcessError as error:
             raise ValueError(
                 _format_preparer_failure(

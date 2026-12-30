@@ -89,8 +89,40 @@ not just the status number:
 - `carrier_unavailable` or `remote_bridge_unavailable`: follow the
   [transport failure procedure](../../docs/transport-diagnostics.md). Do not
   infer that the host or conversation is down.
+- `unsupported_operation` / `unsupported_version` or `peer_mismatch` in
+  `agent-bridge list --fleet --json` (`sources.hosts.<host>.peer_mismatch`):
+  the remote peer answered, so it is not unreachable, but its Bridge or carrier
+  build lacks a required operation/capability. Run
+  `agent-bridge --json service status` on that host to inspect its
+  `serving_identity` verdict passively without starting a stopped daemon.
 - Accepted prompt, then unavailable result: the send already succeeded.
   Inspect the original receipt and conversation. Do not resend.
+
+### Serving daemon differs from the installed selected build (`serving_identity`)
+
+Run passive `agent-bridge --json service status` (or `agent-bridge status --json`,
+which is also passive by default unless `--ensure` is passed) to compare the
+live serving daemon against the installed selected slot without starting a
+stopped daemon or triggering any restart or update:
+
+- **`match`**: the live serving build equals the installed selected slot (valid
+  for both unqualified catalog builds and exact selected `source_profile` builds).
+- **`unknown`**: selection or version evidence is missing, non-local/forwarded,
+  unusable, or incomparable (for example, a bare package version against a
+  standalone `.profile.<hash>` slot). A `source_profile` label alone does not
+  prove a mismatch or deployment state.
+- **`mismatch`**: the live serving daemon differs from the installed selected
+  slot, the routed active slot, or the CLI/protocol contract. Follow
+  `serving_identity.return_path` (only when authorized):
+  - Local cutover when the executing CLI matches the selected slot:
+    `agent-bridge service restart` (zero-downtime cutover).
+  - Reconciling an unverified CLI or mismatched installation:
+    `worktree-manager update`.
+  - Returning a host whose `[runtime_source]` policy was overridden from the
+    default marketplace catalog: `worktree-manager runtime-source reset`
+    followed by `worktree-manager update`.
+  - Passive cutover responder (`slot.role == "passive"`): wait for cutover to
+    finish and re-check against the active route rather than restarting.
 
 ### Unexpected resume/protocol behavior -- preserve and file
 

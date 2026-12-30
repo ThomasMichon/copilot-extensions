@@ -13,7 +13,7 @@ from typing import BinaryIO, cast
 
 import pytest
 
-from agent_worktrees import activity, embody_completion, sessions
+from agent_worktrees import activity, embody_completion, mux_status_link, sessions, windows_worktree_mux
 from agent_remote_driver import mux_creation, windows_mux_version
 from agent_remote_driver.mux_observation_types import Observation
 from single_instance_lease import SingleInstance
@@ -93,6 +93,57 @@ def test_detached_join_does_not_build_a_second_pane_or_emit_creation(
     assert result == {
         "ok": True, "session": "wt-a", "new_pane": None, "error": None, "created": False,
     }
+
+
+@pytest.mark.parametrize("supports_host_launch", [False, True])
+def test_ssh_mux_checks_the_running_manager_and_never_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, supports_host_launch: bool,
+) -> None:
+    mux = windows_worktree_mux
+    monkeypatch.setattr(mux, "ssh_caller", lambda: True)
+    monkeypatch.setattr(mux, "worktree_launch_data_dir", lambda: r"C:\runtime\psmux")
+    monkeypatch.setattr(sessions, "_mux_bin", lambda _mux: "psmux.exe")
+    monkeypatch.setattr(mux_creation, "has_session", lambda *_args: False)
+    monkeypatch.setattr(mux_creation, "run_or_join", lambda *a, **k: pytest.fail("SSH fallback"))
+    monkeypatch.setattr(mux_status_link, "_mux_selection", lambda: (tmp_path, None, ""))
+    monkeypatch.setattr(mux_status_link, "_endpoint_available", lambda _root: True)
+    endpoint = ("127.0.0.1", 1, "fixture")
+    monkeypatch.setattr(mux_status_link, "active_loopback_endpoint", lambda _root: endpoint)
+    prepared = [
+        "psmux.exe", "new-session", "-d", "-s", "wt-a", "-P", "-F", "#{pane_id}",
+        "-c", r"C:\worktree", "pwsh.exe", "-NoProfile", "-NoLogo", "-File",
+        r"'C:\runtime\pane-launch.ps1'", "-Manifest", r"'C:\runtime\pane-args\aw-pane-abc012ab.json'",
+    ]
+    monkeypatch.setattr(sessions, "build_mux_new_session_argv", lambda *a, **k: prepared)
+    cleanup: list[list[str]] = []
+    monkeypatch.setattr(sessions, "cleanup_mux_pane_args", cleanup.append)
+    submissions: list[dict[str, object]] = []
+
+    def request(
+        route: tuple[str, int, str], kind: str, key: str, payload: dict[str, object], **kwargs: object,
+    ) -> dict[str, object]:
+        assert route == endpoint
+        if kind == "mux-cutover-health-v1":
+            if not supports_host_launch:
+                return {"active": True}
+            return {"active": True, "windows_worktree_mux_create": "windows-worktree-mux-create-v1"}
+        assert kind == "windows-worktree-mux-create-v1"
+        submissions.append(payload)
+        return {"applied": False, "reason": "daemon-unavailable"}
+
+    monkeypatch.setattr(mux_status_link, "request_at_endpoint", request)
+    result = sessions.mux_new_session("a", "checkout", ["copilot"])
+
+    assert result["ok"] is False
+    if supports_host_launch:
+        assert "No confirmed" in result["error"]
+        assert submissions == [{"session": "wt-a", "argv": prepared[1:], "data_dir": r"C:\runtime\psmux"}]
+        assert cleanup == []
+    else:
+        assert "does not support" in result["error"]
+        assert submissions == []
+        assert cleanup == [prepared]
+
 
 @pytest.mark.parametrize("failure", [
     "query", "nonzero-before-discovery", "nonzero-after-discovery",

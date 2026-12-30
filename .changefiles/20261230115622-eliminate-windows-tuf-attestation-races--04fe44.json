@@ -1,0 +1,73 @@
+{
+  "comment": "Eliminate Windows TUF attestation races, O(N*depth) seal_inventory scans, redundant bundle/wheel/source NTFS passes, in-place marketplace temp staging, double activate bytecode compilation, and silent acquire/activate gaps (#17736)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-codespaces",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-containers",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-index",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-logger",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-machines",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-mcp",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-pull-requests",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-remote-driver",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-ssh",
+      "type": "dev"
+    },
+    {
+      "plugin": "agent-vault",
+      "type": "dev"
+    },
+    {
+      "plugin": "fleet-manager",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/chat",
+      "type": "dev"
+    },
+    {
+      "plugin": "services/ssh",
+      "type": "dev"
+    }
+  ]
+}

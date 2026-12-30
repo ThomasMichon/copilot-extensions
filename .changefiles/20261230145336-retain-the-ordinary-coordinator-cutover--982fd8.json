@@ -1,0 +1,9 @@
+{
+  "comment": "Retain the ordinary coordinator cutover regression for an unsettled reservation.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "dev"
+    }
+  ]
+}

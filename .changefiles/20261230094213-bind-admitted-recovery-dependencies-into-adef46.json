@@ -1,0 +1,13 @@
+{
+  "comment": "Bind admitted recovery dependencies into isolated application producers",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -27,9 +27,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -79,36 +81,40 @@ def _ordinary(path: Path) -> None:
             raise ValueError(f"main-marketplace path must not traverse linked paths: {candidate}")
 
 
+def _win_lock_op(fd: int, unlock: bool) -> bool:
+    if sys.platform != "win32":
+        raise OSError("Windows lock operation requires win32")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ov = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+    if unlock:
+        kernel.UnlockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+        kernel.UnlockFileEx.restype = wintypes.BOOL
+        return bool(kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(ov)))
+    kernel.LockFileEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped)]
+    kernel.LockFileEx.restype = wintypes.BOOL
+    if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x3, 0, 1, 0, ctypes.byref(ov)):
+        return True
+    err = ctypes.get_last_error()
+    if err in {33, 5}:
+        return False
+    raise ctypes.WinError(err)
+
+
 def _try_exclusive_lock(fd: int) -> bool:
     """Acquire a non-blocking exclusive lock matching ``plugin_resolve.promoted_override``."""
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
-        class _Overlapped(ctypes.Structure):
-            _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
-            ]
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.LockFileEx.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-        ]
-        kernel.LockFileEx.restype = wintypes.BOOL
-        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
-        # LOCKFILE_FAIL_IMMEDIATELY (0x1) | LOCKFILE_EXCLUSIVE_LOCK (0x2)
-        if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x3, 0, 1, 0, ctypes.byref(overlapped)):
-            return True
-        last_error = ctypes.get_last_error()
-        if last_error in {33, 5}:
-            return False
-        raise ctypes.WinError(last_error)
+        return _win_lock_op(fd, unlock=False)
     import fcntl
 
     try:
@@ -122,27 +128,7 @@ def _try_exclusive_lock(fd: int) -> bool:
 
 def _unlock_exclusive_lock(fd: int) -> None:
     if sys.platform == "win32":
-        import ctypes
-        from ctypes import wintypes
-        import msvcrt
-
-        class _Overlapped(ctypes.Structure):
-            _fields_ = [
-                ("Internal", ctypes.c_void_p),
-                ("InternalHigh", ctypes.c_void_p),
-                ("Offset", wintypes.DWORD),
-                ("OffsetHigh", wintypes.DWORD),
-                ("hEvent", wintypes.HANDLE),
-            ]
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.UnlockFileEx.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD,
-            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
-        ]
-        kernel.UnlockFileEx.restype = wintypes.BOOL
-        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
-        kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlapped))
+        _win_lock_op(fd, unlock=True)
         return
     import fcntl
 
@@ -223,44 +209,50 @@ def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
     return (target / promoted_footprint.PIPELINE_STATE_PATH).is_file()
 
 
-def _git_archive(checkout: Path, commit: str, *, deadline: float | None = None) -> bytes:
-    timeout = promoted_footprint._remaining(deadline, cap=120.0)
+def _run_git(
+    checkout: Path, args: list[str], *, cap: float, text: bool = False,
+    deadline: float | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    timeout = promoted_footprint._remaining(deadline, cap=cap)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(
+    kw: dict[str, Any] = {"text": True, "encoding": "utf-8", "errors": "replace"} if text else {}
+    return subprocess.run(
         [
-            "git",
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.longpaths=true",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "gc.auto=0",
-            "-C",
-            str(checkout),
-            "archive",
-            "--format=tar",
-            commit,
-            "--",
-            *_ARCHIVE_PATHS,
+            "git", "--no-replace-objects", "-c", "core.fsmonitor=false",
+            "-c", "core.longpaths=true", "-c", f"core.hooksPath={os.devnull}",
+            "-c", "gc.auto=0", "-C", str(checkout), *args,
         ],
-        capture_output=True,
-        env=env,
-        timeout=timeout,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True, env=env, timeout=timeout, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kw,
+    )
+
+
+def _git_archive(checkout: Path, commit: str, *, deadline: float | None = None) -> bytes:
+    result = _run_git(
+        checkout, ["archive", "--format=tar", commit, "--", *_ARCHIVE_PATHS],
+        cap=120.0, deadline=deadline,
     )
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip() or str(result.returncode)
         raise RuntimeError(f"git archive failed for main-marketplace ({commit[:12]}): {detail}")
-    return result.stdout
+    return bytes(result.stdout)
 
 
-def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
-    resolved_dest = dest.resolve()
+def _parse_tar_entries(archive_bytes: bytes) -> tuple[set[Path], dict[Path, tuple[bytes, bool]]]:
+    """Validate and extract regular files and directories from a tar archive in memory."""
+    dirs: set[Path] = set()
+    files: dict[Path, tuple[bytes, bool]] = {}
+    dir_keys: set[str] = set()
+    file_keys: set[str] = set()
+
+    def _add_dir(rel_dir: Path, raw: str) -> None:
+        key = rel_dir.as_posix().casefold()
+        if key in file_keys:
+            raise ValueError(f"Conflicting tar member path in main-marketplace archive: {raw!r}")
+        dir_keys.add(key)
+        dirs.add(rel_dir)
+
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
         for member in tf.getmembers():
             if member.pax_headers and member.type == tarfile.XGLTYPE:
@@ -270,38 +262,142 @@ def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
                 raw_name = raw_name[2:]
             if not raw_name or raw_name == ".":
                 continue
-            posix = PurePosixPath(raw_name)
-            if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
+            if "\\" in raw_name or "\0" in raw_name:
                 raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
-            out_path = resolved_dest.joinpath(*posix.parts)
-            if not out_path.resolve(strict=False).is_relative_to(resolved_dest):
-                raise ValueError(f"Tar member escapes staging directory: {member.name!r}")
+            posix = PurePosixPath(raw_name)
+            if (
+                posix.is_absolute()
+                or any(part in {"", ".", ".."} or ":" in part for part in posix.parts)
+            ):
+                raise ValueError(f"Unsafe tar member path in main-marketplace archive: {member.name!r}")
+            rel = Path(*posix.parts)
             if member.isdir():
-                out_path.mkdir(parents=True, exist_ok=True)
+                _add_dir(rel, member.name)
+                for parent in rel.parents:
+                    if parent != Path("."):
+                        _add_dir(parent, member.name)
             elif member.isfile():
-                out_path.parent.mkdir(parents=True, exist_ok=True)
+                for parent in rel.parents:
+                    if parent != Path("."):
+                        _add_dir(parent, member.name)
+                fkey = rel.as_posix().casefold()
+                if fkey in dir_keys or fkey in file_keys:
+                    raise ValueError(f"Conflicting tar member path in main-marketplace archive: {member.name!r}")
+                file_keys.add(fkey)
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise ValueError(f"Unreadable tar member: {member.name!r}")
                 with extracted:
                     data = extracted.read()
-                out_path.write_bytes(data)
-                if os.name != "nt" and (member.mode & 0o111):
-                    out_path.chmod(0o755)
+                files[rel] = (data, os.name != "nt" and bool(member.mode & 0o111))
             else:
                 raise ValueError(
                     f"Unsupported non-regular tar member in main-marketplace archive: {member.name!r}"
                 )
+    return dirs, files
 
 
-def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+def _validate_marketplace_entries(
+    dirs: set[Path], files: dict[Path, tuple[bytes, bool]],
+) -> None:
+    """Validate extracted marketplace tar entries in memory using the same rules as _validate_marketplace_directory."""
+    if Path(".changefiles") in dirs or Path(".changefiles") in files or any(
+        p.parts and p.parts[0] == ".changefiles" for p in (*dirs, *files)
+    ):
+        raise promoted_footprint.PromotedFootprintError(
+            "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
+        )
+    manifest_key = next(
+        (Path(*PurePosixPath(rel).parts) for rel in promoted_footprint._MARKETPLACE_JSON_CANDIDATES
+         if Path(*PurePosixPath(rel).parts) in files or Path(*PurePosixPath(rel).parts) in dirs),
+        None,
+    )
+    if manifest_key is None:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace directory is missing marketplace.json"
+        )
+    if manifest_key not in files:
+        raise promoted_footprint.PromotedFootprintError(
+            f"marketplace.json must be an ordinary regular file: {manifest_key}"
+        )
+    raw_manifest = files[manifest_key][0]
+    if len(raw_manifest) > promoted_footprint.MAX_METADATA_BYTES:
+        raise promoted_footprint.PromotedFootprintError(
+            "marketplace.json exceeds its 1 MiB metadata budget"
+        )
+    try:
+        parsed = json.loads(
+            raw_manifest.decode("utf-8"),
+            object_pairs_hook=promoted_footprint._unique_object_pairs,
+        )
+    except (UnicodeError, ValueError) as exc:
+        raise promoted_footprint.PromotedFootprintError(
+            f"Promoted-footprint marketplace.json is invalid JSON: {exc}"
+        ) from exc
+    plugins = parsed.get("plugins") if isinstance(parsed, dict) else None
+    if not isinstance(plugins, list) or not plugins:
+        raise promoted_footprint.PromotedFootprintError(
+            "Promoted-footprint marketplace.json must declare a non-empty plugins list"
+        )
+    for index, entry in enumerate(plugins):
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugins[{index}] is malformed"
+            )
+        raw_source = entry.get("source")
+        if (
+            not isinstance(raw_source, str) or not raw_source or raw_source != raw_source.strip()
+            or raw_source.startswith(("/", "\\")) or "\\" in raw_source or ":" in raw_source
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} lacks a valid relative source"
+            )
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace.json plugin {entry['name']!r} escapes marketplace root"
+            )
+        plugin_rel = Path(*parts)
+        if plugin_rel not in dirs:
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace is missing plugin directory for {entry['name']!r}"
+            )
+        if not any(
+            plugin_rel.joinpath(*PurePosixPath(rel).parts) in files
+            for rel in promoted_footprint._PLUGIN_JSON_CANDIDATES
+        ):
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted-footprint marketplace plugin {entry['name']!r} is missing plugin.json"
+            )
+
+
+def _safe_extract_tar(archive_bytes: bytes, dest: Path) -> None:
+    resolved_dest = dest.resolve()
+    dirs, files = _parse_tar_entries(archive_bytes)
+    for rel_dir in sorted(dirs):
+        out_dir = resolved_dest / rel_dir
+        if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dest):
+            raise ValueError(f"Tar member escapes staging directory: {rel_dir!r}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+    for rel_file, (data, executable) in files.items():
+        out_path = resolved_dest / rel_file
+        if not Path(os.path.normpath(out_path)).is_relative_to(resolved_dest):
+            raise ValueError(f"Tar member escapes staging directory: {rel_file!r}")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(data)
+        if executable and os.name != "nt":
+            out_path.chmod(0o755)
+
+
+def _retry_win_op(op: Any, *, deadline: float | None = None) -> None:
     retry_until = time.monotonic() + 2.0
     if deadline is not None:
         retry_until = min(retry_until, deadline)
     delay = 0.005
     while True:
         try:
-            os.replace(src, dst)
+            op()
             return
         except PermissionError as exc:
             if (
@@ -314,7 +410,13 @@ def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) 
             delay = min(delay * 2.0, 0.05)
 
 
-def _write_atomic(path: Path, data: bytes, *, executable: bool = False, deadline: float | None = None) -> None:
+def _replace_with_retry(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+    _retry_win_op(lambda: os.replace(src, dst), deadline=deadline)
+
+
+def _write_atomic(
+    path: Path, data: bytes, *, executable: bool = False, deadline: float | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
@@ -331,50 +433,24 @@ def _write_atomic(path: Path, data: bytes, *, executable: bool = False, deadline
 
 
 def _unlink_with_retry(path: Path, *, deadline: float | None = None) -> None:
-    retry_until = time.monotonic() + 2.0
-    if deadline is not None:
-        retry_until = min(retry_until, deadline)
-    delay = 0.005
-    while True:
+    def _do() -> None:
         try:
             path.unlink()
-            return
         except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            if (
-                os.name != "nt"
-                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
-                or time.monotonic() >= retry_until
-            ):
-                raise
-            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
-            delay = min(delay * 2.0, 0.05)
+            pass
+    _retry_win_op(_do, deadline=deadline)
 
 
 def _rmtree_with_retry(path: Path, *, deadline: float | None = None) -> None:
     if path.is_symlink():
         _unlink_with_retry(path, deadline=deadline)
         return
-    retry_until = time.monotonic() + 2.0
-    if deadline is not None:
-        retry_until = min(retry_until, deadline)
-    delay = 0.005
-    while True:
+    def _do() -> None:
         try:
             shutil.rmtree(path)
-            return
         except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            if (
-                os.name != "nt"
-                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
-                or time.monotonic() >= retry_until
-            ):
-                raise
-            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
-            delay = min(delay * 2.0, 0.05)
+            pass
+    _retry_win_op(_do, deadline=deadline)
 
 
 def _ensure_directory(path: Path, *, deadline: float | None = None) -> None:
@@ -388,38 +464,85 @@ def _raise_walk_error(error: OSError) -> None:
     raise error
 
 
-def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) -> None:
-    """Mirror ``src`` over ``dst`` atomically per file with zero missing-directory window."""
-    src_files: set[Path] = set()
-    src_dirs: set[Path] = set()
-    for root_str, dirs, files in os.walk(src, followlinks=False, onerror=_raise_walk_error):
-        rel_dir = Path(root_str).relative_to(src)
-        target_dir = dst / rel_dir
-        _ensure_directory(target_dir, deadline=deadline)
-        for dirname in dirs:
-            src_dirs.add(rel_dir / dirname)
-            _ensure_directory(target_dir / dirname, deadline=deadline)
-        for filename in files:
-            rel_file = rel_dir / filename
-            src_files.add(rel_file)
-            src_file = Path(root_str) / filename
-            dst_file = dst / rel_file
-            data = src_file.read_bytes()
-            executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
-            if os.path.lexists(dst_file):
-                if dst_file.is_symlink():
-                    _unlink_with_retry(dst_file, deadline=deadline)
-                elif dst_file.is_dir():
-                    _rmtree_with_retry(dst_file, deadline=deadline)
-                elif dst_file.is_file():
-                    try:
-                        dst_executable = os.name != "nt" and bool(dst_file.stat().st_mode & 0o111)
-                        if dst_file.read_bytes() == data and (os.name == "nt" or dst_executable == executable):
-                            continue
-                    except OSError:
-                        pass
-            _write_atomic(dst_file, data, executable=executable, deadline=deadline)
+_SYNC_WORKERS = 8
 
+
+def _sync_one_bytes(
+    data: bytes, executable: bool, dst_file: Path, *, deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> None:
+    if cancel is not None and cancel.is_set():
+        return
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"Timed out syncing main-marketplace file: {dst_file.name}")
+    try:
+        dst_info = dst_file.lstat()
+    except FileNotFoundError:
+        dst_info = None
+    if dst_info is not None:
+        if stat.S_ISLNK(dst_info.st_mode):
+            _unlink_with_retry(dst_file, deadline=deadline)
+        elif stat.S_ISDIR(dst_info.st_mode):
+            _rmtree_with_retry(dst_file, deadline=deadline)
+        elif stat.S_ISREG(dst_info.st_mode) and dst_info.st_size == len(data):
+            try:
+                dst_executable = os.name != "nt" and bool(dst_info.st_mode & 0o111)
+                if (os.name == "nt" or dst_executable == executable) and dst_file.read_bytes() == data:
+                    return
+            except OSError:
+                pass
+    if cancel is not None and cancel.is_set():
+        return
+    _write_atomic(dst_file, data, executable=executable, deadline=deadline)
+
+
+def _sync_one_file(
+    src_file: Path, dst_file: Path, *, deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> None:
+    if cancel is not None and cancel.is_set():
+        return
+    data = src_file.read_bytes()
+    executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
+    _sync_one_bytes(data, executable, dst_file, deadline=deadline, cancel=cancel)
+
+
+def _run_bounded_sync(
+    items: list[Any], worker: Any, *, deadline: float | None = None,
+) -> None:
+    if len(items) <= 1:
+        for item in items:
+            worker(item, None)
+        return
+    cancel = threading.Event()
+    workers = min(_SYNC_WORKERS, len(items))
+    max_in_flight = workers * 2
+    pool = ThreadPoolExecutor(max_workers=workers)
+    in_flight: set[Future[None]] = set()
+    it = iter(items)
+    try:
+        while True:
+            while len(in_flight) < max_in_flight:
+                nxt = next(it, None)
+                if nxt is None:
+                    break
+                in_flight.add(pool.submit(worker, nxt, cancel))
+            if not in_flight:
+                break
+            done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                fut.result()
+    except BaseException:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+
+
+def _prune_stale_target(
+    dst: Path, src_dirs: set[Path], src_files: set[Path], *, deadline: float | None = None,
+) -> None:
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
         for filename in files:
@@ -436,42 +559,64 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
                 _rmtree_with_retry(Path(root_str) / dirname, deadline=deadline)
 
 
+def _sync_tree_in_place(
+    src: Path | tuple[set[Path], dict[Path, tuple[bytes, bool]]],
+    dst: Path, *, deadline: float | None = None,
+) -> None:
+    """Mirror ``src`` (directory or in-memory tar entries) over ``dst`` atomically and durably."""
+    if isinstance(src, tuple):
+        src_dirs, files = src
+        _ensure_directory(dst, deadline=deadline)
+        resolved_dst = dst.resolve()
+        for rel_dir in sorted(src_dirs, key=lambda p: len(p.parts)):
+            out_dir = resolved_dst / rel_dir
+            if not Path(os.path.normpath(out_dir)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_dir!r}")
+            _ensure_directory(out_dir, deadline=deadline)
+        items: list[tuple[bytes, bool, Path]] = []
+        for rel_file, (data, executable) in files.items():
+            out_file = resolved_dst / rel_file
+            if not Path(os.path.normpath(out_file)).is_relative_to(resolved_dst):
+                raise ValueError(f"Tar member escapes main-marketplace target: {rel_file!r}")
+            items.append((data, executable, out_file))
+        _run_bounded_sync(
+            items,
+            lambda item, cancel: _sync_one_bytes(item[0], item[1], item[2], deadline=deadline, cancel=cancel),
+            deadline=deadline,
+        )
+        _prune_stale_target(dst, src_dirs, set(files), deadline=deadline)
+        return
+    src_files: set[Path] = set()
+    src_dirs = set()
+    pairs: list[tuple[Path, Path]] = []
+    for root_str, dirs, filenames in os.walk(src, followlinks=False, onerror=_raise_walk_error):
+        rel_dir = Path(root_str).relative_to(src)
+        target_dir = dst / rel_dir
+        _ensure_directory(target_dir, deadline=deadline)
+        for dirname in dirs:
+            src_dirs.add(rel_dir / dirname)
+            _ensure_directory(target_dir / dirname, deadline=deadline)
+        for filename in filenames:
+            rel_file = rel_dir / filename
+            src_files.add(rel_file)
+            pairs.append((Path(root_str) / filename, dst / rel_file))
+    _run_bounded_sync(
+        pairs,
+        lambda pair, cancel: _sync_one_file(pair[0], pair[1], deadline=deadline, cancel=cancel),
+        deadline=deadline,
+    )
+    _prune_stale_target(dst, src_dirs, src_files, deadline=deadline)
+
+
 def _git_tree(checkout: Path, commit: str, *, deadline: float | None = None) -> str:
-    timeout = promoted_footprint._remaining(deadline, cap=30.0)
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    result = subprocess.run(
-        [
-            "git",
-            "--no-replace-objects",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.longpaths=true",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "gc.auto=0",
-            "-C",
-            str(checkout),
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            f"{commit}^{{tree}}",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=timeout,
-        check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    result = _run_git(
+        checkout, ["rev-parse", "--verify", "--end-of-options", f"{commit}^{{tree}}"],
+        cap=30.0, text=True, deadline=deadline,
     )
     if result.returncode:
         detail = result.stderr.strip() or str(result.returncode)
         raise RuntimeError(f"git rev-parse tree failed for main-marketplace ({commit[:12]}): {detail}")
-    tree = result.stdout.strip()
+    tree = str(result.stdout).strip()
     if not _SHA40.fullmatch(tree):
         raise ValueError(f"Unexpected tree SHA for main-marketplace ({commit[:12]}): {tree!r}")
     return tree
@@ -508,22 +653,21 @@ def _sync_main_marketplace_commit(
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
     root.mkdir(parents=True, exist_ok=True)
-    staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
-    staging.mkdir(parents=True, exist_ok=False)
+    archive = _git_archive(checkout, commit, deadline=deadline)
+    src_dirs, src_files = _parse_tar_entries(archive)
+    _validate_marketplace_entries(src_dirs, src_files)
+    staging: Path | None = None
     try:
-        archive = _git_archive(checkout, commit, deadline=deadline)
-        _safe_extract_tar(archive, staging)
-        if os.path.lexists(staging / ".changefiles"):
-            raise promoted_footprint.PromotedFootprintError(
-                "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
-            )
-        promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
         with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
             if _is_current(target, state_path, commit, tree):
                 return target
             marker_path = target / IN_PROGRESS_MARKER_NAME
             in_place = os.path.lexists(target)
             if not in_place:
+                staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
+                staging.mkdir(parents=True, exist_ok=False)
+                _safe_extract_tar(archive, staging)
+                promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
                 staging.rename(target)
             else:
                 if not target.is_dir() or target.is_symlink():
@@ -543,7 +687,7 @@ def _sync_main_marketplace_commit(
                     (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                     deadline=deadline,
                 )
-                _sync_tree_in_place(staging, target, deadline=deadline)
+                _sync_tree_in_place((src_dirs, src_files), target, deadline=deadline)
             state_doc = {
                 "schema": MAIN_MARKETPLACE_SCHEMA,
                 "version": MAIN_MARKETPLACE_VERSION,
@@ -561,7 +705,7 @@ def _sync_main_marketplace_commit(
             if in_place:
                 _unlink_with_retry(marker_path, deadline=deadline)
     finally:
-        if staging.exists():
+        if staging is not None and staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return target
 

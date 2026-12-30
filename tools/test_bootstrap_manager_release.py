@@ -823,3 +823,433 @@ def test_observe_profile_progress_stops_at_first_missing_milestone(
         profiles_root / "app-0",
         *(profiles_root / "app-0" / "pylock.toml" for _ in range(5)),
     ]
+
+
+def test_prepare_released_snapshots_discovers_once_extracts_wheels_and_batches_profiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-component release consumption discovers once, composes finalized Main once,
+    verifies every bundle, extracts wheels, and delegates to parallel prepare_applications."""
+    import hashlib
+    import zipfile
+    import local_install_profile as profiles
+    from types import SimpleNamespace
+
+    commit, main_head = "a" * 40, "b" * 40
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    output = tmp_path / "out"
+    discover_calls: list[str] = []
+    compose_calls: list[dict[str, Any]] = []
+    verified_components: list[str] = []
+    batch_calls: list[dict[str, Any]] = []
+
+    index = {
+        "artifacts": [
+            {"component": "worktree-manager", "version": "1.0.0", "filename": "wm.zip"},
+            {"plugin": "agent-worktrees", "version": "2.0.0", "filename": "aw.zip"},
+            {"plugin": "agent-bridge", "version": "3.0.0", "filename": "ab.zip"},
+        ]
+    }
+
+    def fake_discover(release_dir: Path, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        discover_calls.append(kwargs["main_commit"])
+        for zname, wname in (("wm.zip", "wm-1.0.0.whl"), ("aw.zip", "aw-2.0.0.whl"), ("ab.zip", "ab-3.0.0.whl")):
+            with zipfile.ZipFile(release_dir / zname, "w") as zf:
+                zf.writestr(wname, b"wheel-bytes-" + wname.encode("ascii"))
+        return index, {}
+
+    def fake_compose(
+        repo: Path, src_commit: str, mh: str | None, inputs: Path, **kwargs: Any,
+    ) -> dict[str, Any]:
+        compose_calls.append({"commit": src_commit, "main_head": mh, **kwargs})
+        (inputs / "source").mkdir(parents=True)
+        return {
+            "schema": "copilot-extensions.install-source", "version": 1,
+            "kind": "main" if kwargs.get("finalized_main") else "source",
+            "source_commit": src_commit, "source_tree": "c" * 40, "main_head": mh,
+            "projects": {},
+        }
+
+    def fake_read_artifact(
+        release_dir: Path, *, component: str, version: str, **kwargs: Any,
+    ) -> tuple[dict[str, Any], str]:
+        del release_dir, kwargs
+        verified_components.append(component)
+        wmap = {"standalone-worktree-manager": "wm-1.0.0.whl", "agent-worktrees": "aw-2.0.0.whl", "agent-bridge": "ab-3.0.0.whl"}
+        return {"version": version, "wheels": [{"filename": wmap[component]}]}, "sha256:" + "0" * 64
+
+    def fake_source_projects(
+        tree: Path, record: dict[str, Any], projects: tuple[str, ...],
+    ) -> tuple[dict[str, str], tuple[str, ...], dict[str, Path], dict[str, Any]]:
+        del record
+        payloads = {k: tree / k.removeprefix("standalone:") for k in projects}
+        vmap = {"standalone:worktree-manager": "1.0.0", "agent-worktrees": "2.0.0", "agent-bridge": "3.0.0"}
+        identities = {
+            k: SimpleNamespace(
+                package_version=vmap[k],
+                document=lambda comp=k.removeprefix("standalone:"), ver=vmap[k]: {
+                    "plugin": comp, "package_version": ver, "source_commit": commit, "source_tree": "c" * 40,
+                },
+            )
+            for k in projects
+        }
+        return vmap, projects, payloads, identities
+
+    def fake_prepare_apps(
+        snapshot: Path, out: Path, components: list[str], *,
+        extras: dict[str, list[str]], uv: str, deadline: float, source_record_sha256: str,
+    ) -> dict[str, str]:
+        del uv, deadline
+        record = json.loads((snapshot / source.MANIFEST).read_text(encoding="utf-8"))
+        assert hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest() == source_record_sha256
+        assert "worktree-manager" in record["projects"]
+        assert "agent-worktrees" in record["projects"]
+        assert "agent-bridge" in record["projects"]
+        assert (snapshot / "wheels" / "worktree-manager" / "wm-1.0.0.whl").is_file()
+        assert (snapshot / "wheels" / "agent-worktrees" / "aw-2.0.0.whl").is_file()
+        assert (snapshot / "wheels" / "agent-bridge" / "ab-3.0.0.whl").is_file()
+        batch_calls.append({"components": components, "extras": extras})
+        return {c: str(out / c / "snapshot") for c in components}
+
+    monkeypatch.setattr(discovery, "discover_promoted_source", fake_discover)
+    monkeypatch.setattr(source, "compose", fake_compose)
+    monkeypatch.setattr(discovery, "read_selected_source_artifact", fake_read_artifact)
+    monkeypatch.setattr(source, "_source_projects", fake_source_projects)
+    monkeypatch.setattr(profiles, "prepare_applications", fake_prepare_apps)
+
+    result = release.prepare_released_snapshots(
+        checkout, commit, "example/repository", output, tmp_path / "uv", time.monotonic() + 60,
+        components=("worktree-manager", "agent-worktrees", "agent-bridge"),
+        extras={"agent-bridge": ("extra-a",)},
+        main_head=main_head,
+    )
+    assert discover_calls == [commit]
+    assert len(compose_calls) == 1
+    assert compose_calls[0]["finalized_main"] is True
+    assert compose_calls[0]["closed_wheel_source"] is True
+    assert compose_calls[0]["main_head"] == main_head
+    assert set(verified_components) == {"standalone-worktree-manager", "agent-worktrees", "agent-bridge"}
+    assert batch_calls == [{"components": ["worktree-manager", "agent-worktrees", "agent-bridge"], "extras": {"agent-bridge": ["extra-a"]}}]
+    record_written = json.loads((output / "inputs" / source.MANIFEST).read_text(encoding="utf-8"))
+    for key in ("worktree-manager", "agent-worktrees", "agent-bridge"):
+        proj = record_written["projects"][key]
+        assert proj["input_mode"] == "closed-wheels"
+        sa = proj["source_artifact"]
+        assert sa["schema"] == "copilot-extensions.source-associated-wheel"
+        assert sa["version"] == 1
+        assert sa["source"] == proj["source"]
+        assert sa["provenance"]["repository"] == "example/repository"
+    assert result == {
+        name: output / "profiles" / name / "snapshot"
+        for name in ("worktree-manager", "agent-worktrees", "agent-bridge")
+    }
+
+
+@pytest.mark.parametrize("mode", ["snapshots", "footprint"])
+@pytest.mark.parametrize("fault", ["absent", "tamper"])
+def test_released_snapshots_cli_returns_3_only_on_typed_absence_and_fails_closed_on_tamper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    mode: str, fault: str,
+) -> None:
+    from artifact_source_build import PromotionArtifactError
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def fake_prepare_released(*_args: Any, **_kwargs: Any) -> dict[str, Path]:
+        if fault == "absent":
+            raise release.ReleaseInputsUnavailable("release not published")
+        raise PromotionArtifactError("tampered bundle digest")
+
+    monkeypatch.setattr(release, "prepare_released_snapshots", fake_prepare_released)
+    argv = [
+        "--checkout", str(checkout), "--commit", "a" * 40, "--main-head", "b" * 40,
+        "--repository", "example/repository", "--output", str(tmp_path / "out"),
+        "--uv", str(tmp_path / "uv"), "--github-command", json.dumps(["engine", "repos", "gh", "--"]),
+        "--component", "worktree-manager",
+        *(["--snapshots"] if mode == "snapshots" else []),
+    ]
+    if fault == "absent":
+        assert release.main(argv) == 3
+        assert "unavailable" in capsys.readouterr().err
+    else:
+        with pytest.raises(PromotionArtifactError, match="tampered"):
+            release.main(argv)
+
+
+@pytest.mark.parametrize("failure_mode", [
+    "missing-gh-binary",
+    "gh-not-on-path",
+    "missing-configured-account",
+    "refusing-ambient",
+])
+def test_github_runner_maps_pre_verification_access_failures_to_release_unavailable(
+    monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    def fake_run(command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        if failure_mode == "missing-gh-binary":
+            raise FileNotFoundError("gh")
+        stderr = {
+            "gh-not-on-path": "gh CLI not found on PATH\n",
+            "missing-configured-account": "Repository-scoped GitHub access requires a configured account\n",
+            "refusing-ambient": "refusing ambient authentication.\n",
+        }[failure_mode]
+        return subprocess.CompletedProcess(command, 1, "", stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    with pytest.raises(release.ReleaseInputsUnavailable):
+        runner(["api", "repos/example/repo/releases/tags/python-artifacts-" + "a" * 40])
+
+
+def test_finalized_main_closed_wheel_compose_scopes_extraction_and_skips_sibling_lib_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finalized Main with closed_wheel_source=True preserves Main ancestry checks,
+    excludes unrelated repo trees (docs, efforts, other plugins), and produces a
+    closed-wheels input_mode so profile preparation does not traverse sibling libs."""
+    import install_source as source_inputs
+    import installer_engine as engine
+
+    monkeypatch.undo()
+    repo = tmp_path / "repo"
+    (repo / "plugins" / "demo" / "src" / "demo").mkdir(parents=True)
+    (repo / "plugins" / "demo" / "src" / "demo" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "plugins" / "demo" / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.0.0"\ndependencies = ["sib"]\n'
+        '[tool.uv.sources]\nsib = { path = "../../libs/sib", editable = true }\n',
+        encoding="utf-8",
+    )
+    (repo / "libs" / "sib" / "src" / "sib").mkdir(parents=True)
+    (repo / "libs" / "sib" / "src" / "sib" / "__init__.py").write_text("Y = 2\n", encoding="utf-8")
+    (repo / "libs" / "sib" / "pyproject.toml").write_text(
+        '[project]\nname = "sib"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "huge.md").write_text("unrelated docs\n", encoding="utf-8")
+    (repo / "efforts").mkdir()
+    (repo / "efforts" / "note.md").write_text("unrelated effort\n", encoding="utf-8")
+    (repo / "plugins" / "other" / "src" / "other").mkdir(parents=True)
+    (repo / "plugins" / "other" / "src" / "other" / "__init__.py").write_text("Z = 3\n", encoding="utf-8")
+    (repo / "plugins" / "other" / "pyproject.toml").write_text(
+        '[project]\nname = "other"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+        )
+        return proc.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("add", ".")
+    git("commit", "-qm", "initial main")
+    commit = git("rev-parse", "HEAD")
+
+    out = tmp_path / "inputs"
+    record = source.compose(
+        repo, commit, commit, out, finalized_main=True,
+        projects=("demo",), closed_wheel_source=True, deadline=time.monotonic() + 60,
+    )
+    assert record["kind"] == "main"
+    assert record["main_head"] == commit
+    extracted = out / "source"
+    assert (extracted / "plugins" / "demo" / "src" / "demo" / "__init__.py").is_file()
+    assert not (extracted / "docs" / "huge.md").exists()
+    assert not (extracted / "efforts" / "note.md").exists()
+    assert not (extracted / "plugins" / "other" / "src" / "other" / "__init__.py").exists()
+
+    # Non-finalized composed Main still refuses closed_wheel_source=True.
+    with pytest.raises(ValueError, match="uncomposed Git source"):
+        source.compose(
+            repo, commit, commit, tmp_path / "bad-composed", finalized_main=False,
+            projects=("demo",), closed_wheel_source=True, deadline=time.monotonic() + 60,
+        )
+
+    # With input_mode=closed-wheels, package-root traversal stays strictly on demo,
+    # never walking sibling library sources (libs/sib).
+    _, _, payloads, identities = source._source_projects(extracted, record, ("demo",))
+    src_doc = identities["demo"].document()
+    record["projects"]["demo"] = {
+        "payload": payloads["demo"].relative_to(out).as_posix(),
+        "source": src_doc,
+        "input_mode": "closed-wheels",
+        "source_artifact": {
+            "schema": "copilot-extensions.source-associated-wheel",
+            "version": 1,
+            "source": src_doc,
+            "wheel": {"name": "demo", "version": "1.0.0", "filename": "demo-1.0.0-py3-none-any.whl", "sha256": "sha256:" + "0" * 64},
+            "provenance": {"repository": "example/repo"},
+        },
+    }
+    (out / source.MANIFEST).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    selected = source_inputs.select_project(out, "demo")
+    assert selected.closed_wheel_source is True
+    assert engine._package_roots(selected.payload, closed_wheels=True) == (selected.payload,)
+    assert len(engine._package_roots(selected.payload, closed_wheels=False)) == 2
+
+
+def test_parallel_release_verification_prioritizes_verification_error_over_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one parallel worker raises ReleaseInputsUnavailable before another fails
+    verification, the non-absence verification error must win and prevent exit-3 fallback."""
+    import threading
+    from artifact_source_build import PromotionArtifactError
+
+    commit, main_head = "a" * 40, "b" * 40
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    unavailable_finished = threading.Event()
+
+    index = {
+        "dev_head": "d" * 40,
+        "artifacts": [
+            {"plugin": "agent-worktrees", "version": "2.0.0", "filename": "aw.zip"},
+            {"plugin": "agent-bridge", "version": "3.0.0", "filename": "ab.zip"},
+        ],
+    }
+
+    def fake_compose(
+        _repo: Path, src_commit: str, mh: str | None, inputs: Path, **_kwargs: Any,
+    ) -> dict[str, Any]:
+        (inputs / "source").mkdir(parents=True)
+        return {
+            "schema": "copilot-extensions.install-source", "version": 1,
+            "kind": "main", "source_commit": src_commit, "source_tree": "c" * 40,
+            "main_head": mh, "projects": {},
+        }
+
+    def fake_read_artifact(
+        _release_dir: Path, *, component: str, **_kwargs: Any,
+    ) -> tuple[dict[str, Any], str]:
+        if component == "agent-worktrees":
+            unavailable_finished.set()
+            raise release.ReleaseInputsUnavailable("transient auth refusal")
+        unavailable_finished.wait(timeout=5.0)
+        raise PromotionArtifactError("tampered bundle attestation")
+
+    monkeypatch.setattr(discovery, "discover_promoted_source", lambda *_a, **_k: (index, {}))
+    monkeypatch.setattr(source, "compose", fake_compose)
+    monkeypatch.setattr(discovery, "read_selected_source_artifact", fake_read_artifact)
+
+    with pytest.raises(PromotionArtifactError, match="tampered bundle attestation"):
+        release.main([
+            "--checkout", str(checkout), "--commit", commit, "--main-head", main_head,
+            "--repository", "example/repository", "--output", str(tmp_path / "out"),
+            "--uv", str(tmp_path / "uv"), "--snapshots",
+            "--component", "agent-worktrees", "--component", "agent-bridge",
+        ])
+
+
+def test_github_runner_mints_scoped_token_once_and_reuses_direct_gh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scoped ``--require-account`` runners resolve a repo token once via the wrapper
+    and run direct ``gh`` for subsequent concurrent calls without ambient tokens."""
+    from concurrent.futures import ThreadPoolExecutor
+    import shutil
+
+    seen: list[tuple[list[str], dict[str, str]]] = []
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setenv("GITHUB_TOKEN", "ambient-gh-tok")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "ambient-ghe-tok")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "ambient-ghe2-tok")
+    monkeypatch.setenv("ARTIFACT_VERIFY_TOKEN", "ambient-verify-tok")
+    monkeypatch.setenv("GH_HTTP_UNIX_SOCKET", "/tmp/evil.sock")
+    monkeypatch.setenv("GH_REPO", "other/repo")
+    monkeypatch.setenv("GH_DEBUG", "api")
+    monkeypatch.setenv("GH_FORCE_TTY", "1")
+    monkeypatch.setenv("AGENT_WORKTREES_IDENTITY_VAULT_SECRET", "vault-secret")
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append((list(cmd), dict(kwargs["env"])))
+        if cmd[-2:] == ["auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 0, "ghp_scopedtoken123456\n", "")
+        if cmd[-1] == "fail":
+            return subprocess.CompletedProcess(cmd, 1, "", "leaked ghp_scopedtoken123456 here")
+        return subprocess.CompletedProcess(cmd, 0, b"ok" if not kwargs["text"] else "ok", b"" if not kwargs["text"] else "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: runner(["api", f"item/{i}"]), range(6)))
+    assert all(r.returncode == 0 and r.stdout == "ok" for r in results)
+    auth_calls = [c for c, _e in seen if c[-2:] == ["auth", "token"]]
+    direct_calls = [(c, e) for c, e in seen if c[0] == "/usr/bin/gh"]
+    assert len(auth_calls) == 1
+    assert len(direct_calls) == 6
+    for _cmd, env in direct_calls:
+        assert env["GH_TOKEN"] == "ghp_scopedtoken123456"
+        assert env["GH_HOST"] == "github.com"
+        assert env["GH_PROMPT_DISABLED"] == "1"
+        assert env["GH_PAGER"] == "cat"
+        for blocked in (
+            "GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
+            "ARTIFACT_VERIFY_TOKEN", "GH_HTTP_UNIX_SOCKET", "GH_REPO",
+            "GH_DEBUG", "GH_FORCE_TTY", "AGENT_WORKTREES_IDENTITY_VAULT_SECRET",
+        ):
+            assert blocked not in env
+    err = runner(["api", "fail"])
+    assert err.returncode == 1
+    assert "ghp_scopedtoken123456" not in err.stderr
+    assert "[redacted]" in err.stderr
+
+
+def test_github_runner_falls_back_to_wrapper_when_token_probe_returns_non_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        seen.append(list(cmd))
+        if cmd[-2:] == ["auth", "token"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "unsupported subcommand")
+        return subprocess.CompletedProcess(cmd, 0, "via-wrapper", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
+    assert runner(["api", "one"]).stdout == "via-wrapper"
+    assert runner(["api", "two"]).stdout == "via-wrapper"
+    assert seen == [
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "auth", "token"],
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "api", "one"],
+        ["engine", "repos", "gh", "--require-account", "example/repo", "--", "api", "two"],
+    ]
+
+
+def test_agent_worktrees_declares_callback_timeout_seconds() -> None:
+    """agent-worktrees declares callback_timeout_seconds so install_timeout is not capped at 180s."""
+    import local_install_profile as profiles
+    import runtime_application_install as rai
+    import runtime_application_project as rap
+
+    meta = profiles.dependencies._toml(release.ROOT / "plugins/agent-worktrees/pyproject.toml")
+    app = meta["tool"]["copilot-extensions"]["application"]
+    setup, start = rap.install_callbacks("agent-worktrees", metadata=meta)
+    assert setup == ["__source-setup"]
+    assert start == ["__source-start"]
+    assert app["callback_timeout_seconds"] == {"setup": 180, "start": 360}
+    record = {"name": "agent-worktrees", "setup": setup, "start": start, "callback_timeout_seconds": app["callback_timeout_seconds"]}
+    assert rai.application_install_timeout(record) > 180
+
+
+def test_application_extras_rejects_unhashable_elements_with_parser_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        release.main([
+            "--checkout", str(tmp_path), "--commit", "a" * 40,
+            "--repository", "example/repository", "--output", str(tmp_path / "out"),
+            "--component", "agent-containers",
+            "--application-extras", '{"agent-containers":[{}]}',
+        ])
+    assert excinfo.value.code == 2
+    assert "Invalid --application-extras entry" in capsys.readouterr().err
+

@@ -627,15 +627,232 @@ def test_recover_stale_pending_enforces_cooldown_backoff_audit_and_capacity(
     second = admission.begin(KEY, expires_at=5000)
     assert second is not None and second != pending
 
-    # Capacity exhaustion fails closed without pruning prior uncertainty.
+    # Explicit archive_full_history=False still fails closed at MAX_RECOVERIES.
     monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
     clock[0] = 3000.
     at_capacity = store.path.read_bytes()
     assert recovery.recover_stale_pending(
         store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+        archive_full_history=False,
     ) is None
     assert store.path.read_bytes() == at_capacity
     assert not admission.allowed(KEY, query=False, expires_at=5000)
+
+    # Default archive_full_history=True archives gen 1, preserves prior receipts,
+    # enforces backoff, and slides the archive window past MAX_ARCHIVE_GENERATIONS=1.
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 1)
+    rotated = recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    )
+    assert rotated is not None
+    assert rotated["pending"] == second and rotated["recorded_at"] == 3000.
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    assert recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, pending, record["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    ) == record
+    assert recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, second, rotated["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    ) == rotated
+    clock[0] = 3060.
+    third = admission.begin(KEY, expires_at=5000)
+    assert third is not None and third != second
+    clock[0] = 3400.
+    slid = recovery.recover_stale_pending(
+        store, KEY, cooldown_seconds=300, backoff_seconds=60, expires_at=5000,
+    )
+    assert slid is not None and slid["pending"] == third
+    assert not (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).exists()
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
+    doc_slid = json.loads(store.path.read_bytes())
+    assert doc_slid[VERSION_FIELD] == 3
+    assert [g["generation"] for g in doc_slid[STATE_FIELD]["archived_generations"]] == [2]
+    assert recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, second, rotated["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    ) == rotated
+    assert recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, third, slid["recovery_id"], "retain-unknown"),
+        expires_at=5000,
+    ) == slid
+    clock[0] = 3460.
+    assert admission.allowed(KEY, query=True, expires_at=5000)
+
+
+def test_stale_pending_auto_archives_multi_generation_out_of_lock_and_restores_begin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full ledgers self-heal across generations via begin_outcome without manual stop."""
+    from agent_pull_requests.snapshot_batch_state import BatchDeferral
+
+    clock = [1000.]
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0], repository_cache=True,
+        repository_continuing=True, github_snapshot_batches=True,
+        stale_pending_cooldown_seconds=300,
+    )
+    store.provision()
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 2)
+    admission = BatchAdmission(store)
+
+    # Track that archive validation/writing happens strictly outside _review_transaction.
+    in_tx = [False]
+    orig_tx = store._review_transaction
+    orig_load = recovery._load_and_validate_archives
+    lock_states: list[bool] = []
+
+    def tracked_tx(*args: Any, **kwargs: Any) -> Any:
+        in_tx[0] = True
+        try:
+            return orig_tx(*args, **kwargs)
+        finally:
+            in_tx[0] = False
+
+    def tracked_load(*args: Any, **kwargs: Any) -> Any:
+        lock_states.append(in_tx[0])
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_review_transaction", tracked_tx)
+    monkeypatch.setattr(recovery, "_load_and_validate_archives", tracked_load)
+
+    # First stale fence fills the active ledger (v2, 1/1 active, 0 archives).
+    p1 = admission.begin(KEY, expires_at=9000)
+    assert p1 is not None
+    clock[0] = 1300.
+    assert admission.begin_outcome(KEY, expires_at=9000) == BatchDeferral(
+        "native-admission-recovery-cooldown", 1360.,
+    )
+    r1 = json.loads(store.path.read_bytes())[STATE_FIELD]["recoveries"][0]
+    assert lock_states == []
+
+    # Second stale fence triggers generation 1 archive via begin_outcome (still v2).
+    clock[0] = 1360.
+    p2 = admission.begin(KEY, expires_at=9000)
+    assert p2 is not None
+    clock[0] = 1660.
+    assert admission.begin_outcome(KEY, expires_at=9000) == BatchDeferral(
+        "native-admission-recovery-cooldown", 1720.,
+    )
+    assert lock_states == [False]
+    doc2 = json.loads(store.path.read_bytes())
+    assert doc2[VERSION_FIELD] == 2
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    r2 = doc2[STATE_FIELD]["recoveries"][0]
+
+    # Third stale fence simulates crash after gen 2 archive write before watch-replay update,
+    # then retries cleanly via begin_outcome (advancing to v3 with 2 committed generations).
+    clock[0] = 1720.
+    p3 = admission.begin(KEY, expires_at=9000)
+    assert p3 is not None
+    clock[0] = 2020.
+    orig_write = storage._atomic_write_json
+    fail_replay = [True]
+
+    def interrupt_replay(path: Path, payload: Any, *args: Any, **kwargs: Any) -> None:
+        if path == store.path and fail_replay[0]:
+            fail_replay[0] = False
+            raise OSError("synthetic crash after archive write")
+        orig_write(path, payload, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_atomic_write_json", interrupt_replay)
+        with pytest.raises(OSError, match="synthetic crash"):
+            admission.begin_outcome(KEY, expires_at=9000)
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
+    assert json.loads(store.path.read_bytes())[VERSION_FIELD] == 2
+
+    # Retry reuses the verified generation 2 archive and advances to v3 cleanly.
+    assert admission.begin_outcome(KEY, expires_at=9000) == BatchDeferral(
+        "native-admission-recovery-cooldown", 2080.,
+    )
+    assert lock_states == [False, False, False]
+    doc3 = json.loads(store.path.read_bytes())
+    assert doc3[VERSION_FIELD] == 3
+    assert len(doc3[STATE_FIELD]["archived_generations"]) == 2
+    r3 = doc3[STATE_FIELD]["recoveries"][0]
+
+    # All three receipts remain intact and readable across archives + active ledger.
+    for sel_p, rec in ((p1, r1), (p2, r2), (p3, r3)):
+        assert recovery.read_recovery(
+            store, recovery.RecoverySelection(KEY, sel_p, rec["recovery_id"], "retain-unknown"),
+            expires_at=9000,
+        ) == rec
+
+    # Observation resumes after the 60s backoff; rotating past MAX_ARCHIVE_GENERATIONS=2
+    # slides the committed archive window to [2, 3], prunes superseded gen 1, and tolerates
+    # both crash-before-commit retry and leftover pre-window files.
+    clock[0] = 2080.
+    p4 = admission.begin(KEY, expires_at=9000)
+    assert p4 is not None
+    clock[0] = 2380.
+    assert admission.allowed_with_stale_check(KEY, query=False, expires_at=9000) == (False, True)
+    fail_slide = [True]
+
+    def interrupt_slide(path: Path, payload: Any, *args: Any, **kwargs: Any) -> None:
+        if path == store.path and fail_slide[0]:
+            fail_slide[0] = False
+            raise OSError("synthetic crash after sliding gen 3 write")
+        orig_write(path, payload, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_atomic_write_json", interrupt_slide)
+        with pytest.raises(OSError, match="sliding gen 3"):
+            admission.begin_outcome(KEY, expires_at=9000)
+    assert recovery.archive_path_for_generation(tmp_path, 3).is_file()
+    assert recovery.archive_path_for_generation(tmp_path, 1).is_file()
+
+    # Retry completes sliding window [2, 3] and prunes superseded gen 1.
+    assert admission.begin_outcome(KEY, expires_at=9000) == BatchDeferral(
+        "native-admission-recovery-cooldown", 2440.,
+    )
+    assert not recovery.archive_path_for_generation(tmp_path, 1).exists()
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
+    assert recovery.archive_path_for_generation(tmp_path, 3).is_file()
+    assert not recovery.archive_path_for_generation(tmp_path, 4).exists()
+    doc4 = json.loads(store.path.read_bytes())
+    assert doc4[VERSION_FIELD] == 3
+    assert [g["generation"] for g in doc4[STATE_FIELD]["archived_generations"]] == [2, 3]
+    r4 = doc4[STATE_FIELD]["recoveries"][0]
+    for sel_p, rec in ((p2, r2), (p3, r3), (p4, r4)):
+        assert recovery.read_recovery(
+            store, recovery.RecoverySelection(KEY, sel_p, rec["recovery_id"], "retain-unknown"),
+            expires_at=9000,
+        ) == rec
+    # Simulate a leftover superseded gen 1 file from an interrupted prune: reads succeed
+    # and the next rotation cleans it up while sliding to [3, 4].
+    recovery.archive_path_for_generation(tmp_path, 1).write_text("{}", encoding="utf-8")
+    assert recovery.read_recovery(
+        store, recovery.RecoverySelection(KEY, p3, r3["recovery_id"], "retain-unknown"),
+        expires_at=9000,
+    ) == r3
+    clock[0] = 2440.
+    p5 = admission.begin(KEY, expires_at=9000)
+    assert p5 is not None
+    clock[0] = 2740.
+    assert admission.begin_outcome(KEY, expires_at=9000) == BatchDeferral(
+        "native-admission-recovery-cooldown", 2800.,
+    )
+    assert not recovery.archive_path_for_generation(tmp_path, 1).exists()
+    assert not recovery.archive_path_for_generation(tmp_path, 2).exists()
+    assert recovery.archive_path_for_generation(tmp_path, 3).is_file()
+    assert recovery.archive_path_for_generation(tmp_path, 4).is_file()
+    doc5 = json.loads(store.path.read_bytes())
+    assert [g["generation"] for g in doc5[STATE_FIELD]["archived_generations"]] == [3, 4]
+    clock[0] = 2800.
+    assert admission.allowed(KEY, query=True, expires_at=9000)
+
+    # Tampering a committed generation inside the active sliding window [3, 4] still fails closed.
+    gen3_path = recovery.archive_path_for_generation(tmp_path, 3)
+    gen3_orig = gen3_path.read_bytes()
+    gen3_path.write_bytes(gen3_orig + b" ")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        recovery.read_recovery(
+            store, recovery.RecoverySelection(KEY, p3, r3["recovery_id"], "retain-unknown"),
+            expires_at=9000,
+        )
+    gen3_path.write_bytes(gen3_orig)
 
 
 @pytest.mark.parametrize("bad", [True, False, 0, 59, 86_401, 60.0, "300"])

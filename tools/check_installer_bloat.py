@@ -25,7 +25,7 @@ import argparse
 import ast
 from collections import Counter
 from collections.abc import Mapping, Sequence
-import fnmatch
+import re
 import importlib
 import json
 import math
@@ -176,11 +176,36 @@ def _materialized_file_projection(repo: Path) -> dict[Path, Path]:
     return projection
 
 
+def _packaged_assets_projection(repo: Path) -> dict[Path, Path]:
+    """Read-only map of launch-wrapper & packaged-assets destinations -> canonical sources."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    lwar = importlib.import_module("launch_wrapper_assets_ref")
+
+    projection: dict[Path, Path] = {}
+    for rel_dir in APP_PROJECT_DIRS.values():
+        project_dir = (repo / rel_dir).resolve()
+        if not project_dir.is_dir():
+            continue
+        for manifest_name in lwar.MANIFEST_NAMES:
+            for group in lwar.load_manifest_groups(project_dir, manifest_name=manifest_name):
+                for name in group.files:
+                    src = (group.canonical_dir(repo_root=repo) / name).resolve()
+                    dest = (group.payload_dir(plugin_dir=project_dir) / name).resolve()
+                    if src.is_file():
+                        projection[dest] = src
+    return projection
+
+
 def _matches_any_glob(rel_posix: str, patterns: Sequence[str]) -> bool:
     for pattern in patterns:
-        if fnmatch.fnmatch(rel_posix, pattern):
-            return True
-        if "/**/" in pattern and fnmatch.fnmatch(rel_posix, pattern.replace("/**/", "/")):
+        parts = pattern.split("/**/")
+        rendered = "(?:/|/.+/)".join(
+            re.escape(part).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+            for part in parts
+        )
+        if re.fullmatch(rendered, rel_posix):
             return True
     return False
 
@@ -189,7 +214,8 @@ def _audit_application_resources(
     repo: Path, materialized: Mapping[Path, Path] | None = None,
 ) -> dict[str, dict[str, int]]:
     patterns_by_pkg, meta_by_pkg, fallbacks_by_pkg = _load_standalone_resource_declarations(repo)
-    proj = materialized if materialized is not None else _materialized_file_projection(repo)
+    base_proj = materialized if materialized is not None else _materialized_file_projection(repo)
+    proj = {**base_proj, **_packaged_assets_projection(repo)}
     audited: dict[str, dict[str, int]] = {}
     for pkg, rel_dir in sorted(APP_PROJECT_DIRS.items()):
         project_dir = (repo / rel_dir).resolve()

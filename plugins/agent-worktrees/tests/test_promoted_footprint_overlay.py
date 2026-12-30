@@ -259,6 +259,7 @@ def test_git_probe_failures_abort_and_git_runs_outside_ledger_lock(
     def timeout_git(*_args: object, **_kwargs: object) -> Any:
         raise subprocess.TimeoutExpired(cmd="git", timeout=10)
 
+    monkeypatch.setattr(pfo, "_git_index_confirms_untracked", lambda *_a, **_k: False)
     monkeypatch.setattr(git_ops, "git", timeout_git)
     with pytest.raises(pfo.PromotedFootprintOverlayError, match="Cannot verify Git tracking state"):
         pfo.sync_checkout_overlay(checkout, suite_root=suite_root, env={}, ensure_trust=False)

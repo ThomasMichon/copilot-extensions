@@ -107,6 +107,7 @@ def test_emitted_launchers_follow_interpreter_abi_not_host_machine(
         launcher = (application / name).read_text(encoding="utf-8")
         assert f"cpython-3.13.0-windows-{target}-none" in launcher
         assert "--compile-bytecode" in launcher
+        assert "pyvenv.cfg" in launcher
         assert "--python-platform" not in launcher
     for name in ("fixture-app.ps1", "fixture-app.cmd", "fixture-app.sh"):
         launcher = (application / name).read_text(encoding="utf-8")
@@ -3939,11 +3940,19 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         (slot / "install.ps1", run_ps1),
         (slot / "install.cmd", run_cmd),
     ):
-        # Unset -> app-local same-drive cache
+        # Unset -> app-local same-drive cache; existing .venv skips redundant --compile-bytecode
         unset = runner(entry, None)
         assert os.path.normcase(unset["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
         assert "--link-mode" in unset["args"] and "hardlink" in unset["args"]
-        assert "--compile-bytecode" in unset["args"]
+        assert "--compile-bytecode" not in unset["args"]
+
+        # Fresh slot without .venv/pyvenv.cfg still passes --compile-bytecode
+        (slot / ".venv" / "pyvenv.cfg").unlink()
+        try:
+            fresh = runner(entry, None)
+            assert "--compile-bytecode" in fresh["args"]
+        finally:
+            (slot / ".venv" / "pyvenv.cfg").write_text("", encoding="utf-8")
 
         # Cross-drive ambient UV_CACHE_DIR -> overridden to app-local same-drive cache
         cross = runner(entry, cross_drive_cache)
@@ -4109,8 +4118,8 @@ def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
     assert facts["no_bc"] is False and facts["prefix"] == cache_arg
     assert not list((slot / ".venv").rglob("*.pyc"))
 
-    # Also exercise qualification and venv PATH prepending end-to-end through the
-    # generated slot launcher itself (matching service status/ensure/stop).
+    # Also exercise qualification and confirm the slot launcher does not leak
+    # its versioned .venv/{Scripts,bin} directory onto PATH.
     (slot / "agent-ssh-service.py").write_text(
         "import importlib.util, json, os, pathlib, sys\n"
         "slot = pathlib.Path(sys.prefix).parent\n"
@@ -4121,15 +4130,28 @@ def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
         "res = api.qualify_installed_application(\n"
         "    slot, component='ssh-service', command='agent-ssh-service', entry_point='fixture_app:cli',\n"
         ")\n"
-        "first_path = os.environ.get('PATH', '').split(os.pathsep)[0]\n"
-        "print(json.dumps({'slot': str(res.slot), 'no_bc': sys.dont_write_bytecode, 'first_path': first_path}))\n",
+        "print(json.dumps({\n"
+        "    'slot': str(res.slot),\n"
+        "    'no_bc': sys.dont_write_bytecode,\n"
+        "    'prefix': sys.prefix,\n"
+        "    'path': os.environ.get('PATH', ''),\n"
+        "}))\n",
         encoding="utf-8",
     )
     via_launcher = invoke(slot / ("agent-ssh-service" + extension), [], caller, environment)
     assert via_launcher.returncode == 0, via_launcher.stdout + via_launcher.stderr
     launched = json.loads(via_launcher.stdout)
     assert launched["no_bc"] is False
-    assert Path(launched["first_path"]).samefile(Path(python).parent)
+    assert Path(launched["prefix"]).samefile(slot / ".venv")
+    venv_bin = Path(python).parent
+    for entry in launched["path"].split(os.pathsep):
+        if not entry:
+            continue
+        assert os.path.normcase(os.path.abspath(entry)) != os.path.normcase(os.path.abspath(str(venv_bin)))
+        try:
+            assert not Path(entry).samefile(venv_bin), f"versioned venv bin leaked onto PATH: {entry}"
+        except OSError:
+            pass
     assert not list((slot / ".venv").rglob("*.pyc"))
 
     # Unprefixed writable execution and wrong external prefix must still be refused.
@@ -4268,7 +4290,7 @@ def test_ps1_install_overrides_existing_cache_dir_beneath_cross_drive_junction(
 
 
 def test_generated_install_sh_passes_posix_shell_syntax_check() -> None:
-    """Generated install.sh and extensionless install parse cleanly under sh -n."""
+    """Generated POSIX install and application slot launchers parse cleanly under sh -n."""
     sh = (
         str(Path(r"C:\Program Files\Git\bin\sh.exe"))
         if os.name == "nt" and Path(r"C:\Program Files\Git\bin\sh.exe").is_file()
@@ -4277,7 +4299,7 @@ def test_generated_install_sh_passes_posix_shell_syntax_check() -> None:
     if sh is None:
         pytest.skip("POSIX shell unavailable for syntax check")
     generated = slot_binstubs("fixture-app", "fixture_app")
-    for name in ("install.sh", "install"):
+    for name in ("install.sh", "install", "fixture-app.sh", "fixture-app"):
         res = subprocess.run(
             [sh, "-n"],
             input=generated[name],
@@ -4285,6 +4307,260 @@ def test_generated_install_sh_passes_posix_shell_syntax_check() -> None:
             creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
         )
         assert res.returncode == 0, f"{name} failed sh -n:\n{res.stderr}"
+
+
+def test_slot_application_launchers_do_not_prepend_venv_bin_to_path() -> None:
+    """Generated .ps1, .cmd, .sh, and extensionless slot launchers must not mutate PATH."""
+    import re
+
+    generated = slot_binstubs("fixture-app", "fixture_app")
+    assert "$env:PATH" not in generated["fixture-app.ps1"]
+    assert "$previousPath" not in generated["fixture-app.ps1"]
+    assert 'set "PATH=' not in generated["fixture-app.cmd"]
+    for name in ("fixture-app.sh", "fixture-app"):
+        assert "_venv_bin" not in generated[name]
+        assert re.search(r"(?<![A-Z0-9_])PATH=", generated[name]) is None
+        assert "export PATH" not in generated[name]
+
+
+@pytest.mark.parametrize(("host_kind", "extension"), [
+    pytest.param("pwsh", ".ps1", id="pwsh-ps1"),
+    pytest.param("powershell.exe", ".ps1", id="powershell-ps1"),
+    pytest.param("cmd", ".cmd", id="cmd"),
+    pytest.param("sh", ".sh", id="posix-sh"),
+    pytest.param("sh", "", id="posix-extensionless"),
+])
+def test_slot_launchers_preserve_stable_shim_resolution_across_version_update(
+    tmp_path: Path, host_kind: str, extension: str,
+) -> None:
+    """Long-lived children spawned through slot launchers resolve bare CLIs via stable shims after current-version advances."""
+    if host_kind == "cmd":
+        if os.name != "nt":
+            pytest.skip("native CMD is unavailable")
+        shell_exe = os.environ["COMSPEC"]
+        base_path = os.environ.get("PATH", "")
+    elif host_kind in ("pwsh", "powershell.exe"):
+        found = shutil.which(host_kind)
+        if found is None:
+            pytest.skip(f"{host_kind} is unavailable")
+        shell_exe = found
+        base_path = os.environ.get("PATH", "")
+    else:
+        shell_path, utilities = _posix_shell()
+        shell_exe = str(shell_path)
+        base_path = utilities
+
+    app_root = tmp_path / "apps" / "fixture-app"
+    global_bin = tmp_path / "local-bin"
+    global_bin.mkdir(parents=True)
+
+    def make_slot(version: str, *, plant_stale_shim: bool) -> Path:
+        slot = app_root / "versions" / version
+        slot.mkdir(parents=True)
+        venv.EnvBuilder(with_pip=False).create(slot / ".venv")
+        (slot / "uv.lock").write_text("# fixture\n", encoding="utf-8")
+        site = (
+            slot / ".venv" / "Lib" / "site-packages"
+            if os.name == "nt"
+            else next((slot / ".venv" / "lib").glob("python*/site-packages"))
+        )
+        (site / "fixture_dep.py").write_text(
+            f"SLOT_DEP_VERSION = {version!r}\n", encoding="utf-8",
+        )
+        (site / "fixture_app.py").write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            "import fixture_dep\n"
+            f"VERSION = {version!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == 'spawn-child':\n"
+            "    _, child_script, ready_file, go_file, child_out, kind, bare_cmd, shell_bin = args\n"
+            "    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0\n"
+            "    child = subprocess.Popen(\n"
+            "        [sys.executable, '-I', '-B', child_script, ready_file, go_file, child_out, kind, bare_cmd, shell_bin],\n"
+            "        creationflags=creationflags,\n"
+            "    )\n"
+            "    rc = child.wait(timeout=30)\n"
+            "    print(json.dumps({\n"
+            "        'version': VERSION,\n"
+            "        'dep_version': fixture_dep.SLOT_DEP_VERSION,\n"
+            "        'prefix': sys.prefix,\n"
+            "        'executable': sys.executable,\n"
+            "        'path': os.environ.get('PATH', ''),\n"
+            "        'child_rc': rc,\n"
+            "    }))\n"
+            "    raise SystemExit(rc)\n"
+            "print(json.dumps({\n"
+            "    'version': VERSION,\n"
+            "    'dep_version': fixture_dep.SLOT_DEP_VERSION,\n"
+            "    'prefix': sys.prefix,\n"
+            "    'executable': sys.executable,\n"
+            "    'path': os.environ.get('PATH', ''),\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        for filename, text in slot_binstubs("fixture-app", "fixture_app").items():
+            target = slot / filename
+            target.write_text(text, encoding="utf-8", newline="")
+            if filename in ("fixture-app", "fixture-app.sh", "install", "install.sh"):
+                target.chmod(0o700)
+        if plant_stale_shim:
+            venv_bin = slot / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+            (venv_bin / "fixture-app.cmd").write_text(
+                "@echo off\r\necho STALE_SLOT_1_0_0\r\nexit /b 91\r\n",
+                encoding="utf-8", newline="",
+            )
+            (venv_bin / "fixture-app.ps1").write_text(
+                "Write-Output 'STALE_SLOT_1_0_0'\nexit 91\n",
+                encoding="utf-8", newline="",
+            )
+            for posix_name in ("fixture-app", "fixture-app.sh"):
+                stale = venv_bin / posix_name
+                stale.write_text(
+                    "#!/bin/sh\necho STALE_SLOT_1_0_0\nexit 91\n",
+                    encoding="utf-8", newline="\n",
+                )
+                stale.chmod(0o700)
+        return slot
+
+    slot_v1 = make_slot("1.0.0", plant_stale_shim=True)
+    slot_v2 = make_slot("2.0.0", plant_stale_shim=False)
+    for filename, text in global_binstubs(
+        "fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=app_root,
+    ).items():
+        target = global_bin / filename
+        target.write_text(text, encoding="utf-8", newline="")
+        if filename in ("fixture-app", "fixture-app.sh"):
+            target.chmod(0o700)
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    child_script = tmp_path / "long_lived_child.py"
+    child_script.write_text(
+        "import json, os, pathlib, shutil, subprocess, sys, time\n"
+        "ready_file, go_file, child_out, kind, bare_cmd, shell_bin = sys.argv[1:7]\n"
+        "which_before = shutil.which(bare_cmd)\n"
+        "pathlib.Path(ready_file).write_text(json.dumps({\n"
+        "    'path': os.environ.get('PATH', ''),\n"
+        "    'which_before': which_before,\n"
+        "}), encoding='utf-8')\n"
+        "deadline = time.monotonic() + 20.0\n"
+        "while not pathlib.Path(go_file).exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise SystemExit(95)\n"
+        "    time.sleep(0.05)\n"
+        "which_after = shutil.which(bare_cmd)\n"
+        "creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0\n"
+        "if kind == 'cmd':\n"
+        "    cmd = f'\"{shell_bin}\" /d /s /c \"{bare_cmd} report\"'\n"
+        "elif kind in ('pwsh', 'powershell.exe'):\n"
+        "    cmd = [shell_bin, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', f'& {bare_cmd} report; exit $LASTEXITCODE']\n"
+        "else:\n"
+        "    cmd = [shell_bin, '-c', f'{bare_cmd} report']\n"
+        "res = subprocess.run(\n"
+        "    cmd, capture_output=True, text=True, encoding='utf-8', timeout=25,\n"
+        "    creationflags=creationflags,\n"
+        ")\n"
+        "pathlib.Path(child_out).write_text(json.dumps({\n"
+        "    'returncode': res.returncode,\n"
+        "    'stdout': res.stdout,\n"
+        "    'stderr': res.stderr,\n"
+        "    'which_before': which_before,\n"
+        "    'which_after': which_after,\n"
+        "    'inherited_path': os.environ.get('PATH', ''),\n"
+        "}), encoding='utf-8')\n"
+        "raise SystemExit(res.returncode)\n",
+        encoding="utf-8",
+    )
+
+    ready_file = tmp_path / "child.ready"
+    go_file = tmp_path / "version.upgraded"
+    child_out = tmp_path / "child.result.json"
+    bare_cmd = "fixture-app.sh" if extension == ".sh" else "fixture-app"
+    entry = global_bin / ("fixture-app" + extension)
+    spawn_args = [
+        "spawn-child", str(child_script), str(ready_file), str(go_file),
+        str(child_out), host_kind, bare_cmd, shell_exe,
+    ]
+    env = dict(os.environ)
+    env.pop("FIXTURE_APP_HOME", None)
+    env["PATH"] = str(global_bin) + (os.pathsep + base_path if base_path else "")
+
+    if host_kind == "cmd":
+        invocation = subprocess.list2cmdline([str(entry), *spawn_args])
+        parent_cmd: str | list[str] = f'"{shell_exe}" /d /s /c "{invocation}"'
+    elif host_kind in ("pwsh", "powershell.exe"):
+        parent_cmd = [shell_exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry), *spawn_args]
+    else:
+        parent_cmd = [shell_exe, str(entry), *spawn_args]
+
+    creationflags = vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0
+    parent = subprocess.Popen(
+        parent_cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", creationflags=creationflags,
+    )
+    try:
+        deadline = time.monotonic() + 20.0
+        while not ready_file.exists():
+            if parent.poll() is not None:
+                stdout, stderr = parent.communicate(timeout=5)
+                raise AssertionError(f"parent exited before child became ready ({parent.returncode}): {stdout}{stderr}")
+            if time.monotonic() > deadline:
+                parent.kill()
+                stdout, stderr = parent.communicate(timeout=5)
+                raise AssertionError(f"timed out waiting for child ready: {stdout}{stderr}")
+            time.sleep(0.05)
+
+        # Advance current-version while the child process is still alive.
+        (app_root / "current-version").write_text("2.0.0\n", encoding="utf-8")
+        go_file.write_text("2.0.0\n", encoding="utf-8")
+        stdout, stderr = parent.communicate(timeout=30)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+
+    assert parent.returncode == 0, stdout + stderr
+    parent_lines = [line for line in stdout.splitlines() if line.startswith("{")]
+    assert len(parent_lines) == 1, stdout + stderr
+    parent_facts = json.loads(parent_lines[0])
+    assert parent_facts["version"] == "1.0.0"
+    assert parent_facts["dep_version"] == "1.0.0"
+    assert Path(parent_facts["prefix"]).samefile(slot_v1 / ".venv")
+
+    venv_bin_name = "Scripts" if os.name == "nt" else "bin"
+    slot_v1_bin = slot_v1 / ".venv" / venv_bin_name
+    slot_v2_bin = slot_v2 / ".venv" / venv_bin_name
+
+    def assert_no_venv_bin(path_value: str, forbidden: Path) -> None:
+        forbidden_norm = os.path.normcase(os.path.abspath(str(forbidden)))
+        for item in path_value.split(os.pathsep):
+            if not item:
+                continue
+            assert os.path.normcase(os.path.abspath(item)) != forbidden_norm, (
+                f"versioned venv bin leaked onto PATH: {item}"
+            )
+            try:
+                assert not Path(item).samefile(forbidden), f"versioned venv bin leaked onto PATH: {item}"
+            except OSError:
+                pass
+
+    assert_no_venv_bin(parent_facts["path"], slot_v1_bin)
+
+    child_facts = json.loads(child_out.read_text(encoding="utf-8"))
+    assert child_facts["returncode"] == 0, child_facts
+    assert_no_venv_bin(child_facts["inherited_path"], slot_v1_bin)
+    if host_kind != "sh" or os.name != "nt":
+        assert child_facts["which_after"] is not None
+        assert Path(child_facts["which_after"]).parent.samefile(global_bin)
+
+    nested_lines = [line for line in child_facts["stdout"].splitlines() if line.startswith("{")]
+    assert len(nested_lines) == 1, child_facts
+    nested = json.loads(nested_lines[0])
+    assert nested["version"] == "2.0.0"
+    assert nested["dep_version"] == "2.0.0"
+    assert Path(nested["prefix"]).samefile(slot_v2 / ".venv")
+    assert_no_venv_bin(nested["path"], slot_v1_bin)
+    assert_no_venv_bin(nested["path"], slot_v2_bin)
+
 
 
 

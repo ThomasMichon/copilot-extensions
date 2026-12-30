@@ -1,0 +1,9 @@
+{
+  "comment": "Reconcile released task-kind orphan journal entries via verified agent-dispatch claim providers while preserving spawn reservations, live, unknown, malformed, and unavailable entries (#17879)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

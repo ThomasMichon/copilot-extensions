@@ -19,6 +19,7 @@ from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
+    _preparation_heartbeat,
     prepare_applications,
     prepare_local_applications,
     preparer as _preparer,
@@ -104,6 +105,22 @@ _effective_selection = effective_selection
 
 
 @contextmanager
+def _acquire_with_heartbeat(
+    selection: RuntimeSource, **kwargs: Any,
+) -> Iterator[ResolvedSource]:
+    cm = acquire(selection, **kwargs)
+    with _preparation_heartbeat("acquire-source"):
+        resolved = cm.__enter__()
+    try:
+        yield resolved
+    except BaseException as exc:
+        if not cm.__exit__(type(exc), exc, exc.__traceback__):
+            raise
+    else:
+        cm.__exit__(None, None, None)
+
+
+@contextmanager
 def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
     """Hold one service-source choice through engine repair and suite execution."""
     selection = effective_selection(configured_source())
@@ -127,7 +144,7 @@ def repair_selection(arguments: list[str]) -> Iterator[ResolvedSource | None]:
                 return
             if metadata.get("kind") == "promoted-checkout":
                 selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
-    with acquire(selection) as resolved:
+    with _acquire_with_heartbeat(selection) as resolved:
         yield resolved
 
 
@@ -584,7 +601,7 @@ def prepare_suite(
             custody.close()
             raise
     payload_marketplace: Path | None = None
-    with (nullcontext(runtime_source) if runtime_source is not None else acquire(
+    with (nullcontext(runtime_source) if runtime_source is not None else _acquire_with_heartbeat(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
         prepared_names = _active_source_targets(
@@ -605,7 +622,8 @@ def prepare_suite(
             and effective.channel == "main"
             and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
         ):
-            payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
+            with _preparation_heartbeat("sync-main-marketplace"):
+                payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in prepared_names}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,

@@ -5,7 +5,7 @@
   Copilot execution.
 - **Scope:** leaf (cross-cutting capability within the agent fabric)
 - **Status:** Active
-- **Last revised:** 2026-12-09
+- **Last revised:** 2026-12-29
 - **Reality docs:** [`plugins/agent-bridge/docs/architecture.md`](../../plugins/agent-bridge/docs/architecture.md) ·
   [`plugins/agent-worktrees/docs/architecture.md`](../../plugins/agent-worktrees/docs/architecture.md)
 
@@ -263,7 +263,36 @@ built against that observation — the Picker's bulk-resume, for one — never
 needs a special case for "the whole machine went away" versus "just this host
 process did."
 
+### fast-bounded-launch-and-resume
+
+Ordinary worktree launch and exact-head `--resume` reach live native Copilot
+readiness within seconds, even when coordination daemons, Bridge, or Worktree
+Manager inventory are degraded or unavailable. Structurally, the critical path
+is native multiplexer creation or attachment plus Copilot start or `--resume`,
+backed by O(1) local identity, ownership, and concurrency guards rather than
+multi-process transactional admission callbacks or host-wide inventory sweeps.
+
 ## Behaviors
+
+### launch-path-excludes-heavy-admission-and-inventory
+
+The launch critical path relies on each native owner's actual protection scope
+— multiplexer session-name uniqueness for mux occupancy and Copilot's native
+session lock for sequential exclusion — closed over their remaining gaps
+(simultaneous startup races, bare/external live holders, stale or conflicting
+PID/pane state, and retained-head identity) by cheap O(1) local kernel locks
+and bounded exact liveness probes. Where neither native owner nor a bounded
+local probe can confirm identity, the launch fails closed with a bounded,
+sanitized refusal reason and never exposes local identifiers.
+
+Database projections, lifecycle notifiers, and reconciliation run off the
+critical path via idempotent CLI-wrapper updates whose failures remain
+observable. A pane or launch receipt alone never certifies a healthy launch.
+Automatic cleanup retires only a newly created, attempt-owned pane when
+pre-spawn failure and absence of a live native child are confirmed, leaving
+pre-existing or uncertain panes untouched. Launch handoffs pass explicit
+structured arguments or one-shot files rather than relying on inherited
+environment variables for configuration, authentication, or state.
 
 ### host-owns-mechanics-agency-layer-owns-meaning
 
@@ -407,3 +436,7 @@ continuation.
   *retirement-follows-authoritative-takeover*, and *one-transition-one-provider*
   from strict cross-boundary proof/atomicity framing to caller-supplied
   deduplication keys, duplicate tolerance, and live registration rediscovery.
+- **2026-12-29** — Added §Features/*fast-bounded-launch-and-resume* and
+  §Behaviors/*launch-path-excludes-heavy-admission-and-inventory* so worktree
+  launch and exact-head resume stay on a seconds-scale native path backed by
+  O(1) local guards and off-path idempotent wrapper-notifier DB updates.

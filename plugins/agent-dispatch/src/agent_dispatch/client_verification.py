@@ -126,6 +126,11 @@ class VerificationClientMixin:
             )
         )
 
+    def waiter_claim_status(self, task_id: str, generation: int) -> dict[str, Any]:
+        return self._unwrap(
+            self._http.get(f"/tasks/{task_id}/run-waiter/{int(generation)}/claim-status")
+        )
+
     def delegated_preparation(self, task_id: str, preparation_id: str) -> dict[str, Any]:
         return self._unwrap(self._http.get(
             f"/tasks/{task_id}/run-waiter/preparation/{preparation_id}",

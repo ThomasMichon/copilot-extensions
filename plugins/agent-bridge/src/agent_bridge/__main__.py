@@ -49,7 +49,26 @@ def _json_out(data: Any) -> None:
     print(json.dumps(data, indent=2, default=str))
 
 
-def _exit_bridge_outage(exc: Exception) -> None:
+def _exit_bridge_outage(exc: Exception, *, args: argparse.Namespace | None = None) -> None:
+    if args is not None:
+        from .cli_ensure import current_command_ensured, emit_unavailable, last_client_endpoint
+
+        if current_command_ensured() is False:
+            endpoint, forwarded = last_client_endpoint()
+            as_json = bool(getattr(args, "json", False)) or (
+                getattr(args, "command", None) == "status"
+                and bool(getattr(args, "session_id", None))
+                and bool(getattr(args, "full", False))
+            )
+            emit_unavailable(
+                exc,
+                as_json=as_json,
+                out_format=getattr(args, "out_format", None),
+                command=getattr(args, "command", None),
+                ensured=False,
+                endpoint=endpoint,
+                forwarded=forwarded,
+            )
     print(
         "[RETRY] agent-bridge is unavailable after the restart grace; it may "
         "still be restarting or updating.\n"
@@ -149,13 +168,35 @@ def _liveness_line(s: dict[str, Any]) -> str | None:
 def _get_client(
     *, ensure: bool = True, require_available: bool = False, propagate_errors: bool = False,
 ) -> BridgeClient:
+    import os
+
+    from .cli_ensure import (
+        parsed_ensure_override,
+        passive_client_policy,
+        record_client_endpoint,
+        set_command_ensured,
+    )
     from .client import BridgeClient, BridgeClientError, BridgeConnectionError
 
-    if ensure and (globals().get("_ensure_daemon") or __getattr__("_ensure_daemon"))() is False and require_available:
-        raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
+    override = parsed_ensure_override()
+    if os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1" or override is False:
+        effective_ensure = False
+    else:
+        effective_ensure = bool(ensure)
+    set_command_ensured(effective_ensure)
+    if effective_ensure:
+        if (globals().get("_ensure_daemon") or __getattr__("_ensure_daemon"))() is False and require_available:
+            raise BridgeConnectionError("Bridge is unavailable before native prompt submission")
     from .daemon_skew import in_status_health_probe
 
-    client = BridgeClient.from_config()
+    if effective_ensure:
+        client = BridgeClient.from_config()
+    else:
+        with passive_client_policy():
+            client = BridgeClient.from_config()
+    base = getattr(client, "_base", "")
+    forwarded = bool(base) and getattr(client, "_forwarded_endpoint", None) == base.rstrip("/")
+    record_client_endpoint(base or None, forwarded=forwarded)
     if in_status_health_probe():
         return client
     try:
@@ -166,7 +207,7 @@ def _get_client(
         print(f"[FAIL] {exc.detail}", file=sys.stderr)
         sys.exit(3)
     except BridgeConnectionError:
-        if require_available or propagate_errors:
+        if require_available or propagate_errors or not effective_ensure:
             raise
     return client
 
@@ -186,7 +227,14 @@ def _add_stream_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-color", action="store_true", help="Disable ANSI color/dim in the rendered feed")
 
 
-def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
+_WORKTREES_LOOKUP_TIMEOUT_S = 8.0
+
+
+def _worktrees_get_probe(
+    key: str,
+    *,
+    timeout: float | None = None,
+) -> tuple[str, str | None]:
     """Run ``agent-worktrees get <key>`` distinguishing absent from probe failure."""
     from .startup_observation import current
     observation = current()
@@ -198,8 +246,9 @@ def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
         return ("absent", None)
     from .provider_process import run_captured
 
+    effective_timeout = _WORKTREES_LOOKUP_TIMEOUT_S if timeout is None else timeout
     try:
-        r = run_captured([exe, "get", key], timeout=8)
+        r = run_captured([exe, "get", key], timeout=effective_timeout)
     except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError, RuntimeError) as exc:
         logging.getLogger(__name__).warning(
             "Worktree lookup failed (%s): %s", key, type(exc).__name__,
@@ -215,6 +264,9 @@ def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
         return ("error", f"exit-{r.returncode}")
     val = (r.stdout or "").strip()
     return ("ok", val) if val else ("absent", None)
+
+
+_ORIGINAL_WORKTREES_GET_PROBE = _worktrees_get_probe
 
 
 def _worktrees_get(key: str) -> str | None:
@@ -296,10 +348,20 @@ def _get_caller_session_id() -> str | None:
 
 def _verify_caller_custody() -> str | None:
     from .caller_project import CallerProjectContextError, owning_project
+    from .send_outcome import SendRefused, current_send_target
 
     try:
         return owning_project()
     except CallerProjectContextError as exc:
+        send_target = current_send_target()
+        if send_target is not None and exc.reason == "custody_lookup_timeout":
+            raise SendRefused(
+                "refused_unavailable",
+                reason=exc.reason,
+                error=str(exc),
+                retryable=True,
+                target=send_target or None,
+            ) from exc
         print(f"[FAIL] {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
@@ -503,6 +565,8 @@ class _LazyVersionAction(argparse.Action):
 
 
 def _base_parser() -> tuple[argparse.ArgumentParser, argparse._SubParsersAction[Any]]:
+    from .cli_ensure import add_ensure_arguments
+
     parser = argparse.ArgumentParser(prog="agent-bridge", description="Persistent inter-agent communication service")
     parser.add_argument(
         "--version",
@@ -510,6 +574,7 @@ def _base_parser() -> tuple[argparse.ArgumentParser, argparse._SubParsersAction[
         help="show program's version number and exit",
     )
     parser.add_argument("--json", action="store_true", default=False, help="Output in JSON format")
+    add_ensure_arguments(parser)
     parser.add_argument(
         "--project",
         "-p",
@@ -532,7 +597,7 @@ def _select_fast_read_verb(tokens: Sequence[str]) -> str | None:
         if tok in ("--project", "-p"):
             idx += 2
             continue
-        if tok.startswith("--project=") or tok == "--json":
+        if tok.startswith("--project=") or tok in ("--json", "--ensure", "--no-ensure"):
             idx += 1
             continue
         if tok.startswith("-"):
@@ -603,7 +668,11 @@ def main(argv: list[str] | None = None) -> None:
     effective_tokens = sys.argv[1:] if argv is None else argv
     fast_verb = _select_fast_read_verb(effective_tokens) if build_parser is _DEFAULT_BUILD_PARSER else None
     parser = _build_fast_read_parser(fast_verb) if fast_verb is not None else build_parser()
+    from .cli_ensure import reset_command_ensured, validate_ensure_flags
+
+    reset_command_ensured()
     args = parser.parse_args(argv)
+    validate_ensure_flags(args)
     _set_project_override(getattr(args, "project", None))
     _guard_project_scope(parser, args)
     if maybe_handle_dry_run(args):
@@ -617,7 +686,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             args.func(args)
         except BridgeConnectionError as exc:
-            _exit_bridge_outage(exc)
+            _exit_bridge_outage(exc, args=args)
         except BridgeClientError as exc:
             print(f"[FAIL] agent-bridge request failed ({exc}).", file=sys.stderr)
             sys.exit(1)

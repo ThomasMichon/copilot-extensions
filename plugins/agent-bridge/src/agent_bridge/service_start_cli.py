@@ -518,20 +518,48 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if getattr(args, "full", False):
         print("[FAIL] status --full requires a session ID", file=sys.stderr)
         sys.exit(2)
-    from .daemon_skew import print_status_health, status_health_probe
+    from .cli_ensure import emit_unavailable, resolve_ensure
+    from .client import BridgeConnectionError
+    from .daemon_skew import print_status_health, status_health_probe, status_json_payload
 
+    ensure = resolve_ensure(
+        args,
+        default=False,
+        force_passive=bool(getattr(args, "_service_status_probe", False)),
+    )
     with status_health_probe():
-        client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
+        try:
+            client = core._get_client(ensure=ensure)
+        except BridgeConnectionError as exc:
+            emit_unavailable(
+                exc,
+                as_json=bool(getattr(args, "json", False)),
+                command="status",
+                ensured=ensure,
+                include_ready=True,
+            )
     try:
         info = client.health()
         base = getattr(client, "_base", "")
-        if getattr(args, "json", False):
-            core._json_out(info)
-            return
         forwarded = bool(base) and getattr(client, "_forwarded_endpoint", None) == base.rstrip("/")
+        if getattr(args, "json", False):
+            core._json_out(status_json_payload(info, base=base, forwarded=forwarded))
+            return
         print_status_health(info, base=base, forwarded=forwarded)
     except SystemExit:
         raise
+    except BridgeConnectionError as exc:
+        base = getattr(client, "_base", "")
+        forwarded = bool(base) and getattr(client, "_forwarded_endpoint", None) == base.rstrip("/")
+        emit_unavailable(
+            exc,
+            as_json=bool(getattr(args, "json", False)),
+            command="status",
+            ensured=ensure,
+            endpoint=base or None,
+            forwarded=forwarded,
+            include_ready=True,
+        )
     except Exception as exc:
         base = getattr(client, "_base", "")
         detail = f": {exc}" if (getattr(args, "json", False) or not base) else ""
@@ -573,10 +601,12 @@ def _cmd_carrier(args: argparse.Namespace) -> None:
 def _cmd_remote(args: argparse.Namespace) -> None:
     import time
 
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError, BridgeConnectionError
 
     core = _core()
-    client = core._get_client()
+    ensure = resolve_ensure(args, default=False)
+    client = core._get_client(ensure=ensure)
     try:
         if args.remote_action == "status":
             result = client.get_remote_session_status(
@@ -604,6 +634,7 @@ def _cmd_remote(args: argparse.Namespace) -> None:
         after = args.after
         continuity_id = args.continuity_id
         backoff = 0.25
+        connected_once = False
         while True:
             stream = None
             try:
@@ -614,6 +645,7 @@ def _cmd_remote(args: argparse.Namespace) -> None:
                     after=after,
                     continuity_id=continuity_id,
                 )
+                connected_once = True
                 continuity_id = continuity_id or getattr(stream, "headers", {}).get(
                     "X-Agent-Bridge-Continuity"
                 )
@@ -694,10 +726,25 @@ def _cmd_remote(args: argparse.Namespace) -> None:
                     raise SystemExit(2) from exc
                 if exc.status not in {503, 504}:
                     raise
+                if not connected_once and not ensure:
+                    from .cli_ensure import BridgeUnavailableError
+
+                    raise BridgeUnavailableError(
+                        f"Remote event subscription unavailable ({exc.detail})",
+                        reason="unreachable",
+                    ) from exc
             except BrokenPipeError:
                 raise
-            except (BridgeConnectionError, OSError, urllib.error.URLError):
-                pass
+            except (BridgeConnectionError, OSError, urllib.error.URLError) as exc:
+                if not connected_once and not ensure:
+                    if isinstance(exc, BridgeConnectionError):
+                        raise
+                    from .cli_ensure import BridgeUnavailableError
+
+                    raise BridgeUnavailableError(
+                        f"Remote event subscription unavailable ({exc})",
+                        reason="unreachable",
+                    ) from exc
             finally:
                 if stream is not None:
                     stream.close()
@@ -820,10 +867,13 @@ def register_service_start_commands(sub: argparse._SubParsersAction[Any]) -> Non
     elev_sub.add_parser("status", help="Show elevated sub-daemon status")
     elev_p.set_defaults(func=_cmd_elevated)
 
+    from .cli_ensure import add_ensure_arguments
+
     status_p = sub.add_parser(
         "status", aliases=["inspect"],
         help="Check if agent-bridge is running, or show a session's read-only status"
     )
+    add_ensure_arguments(status_p, suppress_default=True)
     status_p.add_argument(
         "session_id",
         nargs="?",

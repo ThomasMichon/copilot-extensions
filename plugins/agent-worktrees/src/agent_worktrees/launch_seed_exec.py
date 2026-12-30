@@ -19,10 +19,9 @@ from uuid import uuid4
 
 from agent_procutil import no_window_kwargs
 
-from . import embody_resume, installer, launch_admission, launch_seed_state, sessions
+from . import installer, launch_admission, launch_seed_state, sessions
 from . import tracking, tracking_write
 from . import launch_execution, launch_failure
-from . import worktree_lifecycle
 from .native_arguments import SETUP_VALUE_OPTIONS, VALUE_OPTIONS
 
 BOUNDARY_MARKER = "# agent-worktrees:launch-seed-boundary-v1"
@@ -707,6 +706,8 @@ def _prepare(
     automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
     planned_status: str | None = None,
+    fast_admission: bool = False,
+    own_pane: str | None = None,
 ) -> PreparedLaunch | int:
     try:
         record = tracking.load_record(record_path)
@@ -731,7 +732,7 @@ def _prepare(
         else launch_seed_state.peek(record_path)
     )
     if native_resume_session:
-        from . import psmux_restore_store
+        from . import fast_launch_guard, psmux_restore_store
         from .session_liveness import session_liveness
 
         effective_planned = planned_status
@@ -741,25 +742,31 @@ def _prepare(
                 cast(str, execution.subject["attempt_id"]),
                 cast(str, execution.subject["resolution_id"]),
             )
-        if (
-            record.resolved_head_session != native_resume_session
-            or record.pending_handoffs
-            or (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
-            or getattr(record, "execution_leg_opaque", False)
-            or getattr(record, "session_backend_opaque", False)
-            or _native_status_refused(record, effective_planned)
-            or psmux_restore_store.other_mux_live(record.worktree_id)
-            or session_liveness(native_resume_session) != "dead"
-        ):
-            return launch_failure.refuse(
-                record_path, "native-head-changed-or-unverified",
-                "Native head changed, is live, or has unconfirmed liveness.", execution=execution,
-            )
-        cold_error = _final_cold_error(record)
-        if cold_error:
-            return launch_failure.refuse(
-                record_path, "native-resume-cold-check-refused", cold_error, execution=execution,
-            )
+        if fast_admission:
+            if (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session)) or _native_status_refused(record, effective_planned):
+                return launch_failure.refuse(record_path, "native-head-changed-or-unverified", "Native head changed, is live, or has unconfirmed liveness.", execution=execution)
+            if cold_error := fast_launch_guard.fast_cold_refusal_message(record, planned_status=effective_planned, native_resume_session=native_resume_session, own_pane=own_pane):
+                return launch_failure.refuse(record_path, "native-resume-cold-check-refused", cold_error, execution=execution)
+        else:
+            if (
+                record.resolved_head_session != native_resume_session
+                or record.pending_handoffs
+                or (automatic_restore and psmux_restore_store.automatic_restore_refused(record, native_resume_session))
+                or getattr(record, "execution_leg_opaque", False)
+                or getattr(record, "session_backend_opaque", False)
+                or _native_status_refused(record, effective_planned)
+                or psmux_restore_store.other_mux_live(record.worktree_id)
+                or session_liveness(native_resume_session) != "dead"
+            ):
+                return launch_failure.refuse(
+                    record_path, "native-head-changed-or-unverified",
+                    "Native head changed, is live, or has unconfirmed liveness.", execution=execution,
+                )
+            cold_error = _final_cold_error(record)
+            if cold_error:
+                return launch_failure.refuse(
+                    record_path, "native-resume-cold-check-refused", cold_error, execution=execution,
+                )
     if admission_only:
         if (
             record.pending_seed
@@ -796,11 +803,13 @@ def _prepare(
                 "Copilot executable before retrying.",
                 execution=execution,
             )
-        cold_error = _final_cold_error(record)
+        if fast_admission:
+            from . import fast_launch_guard
+            cold_error = fast_launch_guard.fast_cold_refusal_message(record, planned_status=planned_status, own_pane=own_pane)
+        else:
+            cold_error = _final_cold_error(record)
         if cold_error:
-            return launch_failure.refuse(
-                record_path, "seeded-cold-check-refused", cold_error, execution=execution,
-            )
+            return launch_failure.refuse(record_path, "seeded-cold-check-refused", cold_error, execution=execution)
         receipt = launch_seed_state.take(record_path, seed_id=current.seed_id)
         if receipt["seed"] is None:
             return launch_failure.refuse(
@@ -808,6 +817,8 @@ def _prepare(
                 "Launch prompt was already handed off or superseded; refresh and retry.",
                 execution=execution,
             )
+        from . import embody_resume
+
         seed = receipt["seed"]["text"]
         argv = embody_resume.with_seed(command, seed)
         if execution:
@@ -846,6 +857,8 @@ def _launch(
     automatic_restore: bool = False,
     execution: launch_execution.Execution | None = None,
 ) -> int:
+    from . import worktree_lifecycle
+
     started_at = time.time()
     # Head writers use this record lock, not the independent launch lease.
     with (

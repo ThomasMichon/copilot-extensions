@@ -57,6 +57,7 @@ from installer_source_build import (
     _load_procutil as _load_procutil, _LIMITS as _source_wheel_limits,
     revalidate_input_content, check_dev_owner,
     _construction_hash as _construction_hash,
+    _profile_hash as _profile_hash,
     _wheel_construction_hash as _wheel_construction_hash)
 from installer_engine_health import (
     application_staging_environment as _application_staging_environment,
@@ -147,29 +148,27 @@ def _source_files(
 ) -> tuple[Path, ...]:
     files: set[Path] = set()
 
-    def scan_error(error: OSError) -> None:
-        raise error
+    def _walk(native_dir: str, logical_dir: Path) -> None:
+        with os.scandir(native_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                path = logical_dir / name
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
+                        if not include_generated or name not in {"build", "dist", "node_modules"}:
+                            continue
+                    _walk(entry.path, path)
+                elif stat.S_ISREG(mode):
+                    if not name.endswith((".pyc", ".pyo")):
+                        files.add(path)
+                else:
+                    raise ValueError(f"Runtime input entry is not ordinary: {path}")
+        if on_progress is not None:
+            on_progress()
 
     for root in roots:
-        native_root = Path(_native_retained_path(root))
-        for directory, children, names in os.walk(native_root, onerror=scan_error, followlinks=False):
-            parent = root / Path(directory).relative_to(native_root)
-            for name in list(children):
-                path = parent / name
-                mode = Path(_native_retained_path(path)).lstat().st_mode
-                if not stat.S_ISDIR(mode):
-                    raise ValueError(f"Runtime input directory is not ordinary: {path}")
-                if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
-                    if not include_generated or name not in {"build", "dist", "node_modules"}:
-                        children.remove(name)
-            for name in names:
-                path = parent / name
-                if not stat.S_ISREG(Path(_native_retained_path(path)).lstat().st_mode):
-                    raise ValueError(f"Runtime input file is not ordinary: {path}")
-                if not name.endswith((".pyc", ".pyo")):
-                    files.add(path)
-            if on_progress is not None:
-                on_progress()
+        _walk(_native_retained_path(root), root)
     return tuple(sorted(files))
 
 
@@ -227,7 +226,7 @@ def freeze_inputs(
     before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress) if closed_wheel_source else {}
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
-        buffer_limit = 32 * 1024 * 1024
+        buffer_limit = 96 * 1024 * 1024
         spool_dir = _native_retained_path(destination.parent)
         with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}
@@ -252,16 +251,16 @@ def freeze_inputs(
                         raise OSError("Frozen source buffer read was incomplete")
                     yield source, data
 
+            for p in {destination / s.relative_to(common).parent for s in files}:
+                Path(_native_retained_path(p)).mkdir(parents=True, exist_ok=True)
+
             def write_source(item: tuple[Path, bytes]) -> None:
                 source, data = item
                 check_time()
-                target = destination / source.relative_to(common)
-                Path(_native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
-                Path(_native_retained_path(target)).write_bytes(data)
-                shutil.copymode(
-                    _native_retained_path(source), _native_retained_path(target),
-                    follow_symlinks=False,
-                )
+                ns, nt = _native_retained_path(source), _native_retained_path(destination / source.relative_to(common))
+                Path(nt).write_bytes(data)
+                if os.name != "nt" or not closed_wheel_source or not (os.lstat(ns).st_mode & stat.S_IWRITE):
+                    shutil.copymode(ns, nt, follow_symlinks=False)
                 check_time()
 
             _bounded_content_map(
@@ -327,7 +326,7 @@ def _child(
     environment: dict[str, str] | None = None, cwd: Path | None = None,
     candidate: Path | None = None,
     on_progress: Callable[[], None] | None = None,
-    allow_breakaway: bool = False,
+    allow_breakaway: bool = False, isolate_wheel_deadline: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ if environment is None else environment)
     if environment is None:
@@ -359,10 +358,14 @@ def _child(
                 if on_progress is not None:
                     on_progress()
 
-            remaining = timeout
+            remaining, child_deadline = timeout, None
             if inputs.wheel_inputs is not None:
-                _check_deadline(inputs.wheel_inputs.deadline)
-                remaining = min(timeout, inputs.wheel_inputs.deadline - time.monotonic())
+                if isolate_wheel_deadline:
+                    child_deadline = max(inputs.wheel_inputs.deadline, time.monotonic() + timeout)
+                else:
+                    _check_deadline(inputs.wheel_inputs.deadline)
+                    child_deadline = inputs.wheel_inputs.deadline
+                    remaining = min(timeout, child_deadline - time.monotonic())
             try:
                 result = run_owned(
                     native_argv, cwd=cwd or Path(Path(argv[0]).resolve().anchor), env=env, timeout=remaining,
@@ -374,9 +377,9 @@ def _child(
                         "diagnostics_path": inputs.plugin / "scripts" / "installer_diagnostics.py",
                     } if getattr(inputs, "diagnostics", False) else {}),
                     **guardian_identity(runtime, candidate),
-                    **cast(dict[str, Any], {"deadline": inputs.wheel_inputs.deadline} if inputs.wheel_inputs is not None else {}),
+                    **cast(dict[str, Any], {"deadline": child_deadline} if child_deadline is not None else {}),
                 )
-                if inputs.wheel_inputs is not None:
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline:
                     _check_deadline(inputs.wheel_inputs.deadline)
                 return result
             except subprocess.CalledProcessError as error:
@@ -391,7 +394,7 @@ def _child(
                     f"Installer child hit a transient failure; retrying in {delays[attempt]}s:\n"
                     f"{diagnostic}", file=sys.stderr, flush=True,
                 )
-                if inputs.wheel_inputs is not None and (
+                if inputs.wheel_inputs is not None and not isolate_wheel_deadline and (
                     inputs.wheel_inputs.deadline - time.monotonic() <= delays[attempt]
                 ):
                     _check_deadline(inputs.wheel_inputs.deadline)
@@ -490,11 +493,10 @@ def _construct(
                     if identity is not None else None
                 ),
                 "payload_hash": inputs.payload_hash,
-                "source_hash": _construction_hash(
-                    _source_input_files(
-                        inputs.packages, closed_wheel_source=inputs.closed_wheel_source,
-                    ), inputs.extras, inputs.local_packages,
-                ),
+                "source_hash": _profile_hash(inputs.retained_hash, inputs.extras, inputs.local_packages)
+                if inputs.retained_hash is not None else _construction_hash(
+                    _source_input_files(inputs.packages, closed_wheel_source=inputs.closed_wheel_source),
+                    inputs.extras, inputs.local_packages),
                 "wheel_inputs": inputs.wheel_inputs.receipt(),
                 "extras": list(inputs.extras),
                 "local_packages": list(inputs.local_packages) if inputs.local_packages is not None else None,
@@ -873,9 +875,7 @@ def _candidate(
                             inputs, uv, python, refresh=False, timeout=child_timeout,
                         ))
                         if construction_callable is not None and inputs.closed_wheel_source:
-                            # Closed-wheel retention preserves the original Source metadata.
                             payload = inputs
-                            _revalidate_input_content(payload)
                             _assert_source_pin(payload.plugin, expected_source_identity)
                         report("retained-uv-inputs-ready")
                         if wheel_inputs is None:

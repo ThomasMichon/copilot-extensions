@@ -290,8 +290,8 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
         monkeypatch.setattr(cli, "_sender_repo", lambda: "must-not-limit-the-fleet")
         monkeypatch.setattr(
             cli, "_get_client",
-            lambda **kwargs: bridge if kwargs.get("ensure", True) is True
-            else pytest.fail("listing skipped default ensure"),
+            lambda **kwargs: bridge if kwargs.get("ensure") is False
+            else pytest.fail("listing unexpectedly ensured daemon"),
         )
         argv = ["list", "--active", "--fleet", "--json"]
         if empty_exclusion:
@@ -360,7 +360,7 @@ def test_legacy_listing_warns_without_changing_registered_json(
     original = [{"session_id": "native-original", "status": "live"}]
     monkeypatch.setattr(
         cli, "_get_client",
-        lambda: SimpleNamespace(list_live_sessions=lambda **_kwargs: original),
+        lambda **_kwargs: SimpleNamespace(list_live_sessions=lambda **_kw: original),
     )
     cli.main(["live-sessions", "list", "--json"])
     output = capsys.readouterr()

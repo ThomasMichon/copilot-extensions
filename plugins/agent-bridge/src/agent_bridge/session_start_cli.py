@@ -334,6 +334,7 @@ def _start_agent_session(
     caller_context: _CallerContext | None = None,
     anchor_direct: bool = False,
     anchor_break_glass: str | None = None,
+    _conflict_retried: bool = False,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -417,14 +418,20 @@ def _start_agent_session(
             try:
                 session = client.get_session(existing_sid)
             except Exception:
-                session = {"session_id": existing_sid}
+                raise exc from None
             session.setdefault("session_id", existing_sid)
             session = _await_coming_up_settled(client, session)
-            if session.get("status", "") not in core._REUSABLE_SESSION_STATES:
+            settled_status = session.get("status", "")
+            if not settled_status or settled_status in core._COMING_UP_STATES:
+                raise exc from None
+            if settled_status not in core._REUSABLE_SESSION_STATES:
+                if _conflict_retried:
+                    raise exc from None
                 try:
                     client.end_session(existing_sid)
-                except Exception:
-                    pass
+                except BridgeClientError as end_exc:
+                    if end_exc.status != 404:
+                        raise
                 return _start_agent_session(
                     client,
                     agent_name,
@@ -435,21 +442,29 @@ def _start_agent_session(
                     effort=effort,
                     charter=charter,
                     target_dir=target_dir,
+                    subdir=subdir,
+                    plugin_policy=plugin_policy,
                     worktree_id=worktree_id,
                     agent_inventory=agent_inventory,
                     sender_preference=sender_preference,
                     caller_id=caller_id,
                     caller_context=caller_context,
+                    anchor_direct=anchor_direct,
+                    anchor_break_glass=anchor_break_glass,
+                    _conflict_retried=True,
                 )
-            if session.get("status", "") == "running":
+            if settled_status == "running":
                 if not force:
                     print(_busy_session_message(client, existing_sid, agent_name, caller_id), file=sys.stderr)
                     sys.exit(core._SEND_BUSY_EXIT)
+                if _conflict_retried:
+                    raise exc from None
                 print(f"[>] --force: ending busy session {existing_sid} to take over...")
                 try:
                     client.end_session(existing_sid)
-                except Exception:
-                    pass
+                except BridgeClientError as end_exc:
+                    if end_exc.status != 404:
+                        raise
                 return _start_agent_session(
                     client,
                     agent_name,
@@ -460,11 +475,16 @@ def _start_agent_session(
                     effort=effort,
                     charter=charter,
                     target_dir=target_dir,
+                    subdir=subdir,
+                    plugin_policy=plugin_policy,
                     worktree_id=worktree_id,
                     agent_inventory=agent_inventory,
                     sender_preference=sender_preference,
                     caller_id=caller_id,
                     caller_context=caller_context,
+                    anchor_direct=anchor_direct,
+                    anchor_break_glass=anchor_break_glass,
+                    _conflict_retried=True,
                 )
             return _reuse_existing(client, session, agent_name)
         raise

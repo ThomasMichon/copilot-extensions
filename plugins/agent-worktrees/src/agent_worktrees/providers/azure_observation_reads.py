@@ -135,6 +135,48 @@ class Collection:
         return not self.error
 
 
+@dataclass(frozen=True)
+class BuildTimelineResult:
+    failed_tasks: tuple[dict[str, Any], ...] = ()
+    available: bool = True
+    endpoint: str = ""
+    status: str = "available"
+
+
+def _header_values(headers: Any, name: str) -> list[Any]:
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return list(get_all(name) or ())
+    value = headers.get(name)
+    return [value] if value is not None else []
+
+
+def _validate_no_content_response(response: Any) -> None:
+    """Validate that an HTTP 204 response carries no framing headers or exposed body.
+
+    ``http.client.HTTPResponse`` stops before reading unframed extra bytes on
+    204, so validating response headers (``Content-Length``,
+    ``Transfer-Encoding``, ``x-ms-continuationtoken``) alongside any bytes
+    exposed by the response object is the strongest check available.
+    """
+    headers = response.headers
+    if any(
+        not isinstance(value, str) or bool(value.strip())
+        for value in _header_values(headers, "x-ms-continuationtoken")
+    ):
+        raise ProviderError("ADO observation returned unexpected continuation for HTTP 204")
+    if _header_values(headers, "Transfer-Encoding"):
+        raise ProviderError("ADO observation returned unexpected content for HTTP 204")
+    for raw_length in _header_values(headers, "Content-Length"):
+        if not isinstance(raw_length, str):
+            raise ProviderError("ADO observation returned unexpected content for HTTP 204")
+        stripped = raw_length.strip()
+        if not stripped or not all(ch == "0" for ch in stripped):
+            raise ProviderError("ADO observation returned unexpected content for HTTP 204")
+    if response.read(1):
+        raise ProviderError("ADO observation returned unexpected content for HTTP 204")
+
+
 class AdoReader:
     def __init__(
         self,
@@ -186,9 +228,9 @@ class AdoReader:
         self.deadline = clock() + budget
         self.opener = opener or build_opener(NoRedirect(), _DeadlineHTTPSHandler(self.deadline, clock))
 
-    def json(
-        self, url: str, *, query: dict[str, Any] | None = None,
-    ) -> tuple[dict[str, Any], str]:
+    def _json(
+        self, url: str, *, query: dict[str, Any] | None = None, allow_no_content: bool = False,
+    ) -> tuple[dict[str, Any] | None, str]:
         remaining = self.deadline - self.clock()
         if remaining <= 0:
             raise ProviderError("ADO observation read budget exhausted", transient=True)
@@ -205,6 +247,9 @@ class AdoReader:
         request = Request(url, headers={"Authorization": authorization, "Accept": "application/json"})
         try:
             with self.opener.open(request, timeout=min(20, remaining)) as response:
+                if allow_no_content and response.status == 204:
+                    _validate_no_content_response(response)
+                    return None, ""
                 if response.status != 200:
                     raise ProviderError(f"ADO observation GET returned HTTP {response.status}")
                 data = response.read(MAX_RESPONSE_BYTES + 1)
@@ -230,6 +275,14 @@ class AdoReader:
             raise ProviderError("ADO observation returned invalid JSON") from exc
         if not isinstance(result, dict):
             raise ProviderError("ADO observation returned an unexpected JSON shape")
+        return result, continuation
+
+    def json(
+        self, url: str, *, query: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        result, continuation = self._json(url, query=query, allow_no_content=False)
+        if result is None:
+            raise ProviderError("ADO observation GET returned HTTP 204")
         return result, continuation
 
     def collection(
@@ -380,13 +433,46 @@ class AdoReader:
             raise ProviderError("ADO build metadata unexpectedly requires continuation")
         return body
 
-    def failed_tasks(self, number: int) -> tuple[dict[str, Any], ...]:
-        body, continuation = self.json(self.project_base + f"/build/builds/{number}/timeline?api-version=7.1")
-        if continuation or not isinstance(body.get("records"), list):
+    def timeline_diagnostics(self, number: int) -> BuildTimelineResult:
+        endpoint = f"build/builds/{number}/timeline"
+        body, continuation = self._json(
+            self.project_base + f"/{endpoint}?api-version=7.1",
+            allow_no_content=True,
+        )
+        if body is None:
+            return BuildTimelineResult(
+                failed_tasks=(), available=False, endpoint=endpoint, status="no_content",
+            )
+        records = body.get("records")
+        if continuation or not isinstance(records, list) or any(
+            not isinstance(record, dict) for record in records
+        ):
             raise ProviderError("ADO build timeline evidence is incomplete")
-        return tuple({
-            "task": record.get("name", ""), "log": (record.get("log") or {}).get("url", ""),
-            "errors": [str(issue.get("message", ""))[:300]
-                       for issue in record.get("issues", []) if issue.get("type") == "error"][:3],
-        } for record in body["records"]
-            if record.get("type") == "Task" and record.get("result") == "failed")[:5]
+        failed: list[dict[str, Any]] = []
+        for record in records:
+            if record.get("type") != "Task" or record.get("result") != "failed":
+                continue
+            log_obj = record.get("log")
+            if log_obj is not None and not isinstance(log_obj, dict):
+                raise ProviderError("ADO build timeline evidence is incomplete")
+            issues = record.get("issues")
+            if issues is not None and (
+                not isinstance(issues, list) or any(not isinstance(issue, dict) for issue in issues)
+            ):
+                raise ProviderError("ADO build timeline evidence is incomplete")
+            if len(failed) < 5:
+                failed.append({
+                    "task": str(record.get("name") or ""),
+                    "log": str((log_obj or {}).get("url") or ""),
+                    "errors": [
+                        str(issue.get("message", ""))[:300]
+                        for issue in (issues or ())
+                        if issue.get("type") == "error"
+                    ][:3],
+                })
+        return BuildTimelineResult(
+            failed_tasks=tuple(failed), available=True, endpoint=endpoint, status="available",
+        )
+
+    def failed_tasks(self, number: int) -> tuple[dict[str, Any], ...]:
+        return self.timeline_diagnostics(number).failed_tasks

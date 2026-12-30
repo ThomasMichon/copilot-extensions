@@ -183,7 +183,7 @@ def test_hook_releases_valid_payload_before_waiting_for_input(
         )
         (scripts / "managed-session.ps1").write_text(
             "function Test-PreparedManagedWorktreesSession {\n"
-            "    param([string]$Raw, [ref]$Facts)\n"
+            "    param([string]$Raw, [ref]$Facts, [object]$DecodedEvent)\n"
             "    [Console]::Out.Write($Raw)\n"
             "    return $false\n"
             "}\n"

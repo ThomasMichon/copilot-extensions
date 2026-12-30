@@ -54,7 +54,12 @@ def build_receiving_policy_archive() -> tuple[str, bytes]:
 
 
 def build_receiving_policy_check(
-    workspace: str, context: str, operation: str = "launch", *, text_transport: bool = False,
+    workspace: str,
+    context: str,
+    operation: str = "launch",
+    *,
+    text_transport: bool = False,
+    allow_shell_snapshot: bool = False,
 ) -> tuple[str, bytes]:
     """Return one isolated receiving command and its bounded stdin payload."""
     if not isinstance(workspace, str) or not workspace.startswith("/") or "\0" in workspace:
@@ -64,8 +69,39 @@ def build_receiving_policy_check(
     encoding = "base64" if text_transport else "zip"
     if text_transport:
         payload = base64.b64encode(payload)
-    command = (
-        f"cd -- {shlex.quote(workspace)} && python3 -I -S -c {shlex.quote(reader)} "
+    py_cmd = (
+        f"python3 -I -S -c {shlex.quote(reader)} "
         + " ".join(shlex.quote(value) for value in (workspace, context, operation, encoding))
     )
+    if not allow_shell_snapshot:
+        return f"cd -- {shlex.quote(workspace)} && {py_cmd}", payload
+    from .receiving_snapshot import build_receiving_policy_snapshot_command
+
+    snapshot_cmd = build_receiving_policy_snapshot_command(workspace, context, drain_stdin=True)
+    command = (
+        f"cd -- {shlex.quote(workspace)} && "
+        "if command -v python3 >/dev/null 2>&1 "
+        "&& python3 -I -S -c '' </dev/null >/dev/null 2>&1; then "
+        f"{py_cmd}; "
+        f"else {snapshot_cmd}; fi"
+    )
     return command, payload
+
+
+def resolve_receiving_policy_output(
+    output: str,
+    context: str,
+    *,
+    operation: str = "launch",
+) -> dict[str, object]:
+    """Validate Python-receiver JSON or evaluate a Python-free shell snapshot on the host."""
+    from .receiving_snapshot import resolve_receiving_policy_output as _resolve
+
+    return _resolve(output, context, operation=operation)
+
+
+def summarize_receiving_policy_error(output: str, error: str, rc: int) -> str:
+    """Return a bounded, content-free diagnostic without exposing partial snapshot payloads."""
+    from .receiving_snapshot import summarize_receiving_policy_error as _summarize
+
+    return _summarize(output, error, rc)

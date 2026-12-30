@@ -21,7 +21,7 @@ from agent_pull_requests.inventory_query_native import PROTOCOL
 from agent_pull_requests.native_command import NativeCommandNotStarted, NativeCommandUnavailable
 from agent_pull_requests.repository_passive import PassiveRepositoryView
 from agent_pull_requests.repository_projection import RepositoryProjection
-from agent_pull_requests.snapshot_batch_state import BatchAdmission, scope
+from agent_pull_requests.snapshot_batch_state import STATE_FIELD, BatchAdmission, BatchDeferral, scope
 from agent_pull_requests.watch_observer import ReplayObserver
 from agent_pull_requests.watch_provider import decode_snapshot
 from agent_pull_requests.watch_replay_store import ReplayStore
@@ -226,6 +226,144 @@ def test_inventory_reports_pending_and_recovery_cooldown_without_launching(
     assert (later["limiting_reason"], later["next_eligible_at"]) == (
         "provider_throttle", int(now) + 500,
     )
+
+
+def test_repeated_unknown_inventory_exhausts_recovery_slots_without_losing_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    clock = [float(int(time.time()))]
+    store, owner, projection, control = setup(
+        tmp_path, monkeypatch, native, clock=lambda: clock[0], cooldown=300,
+    )
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity is not None
+    key = scope(identity)
+    other_scope = scope(replace(identity, account="other-account"))
+    owner.passive_view = PassiveRepositoryView(
+        projection, interval=300, batch_keys=frozenset({identity.key}),
+    )
+    admission = BatchAdmission(store)
+    unknown = envelope([7, 8]) | {
+        "outcome": "partial", "error": "transport-unavailable", "total_count": 3,
+        "query_attempts": 2, "credential_acquisitions": 2,
+    }
+
+    def cycle() -> Document:
+        return owner.cycle(expires_at=int(clock[0]) + 60)
+
+    def batch() -> Document:
+        document: dict[str, Document] = json.loads(store.path.read_bytes())
+        return document[STATE_FIELD]
+
+    pending_tokens = []
+    for count in range(65):
+        control["cleanup_delayed"] = count % 2 == 0
+        control["value"] = unknown
+        assert cycle()["observed"] == 0
+        assert control["queries"] == count + 1 and not control["snapshots"]
+        row, = batch()["scopes"]
+        assert row["key"] == key and row["pending"]
+        pending_tokens.append(row["pending"])
+        if count >= 63:
+            expires = int(clock[0]) + 60
+            coverage, = owner.passive_view.coverage(expires_at=expires, checkpoint=None)
+            assert coverage["snapshot_recovery_slots_remaining"] == 64 - count
+            assert not coverage["complete"] and coverage["next_eligible_at"] is None
+            if count == 64:
+                assert coverage["limiting_reason"] == "snapshot_recovery_capacity"
+            before = (store.path.stat().st_ino, store.path.read_bytes())
+            assert admission.begin_outcome(other_scope, expires_at=expires) == BatchDeferral(
+                "native-admission-recovery-capacity",
+            )
+            assert (store.path.stat().st_ino, store.path.read_bytes()) == before
+            assert admission.allowed(other_scope, query=False, expires_at=expires)
+            assert not admission.allowed(other_scope, query=True, expires_at=expires)
+        if count < 64:
+            clock[0] += 301
+            assert cycle()["observed"] == 0
+            assert control["queries"] == count + 1
+            assert [r["pending"] for r in batch()["recoveries"]] == pending_tokens
+            clock[0] += 60
+
+    assert len(set(pending_tokens)) == 65
+    state = batch()
+    recovery_ids = [r["recovery_id"] for r in state["recoveries"]]
+    assert len(set(recovery_ids)) == 64
+    assert [r["pending"] for r in state["recoveries"]] == pending_tokens[:64]
+    assert {r["disposition"] for r in state["recoveries"]} == {"outcome-unknown"}
+
+    # Past cooldown on the 65th unknown inventory, automatic stale-pending recovery
+    # archives all 64 prior receipts to generation 1 and restores 63 active slots.
+    from agent_pull_requests import snapshot_batch_recovery as recovery
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 65 and not control["snapshots"]
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    archived = json.loads((tmp_path / recovery.RECOVERY_ARCHIVE_FILE).read_bytes())
+    assert [r["pending"] for r in archived["recoveries"]] == pending_tokens[:64]
+    after_rotate = batch()
+    assert [r["pending"] for r in after_rotate["recoveries"]] == [pending_tokens[64]]
+    assert projection.query(identity.key, expires_at=int(clock[0]) + 60)["inventory"]["error"] == (
+        "native-admission-recovery-cooldown"
+    )
+    coverage, = owner.passive_view.coverage(expires_at=int(clock[0]) + 60, checkpoint=None)
+    assert coverage["snapshot_recovery_slots_remaining"] == 63
+
+    # After the 60s post-recovery backoff elapses, observation resumes automatically.
+    clock[0] += 60
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 66 and not control["snapshots"]
+
+
+def test_inventory_slides_archive_window_past_max_archive_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    """When MAX_ARCHIVE_GENERATIONS is reached, automatic recovery slides the window
+    to the next generation, prunes superseded generation 1, and resumes observation."""
+    from agent_pull_requests import snapshot_batch_recovery as recovery
+
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    monkeypatch.setattr(recovery, "MAX_ARCHIVE_GENERATIONS", 1)
+    clock = [float(int(time.time()))]
+    store, owner, projection, control = setup(
+        tmp_path, monkeypatch, native, clock=lambda: clock[0], cooldown=300,
+    )
+    identity = next(iter(owner.bindings.values())).repository_identity
+    assert identity is not None
+    unknown = envelope([7, 8]) | {
+        "outcome": "partial", "error": "transport-unavailable", "total_count": 3,
+        "query_attempts": 2, "credential_acquisitions": 2,
+    }
+    control["value"] = unknown
+
+    def cycle() -> Document:
+        return owner.cycle(expires_at=int(clock[0]) + 60)
+
+    # 1st unknown -> fills active ledger (1/1) after cooldown.
+    assert cycle()["observed"] == 0
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    clock[0] += 60
+    # 2nd unknown -> archives generation 1 (1/1 archive cap) after cooldown.
+    assert cycle()["observed"] == 0
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).is_file()
+    clock[0] += 60
+    # 3rd unknown -> slides past MAX_ARCHIVE_GENERATIONS=1 to generation 2, prunes gen 1.
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 3 and not control["snapshots"]
+    clock[0] += 301
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 3 and not control["snapshots"]
+    assert not (tmp_path / recovery.RECOVERY_ARCHIVE_FILE).exists()
+    assert recovery.archive_path_for_generation(tmp_path, 2).is_file()
+    assert projection.query(
+        identity.key, expires_at=int(clock[0]) + 60,
+    )["inventory"]["error"] == "native-admission-recovery-cooldown"
+    clock[0] += 60
+    assert cycle()["observed"] == 0
+    assert control["queries"] == 4 and not control["snapshots"]
 
 
 @pytest.mark.parametrize("refusal", ["local", "prefix", "credential"])

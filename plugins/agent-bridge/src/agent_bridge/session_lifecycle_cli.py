@@ -522,11 +522,12 @@ def _cmd_handoff_check(args: argparse.Namespace) -> None:
 
 
 def _cmd_questions(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
 
     core = _core()
     try:
-        client = core._get_client(ensure=False)
+        client = core._get_client(ensure=resolve_ensure(args, default=False))
         audit = getattr(args, "inspection_id", None)
         if audit and getattr(args, "via", "native") != "mux":
             print("[FAIL] --inspection-id requires --via mux.", file=sys.stderr)

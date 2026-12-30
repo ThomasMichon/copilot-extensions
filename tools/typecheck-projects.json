@@ -24,6 +24,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_cold_relocation.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",
@@ -632,21 +633,21 @@
         "plugins/agent-worktrees"
       ],
       "exclude": [
-        "plugins/agent-worktrees/scripts/_runtime_admission"
+        "plugins/agent-worktrees/_runtime_admission"
       ],
       "level": "pending",
       "import_roots": [
-        "plugins/agent-worktrees/scripts/_runtime_admission/tools",
-        "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src",
+        "plugins/agent-worktrees/_runtime_admission/tools",
+        "plugins/agent-worktrees/_runtime_admission/worktree-manager/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/agent-procutil/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/installation-context",
+        "plugins/agent-worktrees/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/_runtime_admission/libs/plugin-resolve/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/single-instance-lease/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/update-driver/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/update-telemetry/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/versioned-runtime",
+        "plugins/agent-worktrees/_runtime_admission/libs/zdd/src",
         "plugins/agent-worktrees",
         "plugins/agent-worktrees/tests",
         "plugins/agent-worktrees/tests/native",
@@ -659,23 +660,23 @@
     {
       "name": "agent-worktrees-admission-toolkit",
       "include": [
-        "plugins/agent-worktrees/scripts/_runtime_admission"
+        "plugins/agent-worktrees/_runtime_admission"
       ],
       "program_roots": [
         {
-          "root": "plugins/agent-worktrees/scripts/_runtime_admission",
+          "root": "plugins/agent-worktrees/_runtime_admission",
           "import_roots": [
-            "plugins/agent-worktrees/scripts/_runtime_admission/tools",
-            "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
-            "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src"
+            "plugins/agent-worktrees/_runtime_admission/tools",
+            "plugins/agent-worktrees/_runtime_admission/worktree-manager/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/agent-procutil/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/installation-context",
+            "plugins/agent-worktrees/_runtime_admission/libs/installer-engine",
+            "plugins/agent-worktrees/_runtime_admission/libs/plugin-resolve/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/single-instance-lease/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/update-driver/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/update-telemetry/src",
+            "plugins/agent-worktrees/_runtime_admission/libs/versioned-runtime",
+            "plugins/agent-worktrees/_runtime_admission/libs/zdd/src"
           ]
         }
       ],
@@ -686,17 +687,17 @@
         "3.11"
       ],
       "import_roots": [
-        "plugins/agent-worktrees/scripts/_runtime_admission/tools",
-        "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/agent-procutil/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installation-context",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/installer-engine",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/plugin-resolve/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/single-instance-lease/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-driver/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/update-telemetry/src",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/versioned-runtime",
-        "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src"
+        "plugins/agent-worktrees/_runtime_admission/tools",
+        "plugins/agent-worktrees/_runtime_admission/worktree-manager/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/agent-procutil/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/installation-context",
+        "plugins/agent-worktrees/_runtime_admission/libs/installer-engine",
+        "plugins/agent-worktrees/_runtime_admission/libs/plugin-resolve/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/single-instance-lease/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/update-driver/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/update-telemetry/src",
+        "plugins/agent-worktrees/_runtime_admission/libs/versioned-runtime",
+        "plugins/agent-worktrees/_runtime_admission/libs/zdd/src"
       ]
     },
     {
@@ -851,6 +852,7 @@
         "tools/typecheck_programs.py",
         "tools/cache_directory_paths.py",
         "tools/test_typecheck.py",
+        "tools/test_typecheck_cold_relocation.py",
         "tools/test_typecheck_programs.py",
         "tools/promotion_unit_tests/test_typecheck.py",
         "tools/promotion_unit_tests/test_typecheck_catalog.py",

@@ -71,11 +71,11 @@ and seasoning policy, before native installation admission. A dependency-only
 input preserves Manager's approved bundled artifact mapping without installing
 the first-party source projects. Host UV discovery excludes the toolkit and
 current directory, not ordinary tool directories beneath the caller's home.
-The isolated child uses that directory after its source and standard-library
-paths; it does not
-rely on a warmed parent, execute site startup hooks or install into an existing
-runtime. These are the fresh controller's tools, not a change to the selected
-application's dependency profile. Preview does not publish application runtimes
+The isolated recovery child and its released-wheel and source-build application
+producers use that directory after their source and standard-library paths.
+They do not rely on a warmed parent, execute site startup hooks or install
+into an existing runtime. These are the fresh controller's tools, not a change
+to the selected application's dependency profile. Preview does not publish application runtimes
 or activate services and may report footprint observation unavailable.
 
 An exception escaping native execution custody still leaves cleanup unconfirmed.
@@ -107,7 +107,12 @@ Every fenced foundation record, including an owner-lost `running` record,
 refuses request-local admission without alteration. An older supported queue
 schema is migrated by the native owner only after custody and idle/unfenced
 checks, before accepting or executing the new operation.
-Captured engine attribution uses the existing repair owner. Missing or
+On the Manager-owned `new` application footprint, recovery prepares the
+eligible applications from the exact retained commit and Main seed, then
+passes them to the native application update owner. It does not adopt or
+rewrite an outgoing legacy engine's captured source binding. A failed
+application preparation or execution does not retry through legacy repair.
+On the legacy footprint, captured engine attribution uses the existing repair owner. Missing or
 unrecognized historical attribution instead selects the native install or
 independent-repair entry under its registered source; it is not retried as a
 legacy flow after an advertised prepared-input failure.

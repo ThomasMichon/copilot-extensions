@@ -22,11 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from agent_procutil import no_window_kwargs
+from agent_remote_driver.worktree_mux_request import KIND as HOST_CREATE_KIND
 from work_coalescing_singleton import CoalescingServer
 from zdd import routing
 from zdd.diagnostics import process_start_time
 
-from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff
+from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff, mux_host_creation
 from .mux_child_process import run as run_mux_child
 from .mux_attached_clients import AttachedClientObserver
 from .mux_mapping_registry import (
@@ -365,17 +366,10 @@ def build_compute(
     handler_tracker: "_ActiveHandlerTracker | None" = None,
     runtime: "MuxDaemonRuntime | None" = None,
 ) -> Callable[[str, dict[str, Any]], dict[str, Any]]:
-    """Wrap the registry lookup + apply into a ``CoalescingServer``-shaped
-    ``compute(kind, payload)`` callback, rejecting any request whose
-    ``kind`` is not :data:`KIND`.
+    """Dispatch the authenticated mux resident's requests.
 
-    ``handler_tracker``, when given, is entered immediately before
-    ``apply_status_options`` and exited right after -- see
-    :class:`_ActiveHandlerTracker`'s own docstring for why shutdown needs
-    this (Copilot review finding).
-
-    Callers MUST derive their coalescing ``key`` via :func:`status_push_key`
-    -- see that function's own docstring for why (Copilot review finding).
+    Track status application through shutdown. Status callers must derive
+    their coalescing key via :func:`status_push_key`.
 
     Giving distinct renders distinct coalescing keys (per
     :func:`status_push_key`) closes one race but opens another (Copilot
@@ -429,6 +423,10 @@ def build_compute(
             if runtime is None or not runtime.accepting_requests():
                 return {"available": False, "reason": "draining"}
             return runtime.picker_sessions.acquire(payload)
+        if kind == HOST_CREATE_KIND:
+            if runtime is None or runtime.passive or not runtime.accepting_requests():
+                return {"contract": kind, "status": "rejected"}
+            return mux_host_creation.create(payload)
         if kind != KIND:
             if kind == mux_discovery.KIND:
                 from .mux_mapping_recovery import handle_discovery
@@ -718,6 +716,7 @@ class MuxDaemonRuntime:
             "pid": os.getpid(),
             "process_start_time": process_start_time(os.getpid()),
             "active": not self.passive and self.accepting_requests(),
+            "windows_worktree_mux_create": HOST_CREATE_KIND if mux_host_creation.supported() else None,
             "attached_clients": attached_clients,
             "busy": active_handlers > 0 or self.picker_sessions.busy,
             "restart_recovery": self.restart_notifications.status,

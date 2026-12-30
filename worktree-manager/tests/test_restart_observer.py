@@ -147,6 +147,43 @@ def test_failed_owner_probe_preserves_last_positive(
     assert observer.last_result["reason"] == "owner-unconfirmed"
 
 
+def test_default_windows_observation_skips_unqualified_owner_probe(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_probe(*args: object, **kwargs: object) -> None:
+        pytest.fail("Windows hosting proof is not qualified by the default owner")
+
+    monkeypatch.setattr(observer_module.engine_client, "run_json", unexpected_probe)
+    observer = RestartObserver(tmp_path, epoch=HostEpoch("windows", "env", "boot"))
+    observer.observe(mapping, now=10.0)
+    observer.observe(mapping, now=73.0)
+
+    assert observer.last_result == {"applied": False, "reason": "native-hosting-unqualified"}
+    assert observer.journal.snapshot() == []
+    assert observer.startup_result == {"candidates": [], "automatic_eligible": False}
+
+
+def test_default_linux_observation_still_queries_the_exact_owner(
+    tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, list[str]]] = []
+
+    def probe(project: str, args: list[str], **kwargs: object) -> dict[str, Any]:
+        calls.append((project, args))
+        return owner_result()
+
+    monkeypatch.setattr(observer_module.engine_client, "run_json", probe)
+    observer = build_observer(observer_module, tmp_path)
+    observer.observe(mapping, now=10.0)
+
+    assert calls == [("example", [
+        "session-role", "--hosting-evidence", "--worktree-id", "worktree-one", "--json",
+    ])]
+    assert observer.journal.snapshot()[0]["last_positive"]["native_session_id"] == NATIVE_ID
+
+
 def test_replacement_during_owner_probe_is_not_checkpointed(
     tmp_path: Path, observer_module: ModuleType, mapping: MuxMappingRegistry,
 ) -> None:

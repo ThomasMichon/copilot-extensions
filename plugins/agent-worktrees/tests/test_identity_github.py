@@ -738,3 +738,190 @@ def test_create_pr_new_on_checked_out_live_feature_branch_preflights_reused_cand
     res = pr_ops.create_pr("wt-reuse-new-1", conf, title="Reuse on new", new=True, branch="pr/live-feature")
     assert res["success"] is False
     assert "Encrypted PR attribution is required" in str(res.get("error", ""))
+
+
+def test_verify_windows_private_sddl_enforces_owner_and_system_only() -> None:
+    sid = "S-1-5-21-100-200-300-1001"
+    alias_map = {"SY": "S-1-5-18", "LA": "S-1-5-21-100-200-300-500"}
+
+    def resolver(value: str) -> str:
+        return alias_map.get(value, value)
+    for valid in (
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})",
+        f"O:{sid}D:PAI(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;OW)(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;S-1-5-18)",
+    ):
+        gh_id._verify_windows_private_sddl(valid, sid, resolve_sid=resolver)
+
+    # SDDL alias spelling (e.g. O:LA for built-in Administrator) resolves to numeric SID.
+    gh_id._verify_windows_private_sddl(
+        "O:LAD:P(A;;FA;;;LA)(A;;FA;;;SY)",
+        "S-1-5-21-100-200-300-500",
+        resolve_sid=resolver,
+    )
+
+    for invalid in (
+        f"O:S-1-5-21-9-9-9-500D:P(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:(A;;FA;;;{sid})(A;;FA;;;SY)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FR;;;BU)",
+        f"O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;WD)",
+        "D:P(A;;FA;;;SY)",
+    ):
+        with pytest.raises(ValueError):
+            gh_id._verify_windows_private_sddl(invalid, sid, resolve_sid=resolver)
+
+
+def test_protect_windows_private_file_s4u_two_step_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    target = tmp_path / "cache.json"
+    target.write_text("{}", encoding="utf-8")
+    calls: list[int] = []
+    fail_on: set[int] = set()
+    last_err = [0]
+
+    class _FakeFn:
+        def __init__(self, impl: Any) -> None:
+            self._impl = impl
+            self.argtypes: Any = None
+            self.restype: Any = None
+
+        def __call__(self, *args: Any) -> Any:
+            return self._impl(*args)
+
+    class _FakeAdvapi:
+        def __init__(self) -> None:
+            def _convert(_sddl: Any, _rev: Any, desc_ptr: Any, _size: Any) -> int:
+                desc_ptr._obj.value = 1234
+                return 1
+
+            def _set_sec(_path: Any, info: int, _desc: Any) -> int:
+                calls.append(info)
+                if len(calls) == 1:
+                    last_err[0] = 5
+                    return 0
+                if info in fail_on:
+                    last_err[0] = 5
+                    return 0
+                return 1
+
+            self.ConvertStringSecurityDescriptorToSecurityDescriptorW = _FakeFn(_convert)
+            self.SetFileSecurityW = _FakeFn(_set_sec)
+
+    class _FakeKernel:
+        def __init__(self) -> None:
+            self.LocalFree = _FakeFn(lambda _p: 0)
+
+    def _fake_windll(name: str, **_kwargs: Any) -> Any:
+        return _FakeAdvapi() if name == "advapi32" else _FakeKernel()
+
+    monkeypatch.setattr(gh_id, "_is_windows_reparse_or_link", lambda _p: False)
+    monkeypatch.setattr(gh_id, "_windows_token_user_sid", lambda: "S-1-5-21-1-2-3-1001")
+    monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err[0], raising=False)
+
+    gh_id._protect_windows_private_file(target)
+    dacl_only = gh_id._DACL_SECURITY_INFORMATION | gh_id._PROTECTED_DACL_SECURITY_INFORMATION
+    assert calls == [
+        gh_id._OWNER_SECURITY_INFORMATION | dacl_only,
+        dacl_only,
+        gh_id._OWNER_SECURITY_INFORMATION,
+    ]
+
+    for failing_step in (dacl_only, gh_id._OWNER_SECURITY_INFORMATION):
+        calls.clear()
+        fail_on.clear()
+        fail_on.add(failing_step)
+        with pytest.raises(gh_id.IdentityGitHubError):
+            gh_id._protect_windows_private_file(target)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS ACL protection test")
+def test_windows_cache_uses_owner_acl_without_dpapi_and_reads_legacy_dpapi(
+    isolated_install: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+    # Simulate an OpenSSH/S4U session where user-scope DPAPI is unavailable.
+    monkeypatch.setattr(
+        gh_id, "_dpapi_unprotect",
+        lambda _data: (_ for _ in ()).throw(gh_id.IdentityGitHubError("DPAPI unavailable in S4U")),
+    )
+    created = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    doc = json.loads(gh_id.cache_path().read_text(encoding="utf-8"))
+    assert doc["protected"] == "windows-acl"
+    loaded = gh_id.load_cached_github_keyring()
+    assert loaded is not None
+    active_kid, keys = loaded
+    assert active_kid == created["active_kid"]
+    assert len(keys[active_kid]) == gh_id.KEY_BYTES
+
+    # Permissive / failed ACL verification fails closed.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            gh_id, "_verify_windows_private_handle",
+            lambda _fd: (_ for _ in ()).throw(ValueError("overly broad ACL")),
+        )
+        assert gh_id.load_cached_github_keyring() is None
+
+    # Legacy DPAPI-protected cache entries remain readable when DPAPI is available.
+    legacy_key = b"\x77" * gh_id.KEY_BYTES
+    doc["protected"] = "dpapi"
+    doc["keys"] = {active_kid: base64.b64encode(b"fake-dpapi-blob").decode("ascii")}
+    gh_id.cache_path().write_text(json.dumps(doc), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(gh_id, "_dpapi_unprotect", lambda blob: legacy_key if blob == b"fake-dpapi-blob" else b"")
+        legacy = gh_id.load_cached_github_keyring()
+        assert legacy == (active_kid, {active_kid: legacy_key})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows permissive parent directory ACL test")
+def test_windows_cache_born_private_under_permissive_parent_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from ctypes import wintypes as w
+
+    permissive_dir = tmp_path / "permissive-install"
+    permissive_dir.mkdir()
+    sid = gh_id._windows_token_user_sid()
+    advapi: Any = getattr(ctypes, "WinDLL")("advapi32", use_last_error=True)
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD)]
+    convert.restype = w.BOOL
+    apply_sec = advapi.SetFileSecurityW
+    apply_sec.argtypes = [w.LPCWSTR, w.DWORD, w.LPVOID]
+    apply_sec.restype = w.BOOL
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    descriptor = w.LPVOID()
+    # Grant BUILTIN\Users inheritable read on parent dir to verify cache is born protected.
+    sddl = f"D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)"
+    assert convert(sddl, 1, ctypes.byref(descriptor), None)
+    try:
+        assert apply_sec(
+            str(permissive_dir),
+            gh_id._DACL_SECURITY_INFORMATION | gh_id._PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    finally:
+        kernel.LocalFree(descriptor)
+
+    monkeypatch.setattr(cfg, "install_dir", lambda: permissive_dir)
+    monkeypatch.delenv(identity_marker.KEY_ENV_VAR, raising=False)
+    monkeypatch.setattr(gh_id, "_github_env", lambda repo, host: {})
+    fake = _FakeGitHubServer(private=True, full_name="octo/private-keys")
+    monkeypatch.setattr(gh_id, "_gh_api_json", fake)
+
+    created = gh_id.setup_github_identity(
+        "octo/private-keys", initialize=True, confirm_first_owner=True,
+    )
+    gh_id._verify_windows_private_file(gh_id.cache_path())
+    loaded = gh_id.load_cached_github_keyring()
+    assert loaded is not None and loaded[0] == created["active_kid"]

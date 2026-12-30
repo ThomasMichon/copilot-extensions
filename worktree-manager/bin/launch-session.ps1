@@ -350,12 +350,18 @@ function Initialize-LaunchDiagnostics {
     Write-RetainedLaunchTrace 'target-admitted'
 }
 
+$script:AdmittedLaunchTargets = @{}
 function Assert-LaunchTarget {
     param([string]$Path, [string]$Operation = 'launch')
     if (-not $Path -or -not [IO.Path]::IsPathRooted($Path)) {
         [Console]::Error.WriteLine('ERROR: Launch admission requires an absolute execution workspace.')
         Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
+    }
+    $targetKey = "$Operation|$Path"
+    if ($script:AdmittedLaunchTargets.ContainsKey($targetKey)) {
+        $script:LaunchPolicyPath = $Path
+        return
     }
     $answer = @(& $VenvPython -m agent_worktrees agent-policy check --path $Path --operation $Operation --json)
     if ($LASTEXITCODE -ne 0) {
@@ -380,6 +386,7 @@ except ValueError as exc:
         Write-RetainedLaunchTrace 'launcher-returned' -ExitCode 3
         exit 3
     }
+    $script:AdmittedLaunchTargets[$targetKey] = $true
     $script:LaunchPolicyPath = $Path
 }
 
@@ -1292,12 +1299,14 @@ if ($plan.worktree_id) { $script:LaunchWorktreeId = [string]$plan.worktree_id }
 # behavior, never blocks or fails the launch.
 if ($plan.action -eq 'exec' -and $script:LaunchWorktreeId -and $VenvPython -and (Test-Path -LiteralPath $VenvPython)) {
     try {
-        & $VenvPython -m agent_worktrees register-launch `
-            --worktree-id $script:LaunchWorktreeId --pid $PID `
-            --launch-id $script:LaunchId *>$null
-        if ($LASTEXITCODE -ne 0) {
-            Write-SetupLog "register-launch exited $LASTEXITCODE -- continuing unprotected" 'WARN'
-        }
+        # Fire off the critical path so version-cutover registration never delays mux creation.
+        $regArgs = @(
+            '--headless', "`"$VenvPython`"", '-m', 'agent_worktrees', 'register-launch',
+            '--worktree-id', $script:LaunchWorktreeId, '--pid', [string]$PID,
+            '--launch-id', $script:LaunchId
+        )
+        Start-Process -FilePath 'conhost.exe' -ArgumentList $regArgs `
+            -WindowStyle Hidden -ErrorAction Stop | Out-Null
     } catch {
         Write-SetupLog "register-launch failed: $($_.Exception.Message)" 'WARN'
     }
@@ -2387,6 +2396,22 @@ function Enter-AwMuxCreation {
     }
 }
 function Resolve-AwMuxCore {
+    if ($env:SSH_CONNECTION -or $env:SSH_CLIENT -or $env:SSH_TTY) {
+        $hostModule = 'agent_worktrees.windows_worktree_mux'
+        $hostReply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
+            '-I', '-X', 'utf8', '-m', $hostModule, '--describe-contract'
+        )
+        if ($hostReply.code -ne 0) {
+            throw 'Windows SSH cold launch requires a Worktrees runtime with host-side mux creation.'
+        }
+        $hostContract = ConvertFrom-Json -InputObject $hostReply.output -ErrorAction Stop
+        if (
+            $hostContract.contract -ne 'copilot-driver.mux-creation' -or
+            $hostContract.version -ne 1 -or
+            'windows-worktree-mux-create-v1' -notin $hostContract.operations
+        ) { throw 'Windows SSH cold launch requires host-side mux creation.' }
+        return @{ python = $VenvPython; entrypoint = @('-m', $hostModule) }
+    }
     $reply = Invoke-AwMuxCoreProcess -Python $VenvPython -Arguments @(
         '-I', '-X', 'utf8', '-m', 'agent_remote_driver.mux_creation', '--describe-contract'
     )
@@ -2431,9 +2456,8 @@ function Invoke-AwMuxCoreCreation {
         version = 1; binary = $script:AwPsmuxBin
         session = $Session; argv = @($CommandArgs)
     }
-    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments @(
-        '-I', '-X', 'utf8', [string]$Core.entrypoint, '--create'
-    ) -InputText $request
+    $coreArgs = @('-I', '-X', 'utf8') + @($Core.entrypoint) + @('--create')
+    $reply = Invoke-AwMuxCoreProcess -Python $Core.python -Arguments $coreArgs -InputText $request
     $result = ConvertFrom-Json -InputObject $reply.output -ErrorAction Stop
     if (
         $result.contract -ne 'copilot-driver.mux-creation' -or $result.version -ne 1 -or
