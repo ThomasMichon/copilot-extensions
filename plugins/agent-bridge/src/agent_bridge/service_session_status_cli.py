@@ -8,11 +8,12 @@ from typing import Any
 
 
 def _cmd_session_status(args: argparse.Namespace) -> None:
+    from .cli_ensure import resolve_ensure
     from .client import BridgeClientError
     from .service_start_cli import _core
 
     core = _core()
-    client = core._get_client()
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     sid = args.session_id
     try:
         if getattr(args, "full", False):

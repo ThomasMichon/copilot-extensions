@@ -115,10 +115,10 @@ def test_service_port_and_liveness_preserve_dynamic_port_zero_without_9280_fallb
     assert "active.json" in out
 
 
-def test_first_use_auto_start_covers_status_list_show_read_and_remote_while_service_status_stays_passive(
+def test_passive_reads_skip_auto_start_by_default_and_honor_explicit_ensure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """status, list, show, read, and remote auto-start by default; service status stays passive."""
+    """status, service status, list, show, and remote status stay passive by default; --ensure opts in."""
     seen: list[dict[str, Any]] = []
 
     class _FakeClient:
@@ -142,25 +142,30 @@ def test_first_use_auto_start_covers_status_list_show_read_and_remote_while_serv
 
     monkeypatch.setattr(m, "_get_client", _record_get_client)
     monkeypatch.setattr(m, "_sender_repo", lambda: "demo")
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
 
-    # 1. Ordinary status auto-starts (ensure=True).
+    # 1. Ordinary status is passive by default (ensure=False).
     m._cmd_status(argparse.Namespace(json=True, session_id=None, full=False, recovery_operation=None, worktree_writer=False))
-    assert seen[-1].get("ensure", True) is True
+    assert seen[-1].get("ensure") is False
 
-    # 2. `service status` passes _service_status_probe=True -> ensure=False.
+    # 2. `service status` passes _service_status_probe=True -> always passive (ensure=False).
     monkeypatch.setattr(m, "_service_pid", lambda: None)
     monkeypatch.setattr(m, "_service_port", lambda: 54321)
     monkeypatch.setattr(m, "_print_reconcile_status", lambda: None)
     m._cmd_service(argparse.Namespace(service_action="status", json=True, session_id=None, full=False, recovery_operation=None, worktree_writer=False))
     assert seen[-1].get("ensure") is False
 
-    # 3. list / show / remote status all auto-start by default.
+    # 3. list / show / remote status stay passive by default and opt in with --ensure.
     m.main(["list", "--all-projects", "--json"])
-    assert seen[-1].get("ensure", True) is True
+    assert seen[-1].get("ensure") is False
+    m.main(["list", "--all-projects", "--ensure", "--json"])
+    assert seen[-1].get("ensure") is True
     m.main(["show", "workspace-a", "--all-projects", "--json"])
-    assert seen[-1].get("ensure", True) is True
+    assert seen[-1].get("ensure") is False
     m.main(["remote", "status", "host-a", "sess-1", "--caller-id", "caller-1", "--json"])
-    assert seen[-1].get("ensure", True) is True
+    assert seen[-1].get("ensure") is False
+    m.main(["--ensure", "remote", "status", "host-a", "sess-1", "--caller-id", "caller-1", "--json"])
+    assert seen[-1].get("ensure") is True
 
 
 def test_windows_service_start_waits_for_27s_scheduled_task_without_double_spawn(

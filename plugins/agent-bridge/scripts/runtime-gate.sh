@@ -25,10 +25,22 @@ export PYTHONUTF8=1
 unset PYTHONPATH PYTHONHOME
 
 PASSIVE_OBSERVATION=0
+STRICT_PASSIVE_OBSERVATION=0
+CARRIER_MODE=0
 CONFIGURATION_ONLY=0
 READINESS_PROBE=0
+JSON_OUTPUT=0
+ENSURE_OPT_IN=0
+ENSURE_OPT_OUT=0
 SKIP_PROJECT=0
+EXPECT_FORMAT=0
+END_OF_OPTIONS=0
 FIRST_ARGUMENT=1
+VERB=""
+SUBVERB=""
+SUBSUBVERB=""
+HAS_STREAM=0
+HAS_RECONCILE=0
 for ARGUMENT in "$@"; do
     if [[ "$FIRST_ARGUMENT" == 1 ]]; then
         FIRST_ARGUMENT=0
@@ -39,19 +51,109 @@ for ARGUMENT in "$@"; do
         SKIP_PROJECT=0
         continue
     fi
-    case "$ARGUMENT" in
-        --p|--pr|--pro|--proj|--proje|--projec|--project|-p) SKIP_PROJECT=1 ;;
-        --p=*|--pr=*|--pro=*|--proj=*|--proje=*|--projec=*|--project=*|-p?*) ;;
-        --j|--js|--jso|--json) ;;
-        observe-session|session-observation-history|observe-owner)
-            PASSIVE_OBSERVATION=1
-            break
-            ;;
-        telemetry) CONFIGURATION_ONLY=1; break ;;
-        installer-readiness|invocation-contract) READINESS_PROBE=1; break ;;
-        *) break ;;
-    esac
+    if [[ "$EXPECT_FORMAT" == 1 ]]; then
+        EXPECT_FORMAT=0
+        case "$ARGUMENT" in
+            json|jsonl) JSON_OUTPUT=1 ;;
+        esac
+        continue
+    fi
+    if [[ "$END_OF_OPTIONS" == 0 ]]; then
+        case "$ARGUMENT" in
+            --) END_OF_OPTIONS=1; continue ;;
+            --p|--pr|--pro|--proj|--proje|--projec|--project|-p) SKIP_PROJECT=1; continue ;;
+            --p=*|--pr=*|--pro=*|--proj=*|--proje=*|--projec=*|--project=*|-p?*) continue ;;
+            --j|--js|--jso|--json) JSON_OUTPUT=1; continue ;;
+            --format) EXPECT_FORMAT=1; continue ;;
+            --format=json|--format=jsonl) JSON_OUTPUT=1; continue ;;
+            --format=*) continue ;;
+            --ensure) ENSURE_OPT_IN=1; continue ;;
+            --no-ensure) ENSURE_OPT_OUT=1; continue ;;
+            --stream) HAS_STREAM=1; continue ;;
+            --reconcile) HAS_RECONCILE=1; continue ;;
+            -*) continue ;;
+        esac
+    fi
+    if [[ -z "$VERB" ]]; then
+        VERB="$ARGUMENT"
+    elif [[ -z "$SUBVERB" ]]; then
+        SUBVERB="$ARGUMENT"
+    elif [[ -z "$SUBSUBVERB" ]]; then
+        SUBSUBVERB="$ARGUMENT"
+    fi
 done
+
+if [[ "$ENSURE_OPT_IN" == 1 && "$ENSURE_OPT_OUT" == 1 ]]; then
+    printf '[FAIL] --ensure and --no-ensure are mutually exclusive\n' >&2
+    exit 2
+fi
+if [[ "$ENSURE_OPT_OUT" == 1 ]]; then
+    case "$VERB:$SUBVERB" in
+        start:*|deploy:*|service:start|service:restart|elevated:start)
+            printf "[FAIL] --no-ensure cannot be combined with explicit lifecycle command '%s'\n" "$VERB" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+case "$VERB" in
+    observe-session|session-observation-history|observe-owner)
+        PASSIVE_OBSERVATION=1
+        STRICT_PASSIVE_OBSERVATION=1
+        ;;
+    carrier)
+        PASSIVE_OBSERVATION=1
+        STRICT_PASSIVE_OBSERVATION=1
+        CARRIER_MODE=1
+        ;;
+    telemetry)
+        CONFIGURATION_ONLY=1
+        ;;
+    installer-readiness|invocation-contract)
+        READINESS_PROBE=1
+        ;;
+    service)
+        if [[ "$SUBVERB" == status ]]; then
+            PASSIVE_OBSERVATION=1
+            STRICT_PASSIVE_OBSERVATION=1
+        fi
+        ;;
+    status|inspect|list|show|potential-targets|sessions|targets|agent-show|machines|peek|presence|usage|session-usage|read|wait|result|feed|attention|logs|delivery-receipt|owner-membership|relationships|receiving)
+        PASSIVE_OBSERVATION=1
+        ;;
+    agents)
+        if [[ "$HAS_STREAM" == 0 ]]; then
+            PASSIVE_OBSERVATION=1
+        fi
+        ;;
+    live-sessions)
+        case "$SUBVERB" in
+            ""|list|resolve) PASSIVE_OBSERVATION=1 ;;
+            cli-mode)
+                if [[ "$SUBSUBVERB" == status ]]; then
+                    PASSIVE_OBSERVATION=1
+                fi
+                ;;
+        esac
+        ;;
+    pending-queue)
+        if [[ "$HAS_RECONCILE" == 0 ]]; then
+            PASSIVE_OBSERVATION=1
+        fi
+        ;;
+    remote)
+        case "$SUBVERB" in
+            status|live-session|events) PASSIVE_OBSERVATION=1 ;;
+        esac
+        ;;
+esac
+
+if [[ "$ENSURE_OPT_IN" == 1 && "$STRICT_PASSIVE_OBSERVATION" == 0 ]]; then
+    PASSIVE_OBSERVATION=0
+fi
+if [[ "$ENSURE_OPT_OUT" == 1 || "${AGENT_BRIDGE_NO_ENSURE:-}" == 1 ]]; then
+    PASSIVE_OBSERVATION=1
+fi
 
 PAYLOAD_ROOT="${AGENT_BRIDGE_PAYLOAD_ROOT:-}"
 [[ "$PAYLOAD_ROOT" == /* && -d "$PAYLOAD_ROOT" ]] || {
@@ -118,6 +220,9 @@ apply_runtime_env() {
         export AGENT_BRIDGE_INSTALLATION_ID="$INSTALLATION_ID"
     else
         unset AGENT_BRIDGE_INSTALLATION_ID
+    fi
+    if [[ "$PASSIVE_OBSERVATION" == 1 && "$CARRIER_MODE" == 0 ]]; then
+        export AGENT_BRIDGE_NO_ENSURE=1
     fi
 }
 
@@ -282,6 +387,9 @@ if [[ "$CONFIGURATION_ONLY" == 1 ]]; then
 fi
 
 if [[ "$PASSIVE_OBSERVATION" == 1 ]]; then
+    if [[ "$JSON_OUTPUT" == 1 ]]; then
+        printf '%s\n' '{"status":"unavailable","reason":"runtime_not_provisioned","service":"agent-bridge","ready":false,"ensured":false,"error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
+    fi
     printf '[agent-bridge] runtime not provisioned (passive observation; no self-provision).\n' >&2
     bridge_entry_fail 1 python-unavailable
 fi

@@ -274,32 +274,15 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             )
             timeout = 120
 
-        # Load auth token -- fail if missing
-        auth_path = config_dir() / "auth.yaml"
-        if not auth_path.exists():
-            print(
-                "[FAIL] Auth token not found at %s\n"
-                "       Is agent-bridge running? Start it with: agent-bridge start"
-                % auth_path,
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        from .cli_ensure import load_client_auth_token
 
-        try:
-            auth_data = _read_yaml_mapping_fast(auth_path)
-            token = auth_data.get("token")
-            if not token:
-                raise ValueError("Empty token")
-        except Exception as exc:
-            print(
-                "[FAIL] Could not read auth token from %s: %s" % (auth_path, exc),
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
+        token, passive = load_client_auth_token(
+            config_dir() / "auth.yaml", _read_yaml_mapping_fast,
+        )
         instance = cls(
-            base_url, str(token), timeout=timeout, reresolve=reresolve,
-            forwarded_endpoint=initial_forwarded,
+            base_url, token, timeout=timeout,
+            connect_grace=0.0 if passive else DEFAULT_RESTART_GRACE,
+            reresolve=reresolve, forwarded_endpoint=initial_forwarded,
         )
         client_ref.append(instance)
         return instance

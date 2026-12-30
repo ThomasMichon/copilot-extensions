@@ -384,12 +384,14 @@ def discover_mux(session: str, pin: str) -> dict[str, Any]:
 
 
 def collect_target_catalog(
-    args: Any, *, include_local: bool = False, ensure: bool = False
+    args: Any, *, include_local: bool = False, ensure: bool | None = None
 ) -> dict[str, Any]:
     """Collect the typed union catalog across sources before rendering."""
     from . import __main__ as core
+    from .cli_ensure import resolve_ensure
 
-    client = core._get_client(ensure=ensure)
+    effective_ensure = resolve_ensure(args, default=False if ensure is None else ensure)
+    client = core._get_client(ensure=effective_ensure)
     result = client.list_targets(refresh=getattr(args, "refresh", False))
     if include_local:
         from .local_session_catalog import complete_catalog
@@ -421,7 +423,7 @@ def collect_target_catalog(
     return result
 
 
-def command(args: Any, *, include_local: bool = False, ensure: bool = False) -> None:
+def command(args: Any, *, include_local: bool = False, ensure: bool | None = None) -> None:
     """List the typed union, preserving source availability in JSON output."""
     from . import __main__ as core
 

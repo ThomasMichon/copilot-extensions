@@ -100,10 +100,10 @@ not just the status number:
 
 ### Serving daemon differs from the installed selected build (`serving_identity`)
 
-Run passive `agent-bridge --json service status` to compare the live serving
-daemon against the installed selected slot without starting a stopped daemon or
-triggering any restart or update (plain `agent-bridge status` calls
-`ensure=True` and can start a stopped daemon):
+Run passive `agent-bridge --json service status` (or `agent-bridge status --json`,
+which is also passive by default unless `--ensure` is passed) to compare the
+live serving daemon against the installed selected slot without starting a
+stopped daemon or triggering any restart or update:
 
 - **`match`**: the live serving build equals the installed selected slot (valid
   for both unqualified catalog builds and exact selected `source_profile` builds).

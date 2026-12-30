@@ -139,7 +139,9 @@ def wait(args: argparse.Namespace) -> None:
     payload: dict[str, Any] | None = None
     with command_deadline(timeout):
         try:
-            client = core._get_client()
+            from .cli_ensure import resolve_ensure
+
+            client = core._get_client(ensure=resolve_ensure(args, default=False))
             remaining()
             target = _resolve(client, args)
             while True:
