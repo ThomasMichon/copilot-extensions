@@ -136,8 +136,12 @@ if ($verb -cin @('observe-session', 'session-observation-history', 'observe-owne
     'status', 'inspect', 'list', 'show', 'potential-targets', 'sessions', 'targets',
     'agent-show', 'machines', 'peek', 'presence', 'usage', 'session-usage', 'read', 'wait',
     'result', 'feed', 'attention', 'logs', 'delivery-receipt', 'owner-membership',
-    'relationships', 'receiving'
+    'relationships', 'receiving', 'receiving-support', 'questions', 'claim-status',
+    'relationship-inspect', 'acquisition-inspect', 'acquisition-readiness',
+    'list-sessions', 'session-list', 'session-peek', 'session-status'
 )) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions', 'status', 'peek', 'feed', 'read', 'wait'))) {
     $passiveObservation = $true
 } elseif ($verb -ceq 'agents' -and -not $hasStream) {
     $passiveObservation = $true
@@ -467,6 +471,15 @@ if ($configurationOnly) {
 }
 
 if ($passiveObservation) {
+    if ($verb -ceq 'pending-queue') {
+        [Console]::Out.WriteLine(
+            '{"schema":"agent-bridge.pending-queue","version":1,"status":"unavailable","reason":"runtime_not_provisioned","error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
+        )
+        [Console]::Error.WriteLine(
+            '[agent-bridge] runtime not provisioned (passive observation; no self-provision).'
+        )
+        Exit-BridgeEntry 3 python-unavailable
+    }
     if ($jsonOutput) {
         [Console]::Out.WriteLine(
             '{"status":"unavailable","reason":"runtime_not_provisioned","service":"agent-bridge","ready":false,"ensured":false,"error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'

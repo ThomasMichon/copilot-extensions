@@ -735,9 +735,16 @@ def _cmd_remote(args: argparse.Namespace) -> None:
                     ) from exc
             except BrokenPipeError:
                 raise
-            except (BridgeConnectionError, OSError, urllib.error.URLError):
+            except (BridgeConnectionError, OSError, urllib.error.URLError) as exc:
                 if not connected_once and not ensure:
-                    raise
+                    if isinstance(exc, BridgeConnectionError):
+                        raise
+                    from .cli_ensure import BridgeUnavailableError
+
+                    raise BridgeUnavailableError(
+                        f"Remote event subscription unavailable ({exc})",
+                        reason="unreachable",
+                    ) from exc
             finally:
                 if stream is not None:
                     stream.close()

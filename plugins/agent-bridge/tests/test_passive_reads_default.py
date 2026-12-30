@@ -18,6 +18,14 @@ from agent_procutil import no_window_kwargs
 PLUGIN = Path(__file__).resolve().parents[1]
 
 
+def _spy_ensure(calls: list[str]) -> Any:
+    def _record() -> bool:
+        calls.append("called")
+        return True
+
+    return _record
+
+
 def _make_empty_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, with_auth: bool = True) -> Path:
     cfg = tmp_path / "bridge-cfg"
     cfg.mkdir(parents=True, exist_ok=True)
@@ -67,7 +75,7 @@ def test_passive_reads_never_start_daemon_and_emit_structured_unavailable_json_w
     """Without AGENT_BRIDGE_NO_ENSURE, passive reads never call _ensure_daemon and report unavailable JSON."""
     _make_empty_config(tmp_path, monkeypatch, with_auth=True)
     ensure_calls: list[str] = []
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: ensure_calls.append("called") or True)
+    monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
     monkeypatch.setattr(cli, "_sender_repo", lambda: "demo")
 
     with pytest.raises(SystemExit) as raised:
@@ -91,7 +99,7 @@ def test_passive_read_without_auth_yaml_reports_not_provisioned_without_starting
 ) -> None:
     _make_empty_config(tmp_path, monkeypatch, with_auth=False)
     ensure_calls: list[str] = []
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: ensure_calls.append("called") or True)
+    monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
 
     with pytest.raises(SystemExit) as raised:
         cli.main(["--json", "status"])
@@ -115,7 +123,7 @@ def test_passive_read_against_stale_or_explicit_route_fails_fast_as_unreachable(
     _make_empty_config(tmp_path, monkeypatch, with_auth=True)
     monkeypatch.setenv("AGENT_BRIDGE_BASE_URL", "http://127.0.0.1:1")
     ensure_calls: list[str] = []
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: ensure_calls.append("called") or True)
+    monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
 
     def _refused_request(self: BridgeClient, method: str, path: str, *a: Any, **k: Any) -> Any:
         assert self._connect_grace == 0.0, "passive cold read must not sleep for 30s restart grace"
@@ -136,9 +144,18 @@ def test_passive_read_against_stale_or_explicit_route_fails_fast_as_unreachable(
         assert doc["ensured"] is False
 
 
-def test_remote_events_initial_503_fails_fast_as_unreachable_without_retrying(
+@pytest.mark.parametrize(
+    "error",
+    [
+        BridgeClientError(503, "carrier_unavailable"),
+        OSError("connection reset by peer"),
+    ],
+    ids=["http-503", "os-error"],
+)
+def test_remote_events_initial_transport_failure_fails_fast_as_unreachable_without_retrying(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    error: Exception,
 ) -> None:
     attempts = 0
 
@@ -149,7 +166,7 @@ def test_remote_events_initial_503_fails_fast_as_unreachable_without_retrying(
         def stream_remote_events(self, *_a: Any, **_k: Any) -> Any:
             nonlocal attempts
             attempts += 1
-            raise BridgeClientError(503, "carrier_unavailable")
+            raise error
 
         def refresh_endpoint(self) -> None:
             pass
@@ -172,7 +189,7 @@ def test_no_ensure_suppresses_implicit_start_even_on_handlers_calling_default_ge
 ) -> None:
     _make_empty_config(tmp_path, monkeypatch, with_auth=True)
     ensure_calls: list[str] = []
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: ensure_calls.append("called") or True)
+    monkeypatch.setattr(cli, "_ensure_daemon", _spy_ensure(ensure_calls))
 
     with pytest.raises(SystemExit) as raised:
         cli.main(["--no-ensure", "--json", "drain"])
@@ -389,6 +406,14 @@ def test_shipped_runtime_gate_never_provisions_on_passive_reads_and_emits_json(
         (["--json", "show", "--all-projects", "--", "--ensure"], {}, True),
         (["--json", "sessions", "--format", "jsonl"], {}, True),
         (["--json", "--ensure", "status"], {"AGENT_BRIDGE_NO_ENSURE": "1"}, True),
+        (["--json", "list-sessions"], {}, True),
+        (["--json", "session-list"], {}, True),
+        (["--json", "session-peek", "sess-1"], {}, True),
+        (["--json", "session", "list"], {}, True),
+        (["--json", "session", "read", "sess-1"], {}, True),
+        (["--json", "questions"], {}, True),
+        (["--json", "claim-status", "wt-1"], {}, True),
+        (["--json", "relationship-inspect", "wt-1"], {}, True),
         (["carrier", "--stdio"], {}, False),
     ):
         calls.write_text("", encoding="utf-8")
@@ -412,6 +437,32 @@ def test_shipped_runtime_gate_never_provisions_on_passive_reads_and_emits_json(
             assert doc["status"] == "unavailable"
             assert doc["reason"] == "runtime_not_provisioned"
             assert doc["ensured"] is False
+
+    # Cold pending-queue preserves its command-specific schema/version and exit 3
+    # both with and without --json.
+    for pq_argv in (
+        ["pending-queue", "native-1", "--worktree-id", "wt-1"],
+        ["pending-queue", "native-1", "--worktree-id", "wt-1", "--json"],
+    ):
+        calls.write_text("", encoding="utf-8")
+        pq_res = subprocess.run(
+            [*base_cmd, *pq_argv],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            **no_window_kwargs(),
+        )
+        assert pq_res.returncode == 3, f"{pq_argv}: {pq_res.stdout}\n{pq_res.stderr}"
+        assert not installer_marker.exists()
+        assert not runtime.exists()
+        pq_doc = json.loads(pq_res.stdout)
+        assert pq_doc["schema"] == "agent-bridge.pending-queue"
+        assert pq_doc["version"] == 1
+        assert pq_doc["status"] == "unavailable"
+        assert pq_doc["reason"] == "runtime_not_provisioned"
 
     # Active lifecycle opt-out (--no-ensure service start) exits 2 before runtime lookup.
     bad_lifecycle = subprocess.run(

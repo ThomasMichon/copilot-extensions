@@ -118,8 +118,13 @@ case "$VERB" in
             STRICT_PASSIVE_OBSERVATION=1
         fi
         ;;
-    status|inspect|list|show|potential-targets|sessions|targets|agent-show|machines|peek|presence|usage|session-usage|read|wait|result|feed|attention|logs|delivery-receipt|owner-membership|relationships|receiving)
+    status|inspect|list|show|potential-targets|sessions|targets|agent-show|machines|peek|presence|usage|session-usage|read|wait|result|feed|attention|logs|delivery-receipt|owner-membership|relationships|receiving|receiving-support|questions|claim-status|relationship-inspect|acquisition-inspect|acquisition-readiness|list-sessions|session-list|session-peek|session-status)
         PASSIVE_OBSERVATION=1
+        ;;
+    session)
+        case "$SUBVERB" in
+            list|sessions|status|peek|feed|read|wait) PASSIVE_OBSERVATION=1 ;;
+        esac
         ;;
     agents)
         if [[ "$HAS_STREAM" == 0 ]]; then
@@ -387,6 +392,11 @@ if [[ "$CONFIGURATION_ONLY" == 1 ]]; then
 fi
 
 if [[ "$PASSIVE_OBSERVATION" == 1 ]]; then
+    if [[ "$VERB" == pending-queue ]]; then
+        printf '%s\n' '{"schema":"agent-bridge.pending-queue","version":1,"status":"unavailable","reason":"runtime_not_provisioned","error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
+        printf '[agent-bridge] runtime not provisioned (passive observation; no self-provision).\n' >&2
+        bridge_entry_fail 3 python-unavailable
+    fi
     if [[ "$JSON_OUTPUT" == 1 ]]; then
         printf '%s\n' '{"status":"unavailable","reason":"runtime_not_provisioned","service":"agent-bridge","ready":false,"ensured":false,"error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
     fi
