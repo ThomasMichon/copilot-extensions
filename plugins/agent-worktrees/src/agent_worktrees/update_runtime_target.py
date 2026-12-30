@@ -96,7 +96,9 @@ def installed_application_profile(
     python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if python.is_symlink() or not python.is_file():
         raise ValueError("Containers application profile owner is unavailable; update its tooling")
-    result = subprocess.run(
+    from ._update_parallel import run_cancellable_subprocess
+
+    result = run_cancellable_subprocess(
         [
             str(python), "-I", "-B", "-c",
             "import json, sys; from pathlib import Path; "
@@ -104,9 +106,7 @@ def installed_application_profile(
             "print(json.dumps(_runtime_profile.application_profile(Path(sys.argv[1])), sort_keys=True))",
             str(root),
         ],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        stdin=subprocess.DEVNULL, env=dict(environment), timeout=30, check=False,
-        **no_window_kwargs(),
+        env=environment, timeout=30, **no_window_kwargs(),
     )
     if result.returncode:
         raise ValueError(
@@ -124,14 +124,14 @@ def application_profile(
         if name == "agent-containers":
             raise ValueError("Containers application profile owner is unavailable; update its tooling")
         return None
-    result = subprocess.run(
+    from ._update_parallel import run_cancellable_subprocess
+
+    result = run_cancellable_subprocess(
         [
             sys.executable, "-I", "-B", str(owner / provider["planner"]),
             "--application-profile", "--root", str(root),
         ],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        stdin=subprocess.DEVNULL, env=dict(environment), timeout=30, check=False,
-        **no_window_kwargs(),
+        env=environment, timeout=30, **no_window_kwargs(),
     )
     if result.returncode:
         raise ValueError(

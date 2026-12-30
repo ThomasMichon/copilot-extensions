@@ -746,3 +746,333 @@ def test_update_events_record_and_diagnostics_are_thread_safe(
 
     assert len(events_seen) == 8
     assert "other" in update_events._required_failures
+
+
+def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None:
+    from collections.abc import Callable
+    import contextvars
+    import time
+    from agent_worktrees import _update_parallel
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="unset")
+    tok = marker.set("inherited")
+    barrier = threading.Barrier(3, timeout=5.0)
+    try:
+        def _make_task(idx: int) -> Callable[[], tuple[int, str]]:
+            def _run() -> tuple[int, str]:
+                barrier.wait()
+                return idx, marker.get()
+            return _run
+
+        results = _update_parallel.run_parallel_tasks(
+            [_make_task(i) for i in range(3)], max_workers=3,
+        )
+        beats: list[tuple[str, str]] = []
+        with _update_parallel.phase_heartbeat(
+            "runtime_preflight",
+            emit=lambda msg: beats.append((msg, marker.get())),
+            interval_s=0.03,
+        ):
+            time.sleep(0.11)
+    finally:
+        marker.reset(tok)
+    assert results == [(0, "inherited"), (1, "inherited"), (2, "inherited")]
+    assert len(beats) >= 2
+    assert all("runtime_preflight: still working" in msg and ctx == "inherited" for msg, ctx in beats)
+
+
+def test_overlapping_preflight_scripts_preserve_sys_argv(tmp_path: Path) -> None:
+    import sys
+    from agent_worktrees import _preflight_inprocess
+
+    script = tmp_path / "probe.py"
+    script.write_text("import sys, time; time.sleep(0.05); print(sys.argv[1])\n", encoding="utf-8")
+    original_argv = list(sys.argv)
+    barrier = threading.Barrier(2, timeout=5.0)
+    outputs: list[tuple[int, str]] = []
+
+    def _run_probe(tag: str) -> None:
+        barrier.wait()
+        outputs.append(
+            _preflight_inprocess.run_preflight_script(
+                script, [tag], cwd=tmp_path, environment={}, timeout_s=10.0,
+            )
+        )
+
+    t1 = threading.Thread(target=_run_probe, args=("alpha",))
+    t2 = threading.Thread(target=_run_probe, args=("beta",))
+    t1.start(); t2.start()
+    t1.join(timeout=5.0); t2.join(timeout=5.0)
+    assert sys.argv == original_argv
+    assert sorted(outputs) == [(0, "alpha\n"), (0, "beta\n")]
+
+
+def test_partitioned_plan_keeps_global_mutating_probes_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    caller_tid = threading.get_ident()
+    tids: dict[str, int] = {}
+    app_source = cast(Any, SimpleNamespace(application=object()))
+    legacy_source = cast(Any, SimpleNamespace(application=None))
+
+    def _record(name: str) -> update_runtime_plan.RuntimeUpdateStep:
+        tids[name] = threading.get_ident()
+        return update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", tmp_path / name)
+
+    _configure_parallelism(monkeypatch, tmp_path, 3)
+    steps = update_runtime_plan._run_partitioned_plan([
+        (update_runtime_plan._can_parallelize_plan("agent-index", app_source), lambda: _record("agent-index")),
+        (update_runtime_plan._can_parallelize_plan("agent-bridge", app_source), lambda: _record("agent-bridge")),
+        (update_runtime_plan._can_parallelize_plan("agent-vault", app_source), lambda: _record("agent-vault")),
+        (update_runtime_plan._can_parallelize_plan("agent-legacy", legacy_source), lambda: _record("agent-legacy")),
+        (update_runtime_plan._can_parallelize_plan("agent-mcp", app_source), lambda: _record("agent-mcp")),
+    ])
+    assert [s.name for s in steps] == [
+        "agent-index", "agent-bridge", "agent-vault", "agent-legacy", "agent-mcp",
+    ]
+    assert tids["agent-index"] == caller_tid
+    assert tids["agent-vault"] == caller_tid
+    assert tids["agent-legacy"] == caller_tid
+
+
+def test_prepared_application_current_step_avoids_duplicate_deployed_version_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+    from agent_worktrees import reconcile
+
+    probe_calls = 0
+
+    def _deployed(root: Path, owner: Path) -> str:
+        nonlocal probe_calls
+        probe_calls += 1
+        return "1.0.0+source.aaa.profile.1234567890abcdef"
+
+    app = SimpleNamespace(
+        version="1.0.0+source.aaa.profile.1234567890abcdef",
+        payload=tmp_path / "payload",
+        deployed_version=_deployed,
+        validate=lambda *_a, **_kw: None,
+        resolved_runtime_scope=lambda *_a, **_kw: "universal",
+    )
+    source = SimpleNamespace(
+        payload=tmp_path / "payload",
+        identity='{"runtime_source":{"package_version":"1.0.0","plugin":"agent-demo"},"runtime_version":"1.0.0+source.aaa"}',
+        version="1.0.0+source.aaa.profile.1234567890abcdef",
+        application=app,
+        validate=lambda *_a, **_kw: None,
+        deployed_version=lambda root, owner, **_kw: _deployed(root, owner),
+    )
+    (tmp_path / "payload").mkdir()
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    for d in (owner, tmp_path / "payload"):
+        (d / "plugin.json").write_text(
+            '{"name":"agent-demo","version":"1.0.0","runtimeScope":"universal"}',
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(reconcile, "runtime_installer_environment", lambda _n, _p: ({}, tmp_path / "rt"))
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _n: owner)
+    monkeypatch.setattr(reconcile, "hook_shims_drifted", lambda _p: False)
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda *_a: False)
+
+    step = update_runtime_plan.plan_module(
+        "agent-demo", owner, "linux", force=False, source=cast(Any, source),
+    )
+    assert step.status == "SKIPPED (current)"
+    assert probe_calls == 1
+
+
+def test_phase_heartbeat_emits_during_locked_probe_and_stops_on_teardown() -> None:
+    import io
+    import sys
+    import time
+    from agent_worktrees import _preflight_inprocess, _update_parallel
+
+    captured = io.StringIO()
+    redirected = io.StringIO()
+    orig_stdout = sys.stdout
+    sys.stdout = captured
+    try:
+        with _update_parallel.phase_heartbeat("runtime_preflight", interval_s=0.03):
+            with _preflight_inprocess._INPROCESS_LOCK:
+                sys.stdout = redirected
+                try:
+                    time.sleep(0.11)
+                finally:
+                    sys.stdout = captured
+        count_after_exit = len(captured.getvalue().splitlines())
+        time.sleep(0.08)
+    finally:
+        sys.stdout = orig_stdout
+    assert count_after_exit >= 2
+    assert len(captured.getvalue().splitlines()) == count_after_exit
+    assert redirected.getvalue() == ""
+
+
+def test_application_profile_probe_cancels_promptly_under_parallel_preflight(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import json
+    import time
+    from agent_worktrees import _update_parallel, update_runtime_target
+
+    owner = tmp_path / "owner"
+    (owner / "scripts").mkdir(parents=True)
+    planner = owner / "scripts" / "planner.py"
+    planner.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+    (owner / "runtime-source-target.json").write_text(
+        json.dumps({"schema": "copilot-extensions.runtime-source-target-provider", "version": 1, "planner": "scripts/planner.py"}),
+        encoding="utf-8",
+    )
+    started = threading.Event()
+    real_run = _update_parallel.run_cancellable_subprocess
+
+    def _observed(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(_update_parallel, "run_cancellable_subprocess", _observed)
+
+    def _interrupt(_fs: Any) -> Any:
+        assert started.wait(timeout=5.0)
+        raise KeyboardInterrupt("Ctrl-C during profile probe")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(_update_parallel, "as_completed", _interrupt)
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        _update_parallel.run_parallel_tasks([
+            lambda: update_runtime_target.application_profile("agent-containers", owner, tmp_path / "rt-a", {}),
+            lambda: update_runtime_target.application_profile("agent-containers", owner, tmp_path / "rt-b", {}),
+        ], max_workers=2)
+    assert time.monotonic() - t0 < 8.0
+
+
+def test_run_parallel_tasks_cancels_started_worker_on_submit_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from agent_worktrees import _update_parallel
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def _slow_worker() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        started.set()
+        assert ev.wait(timeout=5.0)
+        cancelled.set()
+        raise _update_parallel._ParallelUpdateCancelled("cancelled during submit")
+
+    real_submit = ThreadPoolExecutor.submit
+    calls = 0
+
+    def _interrupt_on_second(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            assert started.wait(timeout=5.0)
+            raise KeyboardInterrupt("Ctrl-C during submit")
+        return real_submit(self, *args, **kwargs)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "submit", _interrupt_on_second)
+    t0 = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        _update_parallel.run_parallel_tasks([_slow_worker, _slow_worker], max_workers=2)
+    assert cancelled.is_set()
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_phase_heartbeat_teardown_is_immediate_when_sink_blocks() -> None:
+    import time
+    from agent_worktrees import _update_parallel
+
+    entered = threading.Event()
+    release = threading.Event()
+    delivered: list[str] = []
+
+    def _blocking_sink(msg: str) -> None:
+        delivered.append(msg)
+        entered.set()
+        release.wait(timeout=5.0)
+
+    threads_before = threading.active_count()
+    t0 = time.monotonic()
+    try:
+        with _update_parallel.phase_heartbeat("blocked-phase", emit=_blocking_sink, interval_s=0.02):
+            assert entered.wait(timeout=2.0)
+            # Let a second beat queue while sink is blocked.
+            time.sleep(0.05)
+        exit_elapsed = time.monotonic() - t0
+        assert exit_elapsed < 1.0
+        # Additional phases reuse the shared dispatcher without accumulating threads.
+        with _update_parallel.phase_heartbeat("second-phase", emit=lambda _m: None, interval_s=0.02):
+            pass
+        assert threading.active_count() <= threads_before + 2
+    finally:
+        release.set()
+    time.sleep(0.05)
+    # Any beat queued after the first blocked beat must have been dropped on close.
+    assert len(delivered) == 1
+
+
+def test_run_parallel_tasks_ignores_induced_cancellation_after_primary_error() -> None:
+    from agent_worktrees import _update_parallel
+
+    sibling_waiting = threading.Event()
+    queued_ran: list[str] = []
+
+    def _primary_fail() -> str:
+        assert sibling_waiting.wait(timeout=5.0)
+        raise ValueError("primary-boom")
+
+    def _cooperative_sibling() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        sibling_waiting.set()
+        assert ev.wait(timeout=5.0)
+        raise _update_parallel._ParallelUpdateCancelled("sibling cancelled")
+
+    def _queued_sibling() -> str:
+        queued_ran.append("ran")
+        return "ok"
+
+    with pytest.raises(ValueError, match="primary-boom"):
+        _update_parallel.run_parallel_tasks(
+            [_primary_fail, _cooperative_sibling, _queued_sibling], max_workers=2,
+        )
+    assert queued_ran == []
+
+    # Also verify cancellation-first completion order still preserves ValueError.
+    cancelled_first = threading.Event()
+    sibling_ready = threading.Event()
+
+    def _delayed_primary_fail() -> str:
+        assert sibling_ready.wait(timeout=5.0)
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        ev.set()
+        assert cancelled_first.wait(timeout=5.0)
+        raise ValueError("primary-boom-second")
+
+    def _cancels_first() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        sibling_ready.set()
+        assert ev.wait(timeout=5.0)
+        cancelled_first.set()
+        raise _update_parallel._ParallelUpdateCancelled("cancelled first")
+
+    with pytest.raises(ValueError, match="primary-boom-second"):
+        _update_parallel.run_parallel_tasks([_delayed_primary_fail, _cancels_first], max_workers=2)
+
+
+
+
