@@ -296,27 +296,21 @@ def check_fast_cold_admission(
     if record.pending_handoffs:
         raise FastLaunchRefusal("pending-handoff-active")
 
-    active_ids: list[str] = []
-    historical_ids: list[str] = []
+    all_ids: list[str] = []
     seen: set[str] = set()
-    _concluded_states = frozenset({"concluded", "handed-off", "retired"})
     for entry in getattr(record, "sessions", None) or ():
         sid = getattr(entry, "session_id", None)
         if not isinstance(sid, str) or not sid or sid in seen:
             continue
         seen.add(sid)
-        state_val = getattr(entry, "state", "active")
-        if state_val in _concluded_states:
-            historical_ids.append(sid)
-        else:
-            active_ids.append(sid)
-    if len(active_ids) > MAX_SESSION_PROBES:
-        raise FastLaunchRefusal("session-probe-budget-exceeded")
+        all_ids.append(sid)
 
+    probed: set[str] = set()
     if native_resume_session is not None:
         if record.resolved_head_session != native_resume_session:
             raise FastLaunchRefusal("retained-head-mismatch")
         resume_state = probe_session_liveness_o1(native_resume_session, allow_absent=False)
+        probed.add(native_resume_session)
         if resume_state == "live":
             raise FastLaunchRefusal("live-session-holder")
         if resume_state == "absent":
@@ -324,21 +318,43 @@ def check_fast_cold_admission(
         if resume_state != "dead":
             raise FastLaunchRefusal("session-liveness-unknown")
 
-    # Probe all active/unresolved sessions plus the most recent concluded sessions
-    # within the remaining bounded budget, never failing merely due to long history.
-    remaining_budget = max(0, MAX_SESSION_PROBES - len(active_ids))
-    probe_ids = active_ids + historical_ids[-remaining_budget:] if remaining_budget else active_ids
-    for sid in probe_ids:
-        if sid == native_resume_session:
+    # Check every registered session's lock directory so an older concluded entry
+    # whose Copilot is still running is never omitted; bound actual lock-bearing
+    # probes to MAX_SESSION_PROBES and fail closed if exceeded.
+    lock_probes = 0
+    state_root = sessions._session_state_dir()
+    for sid in all_ids:
+        if sid in probed:
             continue
+        sdir = state_root / sid
+        try:
+            if not sdir.exists():
+                probed.add(sid)
+                continue
+            if not sdir.is_dir() or sessions._is_detached_session(sdir):
+                raise FastLaunchRefusal("session-liveness-unknown")
+            with os.scandir(sdir) as entries:
+                has_lock = any(
+                    e.name.startswith("inuse.") and e.name.endswith(".lock")
+                    for e in entries
+                )
+        except OSError as exc:
+            raise FastLaunchRefusal("session-liveness-unknown") from exc
+        if not has_lock:
+            probed.add(sid)
+            continue
+        lock_probes += 1
+        if lock_probes > MAX_SESSION_PROBES:
+            raise FastLaunchRefusal("session-probe-budget-exceeded")
         state = probe_session_liveness_o1(sid, allow_absent=True)
+        probed.add(sid)
         if state == "live":
             raise FastLaunchRefusal("live-session-holder")
         if state == "unknown":
             raise FastLaunchRefusal("session-liveness-unknown")
 
-    if target_session_id and target_session_id not in seen and target_session_id != native_resume_session:
-        # Newly allocated UUID: absent directory is expected, live/unknown fails closed.
+    if target_session_id and target_session_id not in probed:
+        # Always probe an otherwise-unchecked target session (absent dir allowed for new UUID).
         target_state = probe_session_liveness_o1(target_session_id, allow_absent=True)
         if target_state == "live":
             raise FastLaunchRefusal("live-session-holder")

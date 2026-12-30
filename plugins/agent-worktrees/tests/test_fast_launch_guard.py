@@ -110,19 +110,25 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
         guard.check_fast_cold_admission(rec_handoff)
     assert exc_info.value.code == "pending-handoff-active"
 
-    # Exceeded active probe budget fails closed, while >16 concluded historical sessions succeed!
-    many_active: Any = SimpleNamespace(
-        worktree_id="wt-many-active",
-        worktree_path=str(tmp_path / "wt-many-active"),
+    # Exceeded lock-bearing probe budget fails closed, while >16 dead historical sessions succeed,
+    # AND an older concluded session that still holds a live lock is NEVER omitted!
+    lock_sids = [f"locked-{i}" for i in range(guard.MAX_SESSION_PROBES + 1)]
+    for lsid in lock_sids:
+        ldir = tmp_path / lsid
+        ldir.mkdir()
+        (ldir / "inuse.888888.lock").write_text("", encoding="utf-8")
+    many_locked: Any = SimpleNamespace(
+        worktree_id="wt-many-locked",
+        worktree_path=str(tmp_path / "wt-many-locked"),
         status="active",
         resolved_head_session=head_sid,
-        sessions=[SimpleNamespace(session_id=f"active-{i}", state="active") for i in range(guard.MAX_SESSION_PROBES + 1)],
+        sessions=[SimpleNamespace(session_id=lsid, state="active") for lsid in lock_sids],
         pending_handoffs=[],
         execution_leg_opaque=False,
         session_backend_opaque=False,
     )
     with pytest.raises(guard.FastLaunchRefusal) as exc_info:
-        guard.check_fast_cold_admission(many_active)
+        guard.check_fast_cold_admission(many_locked)
     assert exc_info.value.code == "session-probe-budget-exceeded"
 
     many_historical: Any = SimpleNamespace(
@@ -139,6 +145,16 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
         session_backend_opaque=False,
     )
     guard.check_fast_cold_admission(many_historical, native_resume_session=head_sid)
+
+    # Even if hist-0 (the oldest of 25 concluded sessions) still holds a live Copilot lock, refuse!
+    old_live_dir = tmp_path / "hist-0"
+    old_live_dir.mkdir()
+    (old_live_dir / "inuse.777777.lock").write_text("", encoding="utf-8")
+    monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda pid: pid == 777777)
+    with pytest.raises(guard.FastLaunchRefusal) as exc_info:
+        guard.check_fast_cold_admission(many_historical, native_resume_session=head_sid)
+    assert exc_info.value.code == "live-session-holder"
+    monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda _pid: False)
 
     # Conflicting live mux refuses unless own_pane matches active pane
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("present", "%7"))
