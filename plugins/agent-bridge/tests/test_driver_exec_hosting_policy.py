@@ -82,7 +82,10 @@ async def test_venue_declaration_runs_portable_check_without_guest_worktrees(
     assert argv[4:11] == ["exec", "-i", "-u", "vscode", INSTANCE, "bash", "-lc"]
     assert "cd -- /workspaces/example" in argv[-1] and "python3 -I -S" in argv[-1]
     assert kwargs["input_bytes"]
-    assert not any("agent-worktrees" in " ".join(argv) for argv, _ in calls)
+    assert not any(
+        "command -v agent-worktrees" in " ".join(argv) or "agent-policy check" in " ".join(argv)
+        for argv, _ in calls
+    )
 
 
 @pytest.mark.asyncio
@@ -493,3 +496,67 @@ async def test_spawn_hands_exec_wrapper_its_bound_receiving_context(
         await transport.spawn_raw(target)
 
     assert seen.get(transport._CONTAINERS_POLICY_CONTEXT_ENV) == ("bound-context" if declared else None)
+
+
+@pytest.mark.asyncio
+async def test_driver_exec_evaluates_python_free_shell_snapshot_for_root_and_subdir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    from agent_bridge import hosting_policy
+    from repository_policy import AgentHostingDenied
+    from repository_policy.receiving_snapshot import SNAPSHOT_HEADER
+
+    monkeypatch.setattr(hosting_policy, "marketplace_id", lambda: "selected")
+
+    def _snap(root: str, files: list[tuple[str, bytes]]) -> bytes:
+        lines = [
+            SNAPSHOT_HEADER,
+            "ENC base64",
+            "ROOT_BEGIN",
+            base64.b64encode(root.encode()).decode("ascii"),
+            "ROOT_END",
+        ]
+        for rel, data in files:
+            lines.extend([
+                f"FILE_BEGIN {rel}",
+                base64.b64encode(data).decode("ascii"),
+                f"FILE_END {rel}",
+            ])
+        lines.append("END")
+        return ("\n".join(lines) + "\n").encode("ascii")
+
+    # 1. Allowed snapshot from contained --subdir resolves checkout root cleanly.
+    calls: list[Call] = []
+    _fake_provider(monkeypatch, calls, (0, _snap("/workspaces/example", []), b""))
+    target = _target(portable_receiving_policy={"version": 1})
+    target.subdir = "apps/sample"
+    res = await query_provider_policy(target, operation="launch")
+    assert res["allowed"] is True
+    assert res["repository"] == "/workspaces/example"
+    assert SNAPSHOT_HEADER in calls[1][0][-1]
+
+    # 2. Denied overlay in snapshot refuses fail-closed.
+    calls_deny: list[Call] = []
+    _fake_provider(
+        monkeypatch,
+        calls_deny,
+        (
+            0,
+            _snap(
+                "/workspaces/example",
+                [
+                    (".copilot-extensions/agent-worktrees/config.yaml", b"expose_agent: true\n"),
+                    (
+                        ".copilot-extensions/agent-worktrees/marketplaces/selected/config.yaml",
+                        b"expose_agent: false\n",
+                    ),
+                ],
+            ),
+            b"",
+        ),
+    )
+    with pytest.raises(AgentHostingDenied, match="marketplaces/selected/config.yaml"):
+        await query_provider_policy(_target(portable_receiving_policy={"version": 1}), operation="launch")
+

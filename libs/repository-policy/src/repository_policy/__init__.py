@@ -6,10 +6,12 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import yaml
 
 POLICY_VERSION = 1
+_T = TypeVar("_T")
 _MARKETPLACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _CONFIG = Path(".copilot-extensions") / "agent-worktrees"
 _BASES = (
@@ -115,23 +117,41 @@ def repository_root(path: str | os.PathLike[str]) -> Path:
         raise RepositoryPolicyError(f"Cannot resolve execution workspace {path}: {exc}") from exc
 
 
-def _read(path: Path) -> bool | None:
+def _parse_policy_text(text: str, source: object) -> bool | None:
     try:
-        raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_PolicyLoader)
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise RepositoryPolicyError(f"Cannot read repository policy {path}: {exc}") from exc
+        raw = yaml.load(text, Loader=_PolicyLoader)
+    except yaml.YAMLError as exc:
+        raise RepositoryPolicyError(f"Cannot read repository policy {source}: {exc}") from exc
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise RepositoryPolicyError(f"Repository policy {path} must contain a YAML mapping")
+        raise RepositoryPolicyError(f"Repository policy {source} must contain a YAML mapping")
     if "expose_agent" not in raw:
         return None
     value = raw["expose_agent"]
     if type(value) is not bool:
         raise RepositoryPolicyError(
-            f"Repository policy {path}: expose_agent must be a boolean, not {type(value).__name__}"
+            f"Repository policy {source}: expose_agent must be a boolean, not {type(value).__name__}"
         )
     return value
+
+
+def _evaluate_policy_values(
+    values: list[tuple[_T, bool | None]],
+) -> tuple[bool | None, tuple[_T, ...]]:
+    denied = tuple(source for source, value in values if value is False)
+    effective = False if denied else next(
+        (value for _, value in reversed(values) if value is not None), None,
+    )
+    return effective, denied
+
+
+def _read(path: Path) -> bool | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RepositoryPolicyError(f"Cannot read repository policy {path}: {exc}") from exc
+    return _parse_policy_text(text, path)
 
 
 def load_agent_policy(
@@ -156,10 +176,7 @@ def load_agent_policy(
         if _present(overlay):
             selected.append(overlay)
     values = [(source, _read(source)) for source in selected]
-    denied = tuple(source for source, value in values if value is False)
-    effective = False if denied else next(
-        (value for _, value in reversed(values) if value is not None), None,
-    )
+    effective, denied = _evaluate_policy_values(values)
     return RepositoryAgentPolicy(root, effective, tuple(selected), denied)
 
 

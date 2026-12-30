@@ -103,7 +103,12 @@ def require_exec_hosting(target: LiveExecTarget) -> bool:
 
     context = os.environ.get(AGENT_CONTAINERS_EXEC_POLICY_CONTEXT_ENV)
     if context and getattr(target.fleet, "driver", None) and target.actual_profile != RESTRICTED_PROFILE:
-        require_portable_hosting(effective_target, context, containment_root=containment_root)
+        require_portable_hosting(
+            effective_target,
+            context,
+            containment_root=containment_root,
+            allow_shell_snapshot=True,
+        )
         return True
     require_container_hosting(effective_target, containment_root=containment_root)
     return False
@@ -180,24 +185,36 @@ def require_portable_hosting(
     policy_context: str,
     *,
     containment_root: str | None = None,
+    allow_shell_snapshot: bool = False,
 ) -> None:
     """Run the Bridge-bound portable receiver; the guest needs no agent-worktrees."""
-    from repository_policy.receiving import build_receiving_policy_check
+    from repository_policy.receiving import (
+        build_receiving_policy_check,
+        resolve_receiving_policy_output,
+    )
 
     from .config import _installation_owner
     from .exec_subdir import subdir_containment_check
 
     _installation_owner()
     command, payload = build_receiving_policy_check(
-        target.workspace_folder, policy_context, text_transport=True,
+        target.workspace_folder,
+        policy_context,
+        text_transport=True,
+        allow_shell_snapshot=allow_shell_snapshot,
     )
     if containment_root and containment_root != target.workspace_folder:
         command = f"{subdir_containment_check(containment_root, target.workspace_folder)} && {command}"
     result = _run(target, command, input_text=payload.decode("ascii"))
     try:
-        validate_hosting_result(json.loads(result.stdout))
+        if allow_shell_snapshot:
+            validate_hosting_result(
+                resolve_receiving_policy_output(result.stdout, policy_context, operation="launch")
+            )
+        else:
+            validate_hosting_result(json.loads(result.stdout))
     except (AgentHostingError, TypeError, ValueError) as exc:
-        raise RuntimeError("Portable receiving policy returned invalid admission") from exc
+        raise RuntimeError(f"Portable receiving policy returned invalid admission: {exc}") from exc
 
 
 def session_host_launch_inputs(
