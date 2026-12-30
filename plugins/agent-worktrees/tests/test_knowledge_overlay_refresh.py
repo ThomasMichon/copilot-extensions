@@ -1001,3 +1001,58 @@ def test_refresh_paired_overlays_gives_each_project_fresh_probe_deadline_under_s
     assert real_head_probe is not None
 
 
+def test_assert_untracked_uses_dirc_v2_fast_path_and_refuses_tracked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import _promoted_overlay_discovery as disc
+    from agent_worktrees import git_ops, promoted_footprint_overlay as pfo
+
+    repo = _init_git_repo(tmp_path / "fast-index-repo")
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is True
+
+    # Untracked file must confirm via DIRC v2/v3 index without spawning git ls-files.
+    def _forbidden_git(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("git ls-files should not run when DIRC v2/v3 index confirms untracked")
+
+    monkeypatch.setattr(git_ops, "git", _forbidden_git)
+    assert pfo._assert_untracked(repo) is True
+
+    # Once tracked, fast path returns False and authoritative git ls-files refuses.
+    monkeypatch.undo()
+    _write_settings(repo, {"enabledPlugins": {}}, local=True)
+    _git(repo, "add", "-f", ".github/copilot/settings.local.json")
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+    with pytest.raises(pfo.PromotedFootprintOverlayError, match="Refusing to modify tracked"):
+        pfo._assert_untracked(repo)
+
+
+def test_git_index_confirms_untracked_fails_closed_on_v4_split_and_sparse(
+    tmp_path: Path,
+) -> None:
+    import struct
+
+    from agent_worktrees import _promoted_overlay_discovery as disc
+
+    repo = _init_git_repo(tmp_path / "v4-repo")
+    idx = repo / ".git" / "index"
+    orig = idx.read_bytes()
+
+    # DIRC v4 index -> must return False (fail closed to git ls-files).
+    v4 = struct.pack(">4sII", b"DIRC", 4, 1) + orig[12:]
+    idx.write_bytes(v4)
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+    # Restore v2, add split-index sharedindex.* -> must return False.
+    idx.write_bytes(orig)
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is True
+    shared = repo / ".git" / "sharedindex.deadbeef"
+    shared.write_bytes(b"")
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+    shared.unlink()
+
+    # Sparse ancestor directory entry ".github/\x00" -> must return False.
+    idx.write_bytes(orig + b".github/\x00")
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+
+

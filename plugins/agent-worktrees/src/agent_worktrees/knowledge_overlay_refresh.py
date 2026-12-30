@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import sys
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -280,10 +282,9 @@ def refresh_paired_overlays(
 
     results: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    pending: list[tuple[Path, tracking.WorktreeRecord, cfg.Config]] = []
     seen_harnesses: set[str] = set()
     loaded_configs: dict[str, cfg.Config | None] = {}
-    last_heartbeat = time.monotonic()
-    checked = 0
 
     with snapshot_reuse():
         for repo_name in _discover_tracked_repo_names():
@@ -321,38 +322,74 @@ def refresh_paired_overlays(
                 if not is_local_admitted_record(record, project_config):
                     continue
                 seen_harnesses.add(harness_key)
+                pending.append((harness_path, record, project_config))
+
+        def _process_one(
+            harness_path: Path, record: tracking.WorktreeRecord, project_config: cfg.Config,
+        ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
+            try:
+                resolution = state_root.resolve_pair(project_config, record=record)
+                if not resolution.paired and not knowledge_plugins._is_tracked_harness(
+                    resolution, project_config,
+                ):
+                    return None, None
+                _assert_safe_automatic_target(harness_path)
+                compose_kwargs: dict[str, Any] = {
+                    "cwd": record.worktree_path,
+                    "config": project_config,
+                    "record": record,
+                    "timeout": lock_timeout,
+                }
+                if getattr(knowledge_plugins.compose_from_pair, "__module__", "").endswith(".knowledge_plugins"):
+                    compose_kwargs["_resolution"] = resolution
+                return knowledge_plugins.compose_from_pair(**compose_kwargs), None
+            except (
+                knowledge_plugins.KnowledgePluginError,
+                PromotedFootprintOverlayError,
+                OSError,
+                RuntimeError,
+                ValueError,
+                TimeoutError,
+            ) as exc:
+                return None, {"checkout": str(harness_path), "error": str(exc)}
+
+        last_heartbeat = time.monotonic()
+        checked = 0
+        if len(pending) <= 1:
+            for harness_path, record, project_config in pending:
                 checked += 1
-                now = time.monotonic()
-                if now - last_heartbeat >= 15.0:
-                    output._human(f"Refreshing paired knowledge overlays ({checked} checked)...")
-                    last_heartbeat = now
-                try:
-                    # Confirm pair state before spawning git ls-files on unpaired checkouts.
-                    resolution = state_root.resolve_pair(project_config, record=record)
-                    if not resolution.paired and not knowledge_plugins._is_tracked_harness(
-                        resolution, project_config,
-                    ):
-                        continue
-                    _assert_safe_automatic_target(harness_path)
-                    compose_kwargs: dict[str, Any] = {
-                        "cwd": record.worktree_path,
-                        "config": project_config,
-                        "record": record,
-                        "timeout": lock_timeout,
-                    }
-                    if getattr(knowledge_plugins.compose_from_pair, "__module__", "").endswith(".knowledge_plugins"):
-                        compose_kwargs["_resolution"] = resolution
-                    summary = knowledge_plugins.compose_from_pair(**compose_kwargs)
-                    results.append(summary)
-                except (
-                    knowledge_plugins.KnowledgePluginError,
-                    PromotedFootprintOverlayError,
-                    OSError,
-                    RuntimeError,
-                    ValueError,
-                    TimeoutError,
-                ) as exc:
-                    errors.append({"checkout": str(harness_path), "error": str(exc)})
+                res_item, err_item = _process_one(harness_path, record, project_config)
+                if res_item is not None:
+                    results.append(res_item)
+                if err_item is not None:
+                    errors.append(err_item)
+        else:
+            ordered: list[tuple[dict[str, Any] | None, dict[str, str] | None]] = [(None, None)] * len(pending)
+            workers = min(4, len(pending))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                in_flight: dict[Future[tuple[dict[str, Any] | None, dict[str, str] | None]], int] = {}
+                next_idx = 0
+                while next_idx < len(pending) or in_flight:
+                    while next_idx < len(pending) and len(in_flight) < workers * 2:
+                        hp, rec, pcfg = pending[next_idx]
+                        ctx = contextvars.copy_context()
+                        fut = pool.submit(ctx.run, _process_one, hp, rec, pcfg)
+                        in_flight[fut] = next_idx
+                        next_idx += 1
+                    done, _ = wait(in_flight, timeout=15.0, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        idx = in_flight.pop(fut)
+                        ordered[idx] = fut.result()
+                        checked += 1
+                    now = time.monotonic()
+                    if now - last_heartbeat >= 15.0:
+                        output._human(f"Refreshing paired knowledge overlays ({checked} checked)...")
+                        last_heartbeat = now
+            for res_item, err_item in ordered:
+                if res_item is not None:
+                    results.append(res_item)
+                if err_item is not None:
+                    errors.append(err_item)
 
     return {
         "processed": len(results),

@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+import struct
 import subprocess
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,32 +37,88 @@ def _is_link_or_reparse(path: Path) -> bool:
     return bool(stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def resolve_git_common_dir(checkout: Path) -> Path | None:
-    """Resolve a checkout's Git common dir in pure Python without spawning ``git``."""
+_MAX_GIT_INDEX_BYTES = 32 * 1024 * 1024
+
+
+def resolve_git_dir(checkout: Path) -> Path | None:
+    """Resolve a checkout's per-worktree Git dir in pure Python without spawning ``git``."""
     marker = checkout / ".git"
-    if not os.path.lexists(marker):
+    if not os.path.lexists(marker) or _is_link_or_reparse(marker):
         return None
     try:
-        if marker.is_dir() and not _is_link_or_reparse(marker):
-            common_dir = marker
-        elif marker.is_file() and not _is_link_or_reparse(marker):
+        if marker.is_dir():
+            git_dir = marker
+        elif marker.is_file():
             text = marker.read_text(encoding="utf-8")
             if not text.startswith("gitdir:"):
                 return None
             target = Path(text[len("gitdir:"):].strip())
             git_dir = target if target.is_absolute() else (checkout / target)
-            commondir_file = git_dir / "commondir"
-            if commondir_file.is_file() and not _is_link_or_reparse(commondir_file):
-                rel_common = commondir_file.read_text(encoding="utf-8").strip()
-                common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
-            else:
-                common_dir = git_dir
         else:
             return None
+        resolved = git_dir.resolve()
+        return resolved if resolved.is_dir() else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def resolve_git_common_dir(checkout: Path) -> Path | None:
+    """Resolve a checkout's Git common dir in pure Python without spawning ``git``."""
+    git_dir = resolve_git_dir(checkout)
+    if git_dir is None:
+        return None
+    try:
+        commondir_file = git_dir / "commondir"
+        if commondir_file.is_file() and not _is_link_or_reparse(commondir_file):
+            rel_common = commondir_file.read_text(encoding="utf-8").strip()
+            common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
+        else:
+            common_dir = git_dir
         resolved = common_dir.resolve()
         return resolved if resolved.is_dir() else None
     except (OSError, UnicodeError):
         return None
+
+
+def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
+    """Return True only when an uncompressed DIRC v2/v3 index proves ``rel_posix`` is untracked.
+
+    Fail-closed: returns False (forcing callers to run authoritative ``git ls-files``) on
+    DIRC v4 prefix-compressed indexes, split indexes (``sharedindex.*``), sparse ancestor
+    directory entries, symlinks, missing/oversized/unreadable indexes, or any case-folded match.
+    """
+    git_dir = resolve_git_dir(checkout)
+    if git_dir is None:
+        return False
+    common_dir = resolve_git_common_dir(checkout) or git_dir
+    for directory in {git_dir, common_dir}:
+        try:
+            if any(name.startswith("sharedindex.") for name in os.listdir(directory)):
+                return False
+        except OSError:
+            return False
+    index_path = git_dir / "index"
+    if _is_link_or_reparse(index_path):
+        return False
+    try:
+        info = index_path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 32 or info.st_size > _MAX_GIT_INDEX_BYTES:
+            return False
+        data = index_path.read_bytes()
+    except OSError:
+        return False
+    if len(data) < 32:
+        return False
+    magic, version, _count = struct.unpack(">4sII", data[:12])
+    if magic != b"DIRC" or version not in (2, 3):
+        return False
+    body = data[12:].lower()
+    normalized = rel_posix.lower()
+    parts = normalized.split("/")
+    needles = [normalized.encode("utf-8") + b"\x00"]
+    for depth in range(1, len(parts)):
+        needles.append(("/".join(parts[:depth]) + "/").encode("utf-8") + b"\x00")
+    return not any(needle in body for needle in needles)
 
 
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
@@ -460,10 +518,14 @@ def collect_managed_checkouts(
                 _add(anchor_path)
 
         if worktrees:
-            for anchor_key, anchor_path in project_anchors.items():
-                if not anchor_path.is_dir():
-                    continue
-                for wt_path in list_worktrees(anchor_path):
+            live_anchors = [(k, p) for k, p in project_anchors.items() if p.is_dir()]
+            if len(live_anchors) > 1 and list_worktrees is list_live_git_worktrees:
+                with ThreadPoolExecutor(max_workers=min(4, len(live_anchors))) as pool:
+                    listed_groups = list(pool.map(lambda item: list_worktrees(item[1]), live_anchors))
+            else:
+                listed_groups = [list_worktrees(p) for _k, p in live_anchors]
+            for (anchor_key, _anchor_path), group in zip(live_anchors, listed_groups):
+                for wt_path in group:
                     if not anchors and normalize_key(wt_path) == anchor_key:
                         continue
                     _add(wt_path)
