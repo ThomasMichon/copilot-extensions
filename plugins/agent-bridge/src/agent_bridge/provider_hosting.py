@@ -456,6 +456,8 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
             containment_prelude = remote_subdir_guard_prelude(workspace, effective)
             workspace = effective
         is_driver_exec = venue.get("transport") == "driver-exec"
+        active_stage = "policy_prepare"
+        t0 = time.monotonic()
         portable_context: str | None = None
         if is_driver_exec and metadata.get("portable_receiving_policy") is not None:
             from .portable_policy import selected_context
@@ -470,6 +472,7 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
             allow_shell_snapshot=is_driver_exec,
             context=portable_context,
         )
+        stages_ms["policy_prepare"] = int(round(max(0.0, time.monotonic() - t0) * 1000))
         if containment_prelude:
             command = containment_prelude + command
         argv = [*runtime, "exec", *(["-i"] if payload is not None else []),

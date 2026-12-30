@@ -521,35 +521,29 @@ def resolve_live_exec_target(
     dispatch_management: bool = False,
 ) -> LiveExecTarget:
     """Resolve one running fleet member and validate its live trust posture."""
-    config = config or load_config()
-    try:
-        info = _member(config, name, lifecycle.get_container)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"Container lookup failed for '{name}'; refusing dispatch: {exc}"
-        ) from exc
-    if info is None:
-        raise RuntimeError(
-            f"Container '{name}' is not a discovered fleet member; refusing dispatch"
-        )
-
+    from ._preflight_progress import PreflightTimer
     from .external_driver import ExternalDriver, is_member_ready
 
-    inspected = ExternalDriver.inspect_document(info) if getattr(info, "driver", None) else lifecycle.inspect_container(name)
-    actual_profile = (
-        (inspected.get("Config") or {}).get("Labels") or {}
-    ).get(SECURITY_PROFILE_LABEL)
+    timer = PreflightTimer(name, "exec-resolve")
+    config = config or load_config()
+    try:
+        with timer.stage("lookup"):
+            info = _member(config, name, lifecycle.get_container)
+    except RuntimeError as exc:
+        timer.log_summary(result="error")
+        raise RuntimeError(f"Container lookup failed for '{name}'; refusing dispatch: {exc}") from exc
+    if info is None:
+        timer.log_summary(result="not_found")
+        raise RuntimeError(f"Container '{name}' is not a discovered fleet member; refusing dispatch")
+    with timer.stage("inspect"):
+        inspected = ExternalDriver.inspect_document(info) if getattr(info, "driver", None) else lifecycle.inspect_container(name)
+    timer.log_summary(result="ok")
+    actual_profile = ((inspected.get("Config") or {}).get("Labels") or {}).get(SECURITY_PROFILE_LABEL)
     fleet = config.fleets.get(getattr(info, "fleet", "") or "")
     if fleet is None:
-        raise RuntimeError(
-            f"Container '{name}' has no matching fleet configuration; "
-            "refusing dispatch"
-        )
+        raise RuntimeError(f"Container '{name}' has no matching fleet configuration; refusing dispatch")
     if actual_profile not in {TRUSTED_PROFILE, RESTRICTED_PROFILE}:
-        raise RuntimeError(
-            f"Container '{name}' has unsupported live security profile "
-            f"{actual_profile!r}; refusing dispatch"
-        )
+        raise RuntimeError(f"Container '{name}' has unsupported live security profile {actual_profile!r}; refusing dispatch")
     if fleet.security_profile != actual_profile:
         raise RuntimeError(
             f"Container '{name}' security profile does not match its fleet "

@@ -87,23 +87,36 @@ def _verbs(state_path: Path, since: int = 0) -> list[str]:
 
 
 def test_resolve_live_exec_target_eliminates_duplicate_driver_inspect(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     config, state_path = _write_driver_fixture(tmp_path, monkeypatch, delays={"inspect": 0.15})
     monkeypatch.setattr(
         "agent_containers._docker_availability.local_docker_daemon_unavailable",
         lambda: True,
     )
+    monkeypatch.setenv("AGENT_CONTAINERS_PREFLIGHT_PROGRESS", "1")
 
     started = time.monotonic()
-    target = resolver.resolve_live_exec_target("example-1", config=config)
+    with caplog.at_level("INFO", logger="agent-containers"):
+        target = resolver.resolve_live_exec_target("example-1", config=config)
     elapsed = time.monotonic() - started
+    captured = capsys.readouterr()
 
     assert target.name == "example-1"
     assert target.container_id == f"example-1.{'a' * 12}"
     # Single fresh inspect instead of back-to-back duplicate inspects.
     assert _verbs(state_path) == ["inspect"]
     assert elapsed >= 0.14
+    # Production entry point emits bounded stderr progress + timing log without touching stdout.
+    assert captured.out == ""
+    assert "[agent-containers] preflight exec-resolve example-1: lookup=ok" in captured.err
+    assert any(
+        "Container preflight timing: op=exec-resolve target=example-1 result=ok" in rec.message
+        for rec in caplog.records
+    )
 
 
 def test_resolve_spec_ssh_driver_avoids_duplicate_inspect_before_ssh_prepare(
@@ -166,6 +179,36 @@ def test_docker_id_for_name_skips_docker_subprocess_when_local_daemon_absent(
     )
     assert runtime_drivers._docker_id_for_name("example-1") is None
     assert docker_calls == []
+
+
+def test_persisted_non_default_docker_context_retains_collision_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_containers import _docker_availability
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    docker_cfg = tmp_path / "docker-cfg"
+    docker_cfg.mkdir()
+    monkeypatch.setenv("DOCKER_CONFIG", str(docker_cfg))
+
+    # Non-default persisted context (e.g. colima/desktop-linux) must NOT skip Docker probe.
+    (docker_cfg / "config.json").write_text(
+        json.dumps({"currentContext": "colima"}), encoding="utf-8",
+    )
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+
+    # Malformed config.json also fails safe (retains Docker probe).
+    (docker_cfg / "config.json").write_text("{not-json", encoding="utf-8")
+    assert _docker_availability.local_docker_daemon_unavailable() is False
+
+    # Explicit default context permits the local-endpoint absence shortcut.
+    (docker_cfg / "config.json").write_text(
+        json.dumps({"currentContext": "default"}), encoding="utf-8",
+    )
+    monkeypatch.setattr("os.path.exists", lambda _p: False)
+    monkeypatch.setattr(Path, "exists", lambda self: self == docker_cfg / "config.json")
+    assert _docker_availability.local_docker_daemon_unavailable() is True
 
 
 def test_preflight_timer_emits_bounded_stderr_progress_without_touching_stdout(

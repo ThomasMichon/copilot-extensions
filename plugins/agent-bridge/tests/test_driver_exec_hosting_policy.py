@@ -599,7 +599,35 @@ async def test_container_policy_logs_stage_timing_and_propagates_cancellation(
         "Container hosting preflight timing:" in rec.message
         and "result=ok" in rec.message
         and "inspect=" in rec.message
+        and "policy_prepare=" in rec.message
         and "policy_exec=" in rec.message
+        for rec in caplog.records
+    )
+
+    # Cancellation during policy_prepare logs stage=policy_prepare accurately.
+    prep_entered = asyncio.Event()
+
+    async def _cancel_in_to_thread(*_a: Any, **_kw: Any) -> Any:
+        prep_entered.set()
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr("agent_bridge.provider_hosting.asyncio.to_thread", _cancel_in_to_thread)
+    caplog.clear()
+    with caplog.at_level("INFO", logger="agent-bridge"):
+        prep_task = asyncio.create_task(
+            query_provider_policy(
+                _target(portable_receiving_policy={"version": 1}), operation="launch",
+            )
+        )
+        await asyncio.wait_for(prep_entered.wait(), timeout=5.0)
+        prep_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prep_task
+    assert any(
+        "Container hosting preflight timing:" in rec.message
+        and "result=cancelled" in rec.message
+        and "stage=policy_prepare" in rec.message
         for rec in caplog.records
     )
 
