@@ -927,9 +927,19 @@ def test_prepare_released_snapshots_discovers_once_extracts_wheels_and_batches_p
     assert discover_calls == [commit]
     assert len(compose_calls) == 1
     assert compose_calls[0]["finalized_main"] is True
+    assert compose_calls[0]["closed_wheel_source"] is True
     assert compose_calls[0]["main_head"] == main_head
     assert set(verified_components) == {"standalone-worktree-manager", "agent-worktrees", "agent-bridge"}
     assert batch_calls == [{"components": ["worktree-manager", "agent-worktrees", "agent-bridge"], "extras": {"agent-bridge": ["extra-a"]}}]
+    record_written = json.loads((output / "inputs" / source.MANIFEST).read_text(encoding="utf-8"))
+    for key in ("worktree-manager", "agent-worktrees", "agent-bridge"):
+        proj = record_written["projects"][key]
+        assert proj["input_mode"] == "closed-wheels"
+        sa = proj["source_artifact"]
+        assert sa["schema"] == "copilot-extensions.source-associated-wheel"
+        assert sa["version"] == 1
+        assert sa["source"] == proj["source"]
+        assert sa["provenance"]["repository"] == "example/repository"
     assert result == {
         name: output / "profiles" / name / "snapshot"
         for name in ("worktree-manager", "agent-worktrees", "agent-bridge")
@@ -991,3 +1001,92 @@ def test_github_runner_maps_pre_verification_access_failures_to_release_unavaila
     runner = release._github_runner(["engine", "repos", "gh", "--require-account", "example/repo", "--"])
     with pytest.raises(release.ReleaseInputsUnavailable):
         runner(["api", "repos/example/repo/releases/tags/python-artifacts-" + "a" * 40])
+
+
+def test_finalized_main_closed_wheel_compose_scopes_extraction_and_skips_sibling_lib_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finalized Main with closed_wheel_source=True preserves Main ancestry checks,
+    excludes unrelated repo trees (docs, efforts, other plugins), and produces a
+    closed-wheels input_mode so profile preparation does not traverse sibling libs."""
+    import install_source as source_inputs
+    import installer_engine as engine
+
+    monkeypatch.undo()
+    repo = tmp_path / "repo"
+    (repo / "plugins" / "demo" / "src" / "demo").mkdir(parents=True)
+    (repo / "plugins" / "demo" / "src" / "demo" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "plugins" / "demo" / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.0.0"\ndependencies = ["sib"]\n'
+        '[tool.uv.sources]\nsib = { path = "../../libs/sib", editable = true }\n',
+        encoding="utf-8",
+    )
+    (repo / "libs" / "sib" / "src" / "sib").mkdir(parents=True)
+    (repo / "libs" / "sib" / "src" / "sib" / "__init__.py").write_text("Y = 2\n", encoding="utf-8")
+    (repo / "libs" / "sib" / "pyproject.toml").write_text(
+        '[project]\nname = "sib"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    (repo / "docs").mkdir()
+    (repo / "docs" / "huge.md").write_text("unrelated docs\n", encoding="utf-8")
+    (repo / "efforts").mkdir()
+    (repo / "efforts" / "note.md").write_text("unrelated effort\n", encoding="utf-8")
+    (repo / "plugins" / "other" / "src" / "other").mkdir(parents=True)
+    (repo / "plugins" / "other" / "src" / "other" / "__init__.py").write_text("Z = 3\n", encoding="utf-8")
+    (repo / "plugins" / "other" / "pyproject.toml").write_text(
+        '[project]\nname = "other"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+
+    def git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+        )
+        return proc.stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    git("add", ".")
+    git("commit", "-qm", "initial main")
+    commit = git("rev-parse", "HEAD")
+
+    out = tmp_path / "inputs"
+    record = source.compose(
+        repo, commit, commit, out, finalized_main=True,
+        projects=("demo",), closed_wheel_source=True, deadline=time.monotonic() + 60,
+    )
+    assert record["kind"] == "main"
+    assert record["main_head"] == commit
+    extracted = out / "source"
+    assert (extracted / "plugins" / "demo" / "src" / "demo" / "__init__.py").is_file()
+    assert not (extracted / "docs" / "huge.md").exists()
+    assert not (extracted / "efforts" / "note.md").exists()
+    assert not (extracted / "plugins" / "other" / "src" / "other" / "__init__.py").exists()
+
+    # Non-finalized composed Main still refuses closed_wheel_source=True.
+    with pytest.raises(ValueError, match="uncomposed Git source"):
+        source.compose(
+            repo, commit, commit, tmp_path / "bad-composed", finalized_main=False,
+            projects=("demo",), closed_wheel_source=True, deadline=time.monotonic() + 60,
+        )
+
+    # With input_mode=closed-wheels, package-root traversal stays strictly on demo,
+    # never walking sibling library sources (libs/sib).
+    _, _, payloads, identities = source._source_projects(extracted, record, ("demo",))
+    src_doc = identities["demo"].document()
+    record["projects"]["demo"] = {
+        "payload": payloads["demo"].relative_to(out).as_posix(),
+        "source": src_doc,
+        "input_mode": "closed-wheels",
+        "source_artifact": {
+            "schema": "copilot-extensions.source-associated-wheel",
+            "version": 1,
+            "source": src_doc,
+            "wheel": {"name": "demo", "version": "1.0.0", "filename": "demo-1.0.0-py3-none-any.whl", "sha256": "sha256:" + "0" * 64},
+            "provenance": {"repository": "example/repo"},
+        },
+    }
+    (out / source.MANIFEST).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+    selected = source_inputs.select_project(out, "demo")
+    assert selected.closed_wheel_source is True
+    assert engine._package_roots(selected.payload, closed_wheels=True) == (selected.payload,)
+    assert len(engine._package_roots(selected.payload, closed_wheels=False)) == 2

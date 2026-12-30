@@ -325,16 +325,15 @@ def _populate_released_inputs(
     projects = tuple(key for _comp, _entry, _standalone, key in matched)
     inputs = output / "inputs"
     _emit_progress(f"composing source closure ({len(components)} component(s))")
-    record = (
-        source.compose(checkout, commit, main_head, inputs, finalized_main=True, projects=projects, deadline=deadline)
-        if main_head is not None else
-        source.compose(checkout, commit, None, inputs, projects=projects, closed_wheel_source=True, deadline=deadline)
+    record = source.compose(
+        checkout, commit, main_head, inputs, finalized_main=main_head is not None,
+        projects=projects, closed_wheel_source=True, deadline=deadline,
     )
     inputs = Path(source.native_retained_path(inputs))
     tree = inputs / "source"
     _emit_progress(f"verifying release artifacts ({len(matched)} component(s))")
 
-    def _verify(item: tuple[str, dict[str, Any], bool, str]) -> tuple[str, dict[str, Any], str, dict[str, Any]]:
+    def _verify(item: tuple[str, dict[str, Any], bool, str]) -> tuple[str, dict[str, Any], str, dict[str, Any], str]:
         comp, entry, standalone, key = item
         source.preparation._remaining(deadline)
         binding = discovery.read_selected_source_artifact(
@@ -344,20 +343,20 @@ def _populate_released_inputs(
         )
         if binding is None:
             raise ValueError(f"Selected {comp} artifact disappeared after release admission")
-        return comp, entry, key, binding[0]
+        return comp, entry, key, binding[0], binding[1]
 
-    verified: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {}
+    verified: dict[str, tuple[dict[str, Any], str, dict[str, Any], str]] = {}
     if len(matched) == 1:
-        c, e, k, m = _verify(matched[0])
-        verified[c] = (e, k, m)
+        c, e, k, m, d = _verify(matched[0])
+        verified[c] = (e, k, m, d)
     else:
         with ThreadPoolExecutor(max_workers=min(_RELEASE_DOWNLOAD_WORKERS, len(matched))) as pool:
             for future in as_completed([pool.submit(_verify, item) for item in matched]):
-                c, e, k, m = future.result()
-                verified[c] = (e, k, m)
+                c, e, k, m, d = future.result()
+                verified[c] = (e, k, m, d)
     _, _, payloads, identities = source._source_projects(tree, record, projects)
-    for comp, _entry, _standalone, key in matched:
-        entry, _k, manifest = verified[comp]
+    for comp, _entry, standalone, key in matched:
+        entry, _k, manifest, manifest_digest = verified[comp]
         if identities[key].package_version != manifest["version"]:
             raise ValueError(f"{comp} version differs from its selected source")
         pool_dir = inputs / "wheels" / comp
@@ -369,12 +368,38 @@ def _populate_released_inputs(
                     raise ValueError("Invalid wheel filename")
                 with archive.open(filename) as src, (pool_dir / filename).open("xb") as dst:
                     shutil.copyfileobj(src, dst)
+        primary_role = "standalone" if standalone else "plugin"
+        primary_rows = [row for row in manifest["wheels"] if row.get("role") == primary_role] or manifest["wheels"][:1]
+        if len(primary_rows) != 1:
+            raise ValueError(f"Selected {comp} artifact has ambiguous primary wheel")
+        primary = primary_rows[0]
         record_key = "worktree-manager" if key == "standalone:worktree-manager" else key
+        source_doc = identities[key].document()
         record["projects"][record_key] = {
             "payload": payloads[key].relative_to(inputs).as_posix(),
-            "source": identities[key].document(),
+            "source": source_doc,
             "wheels": pool_dir.relative_to(inputs).as_posix(),
             "artifact": manifest,
+            "input_mode": "closed-wheels",
+            "source_artifact": {
+                "schema": "copilot-extensions.source-associated-wheel",
+                "version": 1,
+                "source": source_doc,
+                "wheel": {
+                    "name": primary.get("name", comp),
+                    "version": manifest["version"],
+                    "filename": primary["filename"],
+                    "sha256": primary.get("sha256", ""),
+                },
+                "provenance": {
+                    "repository": repository,
+                    "tag": f"python-artifacts-{index.get('dev_head', '')}",
+                    "artifact_id": entry.get("artifact_id", ""),
+                    "filename": entry["filename"],
+                    "sha256": entry.get("sha256", ""),
+                    "manifest_sha256": manifest_digest,
+                },
+            },
         }
     (inputs / source.MANIFEST).write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
     return inputs, record
