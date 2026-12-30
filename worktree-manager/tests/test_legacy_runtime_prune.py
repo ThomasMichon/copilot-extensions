@@ -1759,6 +1759,320 @@ def test_nested_dot_venv_posix_symlinks_allowed_during_slot_removal(
     assert not legacy_runtime_prune_io._is_allowed_posix_venv_link(slot, escape_link)
 
 
+def _write_complete_slot(app_root: Path, version: str, timestamp: float) -> Path:
+    slot = app_root / "versions" / version
+    py_dir = slot / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    py_dir.mkdir(parents=True, exist_ok=True)
+    (py_dir / ("python.exe" if sys.platform == "win32" else "python")).write_bytes(b"py")
+    (slot / ".install-complete.json").write_text(
+        json.dumps({"version": version, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
+    _backdate(slot, timestamp)
+    return slot
+
+
+def test_two_slot_auto_retention_prunes_retired_app_slots_and_preserves_protected_slots(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+    recent = now - 60
+
+    app = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    slot_curr = _write_complete_slot(app, "0.21.2", old)
+    slot_lkg = _write_complete_slot(app, "0.21.1", old)
+    slot_dev = _write_complete_slot(app, "dev", old)
+    slot_ref = _write_complete_slot(app, "0.20.9", old)
+    slot_live = _write_complete_slot(app, "0.20.8", old)
+    slot_young = _write_complete_slot(app, "0.20.7", recent)
+    slot_ret1 = _write_complete_slot(app, "0.20.1", old - 300)
+    slot_ret2 = _write_complete_slot(app, "0.20.2", old - 100)
+
+    (app / "current-version").write_text("0.21.2\n", encoding="utf-8")
+    (app / "last-known-good").write_text("0.21.1\n", encoding="utf-8")
+    (app / "runtime-references.json").write_text(
+        json.dumps({"schema": "copilot-extensions.runtime-references", "version": 1, "owners": {"holder": ["0.20.9"]}}),
+        encoding="utf-8",
+    )
+    (app / "running-version.json").write_text(
+        json.dumps({"version": "0.20.8", "pid": 424242}),
+        encoding="utf-8",
+    )
+    snap_ret1 = app / "snapshots" / "0.20.1"
+    snap_ret1.mkdir(parents=True)
+    (snap_ret1 / "payload.py").write_text("retired", encoding="utf-8")
+    _backdate(snap_ret1, old)
+
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_alive=lambda pid: pid == 424242,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+
+    assert set(summary.removed) == {slot_ret1, slot_ret2, snap_ret1}
+    assert not slot_ret1.exists()
+    assert not slot_ret2.exists()
+    assert not snap_ret1.exists()
+    for preserved in (slot_curr, slot_lkg, slot_dev, slot_ref, slot_live, slot_young):
+        assert preserved.exists(), f"expected {preserved.name} to be preserved"
+
+
+def test_two_slot_auto_retention_respects_leases_incomplete_current_and_ssh_carriers(
+    tmp_path: Path,
+) -> None:
+    runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert runtime is not None
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    # 1. Active retention and construction leases protect retired slots until released.
+    app = home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    _write_complete_slot(app, "1.53.11", old)
+    _write_complete_slot(app, "1.53.8", old)
+    slot_retained = _write_complete_slot(app, "1.50.13", old)
+    slot_constructing = _write_complete_slot(app, "1.47.0", old)
+    (app / "current-version").write_text("1.53.11\n", encoding="utf-8")
+    (app / "last-known-good").write_text("1.53.8\n", encoding="utf-8")
+
+    with (
+        runtime.retention_lease(app, "1.50.13", require_installed=False, timeout=5),
+        runtime.construction_lease(app, "1.47.0", timeout=5),
+    ):
+        held_summary = prune_disposable_legacy_runtimes(
+            home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+        )
+    assert slot_retained.exists()
+    assert slot_constructing.exists()
+    assert any(item["reason"] == "active-runtime-lease" for item in held_summary.skipped)
+
+    released_summary = prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert {slot_retained, slot_constructing} <= set(released_summary.removed)
+    assert not (app / "versions" / ".construction-leases").exists()
+    assert runtime.list_versions(app) == ["1.53.8", "1.53.11"]
+
+    # 2. Incomplete current-version fails closed and preserves retired slots.
+    broken = home / ".copilot-extensions" / "apps" / "agent-bridge"
+    (broken / "versions" / "0.25.8").mkdir(parents=True)  # missing .install-complete.json
+    slot_old_bridge = _write_complete_slot(broken, "0.22.5", old)
+    (broken / "current-version").write_text("0.25.8\n", encoding="utf-8")
+
+    # 3. SSH carriers are never pruned.
+    ssh = home / ".copilot-extensions" / "apps" / "agent-ssh"
+    _write_complete_slot(ssh, "1.2.0", old)
+    _write_complete_slot(ssh, "1.1.0", old)
+    slot_old_ssh = _write_complete_slot(ssh, "1.0.0", old)
+    (ssh / "current-version").write_text("1.2.0\n", encoding="utf-8")
+    (ssh / "last-known-good").write_text("1.1.0\n", encoding="utf-8")
+
+    summary_guard = prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert slot_old_bridge.exists()
+    assert slot_old_ssh.exists()
+    assert summary_guard.removed == ()
+
+
+def test_two_slot_auto_retention_prefix_launcher_single_census_and_refreshed_age(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_slots
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".copilot-extensions" / "apps" / "agent-logger"
+    _write_complete_slot(app, "1.2.30", old)
+    _write_complete_slot(app, "1.2.29", old)
+    slot_prefix = _write_complete_slot(app, "1.2.3", old - 300)
+    slot_extra1 = _write_complete_slot(app, "1.1.0", old - 200)
+    slot_extra2 = _write_complete_slot(app, "1.0.0", old - 100)
+    (app / "current-version").write_text("1.2.30\n", encoding="utf-8")
+    (app / "last-known-good").write_text("1.2.29\n", encoding="utf-8")
+
+    # Launcher referencing 1.2.30 must NOT block pruning retired prefix-sibling 1.2.3.
+    (app / "bin").mkdir(parents=True, exist_ok=True)
+    (app / "bin" / "agent-logger.sh").write_text(
+        f'#!/bin/sh\nexec "{app / "versions" / "1.2.30" / ".venv" / "bin" / "python"}" "$@"\n',
+        encoding="utf-8",
+    )
+
+    census_calls = {"count": 0}
+
+    def _counting_enum() -> list[footprint_migration_processes.ProcessInfo]:
+        census_calls["count"] += 1
+        return []
+
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=_counting_enum,
+    )
+    assert set(summary.removed) == {slot_prefix, slot_extra1, slot_extra2}
+    assert not slot_prefix.exists()
+    assert census_calls["count"] == 1
+
+    # Slot refreshed right before before_fp must be skipped when age is rechecked after before_fp.
+    slot_refreshed = _write_complete_slot(app, "0.9.0", old)
+    real_fp = legacy_runtime_prune_io._stat_fingerprint
+
+    def _refresh_before_fp(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+        if slot_refreshed in paths:
+            _backdate(slot_refreshed, now - 10)
+        return real_fp(paths)
+
+    monkeypatch.setattr(legacy_runtime_prune_slots, "_stat_fingerprint", _refresh_before_fp)
+    summary2 = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert slot_refreshed.exists()
+    assert summary2.removed == ()
+
+
+def test_two_slot_auto_retention_supports_short_slots(tmp_path: Path) -> None:
+    runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert runtime is not None
+    short_mod = runtime._runtime_component("_short_runtime_slot")
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".copilot-extensions" / "apps" / "agent-bridge"
+
+    def _write_short_slot(logical: str, ts: float) -> Path:
+        phys = str(short_mod.short_runtime_name(logical))
+        slot: Path = app / "versions" / phys
+        py_dir = slot / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+        py_dir.mkdir(parents=True, exist_ok=True)
+        (py_dir / ("python.exe" if sys.platform == "win32" else "python")).write_bytes(b"py")
+        (slot / short_mod.SHORT_RUNTIME_OWNERSHIP_FILE).write_text(
+            json.dumps({
+                "schema": short_mod._SHORT_RUNTIME_SCHEMA,
+                "version": 1,
+                "runtime": {
+                    "version": logical,
+                    "root": str(slot.resolve()),
+                },
+            }),
+            encoding="utf-8",
+        )
+        (slot / ".install-complete.json").write_text(
+            json.dumps({"version": logical, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        _backdate(slot, ts)
+        return slot
+
+    v_newest_unselected = "0.26.0-dev1+source.dddddddddddddddddddddddddddddddddddddddd.4444444444444444"
+    v_curr = "0.25.8-dev1+source.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.1111111111111111"
+    v_lkg = "0.23.29-dev1+source.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.2222222222222222"
+    v_ret = "0.22.5-dev1+source.cccccccccccccccccccccccccccccccccccccccc.3333333333333333"
+
+    slot_newest = _write_short_slot(v_newest_unselected, old)
+    slot_curr = _write_short_slot(v_curr, old)
+    slot_lkg = _write_short_slot(v_lkg, old)
+    slot_ret = _write_short_slot(v_ret, old - 200)
+    (app / "current-version").write_text(v_curr + "\n", encoding="utf-8")
+    (app / "last-known-good").write_text(v_lkg + "\n", encoding="utf-8")
+
+    summary = prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert set(summary.removed) == {slot_ret}
+    assert slot_newest.exists()
+    assert slot_curr.exists()
+    assert slot_lkg.exists()
+    assert not slot_ret.exists()
+
+
+def test_two_slot_auto_retention_normalizes_live_marker_and_rejects_nonregular_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    # 1. Live marker '1.2.3.dev1' protects slot '1.2.3-dev1' even with empty OS process census.
+    app = home / ".copilot-extensions" / "apps" / "agent-vault"
+    _write_complete_slot(app, "1.3.0", old)
+    _write_complete_slot(app, "1.2.9", old)
+    slot_norm = _write_complete_slot(app, "1.2.3-dev1", old - 200)
+    slot_ret = _write_complete_slot(app, "1.0.0", old - 300)
+    (app / "current-version").write_text("1.3.0\n", encoding="utf-8")
+    (app / "last-known-good").write_text("1.2.9\n", encoding="utf-8")
+    (app / "running-version.json").write_text(
+        json.dumps({"version": "1.2.3.dev1", "pid": 515151}),
+        encoding="utf-8",
+    )
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_alive=lambda pid: pid == 515151,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+    assert set(summary.removed) == {slot_ret}
+    assert slot_norm.exists()
+
+    # 2. Non-regular selector fails closed BEFORE invoking runtime._gc_protected_versions.
+    app_bad = home / ".copilot-extensions" / "apps" / "agent-mcp"
+    _write_complete_slot(app_bad, "2.0.0", old)
+    slot_keep = _write_complete_slot(app_bad, "1.0.0", old - 200)
+    (app_bad / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    (app_bad / "last-known-good").mkdir()  # non-regular file at selector path
+
+    real_runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert real_runtime is not None
+    gc_calls = {"count": 0}
+    orig_gc_protected = real_runtime._gc_protected_versions
+
+    def _spy_gc_protected(root: Path, *args: object, **kwargs: object) -> object:
+        if root == app_bad:
+            gc_calls["count"] += 1
+        return orig_gc_protected(root, *args, **kwargs)
+
+    monkeypatch.setattr(real_runtime, "_gc_protected_versions", _spy_gc_protected)
+    monkeypatch.setattr(legacy_runtime_prune, "_load_versioned_runtime", lambda: real_runtime)
+
+    summary_bad = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_alive=lambda pid: pid == 515151,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+    assert gc_calls["count"] == 0
+    assert slot_keep.exists()
+    assert summary_bad.removed == ()
+
+
+
 def test_engine_slot_defers_when_running_version_marker_appears_before_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
