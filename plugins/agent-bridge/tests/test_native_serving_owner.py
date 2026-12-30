@@ -273,6 +273,31 @@ def test_native_proof_rejects_replaced_listener_even_when_pid_is_unchanged(
         assert code == 1 and "listener changed" in result["error"]
 
 
+def test_native_proof_ignores_nonoverlapping_address_on_the_same_port(
+    bound_service: BoundService, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert bound_service.server is not None
+    with socket.socket() as other:
+        other.bind(("127.0.0.2", bound_service.server.server_port))
+        other.listen()
+        code, result = _probe(capsys)
+    assert code == 0 and result["native_owner"]["main_pid"] == os.getpid()
+
+
+@pytest.mark.skipif(not socket.has_ipv6, reason="requires an IPv6 listener")
+def test_native_proof_refuses_potentially_overlapping_wildcard(
+    bound_service: BoundService, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert bound_service.server is not None
+    with socket.socket(socket.AF_INET6) as other:
+        other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        other.bind(("::", bound_service.server.server_port))
+        other.listen()
+        code, result = _probe(capsys)
+    assert code == 1 and result["ok"] is False
+    assert bound_service.requests == []
+
+
 def test_native_proof_rejects_name_without_resolving_it(
     bound_service: BoundService, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
