@@ -12,7 +12,7 @@ from typing import NoReturn, cast
 from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     CONTEXT, CONTEXT_BASE, ORIGINS, PATH_PARAMETERS, READ_GLOBALS, REGIONS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference, native_binding_allowed,
+    indirect_component_reference, native_binding_allowed, native_namespace_allowed,
 )
 from retained_actor_presentation import (
     legacy_guardian_projection,
@@ -630,7 +630,7 @@ class _Discovery:
                     receiver = binding.value
                     break
         return (
-            isinstance(receiver, ast.Call) and _spelling(receiver.func) == "_runtime"
+            isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name) and receiver.func.id == "_runtime"
             and not receiver.args and not receiver.keywords
         )
 
@@ -748,14 +748,10 @@ class _Discovery:
                 ):
                     self.fail(node, "native slot reader has no qualified file origin")
                 if (
-                    isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del))
-                    and (root := _spelling(node).split(".")[0])
-                    and any(
-                        target.split(".")[0] in {"os", "sys", "stat"}
-                        for target in {root, inherited.get(root, ""), *import_targets.get(root, ())}
-                    )
+                    isinstance(node, (ast.Name, ast.Attribute)) and node not in native
+                    and not native_namespace_allowed(node, self.parents, inherited, import_targets, self.relative)
                 ):
-                    self.fail(node, "native loader namespace is mutated")
+                    self.fail(node, "native loader namespace is mutated or escapes")
         if is_runtime:
             primitive = self.relative == RUNTIME + "versioned_runtime.py"
             is_source = self.relative == RUNTIME + "versioned_runtime_source.py"

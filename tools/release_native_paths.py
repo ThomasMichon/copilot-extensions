@@ -64,6 +64,24 @@ path = candidates[0]
         '"source_identity_versioned_runtime"', "path", "module",
         'SourceIdentityError("Co-located runtime primitive is unavailable")',
     ) + "return module\n"),
+    (_SOURCE, "fingerprint_source"): ('''
+component = _runtime()._runtime_component("versioned_runtime_fingerprint")
+return cast(str, component.fingerprint_source(
+    paths, _normalize_windows_extended_path=_normalize_windows_extended_path,
+    _native_path=_native_path, on_progress=on_progress, file_hashes=file_hashes,
+    on_file=on_file, _fingerprint_entries=fingerprint_entries,
+    _os_module=os,
+))
+''',),
+    (_SOURCE, "fingerprint_entries"): ('''
+component = _runtime()._runtime_component("versioned_runtime_fingerprint")
+return cast(str, component.fingerprint_entries(
+    entries, label=label, root_label=root_label, roots=roots,
+    normalize_link=normalize_link, path_type=path_type, file_hashes=file_hashes,
+    on_file=on_file, on_progress=on_progress, io_path=io_path, reported_path=reported_path,
+    _os_module=os,
+))
+''',),
     (_PRIMITIVE, "_runtime_component"): (
         'source = Path(__file__).with_name(name + ".py")\n'
         'spec = importlib.util.spec_from_file_location(__name__ + "_" + name, source)\n'
@@ -178,6 +196,7 @@ AMBIENT_READS = {
 PROTECTED_GLOBALS = {
     "__file__", "Path", "cast", "_FRAGMENT_FILES", "_fragment_directory", "_native_fragment",
     "native_path", "_runtime", "_runtime_component", "_short_slot_reader",
+    "os", "sys", "stat", "pathlib", "getattr", "hasattr", "compile", "exec", "importlib", "runpy",
 }
 
 
@@ -202,3 +221,44 @@ def native_binding_allowed(
 def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
     # The matched construction adapter is the only owner of the string-based lookup.
     return isinstance(node, ast.Constant) and node.value == "_runtime_component" and node not in region
+
+
+_PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib"}
+
+
+def native_namespace_allowed(
+    node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST],
+    origins: dict[str, str], imports: dict[str, set[str]], path: str,
+) -> bool:
+    root: ast.AST = node
+    members = []
+    while isinstance(root, ast.Attribute):
+        members.append(root.attr)
+        root = root.value
+    if not isinstance(root, ast.Name):
+        return True
+    targets = {".".join((base, *reversed(members))) for base in (
+        {origins.get(root.id, ""), *imports.get(root.id, ())}
+    )}
+    if not isinstance(node.ctx, ast.Load):
+        return isinstance(node, ast.Name) or not any(target.partition(".")[0] in _PATH_NAMESPACES for target in targets)
+    if not targets & _PATH_NAMESPACES:
+        return True
+    parent = parents.get(node)
+    if isinstance(parent, ast.Attribute) and parent.value is node:
+        return True
+    if (
+        path == RUNTIME + "versioned_runtime_fingerprint.py" and isinstance(parent, ast.arguments)
+        and isinstance(function := parents.get(parent), ast.FunctionDef)
+        and function.name in {"fingerprint_entries", "fingerprint_source"}
+        and any(arg.arg == "_os_module" and value is node for arg, value in zip(parent.kwonlyargs, parent.kw_defaults))
+    ):
+        return True
+    # Existing platform probes read one named member without exporting a namespace.
+    return (
+        isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+        and parent.func.id in {"getattr", "hasattr"} and len(parent.args) >= 2
+        and parent.args[0] is node and isinstance(parent.args[1], ast.Constant)
+        and isinstance(parent.args[1].value, str) and not parent.args[1].value.startswith("__")
+        and f"os.{parent.args[1].value}" not in _PATH_NAMESPACES
+    )

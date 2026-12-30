@@ -135,6 +135,8 @@ def test_native_loader_rejects_unqualified_executable_aliases(relative: str, bod
     ("versioned_runtime_source.py", 'def candidate(receiver):\n'
      '    selector = getattr(receiver, "_runtime_component")\n'
      '    return selector("versioned_runtime_identity")\n'),
+    ("versioned_runtime_source.py", 'def candidate():\n'
+     '    return factory()._runtime()._runtime_component("versioned_runtime_identity")\n'),
 ])
 def test_runtime_component_origin_requires_the_canonical_receiver(file: str, extension: str) -> None:
     relative = RUNTIME + file
@@ -149,6 +151,9 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
 @pytest.mark.parametrize("body", [
     "import os as platform_os\nplatform_os.path.abspath = replacement",
     "from os import path as native_paths\ndel native_paths.abspath",
+    "native_paths = os.path\nnative_paths.abspath = replacement",
+    "import os as platform_os\nnative_paths = platform_os\nnative_paths.path.abspath = replacement",
+    "native_paths = getattr(os, 'path')\nnative_paths.abspath = replacement",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
