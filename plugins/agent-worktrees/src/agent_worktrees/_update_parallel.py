@@ -336,6 +336,7 @@ def run_parallel_tasks(
     cancel_event = parent_cancel if parent_cancel is not None else threading.Event()
     results: dict[int, _T] = {}
     errors: list[BaseException] = []
+    cancelled_errors: list[_ParallelUpdateCancelled] = []
     futures: dict[Future[_T], int] = {}
 
     def _run_with_cancel(task: Callable[[], _T]) -> _T:
@@ -361,9 +362,8 @@ def run_parallel_tasks(
                 index = futures[future]
                 try:
                     results[index] = future.result()
-                except _ParallelUpdateCancelled:
-                    if not errors:
-                        raise
+                except _ParallelUpdateCancelled as cancelled:
+                    cancelled_errors.append(cancelled)
                 except BaseException as exc:
                     cancel_event.set()
                     for pending in futures:
@@ -382,6 +382,8 @@ def run_parallel_tasks(
                         pass
                     except BaseException as exc:
                         errors.append(exc)
+    if not errors and cancelled_errors:
+        errors.append(cancelled_errors[0])
     if errors:
         combined = _combine_errors(errors)
         assert combined is not None

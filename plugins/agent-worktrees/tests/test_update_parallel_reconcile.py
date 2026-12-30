@@ -1050,6 +1050,29 @@ def test_run_parallel_tasks_ignores_induced_cancellation_after_primary_error() -
         )
     assert queued_ran == []
 
+    # Also verify cancellation-first completion order still preserves ValueError.
+    cancelled_first = threading.Event()
+    sibling_ready = threading.Event()
+
+    def _delayed_primary_fail() -> str:
+        assert sibling_ready.wait(timeout=5.0)
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        ev.set()
+        assert cancelled_first.wait(timeout=5.0)
+        raise ValueError("primary-boom-second")
+
+    def _cancels_first() -> str:
+        ev = _update_parallel.current_cancel_event()
+        assert ev is not None
+        sibling_ready.set()
+        assert ev.wait(timeout=5.0)
+        cancelled_first.set()
+        raise _update_parallel._ParallelUpdateCancelled("cancelled first")
+
+    with pytest.raises(ValueError, match="primary-boom-second"):
+        _update_parallel.run_parallel_tasks([_delayed_primary_fail, _cancels_first], max_workers=2)
+
 
 
 
