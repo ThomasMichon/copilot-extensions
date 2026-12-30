@@ -27,10 +27,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -350,7 +351,14 @@ def _raise_walk_error(error: OSError) -> None:
 _SYNC_WORKERS = 8
 
 
-def _sync_one_file(src_file: Path, dst_file: Path, *, deadline: float | None = None) -> None:
+def _sync_one_file(
+    src_file: Path, dst_file: Path, *, deadline: float | None = None,
+    cancel: threading.Event | None = None,
+) -> None:
+    if cancel is not None and cancel.is_set():
+        return
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"Timed out syncing main-marketplace file: {dst_file.name}")
     data = src_file.read_bytes()
     executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
     try:
@@ -369,6 +377,8 @@ def _sync_one_file(src_file: Path, dst_file: Path, *, deadline: float | None = N
                     return
             except OSError:
                 pass
+    if cancel is not None and cancel.is_set():
+        return
     _write_atomic(dst_file, data, executable=executable, deadline=deadline)
 
 
@@ -393,9 +403,30 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
         for src_file, dst_file in pairs:
             _sync_one_file(src_file, dst_file, deadline=deadline)
     else:
-        with ThreadPoolExecutor(max_workers=min(_SYNC_WORKERS, len(pairs))) as pool:
-            for fut in [pool.submit(_sync_one_file, s, d, deadline=deadline) for s, d in pairs]:
-                fut.result()
+        cancel = threading.Event()
+        workers = min(_SYNC_WORKERS, len(pairs))
+        max_in_flight = workers * 2
+        pool = ThreadPoolExecutor(max_workers=workers)
+        in_flight: set[Future[None]] = set()
+        it = iter(pairs)
+        try:
+            while True:
+                while len(in_flight) < max_in_flight:
+                    nxt = next(it, None)
+                    if nxt is None:
+                        break
+                    in_flight.add(pool.submit(_sync_one_file, nxt[0], nxt[1], deadline=deadline, cancel=cancel))
+                if not in_flight:
+                    break
+                done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    fut.result()
+        except BaseException:
+            cancel.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
 
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
