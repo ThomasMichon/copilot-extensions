@@ -1,72 +1,8 @@
 {
-  "comment": "Surface legacy runtime root (~/.agent-worktrees) bytecode cache diagnostics from app-footprint status/doctor without scanning, and allow atomic Windows legacy-status snapshot replacement while readers hold the previous snapshot open",
+  "comment": "Surface legacy runtime root (~/.agent-worktrees) cache/python presence and dry-run collect command from app-footprint status/doctor/python-cache status via metadata-only probes without scanning or opening legacy snapshot files",
   "changes": [
     {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-remote-driver",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    },
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    },
-    {
       "plugin": "agent-worktrees",
-      "type": "patch"
-    },
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    },
-    {
-      "plugin": "services/chat",
-      "type": "patch"
-    },
-    {
-      "plugin": "services/ssh",
-      "type": "patch"
-    },
-    {
-      "plugin": "worktree-manager",
       "type": "patch"
     }
   ]

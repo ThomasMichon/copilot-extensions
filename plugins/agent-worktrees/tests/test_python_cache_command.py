@@ -132,26 +132,12 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     monkeypatch.setattr(config, "legacy_install_dir", lambda: legacy_root)
     _patch_fixture_cache_base(monkeypatch, cache_base)
 
-    # 1. Absent legacy cache with no cached observation (including unavailable OS metadata):
-    # legacy_root omitted cleanly.
+    # 1. Absent legacy cache: legacy_root omitted cleanly without touching legacy status metadata.
     clean = python_cache_diagnostics.report()
     assert "legacy_root" not in clean
 
-    orig_describe = python_cache_diagnostics._describe_root
-    monkeypatch.setattr(
-        python_cache_diagnostics,
-        "_describe_root",
-        lambda root: (
-            {"observation": "unavailable", "inspect_command": "inspect"}
-            if root == legacy_root.absolute()
-            else orig_describe(root)
-        ),
-    )
-    assert "legacy_root" not in python_cache_diagnostics.report()
-    monkeypatch.setattr(python_cache_diagnostics, "_describe_root", orig_describe)
-
-    # 2. Fake legacy unsealed bytecode backlog present (unmeasured): surfaced via lstat only,
-    # never walking cache/python or mutating files.
+    # 2. Fake legacy unsealed bytecode backlog present: surfaced via metadata-only probe without
+    # scanning cache/python, mutating files, or opening legacy-prefix-status.json.
     unsealed = legacy_root / "cache" / "python" / ("unsealed-" + "a" * 32)
     unsealed.mkdir(parents=True)
     pyc = unsealed / "sample.pyc"
@@ -160,7 +146,15 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     def forbid_scandir(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("python_cache_diagnostics.report() must not scan cache directories")
 
+    orig_describe = python_cache_status.describe
+
+    def forbid_legacy_snapshot_read(root: Path, *, argv: Any) -> dict[str, Any]:
+        if root == legacy_root.absolute():
+            pytest.fail("python_cache_diagnostics.report() must not open legacy snapshot file")
+        return orig_describe(root, argv=argv)
+
     monkeypatch.setattr(os, "scandir", forbid_scandir)
+    monkeypatch.setattr(python_cache_status, "describe", forbid_legacy_snapshot_read)
     unmeasured = python_cache_diagnostics.report()
     assert "legacy_root" in unmeasured
     legacy_entry = unmeasured["legacy_root"]
@@ -177,30 +171,7 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     assert "cache/python present" in rendered
     assert str(legacy_root.absolute()) in rendered
 
-    # 3. Cached observation recorded for legacy root is also surfaced alongside app_root.
-    python_cache_status.write(legacy_root, {
-        "schema": "agent-procutil.python-cache-reclamation",
-        "version": 1,
-        "inventory_complete": True,
-        "scan_complete": True,
-        "summary": {
-            "measured_bytes": 4096,
-            "eligible_bytes": 2048,
-            "held_bytes": 2048,
-            "unmeasured_prefixes": 0,
-        },
-        "reasons": {"referenced-by-live-process": 1},
-    })
-    measured = python_cache_diagnostics.report()
-    assert measured["legacy_root"]["observation"] == "cached"
-    assert measured["legacy_root"]["summary"]["measured_bytes"] == 4096
-    python_cache_diagnostics.render(measured)
-    rendered_cached = capsys.readouterr().out
-    assert "[cache/python: present]" in rendered_cached
-    assert "4096 measured bytes" in rendered_cached
-    assert "referenced-by-live-process: 1" in rendered_cached
-
-    # 4. Inaccessible legacy cache/python fails closed and surfaces live state alongside cached totals.
+    # 3. Inaccessible legacy cache/python fails closed and surfaces without traversal.
     from agent_procutil import python_cache_store
 
     orig_probe = python_cache_diagnostics._probe_entry
@@ -216,13 +187,26 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     assert inaccessible["legacy_root"]["cache_dir_state"] == "inaccessible"
     python_cache_diagnostics.render(inaccessible)
     rendered_inaccessible = capsys.readouterr().out
-    assert "[cache/python: inaccessible]" in rendered_inaccessible
-    assert "4096 measured bytes" in rendered_inaccessible
+    assert "cache/python inaccessible" in rendered_inaccessible
     monkeypatch.setattr(python_cache_diagnostics, "_probe_entry", orig_probe)
+    monkeypatch.setattr(python_cache_status, "describe", orig_describe)
 
-    # 5. Corrupt legacy metadata (e.g. out-of-range observed_at raising OverflowError) degrades
-    # to unavailable without aborting status/doctor, while preserving active + live legacy state.
-    status_file = python_cache_store.installation_root(legacy_root) / "legacy-prefix-status.json"
+    # 4. Corrupt active metadata (e.g. out-of-range observed_at raising OverflowError or deep
+    # nesting raising RecursionError) degrades to unavailable while preserving legacy_root output.
+    python_cache_status.write(app_root, {
+        "schema": "agent-procutil.python-cache-reclamation",
+        "version": 1,
+        "inventory_complete": True,
+        "scan_complete": True,
+        "summary": {
+            "measured_bytes": 0,
+            "eligible_bytes": 0,
+            "held_bytes": 0,
+            "unmeasured_prefixes": 0,
+        },
+        "reasons": {},
+    })
+    status_file = python_cache_store.installation_root(app_root) / "legacy-prefix-status.json"
     status_file.write_text(
         '{"schema":"agent-procutil.python-cache-reclamation","version":1,'
         '"observed_at":' + ("9" * 400) + ',"summary":{"measured_bytes":0,"eligible_bytes":0,'
@@ -230,13 +214,17 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
         encoding="utf-8",
     )
     corrupt = python_cache_diagnostics.report()
-    assert corrupt["observation"] == "not-measured"
-    assert corrupt["legacy_root"]["observation"] == "unavailable"
+    assert corrupt["observation"] == "unavailable"
     assert corrupt["legacy_root"]["cache_dir_state"] == "present"
     python_cache_diagnostics.render(corrupt)
     rendered_corrupt = capsys.readouterr().out
-    assert "Legacy bytecode: not-measured" in rendered_corrupt
-    assert "unavailable (cache/python present)" in rendered_corrupt
+    assert "Legacy bytecode: unavailable" in rendered_corrupt
+    assert "cache/python present" in rendered_corrupt
+
+    status_file.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    nested = python_cache_diagnostics.report()
+    assert nested["observation"] == "unavailable"
+    assert nested["legacy_root"]["cache_dir_state"] == "present"
 
 
 def test_legacy_cache_state_detects_linked_root_without_traversing(

@@ -69,38 +69,3 @@ def test_unknown_inventory_round_trips_without_zero_claim(area: Path) -> None:
     assert result["observation"] == "cached"
     assert result["summary"]["unmeasured_prefixes"] is None
     assert not result["inventory_complete"] and not result["scan_complete"]
-
-
-def test_write_replaces_snapshot_while_reader_holds_previous_snapshot_open(area: Path) -> None:
-    import json
-    from agent_procutil import python_cache_files as files
-
-    initial = observation()
-    initial["summary"]["measured_bytes"] = 100
-    status.write(area, initial)
-
-    location = store.installation_root(area)
-    with files.installation(location) as directory:
-        with files.snapshot(directory, status._NAME) as snap:
-            updated = observation()
-            updated["summary"]["measured_bytes"] = 250
-            status.write(area, updated)
-            old_payload = json.loads(snap.read(status._LIMIT))
-            assert old_payload["summary"]["measured_bytes"] == 100
-
-    latest = status.read(area)
-    assert latest is not None and latest["summary"]["measured_bytes"] == 250
-
-
-def test_out_of_range_observed_at_degrades_to_unavailable(area: Path) -> None:
-    status.write(area, observation())
-    target = store.installation_root(area) / status._NAME
-    target.write_text(
-        '{"schema":"agent-procutil.python-cache-reclamation","version":1,'
-        '"observed_at":' + ("9" * 400) + ',"summary":{"measured_bytes":0,"eligible_bytes":0,'
-        '"held_bytes":0,"unmeasured_prefixes":0}}',
-        encoding="utf-8",
-    )
-    result = status.describe(area, argv=["cache-tool"])
-    assert result["observation"] == "unavailable"
-    assert "summary" not in result

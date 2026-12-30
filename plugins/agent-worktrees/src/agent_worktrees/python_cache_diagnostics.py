@@ -38,7 +38,7 @@ def _describe_root(root: Path) -> dict[str, Any]:
     argv = _inspect_argv(root)
     try:
         return python_cache_status.describe(root, argv=argv)
-    except (OSError, ValueError, TypeError, OverflowError):
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return {"observation": "unavailable", "inspect_command": _format_command(argv)}
 
 
@@ -129,13 +129,13 @@ def report() -> dict[str, Any]:
     value = _describe_root(root)
     legacy = Path(cfg.legacy_install_dir()).absolute()
     if os.path.normcase(os.path.abspath(str(legacy))) != os.path.normcase(os.path.abspath(str(root))):
-        legacy_value = _describe_root(legacy)
         cache_state = _legacy_cache_state(legacy)
-        if legacy_value.get("observation") == "cached" or cache_state != "absent":
+        if cache_state != "absent":
             value["legacy_root"] = {
-                **legacy_value,
+                "observation": "not-measured",
                 "root": str(legacy),
                 "cache_dir_state": cache_state,
+                "inspect_command": _format_command(_inspect_argv(legacy)),
             }
     return value
 
