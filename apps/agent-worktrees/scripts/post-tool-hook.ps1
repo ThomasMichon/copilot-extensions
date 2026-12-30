@@ -10,19 +10,13 @@ function Initialize-PostToolJson {
 function ConvertFrom-PostToolJson {
     param([string]$Text)
     if ($PSVersionTable.PSVersion.Major -ge 6) {
-        if (-not ${function:ConvertFrom-ManagedWorktreesJson}) {
-            . ([IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1'))
-        }
+        if (-not ${function:ConvertFrom-ManagedWorktreesJson}) { . ([IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1')) }
         return ,(ConvertFrom-ManagedWorktreesJson $Text)
     }
-    if ($script:postToolLegacyJson) {
-        return ConvertFrom-Json -InputObject $Text -ErrorAction Stop
-    }
+    if ($script:postToolLegacyJson) { return ConvertFrom-Json -InputObject $Text -ErrorAction Stop }
     Initialize-PostToolJson
-    try {
-        return ,($script:postToolJson.DeserializeObject($Text))
-    } catch [ArgumentException], [InvalidOperationException] {
-        # Reserved metadata such as __type needs the existing JSON compatibility path.
+    try { return ,($script:postToolJson.DeserializeObject($Text)) }
+    catch [ArgumentException], [InvalidOperationException] {
         $script:postToolLegacyJson = $true
         return ConvertFrom-Json -InputObject $Text -ErrorAction Stop
     }
@@ -31,18 +25,13 @@ function ConvertFrom-PostToolJson {
 function ConvertTo-PostToolJson {
     param([object]$Value)
     if ($PSVersionTable.PSVersion.Major -ge 6) {
-        if (-not ${function:ConvertTo-PreparedWorktreesJson}) {
-            . ([IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1'))
-        }
+        if (-not ${function:ConvertTo-PreparedWorktreesJson}) { . ([IO.Path]::Combine($PSScriptRoot, 'managed-session.ps1')) }
         return ConvertTo-PreparedWorktreesJson -InputObject $Value -Depth 100
     }
-    if ($script:postToolLegacyJson) {
-        return ConvertTo-Json -InputObject $Value -Depth 100 -Compress
-    }
+    if ($script:postToolLegacyJson) { return ConvertTo-Json -InputObject $Value -Depth 100 -Compress }
     Initialize-PostToolJson
-    try {
-        return $script:postToolJson.Serialize($Value)
-    } catch [ArgumentException], [InvalidOperationException] {
+    try { return $script:postToolJson.Serialize($Value) }
+    catch [ArgumentException], [InvalidOperationException] {
         $script:postToolLegacyJson = $true
         return ConvertTo-Json -InputObject $Value -Depth 100 -Compress
     }
@@ -79,41 +68,22 @@ function Invoke-ResidentPostTool {
         ($payload -isnot [pscustomobject] -and $payload -isnot [Collections.IDictionary])) {
         return $null
     }
-    $hasSession = if ($payload -is [Collections.IDictionary]) {
-        $payload.ContainsKey('sessionId')
-    } else { $null -ne $payload.PSObject.Properties['sessionId'] }
-    if (-not $hasSession) {
-        $session = [Environment]::GetEnvironmentVariable('COPILOT_AGENT_SESSION_ID')
-        if ($payload -is [Collections.IDictionary]) { $payload['sessionId'] = $session }
-        else { $payload | Add-Member -NotePropertyName 'sessionId' -NotePropertyValue $session }
-    }
-    $hasCwd = if ($payload -is [Collections.IDictionary]) {
-        $payload.ContainsKey('cwd')
-    } else { $null -ne $payload.PSObject.Properties['cwd'] }
-    if (-not $hasCwd) {
-        $hasWorkingDirectory = if ($payload -is [Collections.IDictionary]) {
-            $payload.ContainsKey('workingDirectory')
-        } else { $null -ne $payload.PSObject.Properties['workingDirectory'] }
-        $cwd = if ($hasWorkingDirectory) { $payload.workingDirectory }
-        else { [Environment]::GetEnvironmentVariable('COPILOT_PROJECT_DIR') }
-        if ($payload -is [Collections.IDictionary]) { $payload['cwd'] = $cwd }
-        else { $payload | Add-Member -NotePropertyName 'cwd' -NotePropertyValue $cwd }
-    }
+    $isDict = $payload -is [Collections.IDictionary]
+    $has = { param($k) if ($isDict) { $payload.ContainsKey($k) } else { $null -ne $payload.PSObject.Properties[$k] } }
+    $put = { param($k, $v) if ($isDict) { $payload[$k] = $v } else { $payload | Add-Member -Force -NotePropertyName $k -NotePropertyValue $v } }
+    if (-not (& $has 'sessionId')) { & $put 'sessionId' ([Environment]::GetEnvironmentVariable('COPILOT_AGENT_SESSION_ID')) }
+    if (-not (& $has 'cwd')) { & $put 'cwd' $(if (& $has 'workingDirectory') { $payload.workingDirectory } else { [Environment]::GetEnvironmentVariable('COPILOT_PROJECT_DIR') }) }
     if ($Kind -ceq 'postToolUse') {
-        # Accounting and target invalidation consume the invocation, never its output.
         foreach ($key in @('toolResult', 'tool_result')) {
-            if ($payload -is [Collections.IDictionary]) { [void]$payload.Remove($key) }
-            else { [void]$payload.PSObject.Properties.Remove($key) }
+            if ($isDict) { [void]$payload.Remove($key) } else { [void]$payload.PSObject.Properties.Remove($key) }
         }
     }
-    # Forward only event policy switches; the selected resident still owns installation roots.
     $forwarded = @{}
     foreach ($key in @('AGENT_WORKTREES_NUDGE', 'AGENT_WORKTREES_AGENDA_NUDGE',
             'AGENT_WORKTREES_NUDGE_CALLS', 'AGENT_WORKTREES_NUDGE_MINUTES',
             'AGENT_WORKTREES_STATELESS_GUARD', 'CROSS_REPO_GUARD', 'CROSS_REPO_GUARD_MODE',
             'ANCHOR_WRITE_GUARD', 'ANCHOR_WRITE_GUARD_MODE', 'PR_SUPERSEDE_GUARD', 'PR_SUPERSEDE_GUARD_MODE')) {
-        $value = [Environment]::GetEnvironmentVariable($key)
-        $forwarded[$key] = $value
+        $forwarded[$key] = [Environment]::GetEnvironmentVariable($key)
     }
     $metadata = @{ nativePolicy = 1; environment = $forwarded }
     if ($Kind -ceq 'preToolUse') {
@@ -123,8 +93,7 @@ function Invoke-ResidentPostTool {
                 $identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         } finally { $identity.Dispose() }
     }
-    if ($payload -is [Collections.IDictionary]) { $payload['_agentWorktrees'] = $metadata }
-    else { $payload | Add-Member -Force -NotePropertyName '_agentWorktrees' -NotePropertyValue $metadata }
+    & $put '_agentWorktrees' $metadata
     $request = @{
         version = 1
         token = $Endpoint.hook_token
@@ -159,9 +128,8 @@ function Invoke-ResidentPostTool {
             try {
                 $count = $socket.Send($bytes, $offset, $bytes.Length - $offset, [Net.Sockets.SocketFlags]::None)
             } catch {
-                $failure = $_.Exception.GetBaseException()
-                if ($failure -is [Net.Sockets.SocketException] -and
-                    $failure.SocketErrorCode -eq [Net.Sockets.SocketError]::WouldBlock) { continue }
+                $f = $_.Exception.GetBaseException()
+                if ($f -is [Net.Sockets.SocketException] -and $f.SocketErrorCode -eq [Net.Sockets.SocketError]::WouldBlock) { continue }
                 throw
             }
             if ($count -le 0) { return $null }
@@ -171,103 +139,64 @@ function Invoke-ResidentPostTool {
         $complete = $false
         while ($response.Length -lt 65536 -and -not $complete) {
             $remaining = 500 - [int]$timer.ElapsedMilliseconds
-            if ($remaining -le 0 -or -not $socket.Poll(
-                    $remaining * 1000, [Net.Sockets.SelectMode]::SelectRead)) { return $null }
+            if ($remaining -le 0 -or -not $socket.Poll($remaining * 1000, [Net.Sockets.SelectMode]::SelectRead)) { return $null }
             try {
-                $count = $socket.Receive(
-                    $buffer, 0, [int][Math]::Min($buffer.Length, 65536 - $response.Length),
-                    [Net.Sockets.SocketFlags]::None)
+                $count = $socket.Receive($buffer, 0, [int][Math]::Min($buffer.Length, 65536 - $response.Length), [Net.Sockets.SocketFlags]::None)
             } catch {
-                $failure = $_.Exception.GetBaseException()
-                if ($failure -is [Net.Sockets.SocketException] -and
-                    $failure.SocketErrorCode -eq [Net.Sockets.SocketError]::WouldBlock) { continue }
+                $f = $_.Exception.GetBaseException()
+                if ($f -is [Net.Sockets.SocketException] -and $f.SocketErrorCode -eq [Net.Sockets.SocketError]::WouldBlock) { continue }
                 throw
             }
             if ($count -eq 0) { break }
             for ($index = 0; $index -lt $count; $index++) {
-                if ($buffer[$index] -eq 10) {
-                    $count = $index
-                    $complete = $true
-                    break
-                }
+                if ($buffer[$index] -eq 10) { $count = $index; $complete = $true; break }
             }
             $response.Write($buffer, 0, $count)
         }
         if (-not $complete) { return $null }
         $reply = ConvertFrom-PostToolJson $utf8.GetString($response.ToArray())
-        if ($reply.version -eq 1 -and $reply.fallback -eq $true -and
-            $reply.reason -cin @('admission-closed', 'deadline-expired', 'lifecycle-priority',
-                'state-lock-busy', 'lifecycle-runway', 'governance-deferred',
-                'invalid-native-policy-request', 'superseded')) {
+        if ($reply.version -eq 1 -and $reply.fallback -eq $true -and $reply.reason -cin @(
+                'admission-closed', 'deadline-expired', 'lifecycle-priority', 'state-lock-busy',
+                'lifecycle-runway', 'governance-deferred', 'invalid-native-policy-request', 'superseded')) {
             $script:nativePolicyRefusalReason = $reply.reason
         }
-        if (($reply.version -isnot [int] -and $reply.version -isnot [long]) -or
-            $reply.version -ne 1 -or $reply.fallback -eq $true -or
-            $reply.capabilities -isnot [Collections.IList] -or
+        if (($reply.version -isnot [int] -and $reply.version -isnot [long]) -or $reply.version -ne 1 -or
+            $reply.fallback -eq $true -or $reply.capabilities -isnot [Collections.IList] -or
             $reply.capabilities -cnotcontains 'native-tool-policy-v1' -or
-            ($reply.result -isnot [pscustomobject] -and
-             $reply.result -isnot [Collections.IDictionary])) {
-            return $null
-        }
+            ($reply.result -isnot [pscustomobject] -and $reply.result -isnot [Collections.IDictionary])) { return $null }
         if ($Kind -ceq 'postToolUse') {
             if ($reply.result -is [Collections.IDictionary]) {
-                if ($reply.result.ContainsKey('additionalContext') -and
-                    $reply.result['additionalContext'] -isnot [string]) { return $null }
-            } else {
-                $context = $reply.result.PSObject.Properties['additionalContext']
-                if ($null -ne $context -and $context.Value -isnot [string]) { return $null }
-            }
+                if ($reply.result.ContainsKey('additionalContext') -and $reply.result['additionalContext'] -isnot [string]) { return $null }
+            } elseif ($null -ne ($ctx = $reply.result.PSObject.Properties['additionalContext']) -and $ctx.Value -isnot [string]) { return $null }
         }
         $resultJson = ConvertTo-PostToolJson $reply.result
         if ($timer.ElapsedMilliseconds -gt 500) { return $null }
         return $resultJson
-    } finally {
-        $response.Dispose()
-        $socket.Dispose()
-    }
+    } finally { $response.Dispose(); $socket.Dispose() }
 }
 
 function Invoke-SelectedResidentToolHook {
-    param(
-        [ValidateSet('preToolUse', 'postToolUse')][string]$Kind,
-        [AllowEmptyString()][string]$Raw,
-        [bool]$PreparedMembership = $false,
-        [object]$DecodedPayload
-    )
-    if ($null -eq $ExecutionContext.InvokeCommand.GetCommand(
-            'Get-PostToolRuntimeRoot', [Management.Automation.CommandTypes]::Function)) {
-        . ([IO.Path]::Combine($PSScriptRoot, 'hook-facts.ps1'))
-    }
-    if ($env:COPILOT_EXTENSIONS_CONTEXT -and -not $PreparedMembership) {
-        throw 'Prepared installation-context admission is unavailable'
-    }
+    param([ValidateSet('preToolUse', 'postToolUse')][string]$Kind, [AllowEmptyString()][string]$Raw, [bool]$PreparedMembership = $false, [object]$DecodedPayload)
+    if (-not ${function:Get-PostToolRuntimeRoot}) { . ([IO.Path]::Combine($PSScriptRoot, 'hook-facts.ps1')) }
+    if ($env:COPILOT_EXTENSIONS_CONTEXT -and -not $PreparedMembership) { throw 'Prepared installation-context admission is unavailable' }
     $runtime = Get-PostToolRuntimeRoot
     $snapshot = $null
     $endpoint = Read-PostToolBoundedJson ([IO.Path]::Combine($runtime, 'status-monitor.lock')) 16384 ([ref]$snapshot)
     if ($null -eq $endpoint) { throw 'Selected resident rendezvous is unavailable' }
     $endpoint = ConvertFrom-ManagedWorktreesJson $snapshot
-    if (-not (Test-PostToolDiscoveryContext -Discovery $endpoint -RuntimeRoot $runtime)) {
-        throw 'Selected resident installation does not match'
-    }
+    if (-not (Test-PostToolDiscoveryContext -Discovery $endpoint -RuntimeRoot $runtime)) { throw 'Selected resident installation does not match' }
     $payload = if ([string]::IsNullOrWhiteSpace($Raw)) { '{}' } else { $Raw }
     $options = @{}
-    if ($PSBoundParameters.ContainsKey('DecodedPayload')) {
-        $options['DecodedPayload'] = $DecodedPayload
-    }
+    if ($PSBoundParameters.ContainsKey('DecodedPayload')) { $options['DecodedPayload'] = $DecodedPayload }
     return Invoke-ResidentPostTool -Endpoint $endpoint -PayloadJson $payload -Kind $Kind -ValidatedContext @options
 }
 
 function Invoke-PostToolHook {
     param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw)
-    # Outside prepared contexts the extension's resident hook owns this event while
-    # it proves it is serving this session; otherwise this entry delivers it.
     if ($env:AGENT_WORKTREES_POST_TOOL_IMPLEMENTATION -ceq 'resident' -and -not $env:COPILOT_EXTENSIONS_CONTEXT) {
         $handover = [IO.Path]::Combine($PSScriptRoot, 'resident-handover.ps1')
         if ([IO.File]::Exists($handover)) {
-            try {
-                . $handover
-                if (Test-ResidentHandover -Kind post -Raw $Raw) { return }
-            } catch {}
+            try { . $handover; if (Test-ResidentHandover -Kind post -Raw $Raw) { return } } catch {}
         }
     }
     $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -282,10 +211,7 @@ function Invoke-PostToolHook {
     $prepared = Test-PreparedManagedWorktreesSession -Raw $Raw
     $factsReader = [IO.Path]::Combine($PSScriptRoot, 'hook-facts.ps1')
     if ($prepared -and [IO.File]::Exists($factsReader)) {
-        if ($null -eq $ExecutionContext.InvokeCommand.GetCommand(
-                'Invoke-PreparedPostToolRead', [Management.Automation.CommandTypes]::Function)) {
-            . $factsReader
-        }
+        if (-not ${function:Invoke-PreparedPostToolRead}) { . $factsReader }
         $readResult = Invoke-PreparedPostToolRead -Raw $Raw -PreparedMembership $prepared
         if ($null -ne $readResult) {
             if ($readResult.Count) { [Console]::Out.Write((ConvertTo-PreparedWorktreesJson -InputObject $readResult)) }
@@ -298,8 +224,6 @@ function Invoke-PostToolHook {
             if ($result -ne '{}') { [Console]::Out.Write($result) }
             return
         }
-    } catch {
-        # A timed-out request may have been delivered; never replay it.
-    }
+    } catch {}
     [Console]::Error.WriteLine('agent-worktrees postToolUse: selected native resident unavailable; advisory/accounting completion is unconfirmed; no local fallback or retry was run')
 }
