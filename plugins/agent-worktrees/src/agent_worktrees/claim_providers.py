@@ -18,13 +18,17 @@ registry (:mod:`agent_worktrees.claim_kinds_registry`) already used elsewhere
 in this same plugin: a contributing plugin drops a static template at
 ``<plugin_root>/claim-providers/<namespace>.json`` in its own payload (no
 sessionStart hook, no separate registration step -- the manifest ships with
-the plugin's own installed version and is always current). agent-worktrees
-scans the installed-plugins tree directly, verifies the contributing plugin's
-identity via ``plugin_activation.resolve_active_plugins()``, and resolves each
-declared command to the plugin's own **payload-local** binstub
-(``<plugin_root>/bin/<command>[.cmd]``) -- never an ambient ``PATH`` lookup of
-a higher-tier sibling, matching the marketplace-scoped-installations Phase 2
-payload-local-invocation policy.
+the plugin's own installed version and is always current). By default,
+agent-worktrees discovers active plugin roots from
+``plugin_activation.resolve_active_plugins()`` (preferring local directory
+marketplace roots over legacy ``installed-plugins`` roots for the same plugin),
+verifies each contributing plugin's identity against its selected live root,
+and resolves each declared command to the plugin's own **payload-local**
+binstub (``<plugin_root>/bin/<command>[.cmd]``) -- never an ambient ``PATH``
+lookup of a higher-tier sibling, matching the marketplace-scoped-installations
+Phase 2 payload-local-invocation policy. Callers and isolated tests may also
+pass an explicit ``plugins_root`` (or ``AGENT_WORKTREES_PLUGINS_DIR``) to scan
+a single legacy ``<plugins_root>/<marketplace>/<plugin>`` tree directly.
 
 Manifest schema (``<plugin_root>/claim-providers/<namespace>.json``)::
 
@@ -62,6 +66,7 @@ import os
 import re
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -72,7 +77,7 @@ from plugin_activation import ActivationReport, resolve_active_plugins
 
 from . import config as cfg
 from ._peer_launch import ContextRefused, PEERS
-from .claim_kinds_registry import installed_plugins_dir
+from .claim_kinds_registry import PLUGINS_ROOT_ENV, installed_plugins_dir
 from . import peer_launch_adapter
 
 log = logging.getLogger("agent-worktrees")
@@ -355,6 +360,9 @@ def _classify(
     path: Path,
     plugin_root: Path,
     activation: ActivationReport,
+    *,
+    expected_source: str | None = None,
+    expected_root: Path | None = None,
 ) -> EntryDecision[ClaimProviderManifest]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -362,9 +370,12 @@ def _classify(
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, ManifestError) as exc:
         return _inactive(path, "invalid-entry", detail=str(exc))
 
-    marketplace = plugin_root.parent.name
-    plugin_name = plugin_root.name
-    source = f"{plugin_name}@{marketplace}"
+    if expected_source is not None:
+        source = expected_source
+    else:
+        marketplace = plugin_root.parent.name
+        plugin_name = plugin_root.name
+        source = f"{plugin_name}@{marketplace}"
 
     if activation.authority.value == "indeterminate":
         return _indeterminate(path, detail="plugin activation evidence is indeterminate")
@@ -380,7 +391,9 @@ def _classify(
         canonical_root = plugin_root.resolve(strict=True)
     except OSError as exc:
         return _inactive(path, "missing-target", detail=str(exc))
-    if canonical_root not in expected_roots:
+    if canonical_root not in expected_roots or (
+        expected_root is not None and canonical_root != expected_root
+    ):
         return _inactive(
             path,
             "identity-mismatch",
@@ -416,47 +429,46 @@ def _classify(
     return EntryDecision.active(resolved)
 
 
-def discover_claim_providers(
-    plugins_root: str | os.PathLike[str] | None = None,
-) -> tuple[dict[str, ClaimProviderManifest], tuple[Finding, ...]]:
-    """Every valid ``claim-providers/*.json`` drop-in, keyed by namespace.
+def _call_resolve_active_plugins(
+    *,
+    user_home: Path,
+    copilot_home: Path,
+) -> ActivationReport:
+    params = inspect.signature(resolve_active_plugins).parameters
+    kwargs: dict[str, Any] = {}
+    if "home" in params:
+        kwargs["home"] = user_home
+    if "copilot_home" in params:
+        kwargs["copilot_home"] = copilot_home
+    return resolve_active_plugins(**kwargs)
 
-    Never raises: an absent/unreadable plugins root, an absent
-    ``claim-providers`` subdirectory, or any single malformed manifest simply
-    yields no entry for that namespace, with a :class:`Finding` recorded for
-    diagnostics. The first plugin found (in deterministic sorted-path order)
-    to declare a given namespace wins; a later duplicate is recorded as a
-    finding rather than silently overriding the first.
-    """
-    root = installed_plugins_dir(plugins_root)
+
+def _scan_claim_provider_targets(
+    targets: list[tuple[Path, str | None, Path | None]],
+    get_activation: Callable[[], ActivationReport],
+) -> tuple[dict[str, ClaimProviderManifest], list[Finding]]:
     providers: dict[str, ClaimProviderManifest] = {}
     findings: list[Finding] = []
-    if not root.is_dir():
-        return providers, tuple(findings)
-    try:
-        plugin_dirs = sorted(p for p in root.glob("*/*") if p.is_dir())
-    except OSError:
-        return providers, tuple(findings)
-
-    activation_report: ActivationReport | None = None
-
-    def current_activation() -> ActivationReport:
-        nonlocal activation_report
-        if activation_report is None:
-            params = inspect.signature(resolve_active_plugins).parameters
-            if "copilot_home" in params:
-                activation_report = resolve_active_plugins(
-                    copilot_home=cfg.copilot_home(fallback_home=cfg._home()),
-                )
-            else:
-                activation_report = resolve_active_plugins()
-        return activation_report
-
-    for plugin_dir in plugin_dirs:
+    for plugin_dir, expected_source, expected_root in targets:
         claim_providers_dir = plugin_dir / CLAIM_PROVIDERS_SUBDIR
+
+        def _classify_entry(
+            path: Path,
+            root: Path = plugin_dir,
+            src: str | None = expected_source,
+            pinned: Path | None = expected_root,
+        ) -> EntryDecision[ClaimProviderManifest]:
+            return _classify(
+                path,
+                root,
+                get_activation(),
+                expected_source=src,
+                expected_root=pinned,
+            )
+
         snapshot = scan_directory(
             claim_providers_dir,
-            lambda path: _classify(path, plugin_dir, current_activation()),
+            _classify_entry,
             registry=REGISTRY_NAME,
             suffixes={".json"},
         )
@@ -481,7 +493,147 @@ def discover_claim_providers(
                 )
                 continue
             providers[manifest.namespace] = manifest
-    return providers, tuple(findings)
+    return providers, findings
+
+
+def discover_claim_providers(
+    plugins_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, ClaimProviderManifest], tuple[Finding, ...]]:
+    """Every valid ``claim-providers/*.json`` drop-in, keyed by namespace.
+
+    When ``plugins_root`` is omitted (and ``AGENT_WORKTREES_PLUGINS_DIR`` is
+    unset), discovers manifests across the authoritative active plugin
+    ``live_roots`` returned by :func:`plugin_activation.resolve_active_plugins`
+    -- including local directory marketplaces such as ``main-marketplace`` --
+    preferring ``kind == "directory"`` roots over ``installed-plugins`` roots
+    within each plugin source while keeping deterministic source ordering
+    across plugins. When an explicit ``plugins_root`` (or
+    ``AGENT_WORKTREES_PLUGINS_DIR``) is supplied, scans only that directory's
+    ``<marketplace>/<plugin>`` entries.
+
+    Never raises: an absent/unreadable plugins root, an activation I/O error,
+    an absent ``claim-providers`` subdirectory, or any single malformed
+    manifest simply yields no entry for that namespace, with a :class:`Finding`
+    recorded for diagnostics. The first plugin found (in deterministic order)
+    to declare a given namespace wins; a later duplicate is recorded as a
+    finding rather than silently overriding the first.
+    """
+    explicit_override = plugins_root is not None or bool(os.environ.get(PLUGINS_ROOT_ENV))
+    if explicit_override:
+        root = installed_plugins_dir(plugins_root)
+        if not root.is_dir():
+            return {}, ()
+        try:
+            plugin_dirs = sorted(p for p in root.glob("*/*") if p.is_dir())
+        except OSError:
+            return {}, ()
+
+        activation_report: ActivationReport | None = None
+
+        def current_activation() -> ActivationReport:
+            nonlocal activation_report
+            if activation_report is None:
+                user_home = cfg._home()
+                copilot_home = cfg.copilot_home(fallback_home=user_home)
+                activation_report = _call_resolve_active_plugins(
+                    user_home=user_home,
+                    copilot_home=copilot_home,
+                )
+            return activation_report
+
+        targets: list[tuple[Path, str | None, Path | None]] = [
+            (plugin_dir, None, None) for plugin_dir in plugin_dirs
+        ]
+        providers, findings = _scan_claim_provider_targets(targets, current_activation)
+        return providers, tuple(findings)
+
+    try:
+        user_home = cfg._home()
+        copilot_home = cfg.copilot_home(fallback_home=user_home)
+    except OSError as exc:
+        return (
+            {},
+            (
+                Finding(
+                    registry=REGISTRY_NAME,
+                    entry=REGISTRY_NAME,
+                    status="indeterminate",
+                    reason="entry-indeterminate",
+                    detail=f"plugin activation failed: {exc}",
+                ),
+            ),
+        )
+
+    try:
+        activation = _call_resolve_active_plugins(
+            user_home=user_home,
+            copilot_home=copilot_home,
+        )
+    except OSError as exc:
+        return (
+            {},
+            (
+                Finding(
+                    registry=REGISTRY_NAME,
+                    entry=str(copilot_home),
+                    status="indeterminate",
+                    reason="entry-indeterminate",
+                    detail=f"plugin activation failed: {exc}",
+                ),
+            ),
+        )
+
+    if activation.authority.value == "indeterminate":
+        return (
+            {},
+            (
+                Finding(
+                    registry=REGISTRY_NAME,
+                    entry=str(copilot_home),
+                    status="indeterminate",
+                    reason="entry-indeterminate",
+                    detail="plugin activation evidence is indeterminate",
+                ),
+            ),
+        )
+
+    source_findings: list[Finding] = []
+    targets = []
+    for source, decision in sorted(activation.decisions.items()):
+        if decision.status is EntryStatus.INDETERMINATE:
+            source_findings.append(
+                Finding(
+                    registry=REGISTRY_NAME,
+                    entry=source,
+                    status="indeterminate",
+                    reason="entry-indeterminate",
+                    target=source,
+                    owner=source,
+                    detail=f"{source} activation is indeterminate",
+                )
+            )
+            continue
+        if (
+            decision.status not in (EntryStatus.ACTIVE, EntryStatus.ACTIVE_WITH_ADVISORY)
+            or decision.value is None
+        ):
+            continue
+        active = decision.value
+        directory_roots = [
+            selected.root
+            for selected in active.live_roots
+            if selected.kind == "directory"
+        ]
+        chosen_roots = (
+            directory_roots
+            if directory_roots
+            else [selected.root for selected in active.live_roots]
+        )
+        for selected_root in sorted(dict.fromkeys(chosen_roots), key=str):
+            targets.append((selected_root, source, selected_root))
+
+    providers, scan_findings = _scan_claim_provider_targets(targets, lambda: activation)
+    return providers, tuple([*source_findings, *scan_findings])
 
 
 def is_safe_argument(value: str) -> bool:
