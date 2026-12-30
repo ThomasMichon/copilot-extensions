@@ -89,9 +89,14 @@ def _slot_has_python(slot: Path, runtime: Any) -> bool:
     )
     for rel in subpaths:
         for base in (slot / ".venv", slot):
+            if base != slot and (indirect(base) or classify(base) != "directory"):
+                continue
             candidate = base / rel
+            if indirect(candidate.parent) or classify(candidate.parent) != "directory":
+                continue
             try:
-                # POSIX venv interpreters are commonly symlinks to the base Python binary.
+                # POSIX venv interpreters are commonly symlinks to the base Python binary,
+                # while intermediate ``.venv`` and ``bin``/``Scripts`` dirs must stay ordinary.
                 if candidate.is_file():
                     return True
             except OSError:
