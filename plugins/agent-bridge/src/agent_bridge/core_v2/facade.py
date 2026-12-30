@@ -583,10 +583,13 @@ class CoreV2SessionFacade(
                         agent_name=agent_name or "",
                         existing_session_id=conflict[0],
                     )
-                if conflict is None or not conflict[3]:
-                    self._reserved_ws_keys[ws_key] = sid
-                    reserved_ws_key = ws_key
-                    reserved_sid = sid
+                ws_counts: dict[tuple[str, ...], int] = self.__dict__.setdefault(
+                    "_reserved_ws_refcounts", {}
+                )
+                self._reserved_ws_keys[ws_key] = sid
+                ws_counts[ws_key] = ws_counts.get(ws_key, 0) + 1
+                reserved_ws_key = ws_key
+                reserved_sid = sid
 
             from agent_bridge.placement_locality import (
                 ensure_v2_local_placement_admitted,
@@ -639,7 +642,15 @@ class CoreV2SessionFacade(
                 and reserved_sid is not None
                 and self._reserved_ws_keys.get(reserved_ws_key) == reserved_sid
             ):
-                self._reserved_ws_keys.pop(reserved_ws_key, None)
+                ws_counts_fin: dict[tuple[str, ...], int] = self.__dict__.setdefault(
+                    "_reserved_ws_refcounts", {}
+                )
+                rem_ws = ws_counts_fin.get(reserved_ws_key, 1) - 1
+                if rem_ws <= 0:
+                    ws_counts_fin.pop(reserved_ws_key, None)
+                    self._reserved_ws_keys.pop(reserved_ws_key, None)
+                else:
+                    ws_counts_fin[reserved_ws_key] = rem_ws
             self._active_v2_starts -= 1
 
     def get_session(self, session_id: str, *, exact: bool = False) -> Any:
@@ -906,7 +917,9 @@ class CoreV2SessionFacade(
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
-            if await end_if_idle_in_flight_legacy_session(self, session_id, force=force):
+            if await end_if_idle_in_flight_legacy_session(
+                self, session_id, force=force, extra_busy_check=extra_busy_check,
+            ):
                 return None
             return await self._legacy.end_session_if_idle(
                 session_id, force=force, extra_busy_check=extra_busy_check,

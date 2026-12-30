@@ -1052,3 +1052,194 @@ async def test_managed_message_replays_accepted_receipt_during_delete_while_reje
     await end_task
 
 
+@pytest.mark.asyncio
+async def test_cancelling_first_matching_key_v2_starter_retains_reservation_for_second(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    reg_store = SessionRegistryStore(tmp_path / "v2.db")
+
+    class _FakeAttachment:
+        client = MagicMock(close=AsyncMock())
+        hello = MagicMock(child_pid=8888, max_seq=0)
+
+    reconciler = RegistrationReconciler(attach_fn=AsyncMock(return_value=_FakeAttachment()))
+
+    class _FakeDriver:
+        def __init__(self, _connected: Any, **_kw: Any) -> None:
+            self.acp_client = None
+            self.last_acked = 0
+
+        async def connect(self, **_kw: Any) -> str:
+            return "acp-v2-refcount"
+
+        async def close(self) -> None:
+            return None
+
+    tr = _DummyTransport()
+    engine = SessionEngine(
+        db_path=tmp_path / "ops.db",
+        reconciler=reconciler,
+        driver_factory=lambda connected: _FakeDriver(connected),  # type: ignore[arg-type,return-value]
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=reg_store,
+        transport_factory=lambda _sid, _m: tr,
+        enabled=True,
+    )
+
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    second_release = asyncio.Event()
+    calls = 0
+
+    async def _gated_hosting(_target: SpawnTarget, **_kw: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_entered.set()
+            await asyncio.Future()
+        elif calls == 2:
+            second_entered.set()
+            await second_release.wait()
+
+    monkeypatch.setattr("agent_bridge.hosting_policy.require_target_hosting", _gated_hosting)
+    monkeypatch.setattr("agent_bridge.core_v2.facade.supports_core_v2_target", lambda *_a, **_kw: True)
+
+    target = SpawnTarget(type="command", cwd=str(tmp_path), spawn_command=["echo", "acp"])
+    t1 = asyncio.create_task(
+        facade.start_session(target, agent_name="singleton-v2-rc", dedup_key="same-rc-key")
+    )
+    await first_entered.wait()
+
+    t2 = asyncio.create_task(
+        facade.start_session(target, agent_name="singleton-v2-rc", dedup_key="same-rc-key")
+    )
+    await second_entered.wait()
+
+    # Local legacy start must NOT reuse the in-flight v2 session_id either.
+    reserved_v2_sid = next(iter(facade._reserved_ws_keys.values()))
+    local_target = SpawnTarget(type="local", cwd=str(tmp_path), explicit_cwd=True)
+    with pytest.raises(ValueError, match="already exists or is starting"):
+        await facade.start_session(
+            local_target, creation_session_id=reserved_v2_sid, use_core_v2=False,
+        )
+
+    # Cancel Starter 1 while Starter 2 is still in preflight: reservation MUST stay held!
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    with pytest.raises(SessionConflictError) as exc_info:
+        await facade.start_session(target, agent_name="singleton-v2-rc", dedup_key="other-key")
+    assert exc_info.value.existing_session_id == reserved_v2_sid
+
+    second_release.set()
+    s2 = await t2
+    assert s2.session_id == reserved_v2_sid
+    assert not facade._reserved_ws_keys
+
+
+@pytest.mark.asyncio
+async def test_settled_container_start_releases_reservation_and_supports_same_task_and_if_idle_end(
+    tmp_path: Path,
+) -> None:
+    class _SettledContainerLegacy:
+        def __init__(self) -> None:
+            self.is_draining = False
+            self._sessions: dict[str, Any] = {}
+            self._container_lock_sessions: dict[str, str] = {}
+            self.busy = False
+
+        def set_draining(self, value: bool, **_kw: Any) -> None:
+            self.is_draining = bool(value)
+
+        def get_session(self, sid: str, **_kw: Any) -> Any:
+            return self._sessions.get(sid)
+
+        def list_sessions(self) -> list[Any]:
+            return list(self._sessions.values())
+
+        def busy_sessions(self) -> list[str]:
+            return []
+
+        @property
+        def live_host_count(self) -> int:
+            return 0
+
+        async def start_session(
+            self, target: SpawnTarget, *, creation_session_id: str | None = None, **kw: Any
+        ) -> Any:
+            sid = creation_session_id or "unexpected"
+            sess = Session(sid, "bright-brook", target, kw.get("agent_name"), preserve_target=True)
+            sess.status = SessionStatus.IDLE
+            sess.client = _RunningClient()  # type: ignore[assignment]
+            sess.acp_session_id = "acp-settled"
+            self._sessions[sid] = sess
+            self._container_lock_sessions[sid] = "box-settled"
+            return sess
+
+        async def end_session(self, sid: str, *, force: bool = False, **_kw: Any) -> None:
+            if self.busy and not force:
+                raise SessionBusyError(sid, ["bg-agent"])
+            self._container_lock_sessions.pop(sid, None)
+            self._sessions.pop(sid, None)
+
+        async def end_session_if_idle(self, sid: str, *, force: bool = False, **_kw: Any) -> None:
+            await self.end_session(sid, force=force)
+
+        async def drain(self, **_kw: Any) -> dict[str, Any]:
+            return {"drained": True, "clean": True}
+
+    legacy = _SettledContainerLegacy()
+    facade = _make_facade(tmp_path, legacy, enabled=True)
+    target = SpawnTarget(
+        type="command",
+        cwd="/workspace",
+        container={"name": "box-settled", "workspace_folder": "/workspace"},
+        subdir="apps/sample",
+        plugin_policy="isolated",
+    )
+
+    # Successful container start holds container lock normally, NOT an in-flight reservation.
+    sess = await facade.start_session(target, agent_name="container:box-settled")
+    assert not facade._reserved_ws_keys
+    assert sess.session_id in legacy._container_lock_sessions
+
+    # Same-task end_session_if_idle succeeds cleanly and allows subsequent creates.
+    await facade.end_session_if_idle(sess.session_id)
+    assert facade.get_session(sess.session_id) is None
+    assert not facade._reserved_ws_keys
+
+    # For a retained FAILED fence whose end_session raises SessionBusyError, cancel_requested resets.
+    sess2 = await facade.start_session(target, agent_name="container:box-settled")
+    sess2.status = SessionStatus.FAILED
+    from agent_bridge.core_v2.legacy_inflight import InFlightLegacyStart, _in_flight_map
+
+    done_ev = asyncio.Event()
+    done_ev.set()
+    entry = InFlightLegacyStart(
+        session_id=sess2.session_id,
+        ws_key=("agent", "container:box-settled"),
+        placeholder=sess2,
+        task=None,
+        done=done_ev,
+    )
+    _in_flight_map(facade)[sess2.session_id] = entry
+    facade._reserved_ws_keys[entry.ws_key] = sess2.session_id
+
+    legacy.busy = True
+    with pytest.raises(SessionBusyError):
+        await facade.end_session(sess2.session_id, force=False)
+    assert entry.cancel_requested is False
+
+    legacy.busy = False
+    await facade.end_session_if_idle(sess2.session_id)
+    assert not facade._reserved_ws_keys
+    assert sess2.session_id not in _in_flight_map(facade)
+
+

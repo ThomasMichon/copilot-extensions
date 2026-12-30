@@ -147,8 +147,11 @@ def _session_id_occupied(facade: CoreV2SessionFacade, sid: str) -> bool:
 
 
 def _has_retained_remote_fence(facade: CoreV2SessionFacade, sid: str) -> bool:
+    """Return True only when a non-active (e.g. FAILED) legacy session retains a remote fence."""
+    from agent_bridge.session_manager import _ACTIVE_STATES
+
     sess = facade._legacy.get_session(sid)
-    if sess is None:
+    if sess is None or getattr(sess, "status", None) in _ACTIVE_STATES:
         return False
     container = getattr(getattr(sess, "target", None), "container", None)
     return bool(
@@ -214,7 +217,11 @@ async def start_legacy_session(
         if isinstance(raw_creation_sid, str) and raw_creation_sid
         else (session_id if isinstance(session_id, str) and session_id else None)
     )
-    if explicit_sid is not None and explicit_sid in _in_flight_map(facade):
+    if explicit_sid is not None and (
+        explicit_sid in _in_flight_map(facade)
+        or facade._registry.get(explicit_sid) is not None
+        or explicit_sid in facade._reserved_ws_keys.values()
+    ):
         raise ValueError(
             f"Session {explicit_sid!r} already exists or is starting; reconcile its original start"
         )
@@ -310,6 +317,7 @@ async def start_legacy_session(
         entry.error_detail = str(exc) or type(exc).__name__
         raise
     finally:
+        entry.task = None
         had_legacy = facade._legacy.get_session(reserved_sid) is not None
         _record_recent_outcome(facade, entry, had_legacy_session=had_legacy)
         if not entry.cancel_requested and not _has_retained_remote_fence(facade, reserved_sid):
@@ -394,7 +402,10 @@ async def end_in_flight_legacy_session(
 
     if need_new_task:
         async def _run_teardown() -> None:
+            from agent_bridge.session_manager import SessionBusyError
+
             teardown_succeeded = False
+            was_settled = entry.done.is_set()
             try:
                 if not entry.cancel_sent and entry.task is not None and not entry.task.done():
                     entry.cancel_sent = True
@@ -408,6 +419,10 @@ async def end_in_flight_legacy_session(
                 if facade._legacy.get_session(session_id) is not None:
                     await facade._legacy.end_session(session_id, force=entry.end_force)
                 teardown_succeeded = True
+            except SessionBusyError:
+                if was_settled:
+                    entry.cancel_requested = False
+                raise
             finally:
                 if teardown_succeeded or (
                     entry.done.is_set() and facade._legacy.get_session(session_id) is None
@@ -426,8 +441,9 @@ async def end_if_idle_in_flight_legacy_session(
     session_id: str,
     *,
     force: bool = False,
+    extra_busy_check: Any | None = None,
 ) -> bool:
-    """Refuse non-forced ``end_session_if_idle`` for an in-flight start; force delegates to end."""
+    """Refuse non-forced ``end_session_if_idle`` for an in-flight start; release settled fences."""
     entry = _in_flight_map(facade).get(session_id)
     if entry is None:
         return False
@@ -435,7 +451,12 @@ async def end_if_idle_in_flight_legacy_session(
         return await end_in_flight_legacy_session(facade, session_id, force=True)
     if not entry.done.is_set() or (entry.end_task is not None and not entry.end_task.done()):
         raise ValueError(f"Session {session_id} is not idle")
-    return False
+    await facade._legacy.end_session_if_idle(
+        session_id, force=False, extra_busy_check=extra_busy_check,
+    )
+    if facade._legacy.get_session(session_id) is None:
+        _release_reservation(facade, entry)
+    return True
 
 
 async def _reconcile_live_legacy_session(
