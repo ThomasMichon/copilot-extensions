@@ -61,7 +61,7 @@ def test_toolkit_packaging_is_opt_in_and_requires_installation_context(tmp_path:
 def test_generated_toolkit_imports_and_resources_are_payload_local(tmp_path: Path) -> None:
     manifest = _enabled(tmp_path)
     generated = generator.expected_files(manifest)
-    toolkit = manifest.parent / "scripts" / "_runtime_admission"
+    toolkit = manifest.parent / "_runtime_admission"
     selected = {path: content for path, content in generated.items() if path.is_relative_to(toolkit)}
     assert selected
     assert selected == {
@@ -138,7 +138,7 @@ def test_generated_toolkit_executes_copied_installation_adapters(tmp_path: Path,
         pytest.skip(f"{adapter} host is unavailable")
     manifest = _enabled(tmp_path)
     assert generator.process_manifest(manifest, check=False) == []
-    library = manifest.parent / "scripts" / "_runtime_admission" / "libs" / "installation-context"
+    library = manifest.parent / "_runtime_admission" / "libs" / "installation-context"
     descriptor = tmp_path / "source.json"
     descriptor.write_text(
         '{"source":"github","repo":"example/marketplace"}', encoding="utf-8",
@@ -174,7 +174,7 @@ def test_generated_toolkit_preserves_and_checks_binary_adapter_resource(tmp_path
     manifest = _enabled(tmp_path)
     assert generator.process_manifest(manifest, check=False) == []
     relative = Path("libs") / "installation-context" / "daemon_instance_runtime.pyz"
-    toolkit = manifest.parent / "scripts" / "_runtime_admission"
+    toolkit = manifest.parent / "_runtime_admission"
     copied = toolkit / relative
     assert copied.read_bytes() == (generator.REPO / relative).read_bytes()
     assert relative.as_posix() in json.loads(

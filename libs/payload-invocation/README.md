@@ -386,7 +386,8 @@ owner-supplied phase and exact positive unit/candidate origin bindings must
 precede removing these remaining Dev-copy dependencies.
 
 `runtimeAdmissionToolkit: true` packages the canonical admission/build helpers
-under `scripts/_runtime_admission/` for a required-context payload. It defaults
+under `_runtime_admission/` for a required-context payload. Keeping the cold
+toolkit outside `scripts/` also excludes it from embedded runtime wheels. It defaults
 to false and changes neither command/catalog bytes nor installer behavior.
 The generator preserves the helpers' own internal resource layout, including
 dynamic constructor/process modules and trusted native-build templates; no

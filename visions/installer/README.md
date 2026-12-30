@@ -5,7 +5,7 @@
   `copilot-extensions` toolkit under `~/.copilot-extensions/`.
 - **Scope:** branch (application intent; configuration and footprint children below)
 - **Status:** Active
-- **Last revised:** 2026-12-16
+- **Last revised:** 2026-12-30
 - **Reality docs:** [`docs/install-contract.md`](../../docs/install-contract.md) ·
   [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/INVARIANTS.md`](../../docs/INVARIANTS.md)
@@ -44,6 +44,11 @@ Every install, update, or repair run executes as a finite controller with bounde
 locks and clear terminal exit codes, never leaving an immortal updater daemon.
 
 ### Authoritative runtime replacement
+
+Matching the incumbent implementation may let an update reuse a compatible
+construction path. A mismatch selects a different path using an independently
+verified incoming implementation. It does not block replacement by itself.
+Invalid source or artifact provenance still blocks construction and activation.
 
 Updates stage a complete candidate slot under `~/.copilot-extensions/slots/<ver>/`,
 verify imports and entrypoints, atomically switch the `current` pointer and

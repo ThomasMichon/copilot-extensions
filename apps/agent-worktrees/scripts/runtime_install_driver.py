@@ -180,7 +180,10 @@ def positive_input_timeout(value: str) -> float:
 def bootstrap(payload: Path, *, stamp: bool = False) -> ModuleType:
     required = {"agent-update-driver", "agent-single-instance-lease", "agent-procutil", "agent-zdd"}
     if stamp:
-        base = payload / "scripts" / "_runtime_admission" / "libs"
+        toolkit = payload / "_runtime_admission"
+        if not toolkit.is_dir():
+            toolkit = payload / "scripts" / "_runtime_admission"
+        base = toolkit / "libs"
         paths = [base / name / "src" for name in (
             "update-driver", "single-instance-lease", "agent-procutil", "zdd",
         )]

@@ -6,12 +6,41 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from tools.typecheck_bootstrap_views import INPUTS, SELECTOR_INPUTS, require_bootstrap_version
+from tools.typecheck_programs import _run, git_environment
 from tools.typecheck_source_views import (
     HARNESS_PREFIX, INSTALLATION_ENTRY, SourceViewError, _reject_directives,
 )
 
 if TYPE_CHECKING:
     from tools.typecheck import Project
+
+
+def unchanged_cold_toolkit_moves(
+    root: Path, base: str, head: str | None, changes: set[str],
+) -> set[str]:
+    """Keep generated source coverage across the byte-identical toolkit relocation."""
+    old = "plugins/agent-worktrees/scripts/_runtime_admission/"
+    new = "plugins/agent-worktrees/_runtime_admission/"
+    if not any(path.startswith(new) for path in changes):
+        return set()
+
+    def moves(*revisions: str) -> set[str]:
+        result = _run(
+            ["git", "diff", "--name-status", "-z", "--find-renames=100%", "--diff-filter=R",
+             *revisions, "--", old, new],
+            root, env=git_environment(),
+        )
+        if result.returncode:
+            raise SourceViewError(result.stderr.strip() or "Git toolkit relocation comparison failed")
+        fields = result.stdout.rstrip("\0").split("\0") if result.stdout else []
+        return {
+            target
+            for status, source, target in zip(fields[::3], fields[1::3], fields[2::3])
+            if status == "R100" and source.startswith(old) and target == new + source[len(old):]
+        }
+
+    working = moves(base)
+    return working if head is None else working & moves(base, head)
 
 
 def select_new_code(

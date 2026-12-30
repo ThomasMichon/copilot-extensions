@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -41,6 +43,21 @@ from runtime_install_governance import InstallationRefused, SourceDescriptorOpti
 
 
 def _activate() -> None:
+    toolkit = SCRIPTS.parent / "_runtime_admission"
+    if not toolkit.is_dir():
+        toolkit = SCRIPTS / "_runtime_admission"
+    entry = toolkit / "__init__.py"
+    try:
+        for path, is_expected_kind in ((toolkit, stat.S_ISDIR), (entry, stat.S_ISREG)):
+            info = path.lstat()
+            if not is_expected_kind(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise InstallationRefused("Worktrees cold admission toolkit is redirected")
+    except OSError as error:
+        raise InstallationRefused("Worktrees cold admission toolkit is unavailable") from error
+    sys.path.insert(0, str(toolkit.parent))
+    spec = find_spec("_runtime_admission")
+    if spec is None or spec.origin is None or Path(spec.origin) != entry:
+        raise InstallationRefused("Worktrees cold admission toolkit is unavailable")
     import _runtime_admission
 
     _runtime_admission.activate()

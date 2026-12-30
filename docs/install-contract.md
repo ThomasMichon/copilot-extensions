@@ -6173,6 +6173,28 @@ trusted builder comes only from the bundled toolkit, never fetched source or
 publisher tooling. Candidate-root resolution and hashing use explicit root-bound
 calls without reconfiguring the imported builder's module globals. This preserves
 independent candidate inputs and the release loader's namespace-mutation refusal.
+
+For source-backed suite preparation, Manager self-update, and Manager's
+released-wheel verifier, matching the incumbent toolkit's executable build
+inputs permits its reuse. When a published Main candidate changes those inputs,
+Manager acquires the same commit and tree independently from the canonical
+release repository and runs that release's toolkit in a private checkout. The
+producer's byte comparisons still verify candidate helpers and mirrors against
+their independently acquired counterparts. Wheel attestation, member hashes,
+and the selected source closure remain required. A source that cannot be
+independently admitted does not supply its own trusted builder. The fallback
+does not alter source selection, installation authority, or the existing child
+environment contract. When the PR service is selected, the verifier includes
+its build hooks in toolkit selection without adding them to the Manager wheel.
+
+An offline local promotion still verifies retained wheel contents against the
+bundled builder. Its lease and manifests bind the selected generation and its
+bytes; they do not authorize a new executable builder or a network fallback.
+
+The first-hop release keeps its build helper byte-compatible with the earlier
+Manager. Worktrees keeps its cold-bootstrap toolkit outside the wheel's
+`scripts/` resource scan, so the earlier helper does not package it into slots.
+
 `artifact_release_discovery.read_selected_source_artifact`
 checks actual artifact entries, the selected bundle's attestation and source
 binding, and its raw manifest digest. A missing component is absence; conflicting

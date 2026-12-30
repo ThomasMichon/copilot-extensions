@@ -270,7 +270,28 @@ def prepare_footprint(
     extras: Mapping[str, tuple[str, ...]] | None = None,
     reuse_root: Path | None = None,
 ) -> Path:
-    """Export a complete footprint with the running payload's producer.
+    """Export a complete footprint with its compatible or fresh release producer."""
+    from .runtime_build_toolkit import application_builders, release_preparer
+
+    if not output.is_absolute():
+        raise ValueError("Application footprint preparation requires an absolute output")
+    with release_preparer(
+        tool, resolved, output.parent, deadline=deadline, owners=application_builders(applications),
+    ) as selected_tool:
+        return _prepare_footprint(
+            selected_tool, resolved, output, deadline=deadline, environment=environment,
+            applications=applications, extras=extras, reuse_root=reuse_root,
+        )
+
+
+def _prepare_footprint(
+    tool: Path, resolved: ResolvedSource, output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None,
+    applications: tuple[str, ...] = (),
+    extras: Mapping[str, tuple[str, ...]] | None = None,
+    reuse_root: Path | None = None,
+) -> Path:
+    """Export a complete footprint with the selected producer.
 
     ``applications`` names the applications to prepare with their first-party
     closure; none prepares the Manager alone.
@@ -663,7 +684,26 @@ def prepare_applications(
     extras: dict[str, tuple[str, ...]] | None = None,
     uv: Path | None = None,
 ) -> dict[str, Path]:
-    """Run the packaged canonical portfolio provider under existing process custody."""
+    """Run the compatible or fresh release provider under existing custody."""
+    from .runtime_build_toolkit import application_builders, release_preparer
+
+    if not output.is_absolute():
+        raise ValueError("Application preparation requires an absolute output")
+    with release_preparer(
+        tool, resolved, output.parent, deadline=deadline, owners=application_builders(names),
+    ) as selected_tool:
+        return _prepare_applications(
+            selected_tool, resolved, names, output,
+            deadline=deadline, environment=environment, extras=extras, uv=uv,
+        )
+
+
+def _prepare_applications(
+    tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
+    deadline: float, environment: dict[str, str] | None = None,
+    extras: dict[str, tuple[str, ...]] | None = None,
+    uv: Path | None = None,
+) -> dict[str, Path]:
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
         or not math.isfinite(deadline) or deadline <= time.monotonic()
