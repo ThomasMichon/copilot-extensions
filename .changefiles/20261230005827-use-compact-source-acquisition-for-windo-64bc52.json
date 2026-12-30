@@ -1,0 +1,13 @@
+{
+  "comment": "Use compact source acquisition for Windows fresh-source recovery",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

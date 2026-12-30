@@ -818,7 +818,11 @@ def recover(request: Document, workspace: Path, report: Document) -> int:
         report["repository_policy"] = declaration
     report["repository"] = repository
     report["stage"] = "source-acquisition"
-    with acquire(selected, root=workspace / "acquisition", branch_repository=repository) as resolved:
+    # Recovery retains inputs under Manager's root, leaving less room for Git's Windows paths.
+    with acquire(
+        selected, root=workspace / "acquisition", branch_repository=repository,
+        compact=os.name == "nt",
+    ) as resolved:
         output = workspace / "selected"
         report["stage"] = "source-materialization"
         record = compose(
