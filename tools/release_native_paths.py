@@ -260,6 +260,33 @@ _CLI_PATH_ARGUMENTS = {
         "parser": {"--context", "--receipt", "--path", "--output-receipt"},
     },
 }
+_PARSER_CONSTRUCTORS = {
+    (_PRIMITIVE, "main"): {
+        "p": "argparse.ArgumentParser", "sub": "p.add_subparsers", "session_parser": "sub.add_parser",
+    },
+    (RUNTIME + "versioned_runtime_readiness.py", "main"): {"parser": "argparse.ArgumentParser"},
+    (_SOURCE, "main"): {"parser": "argparse.ArgumentParser"},
+    (_SOURCE, "add_runtime_cli_commands"): {
+        "redirects": "subparsers.add_parser", "context": "subparsers.add_parser",
+        "parser": "subparsers.add_parser",
+    },
+}
+
+
+def _parser_bindings(scope: ast.FunctionDef, expected: dict[str, str]) -> bool:
+    nodes = list(ast.walk(scope))
+    for name, constructor in expected.items():
+        writes = [
+            node for node in nodes if isinstance(node, ast.Name) and node.id == name
+            and not isinstance(node.ctx, ast.Load)
+        ]
+        if len(writes) != 1 or not any(
+            isinstance(node, ast.Assign) and node.targets == writes
+            and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == constructor
+            for node in nodes
+        ):
+            return False
+    return True
 
 
 def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: str) -> bool:
@@ -273,8 +300,12 @@ def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: st
         scope = parents.get(scope)
     if not isinstance(scope, ast.FunctionDef) or not isinstance(parents.get(scope), ast.Module):
         return False
-    receivers = _CLI_PATH_ARGUMENTS.get((path, scope.name), {})
-    return call.args[0].value in receivers.get(ast.unparse(call.func.value), set())
+    key = (path, scope.name)
+    receivers = _CLI_PATH_ARGUMENTS.get(key, {})
+    return (
+        call.args[0].value in receivers.get(ast.unparse(call.func.value), set())
+        and _parser_bindings(scope, _PARSER_CONSTRUCTORS[key])
+    )
 
 
 def plain_type_reference(node: ast.Name | ast.Attribute, parent: ast.AST | None) -> bool:
@@ -364,7 +395,10 @@ def native_namespace_allowed(
         module, separator, tail = base.partition(".")
         if module in _PLATFORM_PATHS:
             base = "os.path" + separator + tail
-        targets.add(".".join((base, *reversed(members))))
+        target = ".".join((base, *reversed(members)))
+        targets.add(target)
+        if target == "pathlib.os" or target.startswith("pathlib.os."):
+            targets.add(target.removeprefix("pathlib."))
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False
@@ -379,6 +413,9 @@ def native_namespace_allowed(
             and parent.value is node and isinstance(parent.ctx, ast.Load)
             and isinstance(parent.slice, ast.Name) and parent.slice.id == "__name__"
             and isinstance(use := parents.get(parent), ast.Call) and parent in use.args
+            and isinstance(use.func, ast.Attribute) and use.func.attr in {"schedule", "run_cli"}
+            and isinstance(use.func.value, ast.Call)
+            and ast.unparse(use.func.value) == "_runtime_component('versioned_runtime_cache')"
         )
     if any(target.startswith("os.path.") for target in owned):
         return (

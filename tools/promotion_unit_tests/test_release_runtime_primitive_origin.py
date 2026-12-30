@@ -65,6 +65,10 @@ def test_runtime_source_loader_docstring_does_not_pin_origin() -> None:
     (RUNTIME + "versioned_runtime.py", 'name + ".py"', '"/tmp/foreign.py"'),
     (RUNTIME + "versioned_runtime.py", "read_source.read_bytes()", "unqualified.read_bytes()"),
     (RUNTIME + "versioned_runtime.py", "def _runtime_component", "compile = None\n\n\ndef _runtime_component"),
+    (RUNTIME + "versioned_runtime.py", 'p = argparse.ArgumentParser(prog="versioned_runtime", description=__doc__)',
+     "p = FixtureParser()"),
+    (RUNTIME + "versioned_runtime.py", '\n_leases = _runtime_component("versioned_runtime_leases")',
+     '\nsetattr(sys.modules[__name__], "os", replacement)\n_leases = _runtime_component("versioned_runtime_leases")'),
     (RUNTIME + "versioned_runtime_construction.py", "source = Path(__file__).resolve().parent.parent /",
      'source = Path("/tmp") /'),
     (RUNTIME + "versioned_runtime_construction.py", "runtime: ModuleType | None = None) -> Any:",
@@ -177,6 +181,8 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "from sys import modules as module_table\nalias = module_table",
     "from pathlib import PurePath\nsetattr(PurePath, 'with_name', replacement)",
     "import pathlib\npath_class = pathlib.PureWindowsPath",
+    "import pathlib\nnative_os = pathlib.os",
+    "from pathlib import os as native_os\nnative_os.path.abspath = replacement",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
