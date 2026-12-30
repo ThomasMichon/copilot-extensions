@@ -1,0 +1,9 @@
+{
+  "comment": "Report explicit installed selected vs live serving Bridge identity in status JSON/text and per-peer version/capability mismatches in fleet views (#16372)",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "minor"
+    }
+  ]
+}

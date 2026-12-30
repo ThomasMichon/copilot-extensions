@@ -85,9 +85,23 @@ def test_status_and_service_status_warn_on_older_daemon_version(
     assert "PID:  1234" in svc_out
 
 
-def test_status_stays_clean_when_versions_match_and_json_stays_raw(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+def _make_usable_slot(root: Path, logical_version: str) -> None:
+    import os
+
+    rel_py = Path("Scripts", "python.exe") if os.name == "nt" else Path("bin", "python")
+    slot = root / "versions" / logical_version
+    (slot / ".venv" / rel_py).parent.mkdir(parents=True, exist_ok=True)
+    (slot / ".venv" / rel_py).touch()
+    (slot / ".install-complete.json").write_text(
+        json.dumps({"version": logical_version}), encoding="utf-8",
+    )
+
+
+def test_status_stays_clean_when_versions_match_and_json_includes_serving_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from agent_bridge.install_paths import INSTALL_DIR_ENV
+
     health_payload: dict[str, Any] = {
         "service": "agent-bridge",
         "version": "0.9.600-dev1",
@@ -102,18 +116,28 @@ def test_status_stays_clean_when_versions_match_and_json_stays_raw(
         def health(self) -> dict[str, Any]:
             return dict(health_payload)
 
+    _make_usable_slot(tmp_path, "0.9.600.dev1")
+    (tmp_path / "current-version").write_text("0.9.600.dev1", encoding="utf-8")
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(agent_bridge, "__version__", "0.9.600.dev1")
     monkeypatch.setattr(m, "_get_client", lambda **_kw: _FakeClient())
     monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
 
     m._cmd_status(_status_args())
     out = capsys.readouterr().out
-    assert out == "[OK] agent-bridge is running -- agent-bridge (http://127.0.0.1:54321)\n"
+    assert out.startswith("[OK] agent-bridge is running -- agent-bridge (http://127.0.0.1:54321)\n")
+    assert "Serving:  0.9.600-dev1 (unqualified) | Selected: 0.9.600.dev1 (unqualified) [match]\n" in out
+    assert "[WARN]" not in out
 
-    # Even when skewed, `--json` preserves the raw `/health` schema.
+    # `--json` preserves every original `/health` field and adds `serving_identity`.
     health_payload["version"] = "0.9.59-dev1"
     m._cmd_status(_status_args(as_json=True))
-    assert json.loads(capsys.readouterr().out) == health_payload
+    doc = json.loads(capsys.readouterr().out)
+    identity = doc.pop("serving_identity")
+    assert doc == health_payload
+    assert identity["verdict"] == "mismatch"
+    assert identity["serving"]["version"] == "0.9.59-dev1"
+    assert identity["selected"]["version"] == "0.9.600.dev1"
 
 
 def test_status_skew_remediation_adapts_for_forwarded_newer_and_selected_slot(
@@ -143,6 +167,7 @@ def test_status_skew_remediation_adapts_for_forwarded_newer_and_selected_slot(
     assert newer_warn is not None
     assert "Update the agent-bridge client" in newer_warn
 
+    _make_usable_slot(tmp_path, "0.9.650.dev1")
     (tmp_path / "current-version").write_text("0.9.650.dev1", encoding="utf-8")
     slot_warn = format_status_skew_warning(
         {
@@ -157,7 +182,23 @@ def test_status_skew_remediation_adapts_for_forwarded_newer_and_selected_slot(
     )
     assert slot_warn is not None
     assert "selected runtime slot is 0.9.650.dev1" in slot_warn
-    assert "agent-bridge service restart" in slot_warn
+    # Executing CLI is still 0.9.600.dev1 (not the selected 0.9.650.dev1), so
+    # remediation directs to the installation owner rather than relaunching 0.9.600.dev1.
+    assert "worktree-manager update" in slot_warn
+
+    verified_cli_slot_warn = format_status_skew_warning(
+        {
+            "version": "0.9.600.dev1",
+            "protocol_version": HTTP_PROTOCOL_VERSION,
+            "min_protocol_version": HTTP_PROTOCOL_MIN_SUPPORTED,
+        },
+        base="http://127.0.0.1:54321",
+        forwarded=False,
+        client_version="0.9.650.dev1",
+        install_root=tmp_path,
+    )
+    assert verified_cli_slot_warn is not None
+    assert "agent-bridge service restart" in verified_cli_slot_warn
 
 
 def test_http_426_capability_and_protocol_errors_include_restart_remediation(
