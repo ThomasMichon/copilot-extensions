@@ -148,29 +148,27 @@ def _source_files(
 ) -> tuple[Path, ...]:
     files: set[Path] = set()
 
-    def scan_error(error: OSError) -> None:
-        raise error
+    def _walk(native_dir: str, logical_dir: Path) -> None:
+        with os.scandir(native_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                path = logical_dir / name
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
+                        if not include_generated or name not in {"build", "dist", "node_modules"}:
+                            continue
+                    _walk(entry.path, path)
+                elif stat.S_ISREG(mode):
+                    if not name.endswith((".pyc", ".pyo")):
+                        files.add(path)
+                else:
+                    raise ValueError(f"Runtime input entry is not ordinary: {path}")
+        if on_progress is not None:
+            on_progress()
 
     for root in roots:
-        native_root = Path(_native_retained_path(root))
-        for directory, children, names in os.walk(native_root, onerror=scan_error, followlinks=False):
-            parent = root / Path(directory).relative_to(native_root)
-            for name in list(children):
-                path = parent / name
-                mode = Path(_native_retained_path(path)).lstat().st_mode
-                if not stat.S_ISDIR(mode):
-                    raise ValueError(f"Runtime input directory is not ordinary: {path}")
-                if name in _GENERATED_DIRECTORIES or name.endswith((".egg-info", ".dist-info")):
-                    if not include_generated or name not in {"build", "dist", "node_modules"}:
-                        children.remove(name)
-            for name in names:
-                path = parent / name
-                if not stat.S_ISREG(Path(_native_retained_path(path)).lstat().st_mode):
-                    raise ValueError(f"Runtime input file is not ordinary: {path}")
-                if not name.endswith((".pyc", ".pyo")):
-                    files.add(path)
-            if on_progress is not None:
-                on_progress()
+        _walk(_native_retained_path(root), root)
     return tuple(sorted(files))
 
 
@@ -228,7 +226,7 @@ def freeze_inputs(
     before_stats = _sig_c(files, native_path=_native_retained_path, check_time=check_time, on_progress=on_progress) if closed_wheel_source else {}
     Path(_native_retained_path(destination)).mkdir(parents=True, exist_ok=False)
     try:
-        buffer_limit = 32 * 1024 * 1024
+        buffer_limit = 96 * 1024 * 1024
         spool_dir = _native_retained_path(destination.parent)
         with tempfile.SpooledTemporaryFile(max_size=buffer_limit, dir=spool_dir) as buffer:
             offsets: dict[Path, tuple[int, int]] = {}

@@ -51,7 +51,7 @@ set "_CACHE_APP_ROOT="
 if defined _PYCACHE set "PYTHONPYCACHEPREFIX=%_PYCACHE%"
 set "_PYCACHE="
 set "_COMPILE_ARG="
-if "%SLOT:~219,1%"=="" set "_COMPILE_ARG=--compile-bytecode"
+if "%SLOT:~219,1%"=="" if not exist "%SLOT%\.venv\pyvenv.cfg" set "_COMPILE_ARG=--compile-bytecode"
 if exist "%SLOT%\uv.lock" goto source_lock_ready
 uv lock --managed-python --project "%SLOT%"
 if errorlevel 1 exit /b %errorlevel%

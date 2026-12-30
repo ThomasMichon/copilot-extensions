@@ -707,9 +707,15 @@ def prepare_applications(
             raise ProfileError("prepared application differs from the selected source")
         snapshots[component] = str(path)
         print(f"[prepare] ({index}/{len(components)}) {component}: ready", file=sys.stderr, flush=True)
+    import inspect
+    use_ro = "read_only" in inspect.signature(source_inputs.project_inputs).parameters
     for component, snapshot_path in snapshots.items():
         prepared_snapshot = Path(snapshot_path)
-        with source_inputs.project_inputs(prepared_snapshot, component, deadline=deadline) as (selected, inputs):
+        cm = (
+            source_inputs.project_inputs(prepared_snapshot, component, deadline=deadline, read_only=True)
+            if use_ro else source_inputs.project_inputs(prepared_snapshot, component, deadline=deadline)
+        )
+        with cm as (selected, inputs):
             _verify_application(prepared_snapshot, component, record, selected, inputs)
             inputs.verify()
     verify_record()
@@ -778,7 +784,7 @@ def reuse_applications(
         with _reuse_configuration(uv, deadline=deadline) as (transaction, projections):
             for component, path in expected.items():
                 prepared = Path(path)
-                with source_inputs.project_inputs(prepared, component, deadline=deadline) as (observed, inputs):
+                with source_inputs.project_inputs(prepared, component, deadline=deadline, read_only=True) as (observed, inputs):
                     if observed.identity != identities[
                         "standalone:" + component if component in COMPONENTS else component
                     ] or observed.project["artifact"] != old_record["projects"][observed.project_key]["artifact"]:

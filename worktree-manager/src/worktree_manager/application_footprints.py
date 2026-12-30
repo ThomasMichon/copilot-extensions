@@ -601,10 +601,14 @@ def install(
 
                 return invoke
 
-            run_phase(
-                applications, "stage" if staging else "activate", prepare,
-                streamed_streams=_relayed_streams(live_fds, windows_retained=(os.name == "nt")),
-            )
+            phase_name = "stage" if staging else "activate"
+            from .runtime_source_prepare import _preparation_heartbeat
+
+            with _preparation_heartbeat(f"footprint-{phase_name}"):
+                run_phase(
+                    applications, phase_name, prepare,
+                    streamed_streams=_relayed_streams(live_fds, windows_retained=(os.name == "nt")),
+                )
 
 
 def _relayed_streams(live_fds: Mapping[str, int], *, windows_retained: bool) -> tuple[str, ...]:

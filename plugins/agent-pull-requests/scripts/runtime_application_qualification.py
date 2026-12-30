@@ -16,43 +16,32 @@ if TYPE_CHECKING:
 def _materialize_interpreter(_installer: ModuleType, slot: Path) -> None:
     if sys.platform == "win32":
         return
-    environment = slot / ".venv"
-    directory = environment / "bin"
+    environment, directory = slot / ".venv", slot / ".venv" / "bin"
     if environment.is_symlink() or directory.is_symlink():
         raise RuntimeError("application interpreter directory must not be indirect")
-    aliases = (
-        "python",
-        f"python{_installer.sys.version_info.major}",
-        f"python{_installer.sys.version_info.major}.{_installer.sys.version_info.minor}",
-    )
+    v = _installer.sys.version_info
+    aliases = ("python", f"python{v.major}", f"python{v.major}.{v.minor}")
     links = [directory / name for name in aliases if (directory / name).is_symlink()]
     if not links:
         return
     import fcntl
 
     descriptor = _installer.os.open(
-        directory,
-        _installer.os.O_RDONLY | _installer.os.O_DIRECTORY | _installer.os.O_NOFOLLOW,
+        directory, _installer.os.O_RDONLY | _installer.os.O_DIRECTORY | _installer.os.O_NOFOLLOW,
     )
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError(
-                "application interpreter preparation is already in progress"
-            ) from error
-        links = [
-            directory / name for name in aliases if (directory / name).is_symlink()
-        ]
+            raise RuntimeError("application interpreter preparation is already in progress") from error
+        links = [directory / name for name in aliases if (directory / name).is_symlink()]
         if not links:
             return
         if (slot / ".install-complete.json").exists():
             raise RuntimeError("completed application contains a linked interpreter")
         source = Path(_installer.sys.executable).resolve(strict=True)
-        if any((not path.resolve(strict=True).samefile(source) for path in links)):
-            raise RuntimeError(
-                "application interpreter link differs from its running interpreter"
-            )
+        if any(not path.resolve(strict=True).samefile(source) for path in links):
+            raise RuntimeError("application interpreter link differs from its running interpreter")
         content = _installer._read(source, limit=128 << 20)
         if content is None:
             raise RuntimeError("application running interpreter is unavailable")
@@ -66,50 +55,34 @@ def _application(_installer: ModuleType, slot: Path) -> dict[str, Any]:
     raw = _installer._read(slot / "application.json", limit=4 << 20)
     if raw is None:
         raise RuntimeError("the copied application has no install declaration")
-    return cast(
-        dict[str, Any], _installer._validate_application(_installer.json.loads(raw))
-    )
+    return cast(dict[str, Any], _installer._validate_application(_installer.json.loads(raw)))
 
 
-def callback_timeouts(
-    _installer: ModuleType, record: dict[str, Any]
-) -> dict[str, float]:
+def callback_timeouts(_installer: ModuleType, record: dict[str, Any]) -> dict[str, float]:
     """Read finite per-phase process budgets without changing legacy defaults."""
     declared = record.get("callback_timeout_seconds", {})
     if (
-        not isinstance(declared, dict)
-        or set(declared) - {"setup", "start"}
+        not isinstance(declared, dict) or set(declared) - {"setup", "start"}
         or any(
-            (
-                type(value) not in (int, float)
-                or not 0 < value <= 3600
-                or (not _installer.math.isfinite(value))
-                for value in declared.values()
-            )
+            type(v) not in (int, float) or not 0 < v <= 3600 or not _installer.math.isfinite(v)
+            for v in declared.values()
         )
     ):
-        raise ValueError(
-            "application callback timeouts must be finite seconds in (0, 3600]"
-        )
+        raise ValueError("application callback timeouts must be finite seconds in (0, 3600]")
     return {"setup": 180, "start": 180, **declared}
 
 
-def application_install_timeout(
-    _installer: ModuleType, record: dict[str, Any]
-) -> float:
+def application_install_timeout(_installer: ModuleType, record: dict[str, Any]) -> float:
     """Leave publication/qualification room outside explicitly budgeted callbacks."""
     budgets = _installer.callback_timeouts(record)
     if "callback_timeout_seconds" not in record:
         return 180
     return cast(
         float,
-        _installer._QUALIFICATION_TIMEOUT
-        + _installer._PUBLICATION_ALLOWANCE
-        + sum((
-            budgets[phase] for phase in budgets
-            if record.get(phase)
-            or (phase == "start" and record.get("name") == "worktree-manager")
-        )),
+        _installer._QUALIFICATION_TIMEOUT + _installer._PUBLICATION_ALLOWANCE + sum(
+            budgets[p] for p in budgets
+            if record.get(p) or (p == "start" and record.get("name") == "worktree-manager")
+        ),
     )
 
 
@@ -135,22 +108,13 @@ def _validate_application(_installer: ModuleType, record: dict[str, Any]) -> dic
             record["module"],
         )
         or any(
-            (
-                not isinstance(record[key], list)
-                or any(
-                    (
-                        not isinstance(argument, str) or "\x00" in argument
-                        for argument in record[key]
-                    )
-                )
-                for key in ("setup", "start")
-            )
+            not isinstance(record[k], list) or any(not isinstance(a, str) or "\x00" in a for a in record[k])
+            for k in ("setup", "start")
         )
-        or (not isinstance(record["commands"], list))
-        or (not record["commands"])
-        or any((not isinstance(name, str) for name in record["commands"]))
-        or (len(set(record["commands"])) != len(record["commands"]))
-        or (record["name"] not in record["commands"])
+        or not isinstance(record["commands"], list) or not record["commands"]
+        or any(not isinstance(n, str) for n in record["commands"])
+        or len(set(record["commands"])) != len(record["commands"])
+        or record["name"] not in record["commands"]
     ):
         raise ValueError("invalid application command declaration")
     return record
@@ -161,40 +125,24 @@ def removal_callback(_installer: ModuleType, value: Any) -> str:
     if (
         not isinstance(value, str)
         or _installer.re.fullmatch(
-            "[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*:[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*",
-            value,
-        )
-        is None
+            "[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*:[A-Za-z_]\\w*(?:\\.[A-Za-z_]\\w*)*", value,
+        ) is None
     ):
-        raise ValueError(
-            "application removal callback must be an explicit Python entry point"
-        )
+        raise ValueError("application removal callback must be an explicit Python entry point")
     return value
 
 
 def _construction_metadata(
-    _installer: ModuleType,
-    record: dict[str, Any],
-    runtime: ModuleType,
-    engine: ModuleType,
-    deadline: float,
+    _installer: ModuleType, record: dict[str, Any], runtime: ModuleType, engine: ModuleType, deadline: float,
 ) -> SimpleNamespace:
     """Validate claimed Source/profile facts without reading or qualifying a slot."""
     inputs = record["construction"]
     fields = {
-        "identity",
-        "runtime_version",
-        "payload_hash",
-        "source_hash",
-        "wheel_inputs",
-        "extras",
-        "local_packages",
-        "excluded_packages",
+        "identity", "runtime_version", "payload_hash", "source_hash",
+        "wheel_inputs", "extras", "local_packages", "excluded_packages",
     }
     if not isinstance(inputs, dict) or set(inputs) != fields:
-        raise ValueError(
-            "regular install requires the actual Source/profile construction inputs"
-        )
+        raise ValueError("regular install requires the actual Source/profile construction inputs")
     if not isinstance(inputs["identity"], dict):
         raise ValueError("application construction identity must be an object")
     source = inputs["identity"].get("runtime_source")
@@ -204,36 +152,20 @@ def _construction_metadata(
     if (
         inputs["identity"].get("runtime_version") != source["runtime_version"]
         or any(
-            (
-                not isinstance(inputs[key], str)
-                or _installer.re.fullmatch("[0-9a-f]{64}", inputs[key]) is None
-                for key in ("source_hash", "payload_hash")
-            )
+            not isinstance(inputs[k], str) or _installer.re.fullmatch("[0-9a-f]{64}", inputs[k]) is None
+            for k in ("source_hash", "payload_hash")
         )
         or any(
-            (
-                not isinstance(inputs[key], list)
-                or any(
-                    (
-                        not isinstance(name, str)
-                        or _installer.re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", name)
-                        is None
-                        for name in inputs[key]
-                    )
-                )
-                or len(set(inputs[key])) != len(inputs[key])
-                for key in ("extras", "local_packages", "excluded_packages")
-            )
+            not isinstance(inputs[k], list)
+            or any(not isinstance(n, str) or _installer.re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", n) is None for n in inputs[k])
+            or len(set(inputs[k])) != len(inputs[k])
+            for k in ("extras", "local_packages", "excluded_packages")
         )
     ):
-        raise ValueError(
-            "application construction inputs differ from their Source identity"
-        )
+        raise ValueError("application construction inputs differ from their Source identity")
     wheels = engine.WheelReuseInputs(
         inputs["runtime_version"],
-        _installer.json.dumps(
-            inputs["wheel_inputs"], sort_keys=True, separators=(",", ":")
-        ),
+        _installer.json.dumps(inputs["wheel_inputs"], sort_keys=True, separators=(",", ":")),
         deadline,
     )
     wheels.verify()
@@ -241,78 +173,54 @@ def _construction_metadata(
     generation = source["runtime_version"] + ".profile." + receipt["lock_id"][7:23]
     if (
         inputs["runtime_version"] != generation
-        or engine._wheel_construction_hash(inputs["source_hash"], wheels)
-        != inputs["payload_hash"]
-        or receipt["binding"].get("release")
-        != {
+        or engine._wheel_construction_hash(inputs["source_hash"], wheels) != inputs["payload_hash"]
+        or receipt["binding"].get("release") != {
             "identity": "source:" + source["source_commit"],
             "sha256": "sha256:" + source["assembly_hash"],
         }
-        or (receipt["binding"].get("component") != source["plugin"])
-        or (not set(inputs["local_packages"]) <= receipt["distributions"].keys())
+        or receipt["binding"].get("component") != source["plugin"]
+        or not set(inputs["local_packages"]) <= receipt["distributions"].keys()
         or set(inputs["excluded_packages"]) & receipt["distributions"].keys()
     ):
-        raise ValueError(
-            "application Source/profile construction metadata is inconsistent"
-        )
+        raise ValueError("application Source/profile construction metadata is inconsistent")
     return SimpleNamespace(
         inputs=inputs, identity=identity, source=source, wheels=wheels, receipt=receipt
     )
 
 
 def _construction_inputs(
-    _installer: ModuleType,
-    slot: Path,
-    record: dict[str, Any],
-    runtime: ModuleType,
-    engine: ModuleType,
-    deadline: float,
+    _installer: ModuleType, slot: Path, record: dict[str, Any],
+    runtime: ModuleType, engine: ModuleType, deadline: float,
 ) -> SimpleNamespace:
     association = _installer._construction_metadata(record, runtime, engine, deadline)
-    inputs, source = (association.inputs, association.source)
+    inputs, source = association.inputs, association.source
     wheels = _installer.replace(association.wheels, generation=slot.name)
     receipt = association.receipt
     source_bytes = _installer._read(slot / "runtime-source.json")
     declaration = _installer._read(slot / "application.json", limit=4 << 20)
     if (
-        source_bytes is None
-        or _installer.json.loads(source_bytes) != source
-        or declaration is None
-        or (_installer.json.loads(declaration) != record)
-        or (
-            _installer.re.fullmatch(
-                _installer.re.escape(inputs["runtime_version"])
-                + "(?:[.+]repair\\.[0-9a-f]{32})?",
-                slot.name,
-            )
-            is None
-        )
+        source_bytes is None or _installer.json.loads(source_bytes) != source
+        or declaration is None or _installer.json.loads(declaration) != record
+        or _installer.re.fullmatch(
+            _installer.re.escape(inputs["runtime_version"]) + "(?:[.+]repair\\.[0-9a-f]{32})?",
+            slot.name,
+        ) is None
     ):
-        raise ValueError(
-            "application construction inputs differ from their Source identity"
-        )
+        raise ValueError("application construction inputs differ from their Source identity")
     origins = {
         name: engine._file_uri(slot / "wheels" / filename)
         for name, _version, filename, _digest in wheels.distributions
     }
     proof = {
-        "schema": "installer-engine.frozen-input-origins",
-        "version": 2,
-        "packages": origins,
-        "wheel_inputs": receipt,
+        "schema": "installer-engine.frozen-input-origins", "version": 2,
+        "packages": origins, "wheel_inputs": receipt,
         "local_packages": inputs["local_packages"],
         **({"extras": inputs["extras"]} if inputs["extras"] else {}),
     }
     return SimpleNamespace(
-        inputs=inputs,
-        identity=association.identity,
-        source=source,
-        source_bytes=source_bytes,
-        declaration=declaration,
-        wheels=wheels,
-        receipt=receipt,
-        origins=origins,
-        proof=proof,
+        inputs=inputs, identity=association.identity, source=source,
+        source_bytes=source_bytes, declaration=declaration, wheels=wheels,
+        receipt=receipt, origins=origins, proof=proof,
     )
 
 
@@ -322,120 +230,85 @@ def _unchanged_application(
     proof = _installer._read(slot / ".runtime-input-origins.json", limit=4 << 20)
     if (
         _installer._read(slot / "runtime-source.json") != association.source_bytes
-        or _installer._read(slot / "application.json", limit=4 << 20)
-        != association.declaration
-        or proof is None
-        or (_installer.json.loads(proof) != association.proof)
+        or _installer._read(slot / "application.json", limit=4 << 20) != association.declaration
+        or proof is None or _installer.json.loads(proof) != association.proof
     ):
         raise RuntimeError("application construction inputs changed before publication")
     engine.verify_application_wheels(association.wheels, slot)
 
 
 def _inspect_application_wheels(
-    _installer: ModuleType,
-    slot: Path,
-    association: SimpleNamespace,
-    engine: ModuleType,
-    deadline: float,
+    _installer: ModuleType, slot: Path, association: SimpleNamespace, engine: ModuleType, deadline: float,
 ) -> None:
-    from installer_wheel_inputs import WheelLimits, inspect_archive
+    from installer_wheel_inputs import WheelLimits, _inspect_row_list, inspect_archive
 
-    wheels, receipt = (association.wheels, association.receipt)
+    wheels, receipt = association.wheels, association.receipt
     engine.verify_application_wheels(wheels, slot)
     rows = receipt["binding"].get("wheels")
     if (
-        not isinstance(rows, list)
-        or len(rows) != len(wheels.distributions)
+        not isinstance(rows, list) or len(rows) != len(wheels.distributions)
         or {row["name"] for row in rows} != receipt["distributions"].keys()
     ):
         raise ValueError("application profile does not cover its complete wheel set")
     limits = WheelLimits(
-        max_archive_bytes=128 << 20,
-        max_expanded_bytes=1 << 30,
-        max_member_bytes=512 << 20,
-        max_metadata_bytes=16 << 20,
-        max_members=100000,
-        max_tags=10000,
-        max_metadata_member_bytes=4 << 20,
+        max_archive_bytes=128 << 20, max_expanded_bytes=1 << 30, max_member_bytes=512 << 20,
+        max_metadata_bytes=16 << 20, max_members=100000, max_tags=10000, max_metadata_member_bytes=4 << 20,
     )
-    expanded = 0
-    for row in rows:
+
+    def _inspect_row(row: dict[str, Any]) -> Any:
         with engine._open(slot / "wheels" / row["filename"]) as archive:
-            facts = inspect_archive(archive, limits=limits, deadline=deadline)
-        expanded += facts.unpacked_size
-        if (
-            expanded > limits.max_expanded_bytes
-            or _installer.re.sub("[-_.]+", "-", facts.name).lower() != row["name"]
-            or any(
-                (
-                    row[key] != receipt["distributions"][row["name"]][key]
-                    for key in ("version", "filename", "sha256")
-                )
-            )
-            or (facts.version != row["version"])
-            or (facts.requires_python != row["requires_python"])
-            or (list(facts.requires_dist) != row["requires_dist"])
-            or (list(facts.provides_extras) != row["provides_extras"])
-        ):
-            raise ValueError(
-                "application wheel metadata differs from its Source/profile"
-            )
+            return inspect_archive(archive, limits=limits, deadline=deadline)
+
+    from contextlib import closing
+
+    expanded = 0
+    with closing(_inspect_row_list(rows, _inspect_row)) as inspected:
+        for row, facts in inspected:
+            expanded += facts.unpacked_size
+            if (
+                expanded > limits.max_expanded_bytes
+                or _installer.re.sub("[-_.]+", "-", facts.name).lower() != row["name"]
+                or any(row[k] != receipt["distributions"][row["name"]][k] for k in ("version", "filename", "sha256"))
+                or facts.version != row["version"] or facts.requires_python != row["requires_python"]
+                or list(facts.requires_dist) != row["requires_dist"]
+                or list(facts.provides_extras) != row["provides_extras"]
+            ):
+                raise ValueError("application wheel metadata differs from its Source/profile")
 
 
 def qualify_installed_application(
-    _installer: ModuleType,
-    slot: Path,
-    *,
-    component: str,
-    command: str,
-    entry_point: str,
-    deadline: float | None = None,
+    _installer: ModuleType, slot: Path, *, component: str, command: str,
+    entry_point: str, deadline: float | None = None,
 ) -> InstalledApplicationSource:
-    """Read selected completed Source/profile evidence without lifecycle effects.
-
-    Use the existing isolated, no-bytecode startup context. This neither imports
-    application code nor replaces installed health, root or provider admission.
-    """
+    """Read selected completed Source/profile evidence without lifecycle effects."""
     if not _installer.sys.flags.isolated:
-        raise ValueError(
-            "application Source reading requires isolated no-bytecode Python"
-        )
+        raise ValueError("application Source reading requires isolated no-bytecode Python")
     if not slot.is_absolute():
-        raise ValueError(
-            "application Source reading requires an absolute physical slot"
-        )
+        raise ValueError("application Source reading requires an absolute physical slot")
     slot = slot.resolve(strict=True)
     root = slot.parent.parent
     if slot.parent.name != "versions" or slot.name == "dev":
         raise ValueError("application Source reading requires a numbered version slot")
     if not _installer.sys.dont_write_bytecode:
-        prefix = _installer.sys.pycache_prefix
-        expected_cache = root / "cache" / "python" / slot.name
+        prefix, expected_cache = _installer.sys.pycache_prefix, root / "cache" / "python" / slot.name
 
         def _plain_prefix(value: str) -> str:
             if value.startswith("\\\\?\\UNC\\"):
                 return "\\\\" + value[8:]
-            if value.startswith("\\\\?\\"):
-                return value[4:]
-            return value
+            return value[4:] if value.startswith("\\\\?\\") else value
 
+        norm = _installer.os.path
         if (
-            not prefix
-            or not Path(prefix).is_absolute()
-            or _installer.os.path.normcase(_installer.os.path.normpath(_plain_prefix(prefix)))
-            != _installer.os.path.normcase(
-                _installer.os.path.normpath(_plain_prefix(str(expected_cache)))
-            )
+            not prefix or not Path(prefix).is_absolute()
+            or norm.normcase(norm.normpath(_plain_prefix(prefix)))
+            != norm.normcase(norm.normpath(_plain_prefix(str(expected_cache))))
         ):
-            raise ValueError(
-                "application Source reading requires isolated no-bytecode Python"
-            )
+            raise ValueError("application Source reading requires isolated no-bytecode Python")
     for directory in (root, slot.parent, slot, slot / ".venv"):
         state = directory.lstat()
         if (
             not _installer.stat.S_ISDIR(state.st_mode)
-            or directory.is_symlink()
-            or getattr(state, "st_file_attributes", 0) & 1024
+            or directory.is_symlink() or getattr(state, "st_file_attributes", 0) & 1024
         ):
             raise ValueError("application Source slot must be an ordinary directory")
     record = _installer._application(slot)
@@ -445,53 +318,31 @@ def qualify_installed_application(
     python = runtime.slot_python(root, slot.name)
 
     def normalized(path: Path | str) -> str:
-        return cast(
-            str,
-            _installer.os.path.normcase(
-                runtime._normalize_windows_extended_path(
-                    _installer.os.path.abspath(path)
-                ),
-            ),
-        )
+        return cast(str, _installer.os.path.normcase(
+            runtime._normalize_windows_extended_path(_installer.os.path.abspath(path)),
+        ))
 
     if (
-        python is None
-        or normalized(_installer.sys.executable) != normalized(python)
-        or (not Path(_installer.sys.prefix).samefile(slot / ".venv"))
+        python is None or normalized(_installer.sys.executable) != normalized(python)
+        or not Path(_installer.sys.prefix).samefile(slot / ".venv")
     ):
-        raise ValueError(
-            "application Source interpreter differs from the physical slot"
-        )
+        raise ValueError("application Source interpreter differs from the physical slot")
     deadline = deadline if deadline is not None else _installer.time.monotonic() + 600
-    association = _installer._construction_inputs(
-        slot, record, runtime, engine, deadline
-    )
+    association = _installer._construction_inputs(slot, record, runtime, engine, deadline)
     if association.identity.plugin != component:
-        raise ValueError(
-            "application Source component differs from the expected component"
-        )
+        raise ValueError("application Source component differs from the expected component")
     selected = (slot.name + "\n").encode("utf-8")
-    if _installer._read(
-        root / "current-version"
-    ) != selected or not runtime.is_complete(
-        root, slot.name, expect_hash=association.inputs["payload_hash"]
-    ):
+    p_hash = association.inputs["payload_hash"]
+    if _installer._read(root / "current-version") != selected or not runtime.is_complete(root, slot.name, expect_hash=p_hash):
         raise ValueError("application Source slot is not selected and complete")
     _installer._inspect_application_wheels(slot, association, engine, deadline)
     runtime.require_immutable_environment(slot)
     _installer._unchanged_application(slot, association, engine)
-    if _installer._read(
-        root / "current-version"
-    ) != selected or not runtime.is_complete(
-        root, slot.name, expect_hash=association.inputs["payload_hash"]
-    ):
+    if _installer._read(root / "current-version") != selected or not runtime.is_complete(root, slot.name, expect_hash=p_hash):
         raise RuntimeError("application Source selection changed while reading")
     return cast(
         "InstalledApplicationSource",
-        _installer.InstalledApplicationSource(
-            slot,
-            root,
-            python,
+        _installer.InstalledApplicationSource(slot, root, python,
             association.identity,
             association.inputs["payload_hash"],
             association.receipt["lock_id"],
@@ -501,158 +352,86 @@ def qualify_installed_application(
 
 @contextmanager
 def _qualified(
-    _installer: ModuleType,
-    slot: Path,
-    record: dict[str, Any],
-    *,
-    verify_on_exit: bool = True,
+    _installer: ModuleType, slot: Path, record: dict[str, Any], *, verify_on_exit: bool = True,
 ) -> Iterator[tuple[ModuleType, Callable[[], None]]]:
     runtime_path = slot / "runtime"
     runtime, engine = _installer._resources(slot)
     started = _installer.time.monotonic()
     deadline = started + _installer._QUALIFICATION_TIMEOUT
-    association = _installer._construction_inputs(
-        slot, record, runtime, engine, deadline
-    )
-    inputs, source = (association.inputs, association.source)
-    wheels, origins, proof = (
-        association.wheels,
-        association.origins,
-        association.proof,
-    )
+    association = _installer._construction_inputs(slot, record, runtime, engine, deadline)
+    inputs, source = association.inputs, association.source
+    wheels, origins, proof = association.wheels, association.origins, association.proof
 
     def unchanged() -> None:
         _installer._unchanged_application(slot, association, engine)
 
     def run(argv: list[str]) -> subprocess.CompletedProcess[str]:
         command = list(argv)
-        executable = command[0]
-        cwd: Path | str = slot
+        executable, cwd = command[0], cast(Path | str, slot)
         if _installer.os.name == "nt":
             # CreateProcess rejects long cwd values, including extended paths.
-            # Enter the physical slot inside the same isolated interpreter.
             code = command.index("-c") + 1
-            command[code] = (
-                f"import os; os.chdir({engine._native_retained_path(slot)!r})\n"
-                + command[code]
-            )
-            executable, cwd = (engine._native_retained_path(executable), slot.anchor)
+            command[code] = f"import os; os.chdir({engine._native_retained_path(slot)!r})\n" + command[code]
+            executable, cwd = engine._native_retained_path(executable), slot.anchor
         result = _installer.subprocess.run(
-            command,
-            executable=executable,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            command, executable=executable, cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=max(0.1, min(180, deadline - _installer.time.monotonic())),
             creationflags=getattr(_installer.subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode:
             print(result.stderr, file=_installer.sys.stderr, end="")
             raise _installer.subprocess.CalledProcessError(
-                result.returncode, argv, output=result.stdout, stderr=result.stderr
+                result.returncode, argv, output=result.stdout, stderr=result.stderr,
             )
         return cast(subprocess.CompletedProcess[str], result)
 
     root = slot.parent.parent
     with _installer.ExitStack() as retention:
         with runtime.construction_lease(root, slot.name, timeout=180):
-            engine._refuse(
-                runtime.check_admission(
-                    root, slot.name, payload_hash=inputs["payload_hash"]
-                ),
-                slot.name,
-            )
-            complete = runtime.is_complete(
-                root, slot.name, expect_hash=inputs["payload_hash"]
-            )
+            engine._refuse(runtime.check_admission(root, slot.name, payload_hash=inputs["payload_hash"]), slot.name)
+            complete = runtime.is_complete(root, slot.name, expect_hash=inputs["payload_hash"])
             _installer._inspect_application_wheels(slot, association, engine, deadline)
             proof_path = slot / ".runtime-input-origins.json"
             previous = _installer._read(proof_path, limit=4 << 20)
-            if previous is None and (not complete):
-                _installer._write(
-                    proof_path,
-                    _installer.json.dumps(proof, indent=2).encode("utf-8") + b"\n",
-                )
+            if previous is None and not complete:
+                _installer._write(proof_path, _installer.json.dumps(proof, indent=2).encode("utf-8") + b"\n")
             elif previous is None or _installer.json.loads(previous) != proof:
-                raise RuntimeError(
-                    "application installed origins differ from its construction inputs"
-                )
+                raise RuntimeError("application installed origins differ from its construction inputs")
             bootstrap = slot / ".runtime-bootstrap"
             bootstrap.mkdir(exist_ok=True)
             for name in (
-                "runtime_launcher.py",
-                "versioned_runtime.py",
-                "versioned_runtime_leases.py",
-                "versioned_runtime_source.py",
-                "versioned_runtime_construction.py",
-                "versioned_runtime_identity.py",
-                "versioned_runtime_fingerprint.py",
-                "versioned_runtime_publication.py",
-                "versioned_runtime_cache.py",
+                "runtime_launcher.py", "versioned_runtime.py", "versioned_runtime_leases.py",
+                "versioned_runtime_source.py", "versioned_runtime_construction.py",
+                "versioned_runtime_identity.py", "versioned_runtime_fingerprint.py",
+                "versioned_runtime_publication.py", "versioned_runtime_cache.py",
                 "daemon_instance_runtime.pyz",
             ):
                 content = _installer._read(runtime_path / name, limit=1 << 20)
                 previous = _installer._read(bootstrap / name, limit=1 << 20)
                 if content is None or (previous is not None and previous != content):
-                    raise RuntimeError(
-                        "application retention bootstrap differs from its runtime"
-                    )
+                    raise RuntimeError("application retention bootstrap differs from its runtime")
                 if previous is None:
                     if complete:
-                        raise RuntimeError(
-                            "completed application is missing its retention bootstrap"
-                        )
+                        raise RuntimeError("completed application is missing its retention bootstrap")
                     _installer._write(bootstrap / name, content)
-            module = record["module"].partition(":")[0]
-            health_callable = None
+            module, health_callable = record["module"].partition(":")[0], None
             if source["plugin"] in {"worktree-manager", "agent-worktrees"}:
-                package = (
-                    "worktree_manager"
-                    if source["plugin"] == "worktree-manager"
-                    else "agent_worktrees"
-                )
-                module, health_callable = (
-                    package + ".runtime_candidate",
-                    "verify_runtime_candidate",
-                )
+                package = "worktree_manager" if source["plugin"] == "worktree-manager" else "agent_worktrees"
+                module, health_callable = package + ".runtime_candidate", "verify_runtime_candidate"
                 if not complete:
-                    run(
-                        [
-                            _installer.sys.executable,
-                            "-I",
-                            "-X",
-                            "utf8",
-                            "-B",
-                            "-c",
-                            f"from {module} import prepare_runtime_candidate; "
-                            + (
-                                "prepare_runtime_candidate({})"
-                                if package == "worktree_manager"
-                                else "prepare_runtime_candidate()"
-                            ),
-                        ]
-                    )
+                    call = "prepare_runtime_candidate({})" if package == "worktree_manager" else "prepare_runtime_candidate()"
+                    run([_installer.sys.executable, "-I", "-X", "utf8", "-B", "-c", f"from {module} import prepare_runtime_candidate; {call}"])
             engine.verify_installed_inputs(
-                slot,
-                Path(_installer.sys.executable),
-                module,
-                origins=origins,
-                extras=tuple(inputs["extras"]),
-                local_packages=tuple(inputs["local_packages"]),
-                excluded_packages=inputs["excluded_packages"],
-                wheel_inputs=wheels,
-                health_callable=health_callable,
-                run=run,
+                slot, Path(_installer.sys.executable), module, origins=origins,
+                extras=tuple(inputs["extras"]), local_packages=tuple(inputs["local_packages"]),
+                excluded_packages=inputs["excluded_packages"], wheel_inputs=wheels,
+                health_callable=health_callable, run=run,
             )
             unchanged()
             if not complete:
-                runtime._runtime_component(
-                    "versioned_runtime_publication"
-                ).prepare_retained_generation(slot)
-                artifacts = _installer._artifacts(slot)
-                artifacts.seal_inventory(
+                runtime._runtime_component("versioned_runtime_publication").prepare_retained_generation(slot)
+                _installer._artifacts(slot).seal_inventory(
                     slot,
                     {
                         "component": source["plugin"],
@@ -661,18 +440,13 @@ def _qualified(
                     },
                     deadline=deadline,
                 )
-                runtime.mark_complete(
-                    root, slot.name, payload_hash=inputs["payload_hash"]
-                )
+                runtime.mark_complete(root, slot.name, payload_hash=inputs["payload_hash"])
             retention.enter_context(
-                runtime.retention_lease(
-                    root, slot.name, payload_hash=inputs["payload_hash"], timeout=180
-                )
+                runtime.retention_lease(root, slot.name, payload_hash=inputs["payload_hash"], timeout=180)
             )
         if "callback_timeout_seconds" in record:
             association.wheels = _installer.replace(
-                association.wheels,
-                deadline=started + _installer.application_install_timeout(record),
+                association.wheels, deadline=started + _installer.application_install_timeout(record),
             )
         yield (runtime, unchanged)
         if verify_on_exit:
@@ -680,35 +454,20 @@ def _qualified(
 
 
 def publication_directory(
-    _installer: ModuleType, directory: Path, *, root: Path | None = None
+    _installer: ModuleType, directory: Path, *, root: Path | None = None,
 ) -> Path:
     """Validate an explicit publication selection without creating its ancestry."""
-    if (
-        not directory.is_absolute()
-        or ".." in directory.parts
-        or any((char in str(directory) for char in "\r\n\x00"))
-    ):
-        raise ValueError(
-            "application command directory must be an absolute ordinary path"
-        )
+    if not directory.is_absolute() or ".." in directory.parts or any(c in str(directory) for c in "\r\n\x00"):
+        raise ValueError("application command directory must be an absolute ordinary path")
     for parent in reversed((directory, *directory.parents)):
         try:
             info = parent.lstat()
         except FileNotFoundError:
             continue
-        if (
-            not _installer.stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 1024
-        ):
-            raise ValueError(
-                "application command directory must have ordinary directory ancestry"
-            )
-    if root is not None and directory.resolve().is_relative_to(
-        (root / "versions").resolve()
-    ):
-        raise ValueError(
-            "application command directory cannot overlap runtime version slots"
-        )
+        if not _installer.stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            raise ValueError("application command directory must have ordinary directory ancestry")
+    if root is not None and directory.resolve().is_relative_to((root / "versions").resolve()):
+        raise ValueError("application command directory cannot overlap runtime version slots")
     return directory
 
 

@@ -17,7 +17,7 @@ import stat
 import struct
 import time
 from types import MappingProxyType
-from typing import Any, BinaryIO, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Generator, Iterator, Mapping
 import zipfile
 import zlib
 
@@ -81,6 +81,35 @@ class InspectedWheel:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.facts, name)
+
+
+def _inspect_row_list(rows: list[Any], fn: Callable[[Any], Any]) -> Generator[tuple[Any, Any], None, None]:
+    if len(rows) <= 1:
+        for r in rows:
+            yield r, fn(r)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = min(4, len(rows))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    it = iter(rows)
+    queue: list[tuple[Any, Any]] = []
+    try:
+        for _ in range(workers):
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            queue.append((nxt, pool.submit(fn, nxt)))
+        while queue:
+            row, fut = queue.pop(0)
+            nxt = next(it, None)
+            if nxt is not None:
+                queue.append((nxt, pool.submit(fn, nxt)))
+            yield row, fut.result()
+    finally:
+        for _r, fut in queue:
+            fut.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _check_deadline(deadline: float) -> None:

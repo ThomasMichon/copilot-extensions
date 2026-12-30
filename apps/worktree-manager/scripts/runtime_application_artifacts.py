@@ -5,6 +5,7 @@ custody. These callbacks neither acquire that authority nor stop any process.
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import time
 from typing import Any
 
 from installer_dependency_config import native_retained_path
+from installer_wheel_inputs import _inspect_row_list
 
 INVENTORY = ".application-artifacts.json"
 _CONTROLS = (INVENTORY, ".install-complete.json", "install-success.json")
@@ -70,9 +72,10 @@ def _binding(binding: dict[str, str]) -> None:
         raise ValueError("application artifact Source/profile binding is invalid")
 
 
-def _state(path: Path, deadline: float) -> dict[str, Any]:
+def _state(path: Path, deadline: float, *, _parent_verified: bool = False) -> dict[str, Any]:
     _deadline(deadline)
-    _plain(path.parent)
+    if not _parent_verified:
+        _plain(path.parent)
     native = _native(path)
     before = native.lstat()
     indirect = stat.S_ISLNK(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400
@@ -119,28 +122,57 @@ def _state(path: Path, deadline: float) -> dict[str, Any]:
 
 def _tree(slot: Path, deadline: float, *, include_controls: bool = False) -> dict[str, Any]:
     entries: dict[str, Any] = {}
-    total = 0
+    pending: list[tuple[str, Path]] = []
+    _plain(slot)
+    slot_st = _native(slot).lstat()
+    dir_ids: dict[Path, tuple[int, int]] = {slot: (slot_st.st_dev, slot_st.st_ino)}
 
     def walk(directory: Path) -> None:
-        nonlocal total
-        _plain(directory)
         with os.scandir(_native(directory)) as children:
             for entry in children:
                 _deadline(deadline)
                 if directory == slot and entry.name in _CONTROLS and not include_controls:
                     continue
-                if len(entries) >= _MAX_ENTRIES:
+                if len(entries) + len(pending) >= _MAX_ENTRIES:
                     raise ValueError("application artifact inventory exceeds its entry bound")
                 path = directory / entry.name
-                value = _state(path, deadline)
-                entries[path.relative_to(slot).as_posix()] = value
-                total += value["size"]
-                if total > _MAX_TREE_BYTES:
-                    raise ValueError("application artifact inventory exceeds its byte bound")
-                if value["kind"] == "directory":
+                rel = path.relative_to(slot).as_posix()
+                if entry.is_dir(follow_symlinks=False):
+                    value = _state(path, deadline, _parent_verified=True)
+                    if value["kind"] != "directory":
+                        raise RuntimeError("application artifact changed type during inspection")
+                    entries[rel] = value
+                    dir_ids[path] = (value["device"], value["inode"])
                     walk(path)
+                else:
+                    pending.append((rel, path))
 
     walk(slot)
+    total = 0
+    rows = (
+        _inspect_row_list(pending, lambda it: _state(it[1], deadline, _parent_verified=True))
+        if len(pending) >= 16
+        else ((it, _state(it[1], deadline, _parent_verified=True)) for it in pending)
+    )
+    with closing(rows):
+        for (rel, _path), value in rows:
+            if value["kind"] == "directory":
+                raise RuntimeError("application artifact changed type during inspection")
+            entries[rel] = value
+            total += value["size"]
+            if total > _MAX_TREE_BYTES:
+                raise ValueError("application artifact inventory exceeds its byte bound")
+
+    _plain(slot)
+    for dpath, expected_id in dir_ids.items():
+        _deadline(deadline)
+        st = _native(dpath).lstat()
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or getattr(st, "st_file_attributes", 0) & 0x400
+            or (st.st_dev, st.st_ino) != expected_id
+        ):
+            raise RuntimeError("application artifact directory changed during inspection")
     return entries
 
 

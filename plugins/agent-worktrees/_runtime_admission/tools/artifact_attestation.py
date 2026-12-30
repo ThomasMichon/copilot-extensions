@@ -20,6 +20,7 @@ _ATTESTATION_TIMEOUT = 120
 _TRUST_FETCH_TIMEOUT = 20
 _TRUST_FETCH_BACKOFF = (1.0, 2.0)
 _TRUST_REFRESH_LOCK = threading.Lock()
+_WINDOWS_ATTESTATION_LOCK = threading.Lock()
 _TRUST_CACHE_ENV = ("GH_CONFIG_DIR", "XDG_CACHE_HOME", "HOME", "LOCALAPPDATA", "APPDATA", "USERPROFILE")
 _TrustRefresh = tuple[object, tuple[str | None, ...]]
 _last_trust_refresh: _TrustRefresh | None = None
@@ -40,6 +41,22 @@ _VERIFIER_INIT_ERRORS = {
 }
 
 
+def _run_win_serialized(
+    lock: threading.Lock, cmd: list[str], *, binary: bool, env: dict[str, str],
+    timeout: float, flags: int,
+) -> subprocess.CompletedProcess[Any]:
+    started = time.monotonic()
+    if not lock.acquire(timeout=max(0.0, timeout)):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    try:
+        rem = timeout - (time.monotonic() - started)
+        if rem <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=rem, creationflags=flags)
+    finally:
+        lock.release()
+
+
 def _gh(
     argv: list[str], *, verification: bool = False, binary: bool = False,
     timeout: float = _ATTESTATION_TIMEOUT,
@@ -49,11 +66,10 @@ def _gh(
     if verification and "ARTIFACT_VERIFY_TOKEN" in env:
         env["GH_TOKEN"] = env["ARTIFACT_VERIFY_TOKEN"]
     env.pop("ARTIFACT_VERIFY_TOKEN", None)
-    result: subprocess.CompletedProcess[Any] = subprocess.run(
-        ["gh", *argv], capture_output=True, text=not binary, env=env, timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
-    )
-    return result
+    cmd, flags = ["gh", *argv], getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt" and argv[:1] == ["attestation"]:
+        return _run_win_serialized(_WINDOWS_ATTESTATION_LOCK, cmd, binary=binary, env=env, timeout=timeout, flags=flags)
+    return subprocess.run(cmd, capture_output=True, text=not binary, env=env, timeout=timeout, creationflags=flags)
 
 
 def _check(result: subprocess.CompletedProcess[Any]) -> Any:
