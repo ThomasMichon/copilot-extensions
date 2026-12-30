@@ -27,6 +27,7 @@ SOURCE_PROFILE_V1 = f"{CATALOG_V1}+source.{'a' * 40}.{'1' * 16}.profile.{'c' * 1
 SOURCE_PROFILE_V1_SHA1 = f"{CATALOG_V1}+source.{'0' * 39}1.{'0' * 15}2.profile.{'d' * 16}"
 SOURCE_PROFILE_V1_SHA256 = f"{CATALOG_V1}+source.{'0' * 63}1.{'0' * 15}2.profile.{'d' * 16}"
 STANDALONE_PROFILE_V1 = f"{CATALOG_V1}.profile.{'e' * 16}"
+REPAIRED_STANDALONE_PROFILE_V1 = f"{STANDALONE_PROFILE_V1}.repair.{'f' * 32}"
 REPAIR_V1 = f"{CATALOG_V1}+repair.{'b' * 32}"
 
 
@@ -253,7 +254,8 @@ def test_cli_skew_stays_separate_from_deployment_verdict(tmp_path: Path) -> None
     assert matched["return_path"] is None
 
     # 2. Unavailable local selection stays verdict="unknown" even when the CLI
-    # differs from the serving source-profile daemon, and never recommends restart.
+    # differs from the serving source-profile daemon, and never recommends restart
+    # in either JSON or text output.
     empty_root = tmp_path / "empty"
     empty_root.mkdir()
     unknown_sel = evaluate_serving_identity(
@@ -266,6 +268,18 @@ def test_cli_skew_stays_separate_from_deployment_verdict(tmp_path: Path) -> None
     assert unknown_sel["comparisons"]["selected"]["status"] == "unknown"
     assert unknown_sel["comparisons"]["client"]["status"] == "mismatch"
     assert unknown_sel["return_path"] is None
+
+    from agent_bridge.daemon_skew import format_status_skew_warning
+
+    warn_text = format_status_skew_warning(
+        _health(SOURCE_PROFILE_V1, slot_active_version=SOURCE_PROFILE_V1),
+        base="http://127.0.0.1:54321",
+        client_version=CATALOG_V1,
+        install_root=empty_root,
+    )
+    assert warn_text is not None
+    assert "worktree-manager update" in warn_text
+    assert "agent-bridge service restart" not in warn_text
 
 
 def test_orphaned_current_version_without_backing_slot_is_unknown(tmp_path: Path) -> None:
@@ -368,19 +382,25 @@ def test_unknown_cases_never_mistake_source_profile_label_for_deployment_proof(
     assert unusable["selected"]["source"] == "unusable"
     assert "selected_slot_unusable" in unusable["reasons"]
 
-    # 6. Standalone profiled slot selected while /health reports only bare package version -> unknown.
-    profile_root = tmp_path / "profiled"
-    _write_usable_slot(profile_root, STANDALONE_PROFILE_V1)
-    (profile_root / "current-version").write_text(STANDALONE_PROFILE_V1, encoding="utf-8")
-    bare_vs_profile = evaluate_serving_identity(
-        _health(CATALOG_V1),
-        base="http://127.0.0.1:54321",
-        client_version=CATALOG_V1,
-        install_root=profile_root,
-    )
-    assert bare_vs_profile["verdict"] == "unknown"
-    assert bare_vs_profile["selected"]["build_label"] == "profile"
-    assert "serving_profile_unconfirmed" in bare_vs_profile["reasons"]
+    # 6. Standalone profiled slot (plain or repaired) selected while /health
+    # reports only bare package version -> unknown (`serving_profile_unconfirmed`).
+    for subdir, slot_ver in (
+        ("profiled", STANDALONE_PROFILE_V1),
+        ("repaired-profiled", REPAIRED_STANDALONE_PROFILE_V1),
+    ):
+        profile_root = tmp_path / subdir
+        _write_usable_slot(profile_root, slot_ver)
+        (profile_root / "current-version").write_text(slot_ver, encoding="utf-8")
+        bare_vs_profile = evaluate_serving_identity(
+            _health(CATALOG_V1),
+            base="http://127.0.0.1:54321",
+            client_version=CATALOG_V1,
+            install_root=profile_root,
+        )
+        assert bare_vs_profile["verdict"] == "unknown"
+        assert bare_vs_profile["selected"]["build_label"] == "profile"
+        assert "serving_profile_unconfirmed" in bare_vs_profile["reasons"]
+        assert bare_vs_profile["return_path"] is None
 
 
 def test_json_service_status_emits_single_valid_json_document_and_overrides_health_collision(

@@ -67,7 +67,8 @@ def test_status_and_service_status_warn_on_older_daemon_version(
     assert "0.9.59-dev1" in status_out
     assert "0.9.600.dev1" in status_out
     assert "HTTP 426" in status_out
-    assert "agent-bridge service restart" in status_out
+    assert "worktree-manager update" in status_out
+    assert "agent-bridge service restart" not in status_out
 
     m._cmd_service(
         argparse.Namespace(
@@ -81,7 +82,8 @@ def test_status_and_service_status_warn_on_older_daemon_version(
     )
     svc_out = capsys.readouterr().out
     assert "[WARN] Daemon version skew:" in svc_out
-    assert "agent-bridge service restart" in svc_out
+    assert "worktree-manager update" in svc_out
+    assert "agent-bridge service restart" not in svc_out
     assert "PID:  1234" in svc_out
 
 
@@ -494,7 +496,8 @@ def test_status_non_overlapping_protocol_ranges_and_real_preflight(
     assert "Update the agent-bridge client" in too_old_client
     assert "agent-bridge service restart" not in too_old_client
 
-    # 2. Daemon too old (`daemon_proto < client_min_protocol`) recommends restart.
+    # 2. Daemon too old (`daemon_proto < client_min_protocol`) with no verified
+    # selected slot recommends installation-owner reconciliation rather than restart.
     too_old_daemon = format_status_skew_warning(
         {
             "version": "0.1.0",
@@ -508,7 +511,8 @@ def test_status_non_overlapping_protocol_ranges_and_real_preflight(
         install_root=tmp_path,
     )
     assert too_old_daemon is not None
-    assert "agent-bridge service restart" in too_old_daemon
+    assert "worktree-manager update" in too_old_daemon
+    assert "agent-bridge service restart" not in too_old_daemon
 
     # 3. Real `_get_client()` preflight: top-level status / service status bypass
     # `assert_client_supported()` to print skew guidance, while ordinary commands
@@ -762,7 +766,8 @@ def test_status_handles_missing_short_slot_receipt_and_endpoint_provenance(
     monkeypatch.setattr(m, "_get_client", lambda **_kw: local_client)
     m._cmd_status(_status_args())
     local_out = capsys.readouterr().out
-    assert "agent-bridge service restart" in local_out
+    assert "worktree-manager update" in local_out
+    assert "agent-bridge service restart" not in local_out
     assert "host agent-bridge service" not in local_out
 
     # 3. If health() re-resolves to a forwarded endpoint, status prints the

@@ -157,14 +157,11 @@ def _compare_versions(daemon: str, expected: str) -> str:
         # Same base package version: compare opaque generated build tags exactly.
         if left_tags == right_tags and left_pkg == right_pkg:
             return "current"
-        # Standalone `.profile.<16hex>` slots are not echoed in `/health.version`
-        # by `effective_runtime_version`, so a bare package version against a
-        # standalone profile slot is unconfirmed rather than a proven match/mismatch.
-        if (
-            left_label == "unqualified"
-            and right_label == "profile"
-            and right_tags[2] is None
-        ):
+        # Standalone `.profile.<16hex>` slots (including repaired ones) are not
+        # echoed in `/health.version` by `effective_runtime_version`, so a bare
+        # package version against a standalone profile slot is unconfirmed
+        # rather than a proven match or mismatch.
+        if left_label == "unqualified" and right_label == "profile":
             return "profile_unconfirmed"
         return "different_build"
 
@@ -794,8 +791,8 @@ def _format_warning_from_identity(identity: dict[str, Any]) -> str | None:
             )
         else:
             remediation = (
-                "Run 'agent-bridge service restart' to activate the current daemon version "
-                "(or run 'worktree-manager update' to reconcile the installation)."
+                "Run 'worktree-manager update' to reconcile and activate the "
+                "installed selected daemon version from the installation owner."
             )
     return (
         f"[WARN] Daemon version skew: running daemon is {daemon_desc}, "
