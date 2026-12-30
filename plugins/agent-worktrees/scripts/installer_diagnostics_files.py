@@ -79,15 +79,15 @@ class WindowsPrivacy:
         finally:
             k.CloseHandle(token)
 
-    def sid(self, pointer: int | ctypes.c_void_p | None) -> str | None:
+    def sid(self, ptr: int | ctypes.c_void_p | None) -> str | None:
         c, w = self.c, self.w
-        text = w.LPWSTR()
-        if not self.security.ConvertSidToStringSidW(pointer, c.byref(text)):
+        txt = w.LPWSTR()
+        if not self.security.ConvertSidToStringSidW(ptr, c.byref(txt)):
             raise self._err()
         try:
-            return cast(str | None, text.value)
+            return cast(str | None, txt.value)
         finally:
-            self.kernel.LocalFree(c.cast(text, w.LPVOID))
+            self.kernel.LocalFree(c.cast(txt, w.LPVOID))
 
     def descriptor(self) -> ctypes.c_void_p:
         c, w = self.c, self.w
@@ -307,13 +307,13 @@ def _extract_safe_lines(lines: list[str]) -> list[str]:
             return f"\x01{len(urls) - 1}\x01"
 
         clean = _HTTP_URL.sub(_stash, _CTRL.sub(" ", s))
-        safe = _UPATH.sub("<path>", _QPATH.sub("<path>", clean))
-        if "<path>" in safe and ("/" in safe or "\\" in safe):
+        q = _QPATH.sub("<path>", clean)
+        if any(q[m.end():].strip(" ,;)]}") for m in _UPATH.finditer(q)):
             continue
+        safe = _UPATH.sub("<path>", q)
         for ui, u in enumerate(urls):
             safe = safe.replace(f"\x01{ui}\x01", u)
-        safe = " ".join(safe.split())
-        if safe:
+        if safe := " ".join(safe.split()):
             kept.append(safe)
     return kept
 
