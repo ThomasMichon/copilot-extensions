@@ -21,6 +21,7 @@ from . import breadcrumb, process_exit, routing
 from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
 from .native_passive_runtime import RuntimeSupport, probe_runtime
+from .native_passive_stage import locked_stage
 from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
@@ -121,6 +122,10 @@ def _private_directory(path: Path, *, private: bool) -> os.stat_result:
 
 def _request_path(selected: SelectedService) -> Path:
     return selected.stage / "request.json"
+
+
+def _dispatch_path(selected: SelectedService) -> Path:
+    return selected.stage / "dispatch.json"
 
 
 def _readback_path(selected: SelectedService) -> Path:
@@ -288,40 +293,60 @@ def _retry_readback(
 
 def _release_matched_request(
     selected: SelectedService, request: _Request, peer: PeerIdentity, unit: NativeUnit,
+    stage: os.stat_result, deadline: Deadline,
 ) -> None:
     exact = _claim_data(request, peer, unit)
-    _clear_matched_request(selected, request, exact, "released")
+    _clear_matched_request(selected, request, exact, "released", stage, deadline)
 
 
 def _clear_matched_request(
     selected: SelectedService, request: _Request, claim_data: dict[str, object], outcome_state: str,
-    retry_data: dict[str, object] | None = None,
+    stage: os.stat_result, deadline: Deadline, retry_data: dict[str, object] | None = None,
 ) -> None:
     claim = selected.stage / "claim.json"
     ready = selected.stage / "readback-ready"
     outcome = selected.stage / "outcome.json"
     retry = selected.stage / "retry.json"
-    expected = {"request.json", claim.name, outcome.name}
+    dispatch = _dispatch_path(selected)
+    expected = {"request.json", dispatch.name, claim.name, outcome.name}
     if outcome_state == "released":
         expected.add(ready.name)
     if retry_data is not None:
         expected.add(retry.name)
-    if (
-        _read_request(selected) != request or _read_private(claim) != claim_data
-        or (outcome_state == "released" and _read_private(ready) != {"id": request.id})
-        or _read_private(outcome) != {"state": outcome_state, "claim": claim_data}
-        or (retry_data is not None and _read_private(retry) != retry_data)
-        or {entry.name for entry in selected.stage.iterdir()} != expected
-    ):
-        raise NativePreparationError("native preparation request changed before settlement")
-    if outcome_state == "released":
-        ready.unlink()
-    if retry_data is not None:
-        retry.unlink()
-    outcome.unlink()
-    claim.unlink()
-    _request_path(selected).unlink()
-    selected.stage.rmdir()
+    with locked_stage(selected.stage, deadline) as current:
+        if (
+            not os.path.samestat(stage, current) or _read_request(selected) != request
+            or _read_private(dispatch) != {"id": request.id} or _read_private(claim) != claim_data
+            or (outcome_state == "released" and _read_private(ready) != {"id": request.id})
+            or _read_private(outcome) != {"state": outcome_state, "claim": claim_data}
+            or (retry_data is not None and _read_private(retry) != retry_data)
+            or {entry.name for entry in selected.stage.iterdir()} != expected
+        ):
+            raise NativePreparationError("native preparation request changed before settlement")
+        # Terminalize the request before exposing an absent claim.
+        _request_path(selected).unlink()
+        dispatch.unlink()
+        if outcome_state == "released":
+            ready.unlink()
+        if retry_data is not None:
+            retry.unlink()
+        outcome.unlink()
+        claim.unlink()
+        selected.stage.rmdir()
+
+
+def _discard_unarmed_request(
+    selected: SelectedService, request: _Request, stage: os.stat_result,
+) -> None:
+    """Unwind only this owner's unpublished request, never a started attempt."""
+    with locked_stage(selected.stage, Deadline(1)) as current:
+        if (
+            os.path.samestat(stage, current)
+            and {entry.name for entry in selected.stage.iterdir()} == {"request.json"}
+            and _read_request(selected) == request
+        ):
+            _request_path(selected).unlink()
+            selected.stage.rmdir()
 
 
 def _listener(peer: PeerIdentity, fd: object, inode: object, port: int) -> int:
@@ -359,7 +384,10 @@ def serve_requested_preparation(
     inspect = read_unit if read_unit is not None else read_native_unit
     try:
         address = _readback_path(selected)
-        request = _read_request(selected)
+        with locked_stage(selected.stage, Deadline(2)) as stage:
+            request = _read_request(selected)
+            if _read_private(_dispatch_path(selected)) != {"id": request.id}:
+                raise NativePreparationError("native preparation has no exact dispatch authorization")
         # A manager retry diagnoses retained evidence even after the staging
         # deadline. It does not get a fresh deadline for the original effects.
         unit = inspect(selected.unit, 2.0)
@@ -368,10 +396,16 @@ def serve_requested_preparation(
         if peer.pid != os.getpid() or unit.invocation != os.environ.get("INVOCATION_ID"):
             raise NativePreparationError("preparation did not start in the selected native invocation")
         claim = _claim_data(request, peer, unit)
-        try:
-            _write_new(selected.stage / "claim.json", claim)
-        except FileExistsError:
-            return _retry_readback(selected, request, unit, peer)
+        with locked_stage(selected.stage, Deadline(2)) as current:
+            if (
+                not os.path.samestat(stage, current) or _read_request(selected) != request
+                or _read_private(_dispatch_path(selected)) != {"id": request.id}
+            ):
+                raise NativePreparationError("native preparation request changed before its claim")
+            try:
+                _write_new(selected.stage / "claim.json", claim)
+            except FileExistsError:
+                return _retry_readback(selected, request, unit, peer)
         outcome = selected.stage / "outcome.json"
         try:
             try:
@@ -401,7 +435,9 @@ def reconcile_retained_preparation(
     inspect = read_unit if read_unit is not None else read_native_unit
     try:
         lease.require_owned()
-        request = _read_request(selected)
+        deadline = Deadline(3)
+        with locked_stage(selected.stage, deadline) as stage:
+            request = _read_request(selected)
         if request.id != request_id:
             raise NativePreparationError("retained preparation does not match the recovery request")
         _verify_incumbent(selected, request)
@@ -451,7 +487,7 @@ def reconcile_retained_preparation(
         if inspect(selected.unit, 2.0) != unit:
             raise NativePreparationError("native manager state changed during preparation recovery")
         _verify_incumbent(selected, request)
-        _clear_matched_request(selected, request, claim, outcome_state, retry)
+        _clear_matched_request(selected, request, claim, outcome_state, stage, deadline, retry)
     except (OSError, ValueError, KeyError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("native preparation recovery is unconfirmed; evidence retained") from None
 
@@ -503,6 +539,33 @@ def _require_start_admission(admit: Callable[[], StartAdmission]) -> None:
         )
     if decision is not StartAdmission.ALLOWED:
         raise NativePreparationError("native preparation admission is unavailable")
+
+
+def _arm_request(
+    selected: SelectedService, request: _Request, initial: NativeUnit, lease: CutoverLock,
+    admit_start: Callable[[], StartAdmission], inspect: ReadUnit, deadline: Deadline,
+) -> os.stat_result:
+    lease.require_owned()
+    selected.stage.mkdir(mode=0o700)
+    stage = selected.stage.lstat()
+    try:
+        with locked_stage(selected.stage, deadline) as current:
+            if not os.path.samestat(stage, current):
+                raise NativePreparationError("native preparation directory changed before request")
+            _write_new(_request_path(selected), request.wire(selected))
+            _require_start_admission(admit_start)
+            if inspect(selected.unit, deadline.remaining()) != initial:
+                raise NativePreparationError("selected native service changed before dispatch authorization")
+            _verify_predecessor(selected, request)
+            lease.require_owned()
+            _write_new(_dispatch_path(selected), {"id": request.id})
+        return stage
+    except (OSError, ValueError, NativePreparationError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
+        try:
+            _discard_unarmed_request(selected, request, stage)
+        except (OSError, ValueError, NativePreparationError, PrivateIPCError):
+            pass  # Unknown, replaced, or already armed evidence is not cleanup authority.
+        raise
 
 
 def _wait_for_clean_exit(
@@ -573,8 +636,6 @@ def prepare_native_unit(
     )
     try:
         lease.require_owned()
-        selected.stage.mkdir(mode=0o700)
-        _write_new(_request_path(selected), request.wire(selected))
         _verify_predecessor(selected, request)
         if inspect(selected.unit, deadline.remaining()) != initial:
             raise NativePreparationError("selected native service changed before preparation start")
@@ -588,6 +649,7 @@ def prepare_native_unit(
         if before_start != initial:
             raise NativePreparationError("selected native service changed during runtime verification")
         _verify_predecessor(selected, request)
+        stage = _arm_request(selected, request, before_start, lease, admit_start, inspect, deadline)
         # A failed or uncertain start retains the request. Never replay it or
         # remove the fence while the native manager may still execute it.
         lease.require_owned()
@@ -622,7 +684,7 @@ def prepare_native_unit(
         _wait_for_clean_exit(selected, unit, runtime, verify_definition, inspect, deadline)
         lease.require_owned()
         _verify_predecessor(selected, request)
-        _release_matched_request(selected, request, peer, unit)
+        _release_matched_request(selected, request, peer, unit, stage, deadline)
         return Preparation(request.id, predecessor, port, peer, unit.name, unit.invocation, inode)
     except (OSError, ValueError, CutoverBorrowError, PrivateIPCError, routing.ActivePublicationRefused):
         raise NativePreparationError("selected native preparation is unconfirmed; incumbent retained") from None

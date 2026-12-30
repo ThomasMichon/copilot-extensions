@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -94,6 +95,92 @@ def supported_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
         native_passive, "probe_runtime",
         lambda executable, *_args: RuntimeSupport(executable, _signature(executable)),
     )
+
+
+@pytest.mark.parametrize("inhibit_on", [2, 3])
+def test_late_maintenance_refusal_leaves_no_startup_fence(
+    short_root: Path, supported_runtime: None, inhibit_on: int,
+) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    name = "agent-dispatch.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    decisions = 0
+
+    def admit() -> StartAdmission:
+        nonlocal decisions
+        decisions += 1
+        if decisions == inhibit_on:
+            return StartAdmission.MAINTENANCE_INHIBITED
+        return StartAdmission.ALLOWED
+
+    def inspect(unit: str, timeout: float) -> NativeUnit:
+        return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
+
+    def forbidden(*args: object) -> NoReturn:
+        pytest.fail("late maintenance inhibition must never start the unit")
+
+    before = routing.routing_table_path(root).read_bytes()
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="maintenance"):
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=_interpreter,
+            start_selected=forbidden, admit_start=admit, timeout=5, read_unit=inspect,
+        )
+    assert decisions == inhibit_on and not selected.stage.exists()
+    assert routing.routing_table_path(root).read_bytes() == before
+
+
+def test_inflight_start_cannot_claim_a_terminalized_stage(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    name = "agent-dispatch.service"
+    selected = native_passive.SelectedService(root, root, name, "1.2.3")
+    birth = diagnostics.process_start_time(os.getpid())
+    assert birth is not None
+    owner = PeerIdentity(os.getpid(), birth, str(linux_uid()))
+    request = native_passive._Request("3" * 32, owner, old, 9102, time.monotonic() + 10)
+    original = NativeUnit(
+        name, "active", "running", 123, "/" + name, "1" * 32, root / name, root,
+    )
+    original_peer = PeerIdentity(123, "123456", str(linux_uid()))
+    captured, resume = threading.Event(), threading.Event()
+    monkeypatch.setattr(NativeUnit, "peer", lambda _self: owner)
+    monkeypatch.setenv("INVOCATION_ID", "2" * 32)
+
+    def inspect(unit: str, timeout: float) -> NativeUnit:
+        captured.set()
+        assert resume.wait(3)
+        return replace(original, main_pid=os.getpid(), invocation="2" * 32)
+
+    before = routing.routing_table_path(root).read_bytes()
+    with CutoverLock(root), ThreadPoolExecutor(max_workers=1) as executor:
+        selected.stage.mkdir(mode=0o700)
+        identity = selected.stage.stat()
+        claim = native_passive._claim_data(request, original_peer, original)
+        (selected.stage / "request.json").write_text(json.dumps(request.wire(selected)), encoding="utf-8")
+        (selected.stage / "request.json").chmod(0o600)
+        native_passive._write_new(selected.stage / "dispatch.json", {"id": request.id})
+        native_passive._write_new(selected.stage / "claim.json", claim)
+        native_passive._write_new(selected.stage / "readback-ready", {"id": request.id})
+        native_passive._write_new(selected.stage / "outcome.json", {"state": "released", "claim": claim})
+        pending = executor.submit(native_passive.serve_requested_preparation, selected, read_unit=inspect)
+        try:
+            assert captured.wait(3)
+            native_passive._release_matched_request(
+                selected, request, original_peer, original, identity, Deadline(3),
+            )
+            # A different owner could stage again before this reader resumes.
+            selected.stage.mkdir(mode=0o700)
+            newer = replace(request, id="4" * 32)
+            native_passive._write_new(selected.stage / "request.json", newer.wire(selected))
+        finally:
+            resume.set()
+        with pytest.raises(NativePreparationError, match="before its claim"):
+            pending.result(timeout=3)
+    assert {path.name for path in selected.stage.iterdir()} == {"request.json"}
+    assert routing.routing_table_path(root).read_bytes() == before
 
 
 @pytest.mark.parametrize("unit,settlement", [
