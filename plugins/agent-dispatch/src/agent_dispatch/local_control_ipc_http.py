@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 import h11
@@ -13,7 +14,8 @@ import h11
 if TYPE_CHECKING:
     from .local_control_ipc import LocalOSPeer, _ByteStream
 
-_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+_BODY_SPOOL_THRESHOLD_BYTES = 4 * 1024 * 1024
+_BODY_READ_CHUNK_BYTES = 1024 * 1024
 
 
 class _WorkerSlot:
@@ -57,18 +59,8 @@ class _WorkerSlot:
             self._stream_sem.release()
 
 
-def _is_streaming_request(
-    method: str, target: str, headers: list[tuple[bytes, bytes]],
-) -> bool:
-    if method.upper() != "GET":
-        return False
-    path = unquote(urlsplit(target).path or "/")
-    if path == "/events":
-        return True
-    return any(
-        k.lower() == b"accept" and b"text/event-stream" in v.lower()
-        for k, v in headers
-    )
+def _is_streaming_request(method: str, target: str) -> bool:
+    return method.upper() == "GET" and unquote(urlsplit(target).path or "/") == "/events"
 
 
 def _send_stream_capacity_exhausted(
@@ -100,7 +92,7 @@ async def _invoke_asgi_streaming(
     method: str,
     target: str,
     headers: list[tuple[bytes, bytes]],
-    body: bytes,
+    body: IO[bytes],
     peer: LocalOSPeer,
     scope_key: str,
     write_timeout: float,
@@ -127,15 +119,18 @@ async def _invoke_asgi_streaming(
         "server": ("local-control", 0),
         scope_key: peer,
     }
-    delivered = False
+    body_done = False
     disconnect_event = asyncio.Event()
     register_disconnect(disconnect_event)
 
     async def receive() -> dict[str, Any]:
-        nonlocal delivered
-        if not delivered:
-            delivered = True
-            return {"type": "http.request", "body": body, "more_body": False}
+        nonlocal body_done
+        if not body_done:
+            chunk = await asyncio.to_thread(body.read, _BODY_READ_CHUNK_BYTES)
+            if not chunk:
+                body_done = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": chunk, "more_body": True}
         await disconnect_event.wait()
         return {"type": "http.disconnect"}
 
@@ -214,7 +209,7 @@ def _serve_h11_connection(
     dispatch_stream: Callable[
         [
             h11.Connection, _ByteStream, str, str,
-            list[tuple[bytes, bytes]], bytes, LocalOSPeer, float, _WorkerSlot,
+            list[tuple[bytes, bytes]], IO[bytes], LocalOSPeer, float, _WorkerSlot,
         ],
         None,
     ],
@@ -226,47 +221,45 @@ def _serve_h11_connection(
     try:
         while True:
             req_event: h11.Request | None = None
-            body_parts: list[bytes] = []
-            body_size = 0
-            while True:
-                event = conn.next_event()
-                if event is h11.NEED_DATA:
-                    chunk = stream.read(65536, idle_timeout)
-                    if not chunk:
+            with tempfile.SpooledTemporaryFile(max_size=_BODY_SPOOL_THRESHOLD_BYTES) as body_spool:
+                while True:
+                    event = conn.next_event()
+                    if event is h11.NEED_DATA:
+                        chunk = stream.read(65536, idle_timeout)
+                        if not chunk:
+                            return
+                        conn.receive_data(chunk)
+                        continue
+                    if isinstance(event, h11.Request):
+                        req_event = event
+                    elif isinstance(event, h11.Data):
+                        if event.data:
+                            body_spool.write(event.data)
+                    elif isinstance(event, h11.EndOfMessage):
+                        break
+                    elif isinstance(event, h11.ConnectionClosed):
                         return
-                    conn.receive_data(chunk)
-                    continue
-                if isinstance(event, h11.Request):
-                    req_event = event
-                elif isinstance(event, h11.Data):
-                    body_size += len(event.data)
-                    if body_size > _MAX_REQUEST_BODY_BYTES:
+                if req_event is None:
+                    return
+                body_spool.seek(0)
+                method = req_event.method.decode("ascii", errors="replace")
+                target = req_event.target.decode("latin-1")
+                req_headers = [(bytes(k).lower(), bytes(v)) for k, v in req_event.headers]
+                if _is_streaming_request(method, target):
+                    if not slot.promote_to_stream():
+                        _send_stream_capacity_exhausted(conn, stream, idle_timeout)
                         return
-                    body_parts.append(bytes(event.data))
-                elif isinstance(event, h11.EndOfMessage):
-                    break
-                elif isinstance(event, h11.ConnectionClosed):
-                    return
-            if req_event is None:
-                return
-            method = req_event.method.decode("ascii", errors="replace")
-            target = req_event.target.decode("latin-1")
-            req_headers = [(bytes(k).lower(), bytes(v)) for k, v in req_event.headers]
-            if _is_streaming_request(method, target, req_headers):
-                if not slot.promote_to_stream():
-                    _send_stream_capacity_exhausted(conn, stream, idle_timeout)
-                    return
-            dispatch_stream(
-                conn,
-                stream,
-                method,
-                target,
-                req_headers,
-                b"".join(body_parts),
-                peer,
-                idle_timeout,
-                slot,
-            )
+                dispatch_stream(
+                    conn,
+                    stream,
+                    method,
+                    target,
+                    req_headers,
+                    body_spool,
+                    peer,
+                    idle_timeout,
+                    slot,
+                )
             if (
                 slot.is_stream
                 or conn.our_state is h11.MUST_CLOSE

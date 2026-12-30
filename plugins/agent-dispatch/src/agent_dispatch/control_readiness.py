@@ -64,9 +64,9 @@ def resolve_control_source(
 
     Never reads ``service.env``, overlays configuration, or echoes credential text.
     """
+    from .client_control import read_cached_control_token_stdin
     from .local_control_ipc import (
         read_control_token_file,
-        read_control_token_stdin,
         resolve_control_token_vault_ref,
     )
 
@@ -86,7 +86,7 @@ def resolve_control_source(
         )
 
     if getattr(args, "control_token_stdin", False):
-        token, reason = read_control_token_stdin()
+        token, reason = read_cached_control_token_stdin(args)
         if token is not None:
             return ControlSourceProbe(source="stdin", configured=True, present=True, token=token)
         return ControlSourceProbe(

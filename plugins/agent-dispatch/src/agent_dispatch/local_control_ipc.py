@@ -37,7 +37,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import IO, TYPE_CHECKING, Any, Protocol
 
 import h11
 
@@ -483,7 +483,7 @@ class LocalControlServer:
         method: str,
         target: str,
         headers: list[tuple[bytes, bytes]],
-        body: bytes,
+        body: IO[bytes],
         peer: LocalOSPeer,
         write_timeout: float,
         slot: _WorkerSlot,

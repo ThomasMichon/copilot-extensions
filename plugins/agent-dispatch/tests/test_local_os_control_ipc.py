@@ -2020,3 +2020,178 @@ def test_windows_native_inspection_refusal_translates_to_connect_error() -> None
         probe, request_probe=_failing_probe, has_data_token=False,
     )
     assert result["ready"] is False and result["status"] == "coordinator_unreachable"
+
+
+def test_round9_regressions_normcase_accept_header_large_payload_noun_form_and_stdin_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cover Linux case-preserving scope, Accept header drain, >4 MiB payload, noun-form, stdin."""
+    import asyncio
+    import threading
+    import time
+
+    from agent_dispatch import _dispatch_key_ledger, cli_convergence
+
+    # 1. Case-sensitive platforms preserve case in LocalControlIPCTransport.base_url (normcase).
+    ep = local_control_ipc.LocalControlEndpoint(
+        transport="unix",
+        endpoint="/nonexistent/ctrl.sock",
+        pid=os.getpid(),
+        process_start_time="birth-1",
+    )
+    with monkeypatch.context() as mp_case:
+        mp_case.setattr(os.path, "normcase", lambda p: p)
+        t_upper = local_control_ipc.LocalControlIPCTransport(
+            ep, run_directory=Path("/var/run/Dispatch/run"),
+        )
+        t_lower = local_control_ipc.LocalControlIPCTransport(
+            ep, run_directory=Path("/var/run/dispatch/run"),
+        )
+        assert t_upper.base_url != t_lower.base_url
+
+    # 2. Noun-form CLI rewriting skips --control-token-file / --control-token-vault-ref values.
+    tok_file = tmp_path / "noun-tok"
+    tok_file.write_text("inert-noun-ctrl\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(tok_file, 0o600)
+    for prefix in (
+        ["--control-token-file", str(tok_file)],
+        ["--control-token-vault-ref", "Example/Entry"],
+        ["--control-token-stdin"],
+    ):
+        rewritten = cli_convergence.rewrite_legacy_argv(
+            [*prefix, "task", "create", "Noun task", "--repo", "example-org/example-repo"]
+        )
+        assert rewritten is not None
+        assert "create" in rewritten and "task" not in rewritten
+
+    # 3. Single piped --control-token-stdin line is cached across scope probe + keyed create.
+    _clear_control_and_policy_env(monkeypatch)
+    shared_receipts = tmp_path / "stdin-receipts.sqlite3"
+    monkeypatch.setattr(_dispatch_key_ledger, "_default_receipts_db_path", lambda: shared_receipts)
+    q_stdin = TaskQueue(str(tmp_path / "qstdin.db"))
+    app_stdin = create_app(q_stdin, token=None, control_token="inert-stdin-ctrl")
+    with TestClient(app_stdin) as tc_stdin:
+        mock_t = _tc_transport(tc_stdin)
+        with monkeypatch.context() as mp_s:
+            mp_s.setattr(sys, "stdin", io.StringIO("inert-stdin-ctrl\n"))
+            mp_s.setattr(
+                main_cli,
+                "DispatchClient",
+                lambda base_url, **kw: DispatchClient(base_url, transport=mock_t, **kw),
+            )
+            rc_s = main_cli.main(
+                [
+                    "--url",
+                    "http://testserver",
+                    "--control-token-stdin",
+                    "create",
+                    "Keyed stdin task",
+                    "--repo",
+                    "example-org/example-repo",
+                    "--key",
+                    "stdin-idem-key",
+                ]
+            )
+            assert rc_s == 0
+            out_s = json.loads(capsys.readouterr().out)
+            assert out_s["title"] == "Keyed stdin task"
+    q_stdin.close()
+
+    if not local_control_ipc.local_control_ipc_supported():
+        return
+
+    # 4. >4 MiB payload_inline create succeeds over local OS control IPC (SpooledTemporaryFile).
+    run_big = tmp_path / "big-payload-run"
+    run_big.mkdir()
+    q_big = TaskQueue(str(tmp_path / "qbig.db"))
+    app_big = create_app(q_big, token=None, control_token=None, local_control_ipc=True)
+    srv_big = local_control_ipc.LocalControlServer(
+        app_big, run_directory=run_big, version="0.1.0", own_loop=True,
+    )
+    try:
+        t_big = local_control_ipc.LocalControlIPCTransport(
+            srv_big.endpoint, timeout=30.0, run_directory=run_big,
+        )
+        try:
+            large_payload = "A" * (4 * 1024 * 1024 + 128 * 1024)
+            with httpx.Client(base_url=t_big.base_url, transport=t_big, trust_env=False) as hc:
+                r_big = hc.post(
+                    "/tasks",
+                    json={
+                        "title": "Large IPC payload task",
+                        "repo": "example-org/example-repo",
+                        "payload_inline": large_payload,
+                    },
+                )
+                assert r_big.status_code == 200, r_big.text
+                tid = r_big.json()["id"]
+                fetched = hc.get(f"/tasks/{tid}/payload")
+                assert fetched.status_code == 200
+                assert len(fetched.json()["payload"]) == len(large_payload)
+        finally:
+            t_big.close()
+    finally:
+        srv_big.close()
+        q_big.close()
+
+    # 5. Non-streaming GET carrying Accept: text/event-stream is NOT misclassified as a stream
+    #    and still completes before lifespan closes the queue when exceeding soft drain timeout!
+    run_acc = tmp_path / "accept-drain-run"
+    run_acc.mkdir()
+    db_acc = tmp_path / "qacc.db"
+    q_acc = TaskQueue(str(db_acc))
+    app_acc = create_app(q_acc, token=None, control_token=None, local_control_ipc=True)
+    entered_acc = threading.Event()
+
+    @app_acc.get("/_test-nonstream-accept")
+    def _slow_get_with_accept() -> dict[str, Any]:
+        entered_acc.set()
+        time.sleep(0.30)
+        created = cast(
+            Any, q_acc.create("Accept header nonstream read", repo="example-org/example-repo"),
+        )
+        return {"ok": True, "id": created.id}
+
+    srv_acc = local_control_ipc.LocalControlServer(
+        None, run_directory=run_acc, version="0.1.0", own_loop=False,
+    )
+    srv_acc.set_app(app_acc)
+    orig_stop_acc = srv_acc.stop_and_drain
+
+    async def _short_stop_acc() -> None:
+        await orig_stop_acc(timeout=0.05)
+
+    monkeypatch.setattr(srv_acc, "stop_and_drain", _short_stop_acc)
+    acc_res: dict[str, Any] = {}
+
+    def _run_acc_client() -> None:
+        t_acc = local_control_ipc.LocalControlIPCTransport(srv_acc.endpoint, timeout=10.0)
+        try:
+            with httpx.Client(base_url=t_acc.base_url, transport=t_acc, trust_env=False) as hc:
+                r = hc.get(
+                    "/_test-nonstream-accept", headers={"Accept": "text/event-stream"},
+                )
+                acc_res["status"] = r.status_code
+                acc_res["body"] = r.json()
+        except BaseException as exc:
+            acc_res["error"] = exc
+        finally:
+            t_acc.close()
+
+    async def _drive_acc() -> None:
+        th = threading.Thread(target=_run_acc_client, daemon=True)
+        async with app_acc.router.lifespan_context(app_acc):
+            th.start()
+            assert await asyncio.to_thread(entered_acc.wait, 5.0)
+        await asyncio.to_thread(th.join, 5.0)
+
+    try:
+        asyncio.run(_drive_acc())
+        assert "error" not in acc_res, acc_res
+        assert acc_res.get("status") == 200 and acc_res["body"]["ok"] is True
+    finally:
+        srv_acc.close()
+        q_acc.close()

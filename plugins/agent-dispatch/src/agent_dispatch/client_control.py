@@ -253,6 +253,21 @@ def local_control_transport_for_args(
     return LocalControlIPCTransport(ep, run_directory=run_directory)
 
 
+def read_cached_control_token_stdin(args: object) -> tuple[str | None, str | None]:
+    """Read ``--control-token-stdin`` once per CLI invocation and cache on ``args``."""
+    cached = getattr(args, "_cached_control_token_stdin", None)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        return cast(tuple[str | None, str | None], cached)
+    from .local_control_ipc import read_control_token_stdin as _read_stdin
+
+    result = _read_stdin()
+    try:
+        cast(Any, args)._cached_control_token_stdin = result
+    except (AttributeError, TypeError):
+        pass
+    return result
+
+
 def control_token_source(
     args: object, resolve: Callable[[], str | None], *, shared: bool = False,
 ) -> ControlTokenSource:
@@ -267,7 +282,6 @@ def control_token_source(
     """
     from .local_control_ipc import (
         read_control_token_file,
-        read_control_token_stdin,
         resolve_control_token_vault_ref,
     )
 
@@ -280,7 +294,7 @@ def control_token_source(
             raise DispatchError(400, err or "invalid --control-token-file")
         return token
     if getattr(args, "control_token_stdin", False):
-        token, err = read_control_token_stdin()
+        token, err = read_cached_control_token_stdin(args)
         if token is None:
             raise DispatchError(400, err or "invalid --control-token-stdin")
         return token

@@ -112,7 +112,7 @@ class LocalControlIPCTransport(httpx.BaseTransport):
         self.endpoint = endpoint
         self._timeout = timeout
         scope_key = (
-            os.path.abspath(str(run_directory)).lower()
+            os.path.normcase(os.path.abspath(str(run_directory)))
             if run_directory is not None
             else endpoint.endpoint
         )

@@ -475,7 +475,7 @@ class WinPipeStream:
         view = memoryview(data)
         offset = 0
         while offset < len(view):
-            chunk = bytes(view[offset:])
+            chunk = bytes(view[offset : offset + 65536])
             buf = c.create_string_buffer(chunk, len(chunk))
             written = c.c_uint32()
             io_event = self._api.create_event(manual_reset=True)
