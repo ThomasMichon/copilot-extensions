@@ -456,17 +456,16 @@ class AdoReader:
                 not isinstance(issues, list) or any(not isinstance(issue, dict) for issue in issues)
             ):
                 raise ProviderError("ADO build timeline evidence is incomplete")
-            failed.append({
-                "task": str(record.get("name") or ""),
-                "log": str((log_obj or {}).get("url") or ""),
-                "errors": [
-                    str(issue.get("message", ""))[:300]
-                    for issue in (issues or ())
-                    if issue.get("type") == "error"
-                ][:3],
-            })
-            if len(failed) >= 5:
-                break
+            if len(failed) < 5:
+                failed.append({
+                    "task": str(record.get("name") or ""),
+                    "log": str((log_obj or {}).get("url") or ""),
+                    "errors": [
+                        str(issue.get("message", ""))[:300]
+                        for issue in (issues or ())
+                        if issue.get("type") == "error"
+                    ][:3],
+                })
         return BuildTimelineResult(
             failed_tasks=tuple(failed), available=True, endpoint=endpoint, status="available",
         )

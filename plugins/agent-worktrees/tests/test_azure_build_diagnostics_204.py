@@ -305,6 +305,12 @@ def test_http_204_on_build_metadata_endpoint_remains_an_error_naming_build_endpo
     {"records": [{"type": "Task", "result": "failed", "name": "Build", "issues": "not-a-list"}]},
     {"records": [{"type": "Task", "result": "failed", "name": "Build", "log": "not-a-dict"}]},
     {"records": [{"type": "Task", "result": "failed", "name": "Build", "issues": ["bad"]}]},
+    {
+        "records": [
+            *[{"type": "Task", "result": "failed", "name": f"Task {i}"} for i in range(5)],
+            {"type": "Task", "result": "failed", "name": "Task 6", "issues": "not-a-list"},
+        ],
+    },
 ])
 def test_malformed_timeline_records_become_scoped_errors_retaining_validation_errors(
     timeline_payload: dict[str, Any],
