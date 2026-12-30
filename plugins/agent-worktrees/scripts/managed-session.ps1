@@ -213,20 +213,14 @@ function Test-PreparedWorktreesContent {
 }
 
 function Test-PreparedManagedWorktreesSession {
-    param(
-        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw,
-        [ref]$Facts,
-        [object]$DecodedEvent
-    )
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Raw, [ref]$Facts, [object]$DecodedEvent)
     if ($null -ne $Facts) { $Facts.Value = $null }
     $stream = $null
     $previousAncestors = $script:verifiedUnlinkedAncestors
     $script:verifiedUnlinkedAncestors = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     try {
-        if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
-            $Raw.Length -gt 1048576) { return $false }
-        $event = if ($PSBoundParameters.ContainsKey('DecodedEvent')) { $DecodedEvent }
-        else { ConvertFrom-ManagedWorktreesJson $Raw }
+        if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or $Raw.Length -gt 1048576) { return $false }
+        $event = if ($PSBoundParameters.ContainsKey('DecodedEvent')) { $DecodedEvent } else { ConvertFrom-ManagedWorktreesJson $Raw }
         if ($event -isnot [Collections.IDictionary]) { return $false }
         if ($event.ContainsKey('sessionId')) {
             $session = $event['sessionId']

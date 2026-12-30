@@ -730,21 +730,20 @@ def _merge_pre_decisions(current: Payload, new: Payload) -> Payload:
     if callable(merge):
         return cast(Payload, merge(current, new))
     rank = {"allow": 0, "ask": 1, "deny": 2}
-    result = dict(current)
-    old, upd = (str(item.get("permissionDecision") or "").lower() for item in (current, new))
+    res = dict(current)
+    old, upd = (str(i.get("permissionDecision") or "").lower() for i in (current, new))
     if rank.get(upd, 0) > rank.get(old, 0):
-        result["permissionDecision"] = new["permissionDecision"]
+        res["permissionDecision"] = new["permissionDecision"]
         if new.get("permissionDecisionReason"):
-            result["permissionDecisionReason"] = new["permissionDecisionReason"]
-    contexts = [str(item["additionalContext"]) for item in (current, new) if item.get("additionalContext")]
-    if contexts:
-        result["additionalContext"] = "\n\n".join(contexts)
+            res["permissionDecisionReason"] = new["permissionDecisionReason"]
+    ctxs = [str(i["additionalContext"]) for i in (current, new) if i.get("additionalContext")]
+    if ctxs:
+        res["additionalContext"] = "\n\n".join(ctxs)
     if old == upd == "ask":
-        reason = "\n\n".join(dict.fromkeys(paragraph for item in (current, new)
-                            for paragraph in str(item.get("permissionDecisionReason") or "").split("\n\n") if paragraph))
-        result.update(permissionDecision="ask" if len(reason) <= 4096 else "deny",
-                      permissionDecisionReason=reason if len(reason) <= 4096 else "Too many confirmation requests to show every protected action. Use separate tool calls.")
-    return result
+        r = "\n\n".join(dict.fromkeys(p for i in (current, new) for p in str(i.get("permissionDecisionReason") or "").split("\n\n") if p))
+        res.update(permissionDecision="ask" if len(r) <= 4096 else "deny",
+                   permissionDecisionReason=r if len(r) <= 4096 else "Too many confirmation requests to show every protected action. Use separate tool calls.")
+    return res
 
 
 def _pre_unavailable(boundary: str) -> Payload:

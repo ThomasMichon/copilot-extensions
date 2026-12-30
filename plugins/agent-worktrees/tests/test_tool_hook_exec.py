@@ -346,9 +346,10 @@ def test_exec_skips_profile_venv_under_installation_context(tmp_path: Path) -> N
         "import sys\nsys.stdout.write(sys.executable)\n", encoding="utf-8",
     )
     # Plant a broken profile venv that would fail if selected under context isolation.
-    bad_venv = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees" / "versions" / "1.0" / ".venv" / "Scripts"
+    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+    bad_venv = app_root / "versions" / "1.0" / ".venv" / "Scripts"
     bad_venv.mkdir(parents=True)
-    (bad_venv.parents[2] / "current-version").write_text("1.0\n", encoding="utf-8")
+    (app_root / "current-version").write_text("1.0\n", encoding="utf-8")
     (bad_venv / "python.exe").write_bytes(b"profile-venv-must-not-run")
 
     env = dict(os.environ)

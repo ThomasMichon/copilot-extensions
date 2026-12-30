@@ -10,62 +10,41 @@ from typing import Any
 
 Payload = dict[str, object]
 
-_SHELL_TOOLS = frozenset({
-    "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run", "run_command",
-    "execute", "exec", "terminal",
-})
-_READ_TOOLS = frozenset({"view", "rg", "glob"})
-_SHELL_READ_HEADS = frozenset({
-    "get-date", "get-item", "get-childitem", "get-content", "get-location", "pwd", "ls", "cat",
-})
-_CMD_ARG_KEYS = ("command", "cmd", "script", "commandLine", "commandline", "input")
-_LINE_CONTINUATION = re.compile(r"[\\`^]\r?\n")
+_SHELL = frozenset("bash sh shell powershell pwsh cmd run run_command execute exec terminal".split())
+_READ = frozenset("get-date get-item get-childitem get-content get-location pwd ls cat".split())
+_KEYS = ("command", "cmd", "script", "commandLine", "commandline", "input")
+_CONT = re.compile(r"[\\`^]\r?\n")
 
 
-def _extract_shell_command(payload: Payload) -> str | None:
-    tool = payload.get("toolName") or payload.get("tool_name")
-    if not isinstance(tool, str) or tool not in _SHELL_TOOLS:
+def _shell_cmd(payload: Payload) -> str | None:
+    if (payload.get("toolName") or payload.get("tool_name")) not in _SHELL:
         return None
-    raw_args = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
-    if isinstance(raw_args, str):
+    raw = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
+    if isinstance(raw, str):
         try:
-            parsed = json.loads(raw_args)
-            args: Any = parsed if isinstance(parsed, dict) else {"command": raw_args}
+            args: Any = json.loads(raw)
         except (ValueError, TypeError):
-            args = {"command": raw_args}
-    elif isinstance(raw_args, dict):
-        args = raw_args
+            args = None
+        args = args if isinstance(args, dict) else {"command": raw}
+    elif isinstance(raw, dict):
+        args = raw
     else:
         return None
-    for key in _CMD_ARG_KEYS:
-        value = args.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+    return next((v for k in _KEYS if isinstance(v := args.get(k), str) and v), None)
 
 
 def may_need_pr_observations(payload: Payload) -> bool:
-    """Strict superset of pr_supersede_guard.needs_observations before loading guards."""
     if "toolCalls" in payload:
         return True
-    cmd = _extract_shell_command(payload)
-    return cmd is not None and "close" in _LINE_CONTINUATION.sub("", cmd).lower()
+    cmd = _shell_cmd(payload)
+    return cmd is not None and "close" in _CONT.sub("", cmd).lower()
 
 
 def may_be_irrelevant_pre(payload: Payload) -> bool:
-    """Strict superset of hook_pre_relevance.is_irrelevant before loading guards."""
-    if "toolCalls" in payload:
+    if "toolCalls" in payload or (payload.get("toolName") or payload.get("tool_name")) in ("view", "rg", "glob"):
         return True
-    tool = payload.get("toolName") or payload.get("tool_name")
-    if not isinstance(tool, str):
-        return False
-    if tool in _READ_TOOLS:
-        return True
-    cmd = _extract_shell_command(payload)
-    if not cmd:
-        return False
-    parts = cmd.lstrip(" \t").split(None, 1)
-    return bool(parts) and parts[0].lower() in _SHELL_READ_HEADS
+    cmd = _shell_cmd(payload)
+    return cmd is not None and (parts := cmd.lstrip(" \t").split(None, 1)) != [] and parts[0].lower() in _READ
 
 # Forward the caller's switches rather than using the resident's environment.
 POLICY_ENV_KEYS = (
