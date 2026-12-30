@@ -14,7 +14,7 @@ from ..pr_observation import (
 )
 from ..pr_observation_config import ObservationConfig
 from ..pr_snapshot import PRSnapshot
-from .azure_observation_reads import AdoReader, Collection
+from .azure_observation_reads import AdoReader, BuildTimelineResult, Collection
 from .azure_review_projection import project_ado_reviews
 from .base import ProviderError
 from .observation_credentials import CredentialSource, ObservationCredentialError
@@ -477,6 +477,35 @@ def missing_policy_evidence(configurations: Iterable[Row], evaluations: Iterable
     return missing
 
 
+def _build_validation_errors(build: Row) -> tuple[str, ...]:
+    """Extract queue/template validation errors from an ADO build metadata payload."""
+    raw = build.get("validationResults")
+    if not isinstance(raw, list):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        result = entry.get("result")
+        is_error = (
+            (isinstance(result, str) and result.casefold() == "error")
+            or (type(result) is int and result == 2)
+        )
+        if not is_error:
+            continue
+        message = entry.get("message")
+        if not isinstance(message, str):
+            continue
+        cleaned = message.strip()[:300]
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= 5:
+                break
+    return tuple(out)
+
+
 def validate_target(pr: Row, provider: AzureDevOpsProvider, repo: str) -> Any:
     project, name = provider._split_repo(repo)
     native_repo = pr.get("repository") or {}
@@ -576,6 +605,9 @@ def get_snapshot(
     enriched: list[Policy] = []
     for policy in policies:
         if policy.build_id and _effective_policy_required(policy) and config.builds and not policy.stale:
+            build_endpoint = f"build/builds/{policy.build_id}"
+            timeline_endpoint = f"{build_endpoint}/timeline"
+            stage_endpoint = build_endpoint
             try:
                 build = reader.build(policy.build_id)
                 source = str(build.get("sourceVersion") or "")
@@ -583,11 +615,55 @@ def get_snapshot(
                 if source and source not in (head, current_merge, approved_candidates.get(policy.id)):
                     policy = replace(policy, stale=True)
                 if policy.state in ("rejected", "broken"):
-                    policy = replace(policy, failed_tasks=reader.failed_tasks(policy.build_id))
+                    validation_errors = _build_validation_errors(build)
+                    if validation_errors:
+                        policy = replace(policy, validation_errors=validation_errors)
+                    stage_endpoint = timeline_endpoint
+                    timeline_reader = getattr(reader, "timeline_diagnostics", None)
+                    if callable(timeline_reader):
+                        timeline = cast(BuildTimelineResult, timeline_reader(policy.build_id))
+                    else:
+                        timeline = BuildTimelineResult(
+                            failed_tasks=reader.failed_tasks(policy.build_id),
+                            available=True,
+                            endpoint=timeline_endpoint,
+                            status="available",
+                        )
+                    if not timeline.available:
+                        endpoint_label = timeline.endpoint or timeline_endpoint
+                        detail_suffix = (
+                            f"{len(validation_errors)} build validation error(s) captured"
+                            if validation_errors
+                            else "no validation error details returned"
+                        )
+                        policy = replace(
+                            policy,
+                            failed_tasks=(),
+                            diagnostics_status="timeline_unavailable",
+                            diagnostics_detail=(
+                                f"build {policy.build_id} ({endpoint_label}): "
+                                f"execution timeline unavailable (HTTP 204 No Content); "
+                                f"{detail_suffix}"
+                            ),
+                        )
+                    else:
+                        policy = replace(
+                            policy,
+                            failed_tasks=timeline.failed_tasks,
+                            diagnostics_status="available",
+                        )
             except ObservationCredentialError:
                 raise
             except ProviderError as exc:
-                errors.append("build diagnostics: " + str(exc))
+                detail = f"build {policy.build_id} ({stage_endpoint}): {exc}"
+                policy = replace(
+                    policy,
+                    diagnostics_status="error",
+                    diagnostics_detail=detail,
+                )
+                errors.append(
+                    f"build diagnostics (build {policy.build_id}, endpoint {stage_endpoint}): {exc}"
+                )
         enriched.append(policy)
     policies = tuple(enriched)
     gates = review_gates(config, votes, events, discussions, (pr.get("createdBy") or {}).get("id"),

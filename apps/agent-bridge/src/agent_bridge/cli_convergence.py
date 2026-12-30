@@ -847,7 +847,9 @@ def cmd_feed(args: argparse.Namespace) -> None:
         if (raw_fmt == "json" or (raw_fmt is None and getattr(args, "json", False)))
         else ("table" if raw_fmt == "table" else "jsonl")
     )
-    client = core._get_client()
+    from .cli_ensure import resolve_ensure
+
+    client = core._get_client(ensure=resolve_ensure(args, default=False))
     caller_id = core._caller_id_for(args)
     session_id = str(args.session_id)
     after = int(getattr(args, "after", 0) or 0)

@@ -29,10 +29,22 @@ $OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($fals
 
 $forwardArgs = @($args)
 $passiveObservation = $false
+$strictPassiveObservation = $false
+$carrierMode = $false
 $configurationOnly = $false
 $readinessProbe = $false
+$jsonOutput = $false
+$ensureOptIn = $false
+$ensureOptOut = $false
 $skipProject = $false
+$expectFormat = $false
+$endOfOptions = $false
 $firstArgument = $true
+$verb = ''
+$subverb = ''
+$subsubverb = ''
+$hasStream = $false
+$hasReconcile = $false
 $projectOptions = @('--p', '--pr', '--pro', '--proj', '--proje', '--projec', '--project')
 foreach ($argument in $forwardArgs) {
     if ($firstArgument) {
@@ -43,26 +55,129 @@ foreach ($argument in $forwardArgs) {
         $skipProject = $false
         continue
     }
-    $optionName = ([string]$argument -split '=', 2)[0]
-    if ($argument -ceq '-p' -or
-        ($argument -cin $projectOptions)) {
-        $skipProject = $true
-    } elseif (($optionName -cin $projectOptions) -or
-              ($argument -clike '-p?*') -or
-              ($argument -cin @('--j', '--js', '--jso', '--json'))) {
+    if ($expectFormat) {
+        $expectFormat = $false
+        if ($argument -cin @('json', 'jsonl')) { $jsonOutput = $true }
         continue
-    } elseif ($argument -cin @('observe-session', 'session-observation-history', 'observe-owner')) {
-        $passiveObservation = $true
-        break
-    } elseif ($argument -ceq 'telemetry') {
-        $configurationOnly = $true
-        break
-    } elseif ($argument -cin @('installer-readiness', 'invocation-contract')) {
-        $readinessProbe = $true
-        break
-    } else {
-        break
     }
+    if (-not $endOfOptions) {
+        if ($argument -ceq '--') {
+            $endOfOptions = $true
+            continue
+        }
+        $optionName = ([string]$argument -split '=', 2)[0]
+        if ($argument -ceq '-p' -or ($argument -cin $projectOptions)) {
+            $skipProject = $true
+            continue
+        } elseif (($optionName -cin $projectOptions) -or ($argument -clike '-p?*')) {
+            continue
+        } elseif ($argument -cin @('--j', '--js', '--jso', '--json')) {
+            $jsonOutput = $true
+            continue
+        } elseif ($argument -ceq '--format') {
+            $expectFormat = $true
+            continue
+        } elseif ($argument -cin @('--format=json', '--format=jsonl')) {
+            $jsonOutput = $true
+            continue
+        } elseif ($argument -clike '--format=*') {
+            continue
+        } elseif ($argument -cin @('--e', '--en', '--ens', '--ensu', '--ensur', '--ensure')) {
+            if (-not $verb) {
+                $ensureOptIn = $true
+            } elseif ($argument -cne '--e' -and (
+                ($verb -cin @(
+                    'status', 'inspect', 'list', 'show', 'potential-targets', 'targets',
+                    'sessions', 'list-sessions', 'session-list', 'result'
+                )) -or ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions')))
+            )) {
+                $ensureOptIn = $true
+            }
+            continue
+        } elseif ($argument -cin @('--n', '--no', '--no-', '--no-e', '--no-en', '--no-ens', '--no-ensu', '--no-ensur', '--no-ensure')) {
+            if (-not $verb) {
+                $ensureOptOut = $true
+            } elseif ($argument -cnotin @('--n', '--no', '--no-') -and (
+                ($verb -cin @(
+                    'status', 'inspect', 'list', 'show', 'potential-targets', 'targets',
+                    'sessions', 'list-sessions', 'session-list', 'result'
+                )) -or ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions')))
+            )) {
+                $ensureOptOut = $true
+            }
+            continue
+        } elseif ($argument -ceq '--stream') {
+            $hasStream = $true
+            continue
+        } elseif ($argument -ceq '--reconcile') {
+            $hasReconcile = $true
+            continue
+        } elseif (([string]$argument).StartsWith('-')) {
+            continue
+        }
+    }
+    if (-not $verb) {
+        $verb = [string]$argument
+    } elseif (-not $subverb) {
+        $subverb = [string]$argument
+    } elseif (-not $subsubverb) {
+        $subsubverb = [string]$argument
+    }
+}
+if ($ensureOptIn -and $ensureOptOut) {
+    [Console]::Error.WriteLine('[FAIL] --ensure and --no-ensure are mutually exclusive')
+    exit 2
+}
+if ($ensureOptOut -and (
+    ($verb -cin @('start', 'deploy')) -or
+    ($verb -ceq 'service' -and ($subverb -cin @('start', 'restart'))) -or
+    ($verb -ceq 'elevated' -and $subverb -ceq 'start')
+)) {
+    [Console]::Error.WriteLine("[FAIL] --no-ensure cannot be combined with explicit lifecycle command '$verb'")
+    exit 2
+}
+if ($verb -cin @('observe-session', 'session-observation-history', 'observe-owner', 'receiving-support')) {
+    $passiveObservation = $true
+    $strictPassiveObservation = $true
+} elseif ($verb -ceq 'carrier') {
+    $passiveObservation = $true
+    $strictPassiveObservation = $true
+    $carrierMode = $true
+} elseif ($verb -ceq 'telemetry') {
+    $configurationOnly = $true
+} elseif ($verb -cin @('installer-readiness', 'invocation-contract')) {
+    $readinessProbe = $true
+} elseif ($verb -ceq 'service' -and $subverb -ceq 'status') {
+    $passiveObservation = $true
+    $strictPassiveObservation = $true
+} elseif ($verb -cin @(
+    'status', 'inspect', 'list', 'show', 'potential-targets', 'sessions', 'targets',
+    'agent-show', 'machines', 'peek', 'presence', 'usage', 'session-usage', 'read', 'wait',
+    'result', 'feed', 'attention', 'logs', 'delivery-receipt', 'owner-membership',
+    'relationships', 'receiving', 'receiving-support', 'questions', 'claim-status',
+    'relationship-inspect', 'acquisition-inspect', 'acquisition-readiness',
+    'list-sessions', 'session-list', 'session-peek', 'session-status'
+)) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'session' -and ($subverb -cin @('list', 'sessions', 'status', 'peek', 'feed', 'read', 'wait'))) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'agents' -and -not $hasStream) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'live-sessions' -and (
+    ($subverb -cin @('', 'list', 'resolve')) -or
+    ($subverb -ceq 'cli-mode' -and $subsubverb -ceq 'status')
+)) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'pending-queue' -and -not $hasReconcile) {
+    $passiveObservation = $true
+} elseif ($verb -ceq 'remote' -and ($subverb -cin @('status', 'live-session', 'events'))) {
+    $passiveObservation = $true
+}
+if ($ensureOptIn -and -not $strictPassiveObservation) {
+    $passiveObservation = $false
+}
+if ($ensureOptOut -or ($env:AGENT_BRIDGE_NO_ENSURE -ceq '1')) {
+    $passiveObservation = $true
 }
 $hasPipelineInput = $MyInvocation.ExpectingInput -and $MyInvocation.Line
 $pipelineInput = if ($hasPipelineInput) { @(Get-Variable input -ValueOnly) } else { @() }
@@ -342,9 +457,13 @@ function Invoke-Runtime {
     # a terminating exception here (copilot-extensions#5494).
     $previousEap = $ErrorActionPreference
     $previousRoot = $env:AGENT_RT_ROOT
+    $previousNoEnsure = [Environment]::GetEnvironmentVariable('AGENT_BRIDGE_NO_ENSURE', 'Process')
     $ErrorActionPreference = 'Continue'
     try {
         $env:AGENT_RT_ROOT = $runtimeRoot
+        if ($passiveObservation -and -not $carrierMode) {
+            $env:AGENT_BRIDGE_NO_ENSURE = '1'
+        }
         if ($hasPipelineInput) {
             $pipelineInput | & $Python @pythonOptions @nativeArgs
         } else {
@@ -352,6 +471,11 @@ function Invoke-Runtime {
         }
     } finally {
         $env:AGENT_RT_ROOT = $previousRoot
+        if ($null -eq $previousNoEnsure) {
+            Remove-Item Env:AGENT_BRIDGE_NO_ENSURE -ErrorAction SilentlyContinue
+        } else {
+            $env:AGENT_BRIDGE_NO_ENSURE = $previousNoEnsure
+        }
         $ErrorActionPreference = $previousEap
     }
     Exit-BridgeEntry $LASTEXITCODE native-command-failed
@@ -371,6 +495,20 @@ if ($configurationOnly) {
 }
 
 if ($passiveObservation) {
+    if ($verb -ceq 'pending-queue') {
+        [Console]::Out.WriteLine(
+            '{"schema":"agent-bridge.pending-queue","version":1,"status":"unavailable","reason":"runtime_not_provisioned","error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
+        )
+        [Console]::Error.WriteLine(
+            '[agent-bridge] runtime not provisioned (passive observation; no self-provision).'
+        )
+        Exit-BridgeEntry 3 python-unavailable
+    }
+    if ($jsonOutput) {
+        [Console]::Out.WriteLine(
+            '{"status":"unavailable","reason":"runtime_not_provisioned","service":"agent-bridge","ready":false,"ensured":false,"error":"agent-bridge runtime is not provisioned (passive observation; no self-provision)"}'
+        )
+    }
     [Console]::Error.WriteLine(
         '[agent-bridge] runtime not provisioned (passive observation; no self-provision).'
     )

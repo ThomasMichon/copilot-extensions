@@ -934,6 +934,13 @@ def register_service_control_commands(
                     "them); exits non-zero if it does not become healthy"
                 ),
             )
+        if _act == "status":
+            action_p.add_argument(
+                "--json",
+                action="store_true",
+                default=argparse.SUPPRESS,
+                help="Output passive daemon status as a single JSON document",
+            )
         if _act == "restart":
             # Same flags as `venue deploy` -- `restart` calls _cmd_deploy
             # directly, via the shared registration helper so the two never
