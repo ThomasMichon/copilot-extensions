@@ -158,7 +158,7 @@ exclude-newer = "7 days"
 
 [project]
 "name" = "agent-ssh"
-"version" = "0.9.55-dev3"
+"version" = "0.9.56-dev1"
 "description" = "SSH profile emitter, verifier, and transport-provider contract for the agent fabric"
 "readme" = "README.md"
 "license" = "MIT"

@@ -12,9 +12,6 @@ _python="$_slot_posix/.venv/bin/python"
 if [ ! -f "$_python" ]; then
     _python="$_slot_posix/.venv/Scripts/python.exe"
 fi
-_venv_bin=$(dirname -- "$_python")
-PATH="${_venv_bin}${PATH:+:$PATH}"
-export PATH
 _pycache=""
 _slot_parent=$(basename -- "$(dirname -- "$_slot_posix")")
 case "$_slot_parent" in

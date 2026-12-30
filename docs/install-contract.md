@@ -4375,7 +4375,13 @@ This is the required layering, not a qualification of current cold-entry paths.
   slot-scoped `-X pycache_prefix=...` (falling back to `-B` outside a
   `versions/` parent, and falling back to `uv run --no-sync` in PowerShell
   only for Windows executable paths of 250+ characters where `.NET
-  Process.Start` enforces `MAX_PATH`). Never assume a system Python path,
+  Process.Start` enforces `MAX_PATH`). On the direct-interpreter path, slot
+  launchers never prepend the slot's versioned `.venv/Scripts` or `.venv/bin`
+  directory onto `PATH`, so inherited child processes resolve bare CLI commands
+  through the stable global shims even after `current-version` advances (on the
+  rare Windows PowerShell `uv run --no-sync` fallback for interpreter paths of
+  250+ characters, `uv run` itself may still prepend `.venv/Scripts` onto
+  `PATH`). Never assume a system Python path,
   reverse-engineer `uv`'s storage layout or select Python from PATH, a
   launcher registry or a sibling runtime. A discovered path recorded as
   evidence is not a hardcoded deployment location. Different projects can use

@@ -60,19 +60,13 @@ if ([IO.Path]::DirectorySeparatorChar -eq [char]'\' -and $python.Length -ge 250)
     }
     exit $LASTEXITCODE
 }
-$previousPath = $env:PATH
-$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH
 $global:LASTEXITCODE = 1
 $ErrorActionPreference = 'Continue'
 # launcher-capability: pipeline-input/v1
-try {
-    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {
-        $OutputEncoding = [Text.UTF8Encoding]::new($false)
-        (Get-Variable input -ValueOnly) | & $python -I -X utf8 @cacheArgs (Join-Path $slot 'worktree-manager-install.py') @forwarded
-    } else {
-        & $python -I -X utf8 @cacheArgs (Join-Path $slot 'worktree-manager-install.py') @forwarded
-    }
-} finally {
-    $env:PATH = $previousPath
+if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    (Get-Variable input -ValueOnly) | & $python -I -X utf8 @cacheArgs (Join-Path $slot 'worktree-manager-install.py') @forwarded
+} else {
+    & $python -I -X utf8 @cacheArgs (Join-Path $slot 'worktree-manager-install.py') @forwarded
 }
 exit $LASTEXITCODE

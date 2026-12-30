@@ -24,7 +24,6 @@ for %%F in (uv.lock .venv\pyvenv.cfg .venv\Scripts\python.exe) do (
         exit /b 1
     )
 )
-set "PATH=%SLOT%\.venv\Scripts;%PATH%"
 set "_PYCACHE="
 for %%I in ("%SLOT%\..") do set "_SLOT_PARENT=%%~nxI"
 if /I not "%_SLOT_PARENT%"=="versions" goto pycache_done
