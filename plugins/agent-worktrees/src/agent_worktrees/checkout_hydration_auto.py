@@ -648,6 +648,23 @@ def withdraw_candidate(ledger: Path) -> None:
         raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
 
 
+def arm_automatic_generation(ledger: Path) -> tuple[Path, str]:
+    """Publish a fresh entry-invalidated generation marker for direct automatic CLI dehydration."""
+    marker = _state_dir(ledger) / CANDIDATE
+    generation = secrets.token_hex(8)
+    try:
+        with _candidate_lock(marker):
+            _write_json(marker, {"version": 1, "exited_at": time.time(), "attempts": 0, "generation": generation})
+    except TimeoutError as exc:
+        raise hydration.HydrationRefused("busy", f"the dehydration candidate is locked: {exc}") from exc
+    return marker, generation
+
+
+def release_automatic_generation(marker: Path, generation: str) -> None:
+    """Drop an armed CLI automatic generation only if no entry or newer exit replaced it."""
+    _drop_generation(marker, generation)
+
+
 def _generation(marker: Path) -> str | None:
     """The queued candidate's generation; ``None`` when absent or unusable."""
     try:

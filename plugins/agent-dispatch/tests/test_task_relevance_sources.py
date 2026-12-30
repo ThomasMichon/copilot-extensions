@@ -175,3 +175,63 @@ def test_registrar_sources_refresh_reuses_repository_root_snapshot(
     monkeypatch.setattr("agent_dispatch.registrar_discovery.discover_trusted", orig_discover)
     sources.refresh(emit_warnings=False)
     assert lookups == ["demo-repo", "demo-repo"]
+
+
+def test_relevance_source_prepare_wakes_waiters_on_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected exception (e.g. TypeError) in discovery must still notify coalesced waiters."""
+    import sqlite3
+    import threading
+
+    from agent_dispatch import relevance_source
+    from agent_dispatch.queue_records import TaskError
+    from agent_dispatch.queue_relevance_registration import RelevanceRegistration
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _boom(_sources: Any, *, legacy: bool = True) -> Any:
+        _ = legacy
+        entered.set()
+        assert release.wait(timeout=5.0)
+        raise TypeError("unexpected discovery bug")
+
+    monkeypatch.setattr(relevance_source, "read_supervisor_declarations", _boom)
+    src = relevance_source.RelevanceSource()
+    leader_exc: list[BaseException] = []
+    waiter_result: list[Any] = []
+    waiter_done = threading.Event()
+
+    def _leader() -> None:
+        try:
+            src.prepare()
+        except BaseException as exc:
+            leader_exc.append(exc)
+
+    def _waiter() -> None:
+        try:
+            waiter_result.append(src.prepare())
+        except BaseException as exc:
+            waiter_result.append(exc)
+        finally:
+            waiter_done.set()
+
+    t1 = threading.Thread(target=_leader, daemon=True)
+    t1.start()
+    assert entered.wait(timeout=5.0)
+    t2 = threading.Thread(target=_waiter, daemon=True)
+    t2.start()
+    # Give waiter a moment to enter _cond.wait(), then trigger the leader's TypeError.
+    threading.Event().wait(0.05)
+    release.set()
+    t1.join(timeout=5.0)
+    assert waiter_done.wait(timeout=5.0), "waiter hung indefinitely after leader raised TypeError"
+    assert len(leader_exc) == 1 and isinstance(leader_exc[0], TypeError)
+    assert len(waiter_result) == 1 and callable(waiter_result[0])
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(TaskError, match="failed unexpectedly"):
+            waiter_result[0](conn, RelevanceRegistration("reg-1", "host", "default"))
+    finally:
+        conn.close()

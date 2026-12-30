@@ -46,13 +46,17 @@ class RelevanceSource:
             observation = read_supervisor_declarations(self.sources, legacy=True)
         except (OSError, ValueError, RuntimeError) as exc:
             failure = f"relevance effective registrar source is unavailable: {exc}"
+        except BaseException as exc:
+            failure = f"relevance effective registrar source failed unexpectedly: {exc}"
+            raise
         else:
             failure = None if observation.complete else "relevance effective registrar source is incomplete"
-        with self._cond:
-            self._last_observation = observation
-            self._last_failure = failure
-            self._completed_gen = my_gen
-            self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._last_observation = observation
+                self._last_failure = failure
+                self._completed_gen = my_gen
+                self._cond.notify_all()
         return observation, failure
 
     def prepare(self) -> RelevanceAdmission:

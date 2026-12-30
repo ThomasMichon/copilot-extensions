@@ -1024,6 +1024,7 @@ def _setup_paired_knowledge(
     k_checkout = k_root / k_id
     k_branch = f"worktree/{k_id}"
     _git(k_anchor, "worktree", "add", "-q", "-b", k_branch, str(k_checkout), "main")
+    h_config = _real_admission_config(env, env.root)
     k_config = cfg.Config(
         srcroot=str(tmp_path),
         machine="fixture",
@@ -1037,10 +1038,12 @@ def _setup_paired_knowledge(
     k_ledger = k_tracking / f"{k_id}.yaml"
     h_rec = tracking.load_record(env.ledger)
     machine = h_rec.execution_machine or "fixture"
+    h_rec.platform = detect_platform()
     h_rec.pair_id = WT_ID
     h_rec.pair_role = "harness"
     h_rec.pair_kind = "worktree"
-    h_rec.pair_ref = f"{machine}/knowledge/{k_id}"
+    # Historical machine label on pair_ref verifies machine-rename locality via local_pair_subjects.
+    h_rec.pair_ref = f"legacy-host/knowledge/{k_id}"
     h_rec.machine = machine
     tracking.save_record(h_rec, env.ledger)
     k_rec = tracking.WorktreeRecord(
@@ -1060,7 +1063,7 @@ def _setup_paired_knowledge(
         pair_id=WT_ID,
         pair_role="knowledge",
         pair_kind="worktree",
-        pair_ref=f"{machine}/sample/{WT_ID}",
+        pair_ref=f"legacy-host/sample/{WT_ID}",
     )
     tracking.save_record(k_rec, k_ledger)
 
@@ -1076,21 +1079,21 @@ def _setup_paired_knowledge(
         "project_dir",
         lambda repo_name=None: k_project if repo_name == "knowledge" else orig_project_dir(repo_name),
     )
-    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: h_config)
     monkeypatch.setattr(
         cfg,
         "load_project_config",
-        lambda project, **_k: k_config if project == "knowledge" else env.config,
+        lambda project, **_k: k_config if project == "knowledge" else h_config,
     )
     monkeypatch.setattr(
         execution_spaces,
         "project_record_config",
-        lambda rec, **_k: k_config if rec.repo == "knowledge" else env.config,
+        lambda rec, **_k: k_config if rec.repo == "knowledge" else h_config,
     )
     policy_modes = {"sample": auto.MODE_MANUAL, "knowledge": auto.MODE_MANUAL}
     monkeypatch.setattr(auto, "policy_mode", lambda repo_name=None: policy_modes[repo_name or "sample"])
     return SimpleNamespace(
-        k_id=k_id, k_checkout=k_checkout, k_ledger=k_ledger, k_config=k_config,
+        k_id=k_id, k_checkout=k_checkout, k_ledger=k_ledger, k_config=k_config, h_config=h_config,
         h_rec=h_rec, machine=machine, policy_modes=policy_modes,
     )
 
@@ -1109,8 +1112,8 @@ def test_paired_dehydrate_plan_enforces_policy_and_serializers_export_pair_ref(
     pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
     proj_dict = creation_reconcile._worktree_projection(pair.h_rec)
     list_dict = main_mod._worktree_to_dict(pair.h_rec)
-    assert proj_dict["pair_ref"] == f"{pair.machine}/knowledge/{pair.k_id}" and proj_dict["machine"] == pair.machine
-    assert list_dict["pair_ref"] == f"{pair.machine}/knowledge/{pair.k_id}" and list_dict["machine"] == pair.machine
+    assert proj_dict["pair_ref"] == f"legacy-host/knowledge/{pair.k_id}" and proj_dict["machine"] == pair.machine
+    assert list_dict["pair_ref"] == f"legacy-host/knowledge/{pair.k_id}" and list_dict["machine"] == pair.machine
 
     parser = argparse.ArgumentParser()
     cli.add_parsers(parser.add_subparsers(dest="command", required=True))
@@ -1247,3 +1250,51 @@ def test_rehydrate_paired_restores_both_members_and_prepares_pair(
     assert reh_out["complete"] is True and reh_out["paired"] is True
     assert env.checkout.exists() and pair.k_checkout.exists()
     assert prepared_calls == [WT_ID]
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_completed_entry_during_automatic_cli_dehydrate_supersedes_it(
+    env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    paired: bool,
+) -> None:
+    """An entry that finishes and releases its lease before catalog publication supersedes
+    both unpaired and paired `dehydrate --automatic` CLI calls."""
+    import argparse
+    from typing import Any
+
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    if paired:
+        pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+        pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+        pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    else:
+        monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+        monkeypatch.setattr(auto, "policy_mode", lambda *_a, **_k: auto.MODE_AUTOMATIC)
+
+    real_write = catalog.write_entry
+    entered_once = [False]
+
+    def _enter_then_write(path: Path, data: dict[str, Any]) -> None:
+        if data.get("stage") == catalog.STAGE_REMOVING and not entered_once[0]:
+            entered_once[0] = True
+            # Entry finishes, withdraws the candidate generation, and releases its lease!
+            assert auto.entry_refusal(tracking.load_record(env.ledger), env.config) is None
+            assert not auto.entry_lease_pending(env.ledger)
+        real_write(path, data)
+
+    monkeypatch.setattr(catalog, "write_entry", _enter_then_write)
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+    argv = ["dehydrate", WT_ID, "--automatic", "--json"]
+    if paired:
+        argv.insert(3, "--paired")
+    assert cli.cmd_hydration(parser.parse_args(argv)) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["code"] == "superseded"
+    assert env.checkout.exists() and not env.entry.exists()
+    if paired:
+        assert pair.k_checkout.exists()

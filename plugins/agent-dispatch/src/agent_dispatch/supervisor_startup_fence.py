@@ -88,6 +88,11 @@ class TerminalStartupMixin:
             # An unknown listing must not prune grace starts and restart windows.
             return 0
         live_keys = {str(res.get("key") or "") for res in spawned}
+        spawned_keys_seen = {k for k in live_keys if k}
+        owned_tokens: dict[str, str] = getattr(self, "_owned_cooling_tokens", {})
+        self._owned_cooling_tokens = owned_tokens
+        active_cooling: set[str] = getattr(self, "_active_cooling_keys", set())
+        self._active_cooling_keys = active_cooling
         for stale in set(self._dormant_since) - live_keys:
             self._forget_dormant(stale)
         for res in spawned:
@@ -178,8 +183,8 @@ class TerminalStartupMixin:
             )
         # Re-stop any already-COLD suspended reservation whose bridge body is still live
         # (e.g., after an interrupted stop or host reboot skew), guarded by a coordinator
-        # cooling claim (reconciling any already-pending cooling_token before claiming a
-        # new one) and strictly bounded with rotating probes + non-live backoff.
+        # cooling claim (never adopting another supervisor's active cooling_token) and
+        # strictly bounded on every task lookup with rotating probes + non-live backoff.
         try:
             cold_list = self._pool_reservations(state=SpawnState.COLD, strict=True)
         except _ReservationsUnavailable:
@@ -195,8 +200,15 @@ class TerminalStartupMixin:
             if attempted >= 10 or cold_probes >= 3:
                 break
             key = str(res.get("key") or "")
-            if not key or now < self._cold_retry_after.get(key, 0.0):
+            if not key or key in spawned_keys_seen or key in active_cooling:
                 continue
+            if now < self._cold_retry_after.get(key, 0.0):
+                continue
+            # Charge every task lookup against the bounded sweep budget and advance the
+            # rotating cursor before client.get() so non-matching tasks cannot fan out.
+            self._cold_probe_cursor = key
+            cold_probes += 1
+            attempted += 1
             try:
                 task = self.client.get(res["task_id"])
             except DispatchError:
@@ -208,9 +220,15 @@ class TerminalStartupMixin:
             if fleet is None and local_sid is None:
                 continue
             existing_token = res.get("cooling_token")
-            self._cold_probe_cursor = key
-            cold_probes += 1
-            attempted += 1
+            if isinstance(existing_token, str) and existing_token:
+                # Never adopt another supervisor's active cooling_token (its stop callback
+                # may still be in flight and clearing resume exclusion would race it).
+                if owned_tokens.get(key) != existing_token:
+                    self._cold_retry_after[key] = now + 60.0
+                    continue
+                cold_cooling_token: str | None = existing_token
+            else:
+                cold_cooling_token = None
             verdict: Any = tracking.UNKNOWN
             try:
                 if fleet is not None:
@@ -221,24 +239,21 @@ class TerminalStartupMixin:
                 log.exception("failed to probe cold reservation %s", key)
                 self._cold_retry_after[key] = now + 60.0
                 continue
-            cold_cooling_token: str | None = None
-            if isinstance(existing_token, str) and existing_token:
-                # Reconcile an already-claimed cooling operation left behind by an
-                # ambiguous stop or failed record_cold() publication.
-                cold_cooling_token = existing_token
-            elif verdict == tracking.LIVE:
+            if cold_cooling_token is None:
+                if verdict != tracking.LIVE:
+                    # Confirmed non-live (GONE or UNKNOWN) with no pending cooling guard:
+                    # back off so idle cold reservations do not re-probe every cycle.
+                    self._cold_retry_after[key] = now + 300.0
+                    continue
                 claimed = self._claim_cooling(res, task)
                 cold_cooling_token = claimed if isinstance(claimed, str) else None
                 if cold_cooling_token is None:
                     self._cold_retry_after[key] = now + 60.0
                     continue
-            else:
-                # Confirmed non-live (GONE or UNKNOWN) with no pending cooling guard:
-                # back off so idle cold reservations do not re-probe every cycle.
-                self._cold_retry_after[key] = now + 300.0
-                continue
+                owned_tokens[key] = cold_cooling_token
             stopped = verdict == tracking.GONE
             if not stopped:
+                active_cooling.add(key)
                 try:
                     if fleet is not None:
                         stopped = (
@@ -251,6 +266,8 @@ class TerminalStartupMixin:
                         )
                 except Exception:
                     log.exception("failed to re-stop still-live cold reservation %s", key)
+                finally:
+                    active_cooling.discard(key)
             if not stopped:
                 self._retain_terminal_startup(res, task, "cold re-stop outcome unproven; guard retained")
                 self._cold_retry_after[key] = now + 60.0
@@ -266,6 +283,7 @@ class TerminalStartupMixin:
                 log.exception("failed to clear cold cooling guard %s; guard retained", key)
                 self._cold_retry_after[key] = now + 60.0
                 continue
+            owned_tokens.pop(key, None)
             self._cold_retry_after[key] = now + 300.0
             cooled += 1
             log.info("reconciled cold body for task %s (%s)", task.get("id"), key)

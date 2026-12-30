@@ -238,6 +238,26 @@ def read_exact_record(worktree_id: str, *, include_workspace: bool = False) -> d
         ):
             worktree[key] = data.get(key)
         worktree.update(record.machine_fields)
+        if record.pair_kind == "worktree" and record.pair_role == "harness":
+            from . import tracking_lookup
+
+            paired_sibling = tracking_lookup.find_paired_record(record)
+            if (
+                paired_sibling is not None
+                and paired_sibling.pair_kind == "worktree"
+                and paired_sibling.pair_role == "knowledge"
+                and tracking_lookup.local_pair_subjects(record, paired_sibling)
+            ):
+                worktree["local_pair"] = {
+                    "verified": True,
+                    "project": paired_sibling.repo,
+                    "worktree_id": paired_sibling.worktree_id,
+                    "pair_id": paired_sibling.pair_id,
+                }
+            else:
+                worktree["local_pair"] = {"verified": False}
+        else:
+            worktree["local_pair"] = None
         if include_workspace:
             head = record.resolved_head_session
             entry = record.session_entry(head) if head else None

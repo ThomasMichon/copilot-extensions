@@ -115,13 +115,14 @@ class _WorktreesLifecycleMixin:
             project, timeout_budget_s=timeout_budget_s,
         ).get("automatic_paired_dehydrate", False)
 
-    def _read_exact_record_meta(
+    def _read_exact_record_response(
         self,
         project: str,
         worktree_id: str,
         *,
         timeout_budget_s: float | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Read exact worktree record, distinguishing ``ok``, ``missing``, and ``unavailable``."""
         from .worktree_adapter import _extract_last_json_object
 
         eff_timeout = (
@@ -135,21 +136,43 @@ class _WorktreesLifecycleMixin:
         try:
             rec_res = self._runner(rec_argv, eff_timeout)
         except Exception:
-            return None
-        if rec_res.returncode != 0:
-            return None
+            return "unavailable", None
         rec_payload = _extract_last_json_object(rec_res.stdout or "")
-        wt_obj = rec_payload.get("worktree") if isinstance(rec_payload, dict) else None
-        return wt_obj if isinstance(wt_obj, dict) else None
+        if rec_res.returncode == 0:
+            wt_obj = rec_payload.get("worktree") if isinstance(rec_payload, dict) else None
+            if isinstance(wt_obj, dict):
+                return "ok", wt_obj
+            return "unavailable", None
+        err = rec_payload.get("error") if isinstance(rec_payload, dict) else None
+        if isinstance(err, dict) and err.get("code") == "record-missing":
+            return "missing", None
+        return "unavailable", None
 
-    def _lookup_paired_knowledge_sibling(
+    def _read_exact_record_meta(
         self,
         project: str,
         worktree_id: str,
         *,
         timeout_budget_s: float | None = None,
-    ) -> tuple[str, str] | None:
-        """Resolve and reciprocally verify a LOCAL paired knowledge sibling ``(project, worktree_id)``."""
+    ) -> dict[str, Any] | None:
+        status, wt_obj = self._read_exact_record_response(
+            project, worktree_id, timeout_budget_s=timeout_budget_s,
+        )
+        return wt_obj if status == "ok" else None
+
+    def _lookup_paired_knowledge_sibling_status(
+        self,
+        project: str,
+        worktree_id: str,
+        *,
+        timeout_budget_s: float | None = None,
+    ) -> tuple[str, tuple[str, str] | None]:
+        """Classify pair state as ``paired``, ``unpaired``, ``missing``, ``unverified_pair``, or ``unknown``.
+
+        Prefers the provider's canonical ``local_pair`` locality verification (which handles
+        supported machine renames without comparing historical machine labels), falling back
+        to exact qualified reciprocal verification only on older runtimes omitting ``local_pair``.
+        """
         from .worktree_adapter import _extract_last_json_object
 
         self._sync_pair_map_runtime()
@@ -162,89 +185,134 @@ class _WorktreesLifecycleMixin:
             left = float(timeout_budget_s) - max(0.0, self._clock() - started)
             return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
 
+        rec_timeout = _rem()
+        if rec_timeout <= 0.0:
+            return "unknown", None
+        rec_state, wt_obj = self._read_exact_record_response(
+            project, worktree_id, timeout_budget_s=rec_timeout,
+        )
+        if rec_state == "missing":
+            return "missing", None
+
+        # 1. Preferred path: provider-validated `local_pair` field (machine-rename aware).
+        if rec_state == "ok" and wt_obj is not None and "local_pair" in wt_obj:
+            local_pair = wt_obj.get("local_pair")
+            if local_pair is None:
+                return "unpaired", None
+            if (
+                isinstance(local_pair, dict)
+                and local_pair.get("verified") is True
+                and isinstance(local_pair.get("project"), str)
+                and local_pair["project"].strip()
+                and isinstance(local_pair.get("worktree_id"), str)
+                and local_pair["worktree_id"].strip()
+            ):
+                pair = (local_pair["project"].strip(), local_pair["worktree_id"].strip())
+                return "paired", pair
+            return "unverified_pair", None
+
+        # 2. Fallback for older runtimes omitting `local_pair`: inspect `pair_ref` from record/list.
         candidate = self._pair_map.get(cache_key)
-        # Re-discover if uncached, cached negative, or cached without verified harness machine.
-        if candidate is None or candidate[4] is None:
-            rec_timeout = _rem()
-            if rec_timeout <= 0.0:
-                return None
-            wt_obj = self._read_exact_record_meta(project, worktree_id, timeout_budget_s=rec_timeout)
-            if wt_obj is not None and "pair_ref" in wt_obj:
-                candidate = None
-                if wt_obj.get("pair_kind") == "worktree" and wt_obj.get("pair_role") == "harness":
-                    parsed = _parse_qualified_pair_ref(wt_obj.get("pair_ref"))
-                    if parsed is not None:
-                        pair_id = wt_obj.get("pair_id") if isinstance(wt_obj.get("pair_id"), str) else None
-                        candidate = (*parsed, pair_id, _extract_record_machine(wt_obj))
+        declared_pair = False
+        if rec_state == "ok" and wt_obj is not None and "pair_ref" in wt_obj:
+            if wt_obj.get("pair_kind") == "worktree" and wt_obj.get("pair_role") == "harness":
+                declared_pair = True
+                parsed = _parse_qualified_pair_ref(wt_obj.get("pair_ref"))
+                if parsed is None:
+                    return "unverified_pair", None
+                pair_id = wt_obj.get("pair_id") if isinstance(wt_obj.get("pair_id"), str) else None
+                candidate = (*parsed, pair_id, _extract_record_machine(wt_obj))
                 self._pair_map[cache_key] = candidate
             else:
-                list_timeout = _rem()
-                if list_timeout <= 0.0:
-                    return None
-                argv = [*self._prefix(), "-p", project, "list", "--all", "--json"]
-                try:
-                    res = self._runner(argv, list_timeout)
-                except Exception:
-                    return None
-                if res.returncode != 0:
-                    return None
-                payload = _extract_last_json_object(res.stdout or "")
-                entries = payload.get("worktrees") if isinstance(payload, dict) else None
-                if not isinstance(entries, list):
-                    return None
-                candidate = None
-                for entry in entries:
-                    if not isinstance(entry, dict):
-                        continue
-                    eid = entry.get("id")
-                    if not isinstance(eid, str) or not eid.strip():
-                        continue
-                    cleaned_id = eid.strip()
-                    raw_path = entry.get("path")
-                    if isinstance(raw_path, str) and raw_path.strip():
-                        self._path_map[(project, cleaned_id)] = raw_path.strip()
-                    entry_pair: tuple[str, str, str, str | None, str | None] | None = None
-                    if entry.get("pair_kind") == "worktree" and entry.get("pair_role") == "harness":
-                        parsed = _parse_qualified_pair_ref(entry.get("pair_ref"))
-                        if parsed is not None:
-                            pair_id = entry.get("pair_id") if isinstance(entry.get("pair_id"), str) else None
-                            entry_pair = (*parsed, pair_id, _extract_record_machine(entry))
-                    # Only cache positive pairs from list fallback so an older runtime omitting
-                    # pair_ref never poisons negative entries across upgrades or retries.
-                    if entry_pair is not None:
+                self._pair_map[cache_key] = None
+                return "unpaired", None
+        elif candidate is None or candidate[4] is None:
+            list_timeout = _rem()
+            if list_timeout <= 0.0:
+                return "unknown", None
+            argv = [*self._prefix(), "-p", project, "list", "--all", "--json"]
+            try:
+                res = self._runner(argv, list_timeout)
+            except Exception:
+                return "unknown", None
+            if res.returncode != 0:
+                return "unknown", None
+            payload = _extract_last_json_object(res.stdout or "")
+            entries = payload.get("worktrees") if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                return "unknown", None
+            found_entry: dict[str, Any] | None = None
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                eid = entry.get("id")
+                if not isinstance(eid, str) or not eid.strip():
+                    continue
+                cleaned_id = eid.strip()
+                raw_path = entry.get("path")
+                if isinstance(raw_path, str) and raw_path.strip():
+                    self._path_map[(project, cleaned_id)] = raw_path.strip()
+                if entry.get("pair_kind") == "worktree" and entry.get("pair_role") == "harness":
+                    parsed = _parse_qualified_pair_ref(entry.get("pair_ref"))
+                    if parsed is not None:
+                        pair_id = entry.get("pair_id") if isinstance(entry.get("pair_id"), str) else None
+                        entry_pair = (*parsed, pair_id, _extract_record_machine(entry))
                         self._pair_map[(project, cleaned_id)] = entry_pair
-                    if cleaned_id == worktree_id:
-                        candidate = entry_pair
+                if cleaned_id == worktree_id:
+                    found_entry = entry
+            if found_entry is None:
+                return "unknown", None
+            if found_entry.get("pair_kind") == "worktree" and found_entry.get("pair_role") == "harness":
+                declared_pair = True
+                candidate = self._pair_map.get(cache_key)
+                if candidate is None:
+                    return "unverified_pair", None
+            elif "pair_ref" in found_entry or "pair_kind" in found_entry:
+                return "unpaired", None
+            else:
+                return "unknown", None
+        else:
+            declared_pair = True
 
         if candidate is None:
-            return None
+            return ("unverified_pair" if declared_pair else "unknown"), None
         pair_machine, pair_project, pair_wt_id, expected_pair_id, harness_machine = candidate
-        # Fail closed unless both the harness and companion carry explicit matching local
-        # machine identity and exact reciprocal pair references.
         if not harness_machine or pair_machine.casefold() != harness_machine.casefold():
-            return None
+            return "unverified_pair", None
         ver_timeout = _rem()
         if ver_timeout <= 0.0:
-            return None
+            return "unknown", None
         companion = self._read_exact_record_meta(pair_project, pair_wt_id, timeout_budget_s=ver_timeout)
         if companion is None:
-            return None
+            return "unverified_pair", None
         comp_machine = _extract_record_machine(companion)
         if not comp_machine or comp_machine.casefold() != pair_machine.casefold():
-            return None
+            return "unverified_pair", None
         if companion.get("pair_kind") != "worktree" or companion.get("pair_role") != "knowledge":
-            return None
+            return "unverified_pair", None
         if expected_pair_id and companion.get("pair_id") != expected_pair_id:
-            return None
+            return "unverified_pair", None
         back_ref = _parse_qualified_pair_ref(companion.get("pair_ref"))
         if back_ref is None:
-            return None
+            return "unverified_pair", None
         back_machine, back_project, back_wt_id = back_ref
         if back_project != project or back_wt_id != worktree_id:
-            return None
+            return "unverified_pair", None
         if back_machine.casefold() != harness_machine.casefold():
-            return None
-        return pair_project, pair_wt_id
+            return "unverified_pair", None
+        return "paired", (pair_project, pair_wt_id)
+
+    def _lookup_paired_knowledge_sibling(
+        self,
+        project: str,
+        worktree_id: str,
+        *,
+        timeout_budget_s: float | None = None,
+    ) -> tuple[str, str] | None:
+        status, pair = self._lookup_paired_knowledge_sibling_status(
+            project, worktree_id, timeout_budget_s=timeout_budget_s,
+        )
+        return pair if status == "paired" else None
 
     def _run_rehydrate(
         self,
@@ -301,7 +369,8 @@ class _WorktreesLifecycleMixin:
             if rem_run is not None and rem_run <= 0.0:
                 return False
             return self._run_rehydrate(project, worktree_id, paired=True, timeout_budget_s=rem_run)
-        # Fallback for runtimes without ``rehydrate --paired``: restore primary + verified sibling.
+        # Fallback for older runtimes without ``rehydrate --paired``: restore primary + verified
+        # sibling, and fail closed if pair discovery failed or a declared pair cannot be verified.
         rem_main = _remaining()
         if rem_main is not None and rem_main <= 0.0:
             return False
@@ -310,15 +379,63 @@ class _WorktreesLifecycleMixin:
         rem_pair = _remaining()
         if rem_pair is not None and rem_pair <= 0.0:
             return False
-        sibling = self._lookup_paired_knowledge_sibling(
+        pair_status, sibling = self._lookup_paired_knowledge_sibling_status(
             project, worktree_id, timeout_budget_s=rem_pair,
         )
-        if sibling is None:
+        if pair_status == "unpaired":
             return True
+        if pair_status != "paired" or sibling is None:
+            return False
         rem_sib = _remaining()
         if rem_sib is not None and rem_sib <= 0.0:
             return False
         return self._run_rehydrate(sibling[0], sibling[1], paired=False, timeout_budget_s=rem_sib)
+
+    def _run_paired_cleanup(
+        self,
+        project: str,
+        worktree_id: str,
+        *,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        """Physically remove a finalized harness+knowledge pair via ``cleanup --paired --json``."""
+        from .worktree_adapter import _extract_last_json_object
+
+        argv = [
+            *self._prefix(),
+            "-p",
+            project,
+            "cleanup",
+            "--worktree-id",
+            worktree_id,
+            "--paired",
+            "--json",
+        ]
+        eff_timeout = (
+            min(self._timeout_s, max(1.0, float(timeout_budget_s)))
+            if timeout_budget_s is not None
+            else self._timeout_s
+        )
+        try:
+            res = self._runner(argv, eff_timeout)
+        except Exception:
+            return False
+        payload = _extract_last_json_object(res.stdout or "")
+        if (
+            res.returncode == 0
+            and isinstance(payload, dict)
+            and payload.get("ok") is True
+            and (payload.get("removed") is True or payload.get("already_retired") is True)
+        ):
+            self._path_map.pop((project, worktree_id), None)
+            self._pair_map.pop((project, worktree_id), None)
+            return True
+        return False
+
+    @staticmethod
+    def _finalize_retained_pair(res: subprocess.CompletedProcess[str]) -> bool:
+        combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+        return "leaving the paired checkout" in combined or "cleanup --worktree-id" in combined
 
     @staticmethod
     def _is_dehydrated_refusal(
@@ -342,6 +459,7 @@ class _WorktreesLifecycleMixin:
         *,
         timeout_budget_s: float | None = None,
         allow_rehydrate: bool = True,
+        allow_paired_retention: bool = False,
     ) -> bool:
         from .worktree_adapter import _extract_last_json_object
 
@@ -368,25 +486,30 @@ class _WorktreesLifecycleMixin:
         res = self._runner(argv, eff_timeout)
         payload = _extract_last_json_object(res.stdout or "")
         if res.returncode == 0:
+            if not allow_paired_retention and self._finalize_retained_pair(res):
+                return False
             if payload is None:
-                self._path_map.pop((project, worktree_id), None)
-                self._pair_map.pop((project, worktree_id), None)
+                if not allow_paired_retention:
+                    self._path_map.pop((project, worktree_id), None)
+                    self._pair_map.pop((project, worktree_id), None)
                 return True
             if payload.get("success") is True or payload.get("status") in {
                 "finalized",
                 "cleaned",
                 "removed",
             }:
-                self._path_map.pop((project, worktree_id), None)
-                self._pair_map.pop((project, worktree_id), None)
+                if not allow_paired_retention:
+                    self._path_map.pop((project, worktree_id), None)
+                    self._pair_map.pop((project, worktree_id), None)
                 return True
         if isinstance(payload, dict) and payload.get("error") in {
             "not_found",
             "worktree_not_found",
             "already_finalized",
         }:
-            self._path_map.pop((project, worktree_id), None)
-            self._pair_map.pop((project, worktree_id), None)
+            if not allow_paired_retention:
+                self._path_map.pop((project, worktree_id), None)
+                self._pair_map.pop((project, worktree_id), None)
             return True
         if allow_rehydrate and self._is_dehydrated_refusal(res, payload):
             rem_reh = _rem()
@@ -394,7 +517,11 @@ class _WorktreesLifecycleMixin:
                 rem_retry = _rem()
                 if rem_retry > 0.0:
                     return self._run_safe_finalize(
-                        project, worktree_id, timeout_budget_s=rem_retry, allow_rehydrate=False,
+                        project,
+                        worktree_id,
+                        timeout_budget_s=rem_retry,
+                        allow_rehydrate=False,
+                        allow_paired_retention=allow_paired_retention,
                     )
         return False
 
@@ -406,13 +533,15 @@ class _WorktreesLifecycleMixin:
         repo: str | None = None,
         timeout_budget_s: float | None = None,
     ) -> bool:
-        """Request ordinary safe finalization through ``agent-worktrees -p <project> finalize``.
+        """Safely finalize and physically release a managed workspace (including paired -k sibling).
 
         Never passes ``--abandon`` or Dispatch-closeout ``--dispatch-task-id``
         flags (which forbid ``--worktree-id``): if ``agent-worktrees`` refuses
         due to unmerged work, open PRs, or active obligations, returns ``False``
-        so the cleanup record is retained. When a reciprocally verified local
-        paired knowledge sibling exists, safely finalizes that sibling first.
+        so the cleanup record is retained. For worktree-paired harnesses,
+        ``finalize`` deliberately leaves checkouts and branches in place until
+        both members are finalized and ``cleanup --worktree-id <harness> --paired``
+        confirms physical removal; the cleanup obligation is retained until then.
         """
         _ = task_id
         started = self._clock()
@@ -423,29 +552,41 @@ class _WorktreesLifecycleMixin:
             return float(timeout_budget_s) - max(0.0, self._clock() - started)
 
         project = self.resolve_project(repo, timeout_budget_s=_remaining())
-        rem_fin = _remaining()
-        if rem_fin is not None and rem_fin <= 0.0:
-            return False
-        if self._run_safe_finalize(project, worktree_id, timeout_budget_s=rem_fin):
-            return True
         rem_pair = _remaining()
         if rem_pair is not None and rem_pair <= 0.0:
             return False
-        sibling = self._lookup_paired_knowledge_sibling(
+        pair_status, sibling = self._lookup_paired_knowledge_sibling_status(
             project, worktree_id, timeout_budget_s=rem_pair,
         )
-        if sibling is None:
+        if pair_status == "unverified_pair":
             return False
-        pair_project, pair_wt_id = sibling
-        rem_sib = _remaining()
-        if rem_sib is not None and rem_sib <= 0.0:
+        if pair_status == "paired" and sibling is not None:
+            pair_project, pair_wt_id = sibling
+            rem_sib = _remaining()
+            if rem_sib is not None and rem_sib <= 0.0:
+                return False
+            if not self._run_safe_finalize(
+                pair_project, pair_wt_id, timeout_budget_s=rem_sib, allow_paired_retention=True,
+            ):
+                return False
+            rem_har = _remaining()
+            if rem_har is not None and rem_har <= 0.0:
+                return False
+            if not self._run_safe_finalize(
+                project, worktree_id, timeout_budget_s=rem_har, allow_paired_retention=True,
+            ):
+                return False
+            rem_clean = _remaining()
+            if rem_clean is not None and rem_clean <= 0.0:
+                return False
+            return self._run_paired_cleanup(project, worktree_id, timeout_budget_s=rem_clean)
+
+        rem_fin = _remaining()
+        if rem_fin is not None and rem_fin <= 0.0:
             return False
-        if not self._run_safe_finalize(pair_project, pair_wt_id, timeout_budget_s=rem_sib):
-            return False
-        rem_retry = _remaining()
-        if rem_retry is not None and rem_retry <= 0.0:
-            return False
-        return self._run_safe_finalize(project, worktree_id, timeout_budget_s=rem_retry)
+        return self._run_safe_finalize(
+            project, worktree_id, timeout_budget_s=rem_fin, allow_paired_retention=False,
+        )
 
     def _run_safe_dehydrate(
         self,
