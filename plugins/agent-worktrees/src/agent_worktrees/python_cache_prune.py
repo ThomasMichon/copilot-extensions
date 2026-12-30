@@ -19,6 +19,7 @@ explicitly accepts the age grace period as the liveness bound
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os as os
@@ -89,12 +90,12 @@ def _owned_layout_chain(cache_root: str) -> list[str]:
     runtime_root = os.path.dirname(cache_dir)
     chain = [runtime_root, cache_dir, io_root]
     parent = os.path.dirname(runtime_root)
-    parent_name = os.path.normcase(os.path.basename(parent))
+    parent_name = os.path.basename(parent).lower()
     if parent_name == ".copilot-extensions":
         chain.insert(0, parent)
     elif parent_name == "apps":
         grandparent = os.path.dirname(parent)
-        if os.path.normcase(os.path.basename(grandparent)) == ".copilot-extensions":
+        if os.path.basename(grandparent).lower() == ".copilot-extensions":
             chain = [grandparent, parent, *chain]
     return chain
 
@@ -183,19 +184,27 @@ def _remove_posix(
         for name in node.files:
             os.unlink(name, dir_fd=fd)
 
+    def open_dir(target: str, *, dir_fd: int | None = None) -> int:
+        try:
+            return os.open(target, flags) if dir_fd is None else os.open(target, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise _Unsafe("changed-during-removal") from None
+            raise
+
     if layout_chain:
-        parent_fd = os.open(layout_chain[0][0], flags)
+        parent_fd = open_dir(layout_chain[0][0])
         try:
             if _ident(os.fstat(parent_fd)) != layout_chain[0][1]:
                 raise _Unsafe("changed-during-removal")
             for next_path, expected_ident in layout_chain[1:]:
-                child_fd = os.open(os.path.basename(next_path), flags, dir_fd=parent_fd)
+                child_fd = open_dir(os.path.basename(next_path), dir_fd=parent_fd)
                 os.close(parent_fd)
                 parent_fd = child_fd
                 if _ident(os.fstat(parent_fd)) != expected_ident:
                     raise _Unsafe("changed-during-removal")
             candidate_name = os.path.basename(directory)
-            cand_fd = os.open(candidate_name, flags, dir_fd=parent_fd)
+            cand_fd = open_dir(candidate_name, dir_fd=parent_fd)
             try:
                 walk(cand_fd, "")
             finally:
@@ -205,7 +214,7 @@ def _remove_posix(
             os.close(parent_fd)
         return
 
-    fd = os.open(directory, flags)
+    fd = open_dir(directory)
     try:
         walk(fd, "")
     finally:
@@ -427,12 +436,86 @@ def _error(exc: OSError) -> str:
     return f"{type(exc).__name__}: {exc.strerror or exc}"
 
 
-def _container_is_ordinary_dir(path: Path) -> bool:
+def _inspect_container(path: Path) -> tuple[str, OSError | None]:
     try:
         st = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode) and not _is_reparse(st)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", None
+    except OSError as exc:
+        return "error", exc
+    if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        return "linked", None
+    return "dir", None
+
+
+def _list_container_children(path: Path) -> tuple[list[Path], OSError | None]:
+    try:
+        with os.scandir(path) as entries:
+            return sorted((Path(entry.path) for entry in entries), key=lambda p: p.name), None
+    except (FileNotFoundError, NotADirectoryError):
+        return [], None
+    except OSError as exc:
+        return [], exc
+
+
+def _probe_runtime_cache(runtime_root: Path) -> bool:
+    """Check ``runtime_root -> cache -> python`` top-down without following links."""
+    for step in (runtime_root, runtime_root / "cache", runtime_root / "cache" / "python"):
+        try:
+            st = os.stat(step, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        if _is_reparse(st):
+            return True
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return True
+
+
+def _discover_default_cache_roots(
+    home: str | os.PathLike[str] | None = None,
+) -> tuple[list[Path], list[tuple[Path, OSError]]]:
+    base = Path(home) if home is not None else Path.home()
+    runtime_roots: list[Path] = []
+    container_errors: list[tuple[Path, OSError]] = []
+    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance"):
+        runtime_roots.extend(sorted(base.glob(pattern)))
+    ext_dir = base / ".copilot-extensions"
+    ext_state, ext_err = _inspect_container(ext_dir)
+    if ext_state == "error" and ext_err is not None:
+        container_errors.append((ext_dir, ext_err))
+    elif ext_state == "dir":
+        ext_children, list_err = _list_container_children(ext_dir)
+        if list_err is not None:
+            container_errors.append((ext_dir, list_err))
+        else:
+            runtime_roots.extend(
+                entry for entry in ext_children if entry.name.lower() != "apps"
+            )
+        apps_dir = ext_dir / "apps"
+        apps_state, apps_err = _inspect_container(apps_dir)
+        if apps_state == "error" and apps_err is not None:
+            container_errors.append((apps_dir, apps_err))
+        elif apps_state == "dir":
+            apps_children, apps_list_err = _list_container_children(apps_dir)
+            if apps_list_err is not None:
+                container_errors.append((apps_dir, apps_list_err))
+            else:
+                runtime_roots.extend(apps_children)
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for runtime_root in runtime_roots:
+        cache = runtime_root / "cache" / "python"
+        key = os.path.normcase(os.path.abspath(str(cache)))
+        if key in seen:
+            continue
+        if not _probe_runtime_cache(runtime_root):
+            continue
+        seen.add(key)
+        candidates.append(cache)
+    return candidates, container_errors
 
 
 def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path]:
@@ -441,35 +524,7 @@ def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path
     Linked runtime roots are still returned so ``prune_unsealed`` can report
     them as skipped instead of silently following or hiding them.
     """
-    base = Path(home) if home is not None else Path.home()
-    runtime_roots: list[Path] = []
-    for pattern in (".agent-*", ".worktree-manager", ".budget-guidance"):
-        runtime_roots.extend(sorted(base.glob(pattern)))
-    ext_dir = base / ".copilot-extensions"
-    if _container_is_ordinary_dir(ext_dir):
-        runtime_roots.extend(
-            entry for entry in sorted(ext_dir.glob("*"))
-            if os.path.normcase(entry.name) != "apps"
-        )
-        apps_dir = ext_dir / "apps"
-        if _container_is_ordinary_dir(apps_dir):
-            runtime_roots.extend(sorted(apps_dir.glob("*")))
-    candidates: list[Path] = []
-    seen: set[str] = set()
-    for runtime_root in runtime_roots:
-        cache = runtime_root / "cache" / "python"
-        key = os.path.normcase(os.path.abspath(str(cache)))
-        if key in seen:
-            continue
-        try:
-            os.stat(cache, follow_symlinks=False)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            # Let the normal root inspection report inaccessible caches.
-            pass
-        seen.add(key)
-        candidates.append(cache)
+    candidates, _ = _discover_default_cache_roots(home)
     return candidates
 
 
@@ -536,7 +591,11 @@ def cmd_python_cache(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    roots = [Path(r) / "cache" / "python" for r in args.root] if args.root else default_cache_roots()
+    container_errors: list[tuple[Path, OSError]] = []
+    if args.root:
+        roots = [Path(r) / "cache" / "python" for r in args.root]
+    else:
+        roots, container_errors = _discover_default_cache_roots()
     liveness = live_unsealed_names()
     allow = bool(getattr(args, "allow_age_only", False))
     reports = [
@@ -546,6 +605,13 @@ def cmd_python_cache(args: argparse.Namespace) -> int:
         )
         for root in roots
     ]
+    for container, exc in container_errors:
+        display = _display(os.path.abspath(str(container)))
+        reports.append(PruneReport(
+            display, args.apply, min_age_hours * 3600,
+            liveness=liveness[0], age_only_allowed=allow,
+            candidates=[Candidate(display, "error", reason=_error(exc))],
+        ))
     failed = any(c.status == "error" for report in reports for c in report.candidates)
     if args.json:
         print(json.dumps({

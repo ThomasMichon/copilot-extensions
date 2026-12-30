@@ -339,6 +339,65 @@ def test_prune_skips_linked_layout_container_and_aborts_post_inventory_swap(
         ("error", "changed-during-removal"),
     ]
     assert decoy_target.is_dir()
+    assert (real_ext / "apps-old" / "agent-worktrees" / "cache" / "python" / cand_name).is_dir()
+
+
+def test_default_discovery_reports_unreadable_apps_container_as_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    apps_dir = tmp_path / ".copilot-extensions" / "apps"
+    (apps_dir / "agent-worktrees" / "cache" / "python").mkdir(parents=True)
+    original_stat = os.stat
+
+    def deny_apps(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(path, (str, os.PathLike)) and Path(prune._display(os.fspath(path))) == apps_dir:
+            raise PermissionError("access denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(prune.os, "stat", deny_apps)
+    monkeypatch.setattr(prune, "live_unsealed_names", lambda: PROVEN)
+
+    assert prune.cmd_python_cache(_args(None, "--json")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    report, = payload["roots"]
+    assert Path(report["cache_root"]) == apps_dir
+    assert report["summary"]["error"] == 1
+    assert report["candidates"][0]["reason"].startswith("PermissionError")
+
+
+def test_default_discovery_returns_linked_runtime_root_without_probing_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Target has NO cache/python; discovery must still return the linked runtime root
+    # for prune_unsealed's skip report without probing beneath the link.
+    empty_target = tmp_path / "empty-target"
+    empty_target.mkdir()
+    apps_dir = tmp_path / ".copilot-extensions" / "apps"
+    apps_dir.mkdir(parents=True)
+    linked_app = apps_dir / "agent-worktrees"
+    _link_directory(linked_app, empty_target)
+
+    probed_under_app: list[Path] = []
+    original_stat = os.stat
+
+    def record_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(path, (str, os.PathLike)):
+            candidate = Path(prune._display(os.fspath(path)))
+            if candidate != linked_app and linked_app in candidate.parents:
+                probed_under_app.append(candidate)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(prune.os, "stat", record_stat)
+    discovered = prune.default_cache_roots(tmp_path)
+    assert probed_under_app == []
+    assert linked_app / "cache" / "python" in discovered
+
+
+def test_owned_layout_chain_matches_reserved_names_case_insensitively(tmp_path: Path) -> None:
+    cache_root = tmp_path / ".Copilot-Extensions" / "Apps" / "agent-worktrees" / "cache" / "python"
+    chain = [Path(prune._display(p)).name for p in prune._owned_layout_chain(str(cache_root))]
+    assert chain == [".Copilot-Extensions", "Apps", "agent-worktrees", "cache", "python"]
 
 
 def test_replacement_during_removal_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
