@@ -344,6 +344,9 @@ def run_parallel_tasks(
         token = _CANCEL_EVENT.set(cancel_event)
         try:
             return task()
+        except BaseException:
+            cancel_event.set()
+            raise
         finally:
             _CANCEL_EVENT.reset(token)
 
@@ -353,6 +356,8 @@ def run_parallel_tasks(
                 ctx = contextvars.copy_context()
                 futures[pool.submit(ctx.run, _run_with_cancel, task)] = index
             for future in as_completed(futures):
+                if future.cancelled():
+                    continue
                 index = futures[future]
                 try:
                     results[index] = future.result()

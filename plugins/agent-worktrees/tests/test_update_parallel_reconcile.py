@@ -1027,6 +1027,7 @@ def test_run_parallel_tasks_ignores_induced_cancellation_after_primary_error() -
     from agent_worktrees import _update_parallel
 
     sibling_waiting = threading.Event()
+    queued_ran: list[str] = []
 
     def _primary_fail() -> str:
         assert sibling_waiting.wait(timeout=5.0)
@@ -1039,8 +1040,15 @@ def test_run_parallel_tasks_ignores_induced_cancellation_after_primary_error() -
         assert ev.wait(timeout=5.0)
         raise _update_parallel._ParallelUpdateCancelled("sibling cancelled")
 
+    def _queued_sibling() -> str:
+        queued_ran.append("ran")
+        return "ok"
+
     with pytest.raises(ValueError, match="primary-boom"):
-        _update_parallel.run_parallel_tasks([_primary_fail, _cooperative_sibling], max_workers=2)
+        _update_parallel.run_parallel_tasks(
+            [_primary_fail, _cooperative_sibling, _queued_sibling], max_workers=2,
+        )
+    assert queued_ran == []
 
 
 
