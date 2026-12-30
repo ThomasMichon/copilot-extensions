@@ -17,7 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -774,6 +774,31 @@ def plan_module(
     ))
 
 
+def _can_parallelize_plan(name: str, source: PreparedRuntimeSource | None) -> bool:
+    """True only when planning ``name`` avoids in-process cwd/environ mutations."""
+    if name in {"agent-index", "agent-vault"}:
+        return False
+    return source is not None and source.application is not None
+
+
+def _run_partitioned_plan(
+    entries: Sequence[tuple[bool, Callable[[], RuntimeUpdateStep]]],
+) -> tuple[RuntimeUpdateStep, ...]:
+    """Run parallel-safe planners concurrently and global-mutating planners serially, keeping order."""
+    from . import _update_parallel
+
+    parallel_indices = [idx for idx, (ok, _) in enumerate(entries) if ok]
+    serial_indices = [idx for idx, (ok, _) in enumerate(entries) if not ok]
+    results: dict[int, RuntimeUpdateStep] = {}
+    if parallel_indices:
+        parallel_out = _update_parallel.run_parallel_tasks([entries[idx][1] for idx in parallel_indices])
+        for idx, step in zip(parallel_indices, parallel_out):
+            results[idx] = step
+    for idx in serial_indices:
+        results[idx] = entries[idx][1]()
+    return tuple(results[idx] for idx in range(len(entries)))
+
+
 def plan_modules(
     plugin_dir: Path, platform_name: str, skip_modules: list[str] | None,
     *, force: bool = False, targets: Mapping[str, _RegisteredPluginTarget] | None = None,
@@ -844,11 +869,15 @@ def plan_modules(
         mod for mod in modules
         if not selected_plugins or mod["name"] in selected_plugins
     ]
-    from . import _update_parallel
-
-    return tuple(_update_parallel.run_parallel_tasks([
-        functools.partial(_plan_one_module, mod) for mod in selected_mods
-    ]))
+    return _run_partitioned_plan([
+        (
+            _can_parallelize_plan(
+                mod["name"], sources.get(mod["name"]) if sources is not None else None,
+            ),
+            functools.partial(_plan_one_module, mod),
+        )
+        for mod in selected_mods
+    ])
 
 
 def plan_portfolio(
@@ -883,21 +912,22 @@ def plan_portfolio(
             sources=sources, selected_plugins=selected_plugins,
         )
         excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
-        from . import _update_parallel
-
-        registered_tasks = [
-            functools.partial(
-                plan_registered,
-                name, platform_name, force=force or name in force_runtimes,
-                gate_context=target.context,
-                repository_contexts=target.planning_contexts(name),
-                source=sources.get(name) if sources is not None else None,
+        registered_entries = [
+            (
+                _can_parallelize_plan(name, sources.get(name) if sources is not None else None),
+                functools.partial(
+                    plan_registered,
+                    name, platform_name, force=force or name in force_runtimes,
+                    gate_context=target.context,
+                    repository_contexts=target.planning_contexts(name),
+                    source=sources.get(name) if sources is not None else None,
+                ),
             )
             for name, target in sorted(targets.items())
             if target.required and name not in excluded
             and not (skip_modules is not None and not skip_modules)
         ]
-        registered = tuple(_update_parallel.run_parallel_tasks(registered_tasks))
+        registered = _run_partitioned_plan(registered_entries)
         return engine, modules, registered
 
 

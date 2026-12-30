@@ -749,6 +749,7 @@ def test_update_events_record_and_diagnostics_are_thread_safe(
 
 
 def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None:
+    from collections.abc import Callable
     import contextvars
     import time
     from agent_worktrees import _update_parallel
@@ -757,7 +758,7 @@ def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None
     tok = marker.set("inherited")
     barrier = threading.Barrier(3, timeout=5.0)
     try:
-        def _make_task(idx: int):
+        def _make_task(idx: int) -> Callable[[], tuple[int, str]]:
             def _run() -> tuple[int, str]:
                 barrier.wait()
                 return idx, marker.get()
@@ -766,15 +767,75 @@ def test_parallel_preflight_tasks_preserve_order_context_and_heartbeat() -> None
         results = _update_parallel.run_parallel_tasks(
             [_make_task(i) for i in range(3)], max_workers=3,
         )
+        beats: list[tuple[str, str]] = []
+        with _update_parallel.phase_heartbeat(
+            "runtime_preflight",
+            emit=lambda msg: beats.append((msg, marker.get())),
+            interval_s=0.03,
+        ):
+            time.sleep(0.11)
     finally:
         marker.reset(tok)
     assert results == [(0, "inherited"), (1, "inherited"), (2, "inherited")]
-
-    beats: list[str] = []
-    with _update_parallel.phase_heartbeat("runtime_preflight", emit=beats.append, interval_s=0.03):
-        time.sleep(0.11)
     assert len(beats) >= 2
-    assert all("runtime_preflight: still working" in msg for msg in beats)
+    assert all("runtime_preflight: still working" in msg and ctx == "inherited" for msg, ctx in beats)
+
+
+def test_overlapping_preflight_scripts_preserve_sys_argv(tmp_path: Path) -> None:
+    import sys
+    from agent_worktrees import _preflight_inprocess
+
+    script = tmp_path / "probe.py"
+    script.write_text("import sys, time; time.sleep(0.05); print(sys.argv[1])\n", encoding="utf-8")
+    original_argv = list(sys.argv)
+    barrier = threading.Barrier(2, timeout=5.0)
+    outputs: list[tuple[int, str]] = []
+
+    def _run_probe(tag: str) -> None:
+        barrier.wait()
+        outputs.append(
+            _preflight_inprocess.run_preflight_script(
+                script, [tag], cwd=tmp_path, environment={}, timeout_s=10.0,
+            )
+        )
+
+    t1 = threading.Thread(target=_run_probe, args=("alpha",))
+    t2 = threading.Thread(target=_run_probe, args=("beta",))
+    t1.start(); t2.start()
+    t1.join(timeout=5.0); t2.join(timeout=5.0)
+    assert sys.argv == original_argv
+    assert sorted(outputs) == [(0, "alpha\n"), (0, "beta\n")]
+
+
+def test_partitioned_plan_keeps_global_mutating_probes_serial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from typing import cast
+
+    caller_tid = threading.get_ident()
+    tids: dict[str, int] = {}
+    app_source = cast(Any, SimpleNamespace(application=object()))
+    legacy_source = cast(Any, SimpleNamespace(application=None))
+
+    def _record(name: str) -> update_runtime_plan.RuntimeUpdateStep:
+        tids[name] = threading.get_ident()
+        return update_runtime_plan.RuntimeUpdateStep(name, "runtime_reconcile", tmp_path / name)
+
+    _configure_parallelism(monkeypatch, tmp_path, 3)
+    steps = update_runtime_plan._run_partitioned_plan([
+        (update_runtime_plan._can_parallelize_plan("agent-index", app_source), lambda: _record("agent-index")),
+        (update_runtime_plan._can_parallelize_plan("agent-bridge", app_source), lambda: _record("agent-bridge")),
+        (update_runtime_plan._can_parallelize_plan("agent-vault", app_source), lambda: _record("agent-vault")),
+        (update_runtime_plan._can_parallelize_plan("agent-legacy", legacy_source), lambda: _record("agent-legacy")),
+        (update_runtime_plan._can_parallelize_plan("agent-mcp", app_source), lambda: _record("agent-mcp")),
+    ])
+    assert [s.name for s in steps] == [
+        "agent-index", "agent-bridge", "agent-vault", "agent-legacy", "agent-mcp",
+    ]
+    assert tids["agent-index"] == caller_tid
+    assert tids["agent-vault"] == caller_tid
+    assert tids["agent-legacy"] == caller_tid
 
 
 def test_prepared_application_current_step_avoids_duplicate_deployed_version_probe(

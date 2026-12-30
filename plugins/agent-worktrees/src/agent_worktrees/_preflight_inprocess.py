@@ -311,30 +311,31 @@ def run_preflight_script(
     deadline = time.monotonic() + timeout_s
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
-    saved_argv = list(sys.argv)
     returncode = 0
-    try:
-        with (
-            isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
-            _bounded_blocking_operations(deadline),
-            _deadline_cpu_trace(deadline),
-            contextlib.redirect_stdout(stdout_buf),
-            contextlib.redirect_stderr(stderr_buf),
-        ):
-            sys.argv = [str(script), *argv]
-            try:
-                runpy.run_path(str(script), run_name="__main__")
-            except SystemExit as exc:
-                if exc.code is None:
-                    returncode = 0
-                elif isinstance(exc.code, int):
-                    returncode = exc.code
-                else:
+    with _INPROCESS_LOCK:
+        saved_argv = list(sys.argv)
+        try:
+            with (
+                isolated_preflight_context((script.parent,), environment=environment, cwd=cwd),
+                _bounded_blocking_operations(deadline),
+                _deadline_cpu_trace(deadline),
+                contextlib.redirect_stdout(stdout_buf),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                sys.argv = [str(script), *argv]
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as exc:
+                    if exc.code is None:
+                        returncode = 0
+                    elif isinstance(exc.code, int):
+                        returncode = exc.code
+                    else:
+                        returncode = 1
+                except Exception:
                     returncode = 1
-            except Exception:
-                returncode = 1
-    finally:
-        sys.argv = saved_argv
+        finally:
+            sys.argv = saved_argv
     if time.monotonic() > deadline:
         return 1, ""
     return returncode, stdout_buf.getvalue()

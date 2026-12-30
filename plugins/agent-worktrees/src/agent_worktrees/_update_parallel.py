@@ -205,22 +205,30 @@ def reconcile_max_workers() -> int:
 def phase_heartbeat(
     label: str, *, emit: Callable[[str], None], interval_s: float = 15.0,
 ) -> Iterator[None]:
-    """Emit periodic progress lines so long read-only phases stay within log-liveness bounds."""
+    """Emit periodic progress lines in the caller's context for log-liveness bounds."""
     if interval_s <= 0:
         yield
         return
+    from . import _preflight_inprocess
+
     stop = threading.Event()
     started = time.monotonic()
+    ctx = contextvars.copy_context()
 
     def _beat() -> None:
         while not stop.wait(interval_s):
             elapsed = time.monotonic() - started
             try:
-                emit(f"{label}: still working ({elapsed:.0f}s elapsed)")
+                # Serialize with in-process preflight probes so heartbeat writes
+                # never land inside a temporarily redirected stdout buffer.
+                with _preflight_inprocess._INPROCESS_LOCK:
+                    emit(f"{label}: still working ({elapsed:.0f}s elapsed)")
             except Exception:
                 pass
 
-    thread = threading.Thread(target=_beat, name=f"heartbeat-{label}", daemon=True)
+    thread = threading.Thread(
+        target=ctx.run, args=(_beat,), name=f"heartbeat-{label}", daemon=True,
+    )
     thread.start()
     try:
         yield

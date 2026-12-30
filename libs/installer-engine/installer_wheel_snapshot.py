@@ -635,6 +635,11 @@ def open_wheel_snapshot(
         stream = stack.enter_context(_open(path))
         return stream, _unchanged(path, before, stream)
 
+    def _recheck() -> None:
+        for name, (source, before) in originals.items():
+            _check_deadline(deadline)
+            _unchanged(source, before, source_streams[name][0], opened=source_streams[name][1])
+
     with ExitStack() as opened:
         directory = None if root is None else private_retained_root(root, error_type=WheelError, name="wheels")
         with ExitStack() as sources:
@@ -660,13 +665,11 @@ def open_wheel_snapshot(
                 else:
                     destination.chmod(0o400)
                     retained[name] = destination
-            if directory is not None:
-                for name, (source, before) in originals.items():
-                    _check_deadline(deadline)
-                    _unchanged(source, before, source_streams[name][0], opened=source_streams[name][1])
+            _recheck()
         if directory is None:
             _check_deadline(deadline)
             yield WheelSnapshot(MappingProxyType(retained), MappingProxyType(streams), MappingProxyType(records), deadline)
+            _recheck()
             return
         for name, path in retained.items():
             _check_deadline(deadline)
