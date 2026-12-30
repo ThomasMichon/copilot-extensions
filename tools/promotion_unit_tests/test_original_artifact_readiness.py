@@ -1,9 +1,16 @@
-"""Export original early readiness refusals with their unchanged fixtures."""
+"""Check early readiness refusals and candidate release readback."""
 from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
+from typing import Any, TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from test_promotion_artifact_readiness import Hosted
 
 _path = Path(__file__).resolve().parents[1] / "test_promotion_artifact_readiness.py"
 _spec = importlib.util.spec_from_file_location("promotion_original_artifact_readiness", _path)
@@ -22,3 +29,47 @@ _SELECTED = (
 for _name in _SELECTED:
     assert _name not in globals(), f"duplicate original readiness control: {_name}"
     globals()[_name] = getattr(_original, _name)
+
+
+@pytest.mark.parametrize(("effect", "error"), [
+    ("release", None),
+    ("tag", None),
+    ("missing", "candidate release/tag creation was not verified"),
+    ("wrong tag", "candidate tag points to a different commit"),
+    ("forbidden", "HTTP 403"),
+])
+def test_preparation_rechecks_only_missing_release_or_tag_after_create(
+    hosted: Hosted, monkeypatch: pytest.MonkeyPatch, effect: str, error: str | None,
+) -> None:
+    directory, server, kwargs = hosted
+    waits: list[float] = []
+
+    def gh(argv: list[str], **options: Any) -> subprocess.CompletedProcess[Any]:
+        if server.release is not None and argv[0] == "api":
+            endpoint = argv[-1]
+            is_release = "/releases/tags/" in endpoint
+            is_tag = "/git/ref/tags/" in endpoint
+            if is_release or is_tag:
+                assert options["verification"] is True
+            if (is_release and effect == "release" or is_tag and effect == "tag") and not waits:
+                return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found (HTTP 404)")
+            if is_release and effect == "missing":
+                return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found (HTTP 404)")
+            if is_release and effect == "forbidden":
+                return subprocess.CompletedProcess(argv, 1, "", "gh: Forbidden (HTTP 403)")
+        return server.gh(argv, **options)
+
+    if effect == "wrong tag":
+        server.failure = "tag-race"
+    monkeypatch.setattr(_original.publisher, "_gh", gh)
+    monkeypatch.setattr(_original.readiness.time, "sleep", waits.append)
+    if error is None:
+        assert _original.readiness.prepare_artifacts(directory, **kwargs) == server.tag
+        assert waits == [1]
+        assert set(server.assets) == {path.name for path in directory.iterdir()}
+    else:
+        with pytest.raises(_original.artifacts.PromotionArtifactError, match=error):
+            _original.readiness.prepare_artifacts(directory, **kwargs)
+        assert bool(waits) == (effect == "missing")
+        assert not server.assets
+    assert sum("POST" in argv for argv in server.writes) == 1
