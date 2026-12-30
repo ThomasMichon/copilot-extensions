@@ -200,8 +200,15 @@ def prepare_artifacts(
         raise PromotionArtifactError(f"{tag}: candidate tag points to a different commit")
     if release is None:
         _create_candidate_release(repository, tag, source)
-        release = _read_release(repository, tag)
-        target = publisher._tag_commit(repository, tag)
+        for delay in (0, 1, 2, 4, 8):
+            if delay:
+                time.sleep(delay)
+            release = _read_release(repository, tag)
+            target = publisher._tag_commit(repository, tag)
+            if target is not None and target != source:
+                raise PromotionArtifactError(f"{tag}: candidate tag points to a different commit")
+            if release is not None and target == source:
+                break
     if release is None or target != source:
         raise PromotionArtifactError(f"{tag}: candidate release/tag creation was not verified")
     assets = _assets(repository, release, expected)
