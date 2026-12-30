@@ -10,6 +10,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from .actor import SessionActor, SessionState
+from .legacy_inflight import in_flight_legacy_session_ids
 from .session_view import deserialize_spawn_target
 
 if TYPE_CHECKING:
@@ -799,25 +800,20 @@ class _FacadeOpsMixin:
 
         sleep_step = max(0.01, min(float(poll), 0.25))
         while time.monotonic() < deadline:
-            v2_busy_now = (
-                await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id)
-                if cancel_mode
-                else []
-            )
-            if not v2_busy_now and facade._active_v2_starts <= 0 and facade._active_v2_admissions <= 0:
+            v2_busy_now = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
+            if not v2_busy_now and facade._active_v2_starts <= 0 and facade._active_v2_admissions <= 0 and not in_flight_legacy_session_ids(facade):
                 break
             await asyncio.sleep(sleep_step)
 
-        v2_still_busy = (
-            await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id)
-            if cancel_mode
-            else []
-        )
-        if v2_still_busy or facade._active_v2_starts > 0 or facade._active_v2_admissions > 0:
+        v2_still_busy = await facade._v2_running_session_ids_async(exclude_session_id=exclude_session_id) if cancel_mode else []
+        legacy_in_flight = in_flight_legacy_session_ids(facade)
+        if v2_still_busy or facade._active_v2_starts > 0 or facade._active_v2_admissions > 0 or legacy_in_flight:
             legacy_result["drained"] = bool(force)
             if "clean" in legacy_result:
                 legacy_result["clean"] = False
             legacy_result["v2_busy"] = v2_still_busy
+            if legacy_in_flight:
+                legacy_result["in_flight_legacy_starts"] = legacy_in_flight
         if v2_preserved:
             legacy_result["v2_preserved"] = v2_preserved
 
@@ -844,7 +840,7 @@ class _FacadeOpsMixin:
         """Union of legacy and ``core_v2`` busy session IDs."""
         facade = cast("CoreV2SessionFacade", self)
         legacy_fn = getattr(facade._legacy, "busy_sessions", None)
-        busy: set[str] = set(legacy_fn() if callable(legacy_fn) else ())
+        busy: set[str] = set(legacy_fn() if callable(legacy_fn) else ()) | set(in_flight_legacy_session_ids(facade))
         for record in facade._registry.list_all():
             sid = record.session_id
             actor = facade._engine.get_actor(sid)

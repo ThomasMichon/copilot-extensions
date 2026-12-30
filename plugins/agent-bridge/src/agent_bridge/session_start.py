@@ -523,6 +523,7 @@ class _SessionStartMixin:
                         session_id, container_target["name"],
                     )
                 prepared = None
+                connect_entered = False
                 try:
                     await ensure_container_ready(container_target)
                     prepared = await prepare_container_session_host(
@@ -571,6 +572,7 @@ class _SessionStartMixin:
                                 copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                             )
                         container_spawner.prepare_child = prepare_container_child
+                    connect_entered = True
                     client, acp_sid = await self._connect_via_session_host(
                         target,
                         tracker=tracker,
@@ -594,26 +596,16 @@ class _SessionStartMixin:
                         model=model, effort=effort,
                         parity_fault_result=session.parity_fault_result,
                     )
-                except Exception as exc:
-                    if isinstance(exc, RemoteSpawnCleanupPendingError):
+                except (Exception, asyncio.CancelledError) as exc:
+                    if isinstance(exc, RemoteSpawnCleanupPendingError) or (isinstance(exc, asyncio.CancelledError) and connect_entered):
                         self._set_container_launch_pending(session_id, True)
-                        with contextlib.suppress(Exception):
-                            await self._recover_remote_host_records(
-                                allow_wake=True,
-                                session_ids={session_id},
-                            )
-                            provisional = self._host_index.get(session_id)
-                            if provisional is not None:
-                                self._reap_host_record(
-                                    provisional,
-                                    "incomplete container Session Host launch",
-                                )
-                    elif (
-                        not parity_fault
-                        and not retain_container_lock_on_failure
-                    ):
-                        claim_key = _container_claim_key(session.target)
-                        if claim_key is not None:
+                        if not isinstance(exc, asyncio.CancelledError):
+                            with contextlib.suppress(Exception):
+                                await self._recover_remote_host_records(allow_wake=True, session_ids={session_id})
+                                if (provisional := self._host_index.get(session_id)) is not None:
+                                    self._reap_host_record(provisional, "incomplete container Session Host launch")
+                    elif not parity_fault and not retain_container_lock_on_failure:
+                        if (claim_key := _container_claim_key(session.target)) is not None:
                             core._release_container_claim(*claim_key)
                         self._release_container_lock(session_id)
                     raise

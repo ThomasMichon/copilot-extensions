@@ -71,7 +71,7 @@ class _FakeLegacy:
 
     async def start_session(self, target: Any = None, **kw: Any) -> Any:
         self.start_calls.append((target, dict(kw)))
-        sid = kw.get("session_id") or f"leg-{len(self.start_calls)}"
+        sid = kw.get("creation_session_id") or kw.get("session_id") or f"leg-{len(self.start_calls)}"
         obj = type(
             "_LegSession",
             (),

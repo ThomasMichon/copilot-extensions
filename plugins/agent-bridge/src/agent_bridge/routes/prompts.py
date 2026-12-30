@@ -90,6 +90,11 @@ async def accept_managed_message(
             anomaly_telemetry.emit("send", "send_failed", "write_unconfirmed", kind="error", http_status=503, retryable=True)
             raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
     session = manager._sessions.get(session_id)
+    if isinstance(getattr(manager, "_in_flight_legacy_starts", None), dict):
+        from ..core_v2.legacy_inflight import phase_a_input_reject_reason
+
+        if (pre_reject := phase_a_input_reject_reason(cast("Any", manager), session_id)) is not None:
+            raise _managed_reject_http_error(session_id, ValueError(pre_reject))
 
     def _legacy_reject_reason() -> str | None:
         if session is None:
