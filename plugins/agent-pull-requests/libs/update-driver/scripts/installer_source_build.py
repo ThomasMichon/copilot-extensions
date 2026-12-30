@@ -122,15 +122,9 @@ def _package_roots(plugin: Path, *, closed_wheels: bool = False) -> tuple[Path, 
     return tuple(sorted(roots))
 
 
-def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
-    local_packages: tuple[str, ...] | None = None,
-    *, on_progress: Callable[[], None] | None = None,
-    file_hashes: dict[Path, str] | None = None    ) -> str:
-
-    progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
-    source_hash = runtime.fingerprint_source(
-        files, file_hashes=file_hashes, **progress,
-    )
+def _profile_hash(
+    source_hash: str, extras: tuple[str, ...], local_packages: tuple[str, ...] | None = None,
+) -> str:
     if not extras and local_packages is None:
         return source_hash
     profile: dict[str, object] = {"source_hash": source_hash, "extras": extras}
@@ -140,6 +134,15 @@ def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
         "schema": "installer-engine.dependency-profile", "version": 1,
         **profile,
     }, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _construction_hash(files: tuple[Path, ...], extras: tuple[str, ...],
+    local_packages: tuple[str, ...] | None = None,
+    *, on_progress: Callable[[], None] | None = None,
+    file_hashes: dict[Path, str] | None = None    ) -> str:
+
+    progress: _ProgressOptions = {"on_progress": on_progress} if on_progress is not None else {}
+    return _profile_hash(runtime.fingerprint_source(files, file_hashes=file_hashes, **progress), extras, local_packages)
 
 
 def _wheel_construction_hash(source_hash: str, wheels: WheelInstallInputs | WheelReuseInputs | None) -> str:
@@ -279,13 +282,7 @@ def retained_input_graph(
                 **({"closed_wheel_source": True} if inputs.closed_wheel_source else {}),
             )
             if engine._wheel_construction_hash(
-                engine._construction_hash(
-                    engine._source_input_files(
-                        frozen.packages, closed_wheel_source=inputs.closed_wheel_source,
-                        on_progress=on_progress,
-                    ), inputs.extras,
-                    inputs.local_packages, on_progress=on_progress,
-                ),
+                _profile_hash(frozen.payload_hash, inputs.extras, inputs.local_packages),
                 inputs.wheel_inputs,
             ) != inputs.payload_hash:
                 raise RuntimeError("Runtime source changed before closed wheel construction")

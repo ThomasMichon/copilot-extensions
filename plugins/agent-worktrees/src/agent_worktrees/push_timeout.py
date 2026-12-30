@@ -213,6 +213,9 @@ def _spawn_observation(
     return process, job
 
 
+_CLEANUP_SETTLE_GUARD = threading.Lock()
+
+
 class ObservationCleanupError(subprocess.SubprocessError):
     """An owned observation did not confirm complete cleanup."""
 
@@ -228,8 +231,24 @@ class ObservationCleanupError(subprocess.SubprocessError):
     observation_path: Any
     _job_empty_confirmed: bool
     _settled: bool
+    _settle_lock: threading.Lock
 
     def try_settle(self) -> bool:
+        if getattr(self, "_settled", False):
+            return True
+        with _CLEANUP_SETTLE_GUARD:
+            lock = getattr(self, "_settle_lock", None)
+            if lock is None:
+                lock = threading.Lock()
+                self._settle_lock = lock
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            return self._try_settle_locked()
+        finally:
+            lock.release()
+
+    def _try_settle_locked(self) -> bool:
         if getattr(self, "_settled", False):
             return True
         uncertain_resources = getattr(self, "cleanup_resources", ())

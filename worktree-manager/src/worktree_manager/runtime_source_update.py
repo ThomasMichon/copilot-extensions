@@ -19,6 +19,7 @@ from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
+    _preparation_heartbeat,
     prepare_applications,
     prepare_local_applications,
     preparer as _preparer,
@@ -605,7 +606,8 @@ def prepare_suite(
             and effective.channel == "main"
             and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
         ):
-            payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
+            with _preparation_heartbeat("sync-main-marketplace"):
+                payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in prepared_names}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,

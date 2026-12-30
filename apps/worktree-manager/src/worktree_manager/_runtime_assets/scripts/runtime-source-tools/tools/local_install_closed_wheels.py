@@ -28,7 +28,6 @@ from application_sources import application_sources
 from artifact_bundle_validation import validate_wheel_sources
 from build_toolchain_lock import _query_marker_environment
 from installer_wheel_inputs import _check_deadline, inspect_archive
-from installer_wheel_snapshot import retain_wheel_inputs
 from runtime_profile import ProfileError
 from runtime_profile_wheels import profile_wheel_inputs
 
@@ -36,6 +35,13 @@ CONTRACT = {
     "schema": "copilot-extensions.closed-wheel-source-preparation",
     "version": 1,
 }
+
+
+def _profile_wheels(profile: Any, retained: Any, deadline: float) -> Any:
+    return profile_wheel_inputs(
+        profile, retained, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
+        max_metadata_bytes=4 << 20, limits=profiles.wheel_limits(), deadline=deadline,
+    )
 
 
 def prepare(
@@ -67,10 +73,7 @@ def prepare(
     if target.get("environment") != environment:
         raise ProfileError("closed-wheel preparation target differs from its selected native interpreter")
     # Retain exact admitted bytes before any source output or child operation.
-    with retain_wheel_inputs(
-        dict(archives), dict(digests), max_wheels=256, max_archive_bytes=128 << 20,
-        max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline,
-    ) as retained:
+    with profiles._retain_wheels(dict(archives), dict(digests), deadline=deadline) as retained:
         record = source.compose(
             repository, commit, None, output, projects=(component,),
             closed_wheel_source=True, deadline=deadline,
@@ -131,10 +134,7 @@ def prepare(
                 profiles.registry_roots(
                     wheels, root, target["environment"], deadline=deadline,
                 )
-        inputs = profile_wheel_inputs(
-            profile, retained, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30,
-            max_metadata_bytes=4 << 20, limits=profiles.wheel_limits(), deadline=deadline,
-        )
+        inputs = _profile_wheels(profile, retained, deadline)
         inputs.verify()
         prepared = profiles._write_snapshot(
             selected, output, profile, retained, deadline=deadline, uv=uv,
@@ -171,10 +171,10 @@ def _assemble_profile_snapshot(
     expected = {r["filename"]: r["sha256"] for r in (*record["files"], *wheels.values())}
     if len(archives) != len(record["files"]) + len(wheels):
         raise ProfileError("registry and associated first-party wheel filenames collide")
-    with retain_wheel_inputs(archives, expected, max_wheels=256, max_archive_bytes=128 << 20, max_total_bytes=512 << 20, max_snapshot_bytes=1 << 30, deadline=deadline) as retained:
+    with profiles._retain_wheels(archives, expected, deadline=deadline, read_only=True) as retained:
         profile = profiles.complete_profile(selected, record["target"], record["roots"], retained, policy_id=policy_id, acquisition_id=acquisition_id, deadline=deadline)
         rt = retained.subset(tuple(r["filename"] for r in profile.record()["wheels"]))
-        inputs = profile_wheel_inputs(profile, rt, max_archive_bytes=512 << 20, max_unpacked_bytes=1 << 30, max_metadata_bytes=4 << 20, limits=profiles.wheel_limits(), deadline=deadline)
+        inputs = _profile_wheels(profile, rt, deadline)
         inputs.verify()
         prepared = profiles._write_snapshot(selected, output, profile, retained, deadline=deadline, uv=uv)
         inputs.verify()
@@ -458,9 +458,8 @@ def prepare_applications_batch(
 
     def _verify_one(comp: str, spath: str) -> None:
         ps = Path(spath)
-        with profiles.source_inputs.project_inputs(ps, comp, deadline=deadline) as (sel, inp):
+        with profiles.source_inputs.project_inputs(ps, comp, deadline=deadline, read_only=True) as (sel, inp):
             profiles._verify_application(ps, comp, record, sel, inp)
-            inp.verify()
 
     _run_pool([partial(_verify_one, c, p) for c, p in snapshots.items()], max_workers=workers)
     return snapshots

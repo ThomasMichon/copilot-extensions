@@ -57,6 +57,7 @@ from installer_source_build import (
     _load_procutil as _load_procutil, _LIMITS as _source_wheel_limits,
     revalidate_input_content, check_dev_owner,
     _construction_hash as _construction_hash,
+    _profile_hash as _profile_hash,
     _wheel_construction_hash as _wheel_construction_hash)
 from installer_engine_health import (
     application_staging_environment as _application_staging_environment,
@@ -252,16 +253,16 @@ def freeze_inputs(
                         raise OSError("Frozen source buffer read was incomplete")
                     yield source, data
 
+            for p in {destination / s.relative_to(common).parent for s in files}:
+                Path(_native_retained_path(p)).mkdir(parents=True, exist_ok=True)
+
             def write_source(item: tuple[Path, bytes]) -> None:
                 source, data = item
                 check_time()
-                target = destination / source.relative_to(common)
-                Path(_native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
-                Path(_native_retained_path(target)).write_bytes(data)
-                shutil.copymode(
-                    _native_retained_path(source), _native_retained_path(target),
-                    follow_symlinks=False,
-                )
+                ns, nt = _native_retained_path(source), _native_retained_path(destination / source.relative_to(common))
+                Path(nt).write_bytes(data)
+                if os.name != "nt" or not closed_wheel_source or not (os.lstat(ns).st_mode & stat.S_IWRITE):
+                    shutil.copymode(ns, nt, follow_symlinks=False)
                 check_time()
 
             _bounded_content_map(
@@ -494,11 +495,10 @@ def _construct(
                     if identity is not None else None
                 ),
                 "payload_hash": inputs.payload_hash,
-                "source_hash": _construction_hash(
-                    _source_input_files(
-                        inputs.packages, closed_wheel_source=inputs.closed_wheel_source,
-                    ), inputs.extras, inputs.local_packages,
-                ),
+                "source_hash": _profile_hash(inputs.retained_hash, inputs.extras, inputs.local_packages)
+                if inputs.retained_hash is not None else _construction_hash(
+                    _source_input_files(inputs.packages, closed_wheel_source=inputs.closed_wheel_source),
+                    inputs.extras, inputs.local_packages),
                 "wheel_inputs": inputs.wheel_inputs.receipt(),
                 "extras": list(inputs.extras),
                 "local_packages": list(inputs.local_packages) if inputs.local_packages is not None else None,
@@ -877,9 +877,7 @@ def _candidate(
                             inputs, uv, python, refresh=False, timeout=child_timeout,
                         ))
                         if construction_callable is not None and inputs.closed_wheel_source:
-                            # Closed-wheel retention preserves the original Source metadata.
                             payload = inputs
-                            _revalidate_input_content(payload)
                             _assert_source_pin(payload.plugin, expected_source_identity)
                         report("retained-uv-inputs-ready")
                         if wheel_inputs is None:
