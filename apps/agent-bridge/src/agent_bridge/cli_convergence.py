@@ -288,12 +288,18 @@ def _effective_send_routing(args: argparse.Namespace, core: Any) -> dict[str, ob
         if explicit_proj:
             inferred_project = str(explicit_proj)
         else:
+            from .send_outcome import SendRefused
+
             sender_repo = getattr(core, "_sender_repo", None)
             if callable(sender_repo):
-                with contextlib.suppress(Exception):
+                try:
                     resolved_proj = sender_repo()
                     if resolved_proj:
                         inferred_project = str(resolved_proj)
+                except SendRefused:
+                    raise
+                except Exception:
+                    pass
     explicit_url = (
         str(getattr(args, "url", None) or "").strip()
         or os.environ.get("AGENT_BRIDGE_BASE_URL", "").strip()
@@ -659,17 +665,26 @@ def run_converged_send(
         return
     from . import __main__ as core
     from .bridge_uuid_resolution import is_bare_uuid
-    from .send_outcome import SendRefused
+    from .send_outcome import SendRefused, send_context
     from .session_targeting_cli import _resolve_prompt
 
-    if is_bare_uuid(str(getattr(args, "target", "") or "")):
-        if not getattr(args, "_custody_verified", False):
-            verify_custody = getattr(core, "_verify_caller_custody", None)
-            if callable(verify_custody):
-                verify_custody()
-            args._custody_verified = True
+    target_str = str(getattr(args, "target", "") or "")
+    try:
+        with send_context(target_str):
+            if is_bare_uuid(target_str):
+                if not getattr(args, "_custody_verified", False):
+                    verify_custody = getattr(core, "_verify_caller_custody", None)
+                    if callable(verify_custody):
+                        verify_custody()
+                    args._custody_verified = True
 
-    routing = _effective_send_routing(args, core)
+            routing = _effective_send_routing(args, core)
+    except SendRefused as refused:
+        refused.target = refused.target or target_str
+        print(f"[FAIL] {refused.error}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps(refused.payload()))
+        sys.exit(refused.exit_code)
     prompt = _resolve_prompt(args, required=True)
     args.idempotency_key = clean_key
 

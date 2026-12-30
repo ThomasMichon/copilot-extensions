@@ -36,9 +36,10 @@ exit with a distinct code, so a caller never parses text:
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import json
 import sys
-from typing import Any, Callable, cast
+from typing import Any, Callable, Iterator, cast
 
 SEND_BUSY_EXIT = 75
 SEND_UNAVAILABLE_EXIT = 69
@@ -54,6 +55,22 @@ _LIVE_DELIVERY_OUTCOMES = {"queue": "queued", "steer": "steered", "interrupt": "
 
 #: The real stdout while a ``--json`` send runs (progress text goes to stderr).
 _json_stdout: Any = None
+_send_target: ContextVar[str | None] = ContextVar("bridge_send_target", default=None)
+
+
+def current_send_target() -> str | None:
+    """Return the active ``send`` target when executing inside a send command."""
+    return _send_target.get()
+
+
+@contextlib.contextmanager
+def send_context(target: str | None) -> Iterator[None]:
+    """Bind the active ``send`` target so custody timeouts emit typed refusals."""
+    token = _send_target.set("" if target is None else str(target))
+    try:
+        yield
+    finally:
+        _send_target.reset(token)
 
 
 class SendRefused(Exception):
@@ -147,7 +164,10 @@ def run_send(args: Any, send: Callable[[Any], None]) -> None:
         _json_stdout = sys.stdout
     try:
         try:
-            with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+            with (
+                send_context(target),
+                contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext(),
+            ):
                 send(args)
         except BridgeClientError as exc:
             if (
