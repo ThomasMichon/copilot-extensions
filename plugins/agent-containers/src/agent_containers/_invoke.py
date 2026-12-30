@@ -21,8 +21,9 @@ def runtime_root() -> Path:
     override = os.environ.get("AGENT_CONTAINERS_HOME", "").strip()
     if override:
         return Path(os.path.abspath(Path(override).expanduser()))
-    _legacy = ".agent-containers"  # marketplace-isolation: allow legacy compatibility root
-    return Path(os.path.abspath(Path.home() / _legacy))
+    from agent_procutil.footprint import peer_root
+
+    return Path(os.path.abspath(peer_root("agent-containers", respect_env=False, strict=True)))
 
 
 def _deploy_manifest_source_root() -> Path | None:

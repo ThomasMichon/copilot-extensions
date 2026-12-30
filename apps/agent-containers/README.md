@@ -577,8 +577,13 @@ unchanged.
   `namespace-resolve`, `namespace-ensure-ready`, `namespace-recreate`, and
   `relay-profile`; bridge shells out to those commands rather than requiring
   this package in the bridge venv. Inventory uses one `docker ps` query without
-  a separate version preflight; missing CLI, daemon and query failures remain
-  errors, not successful empty inventories. `namespace-recreate` is the destructive,
+  a separate version preflight; missing CLI, permission/query failures, remote
+  endpoint errors, and daemon failures for explicit Docker fleets remain errors,
+  not successful empty inventories. When only external-driver fleets are
+  configured, or when a local Docker pipe/socket is absent and no explicit
+  Docker fleet is configured, Docker contributes an empty inventory so
+  external-driver hosts do not trip the `container:` namespace circuit breaker.
+  `namespace-recreate` is the destructive,
   target-scoped parity seam: it removes only the identity-checked Docker
   instance of one trusted configured member, recreates the same deterministic
   name, and reports the new instance identity without exposing launch data.
@@ -746,8 +751,11 @@ the worker (seed for a new session, a message on rejoin).
 canonical in-repo location, matching every other plugin's own
 `.copilot-extensions/<plugin-id>/...` convention, see
 [`docs/configuration.md`](../../docs/configuration.md) -- then the legacy
-bare `./containers.yaml`, which remains readable, then
-`~/.agent-containers/containers.yaml`, then an optional agent-worktrees
+bare `./containers.yaml`, which remains readable, then the footprint-selected
+machine-local root (`$AGENT_CONTAINERS_HOME/containers.yaml`, or
+`~/.copilot-extensions/apps/agent-containers/containers.yaml` under the `new`
+install footprint and `~/.agent-containers/containers.yaml` under `legacy`),
+then an optional agent-worktrees
 knowledge-overlay fallback when that binstub exists and the current harness is
 bound to external state). Built-in defaults target a generic VS Code dev
 container (`exec_user: vscode`, `workspace_folder: /workspace`,
