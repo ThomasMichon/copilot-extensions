@@ -218,22 +218,32 @@ def test_routed_active_slot_mismatch_and_passive_candidate_distinction(tmp_path:
     assert active_diff["comparisons"]["routed_active"]["status"] == "mismatch"
     assert "serving_differs_from_routed_active_slot" in active_diff["reasons"]
 
-    # Passive cutover responder legitimately differs from slot.active.version:
-    # must NOT recommend restarting as a stale active install, even when
-    # selected and client have already moved to the newer build.
+    # Passive responder must NEVER recommend another restart — even when
+    # slot.active matches serving or is unavailable, or when selected/client
+    # have already moved to the newer build.
     _write_usable_slot(tmp_path, CATALOG_V2)
     (tmp_path / "current-version").write_text(CATALOG_V2, encoding="utf-8")
-    passive_diff = evaluate_serving_identity(
-        _health(CATALOG_V1, slot_active_version=CATALOG_V2, slot_role="passive"),
-        base="http://127.0.0.1:54321",
-        client_version=CATALOG_V2,
-        install_root=tmp_path,
-    )
-    assert passive_diff["verdict"] == "mismatch"
-    assert "serving_passive_differs_from_routed_active_slot" in passive_diff["reasons"]
-    assert passive_diff["return_path"] is not None
-    assert passive_diff["return_path"]["command"] is None
-    assert "service restart" not in (passive_diff["return_path"].get("summary") or "")
+    slot_dir = tmp_path / "versions" / CATALOG_V2
+    for routed_ver, expect_routed_reason in (
+        (CATALOG_V2, True),
+        (CATALOG_V1, False),
+        (None, False),
+    ):
+        passive_diff = evaluate_serving_identity(
+            _health(CATALOG_V1, slot_active_version=routed_ver, slot_role="passive"),
+            base="http://127.0.0.1:54321",
+            client_version=CATALOG_V2,
+            install_root=tmp_path,
+            cli_prefix=slot_dir / ".venv",
+            cli_module_path=slot_dir / ".venv" / "lib" / "agent_bridge" / "daemon_skew.py",
+        )
+        assert passive_diff["verdict"] == "mismatch"
+        if expect_routed_reason:
+            assert "serving_passive_differs_from_routed_active_slot" in passive_diff["reasons"]
+        assert passive_diff["return_path"] is not None
+        assert passive_diff["return_path"]["command"] is None
+        assert "service restart" not in (passive_diff["return_path"].get("summary") or "")
+        assert "service status" in (passive_diff["return_path"].get("summary") or "")
 
 
 def test_cli_skew_stays_separate_from_deployment_verdict(tmp_path: Path) -> None:
@@ -300,17 +310,51 @@ def test_orphaned_current_version_without_backing_slot_is_unknown(tmp_path: Path
 def test_unverified_cli_return_path_uses_owner_update_not_unsafe_restart(tmp_path: Path) -> None:
     _write_usable_slot(tmp_path, CATALOG_V2)
     (tmp_path / "current-version").write_text(CATALOG_V2, encoding="utf-8")
-    # Executing CLI is still on the older SOURCE_PROFILE_V1, NOT CATALOG_V2.
-    identity = evaluate_serving_identity(
+    slot_dir = tmp_path / "versions" / CATALOG_V2
+
+    # 1. Executing CLI is on an older version -> owner update, never restart.
+    older_cli = evaluate_serving_identity(
         _health(SOURCE_PROFILE_V1),
         base="http://127.0.0.1:54321",
         client_version=SOURCE_PROFILE_V1,
         install_root=tmp_path,
     )
-    assert identity["verdict"] == "mismatch"
-    assert identity["return_path"] is not None
-    assert identity["return_path"]["owner"] == "worktree-manager"
-    assert identity["return_path"]["command"] == "worktree-manager update"
+    assert older_cli["verdict"] == "mismatch"
+    assert older_cli["return_path"] is not None
+    assert older_cli["return_path"]["owner"] == "worktree-manager"
+    assert older_cli["return_path"]["command"] == "worktree-manager update"
+
+    # 2. Same-version foreign venv or editable checkout (even with AGENT_BRIDGE_INSTALL_DIR
+    # pointing at tmp_path) -> must NOT recommend `service restart`.
+    foreign_venv = tmp_path / "foreign-venv"
+    foreign_checkout = tmp_path / "checkout" / "agent_bridge" / "daemon_skew.py"
+    foreign_cli = evaluate_serving_identity(
+        _health(SOURCE_PROFILE_V1),
+        base="http://127.0.0.1:54321",
+        client_version=CATALOG_V2,
+        install_root=tmp_path,
+        cli_prefix=foreign_venv,
+        cli_module_path=foreign_checkout,
+    )
+    assert foreign_cli["verdict"] == "mismatch"
+    assert foreign_cli["return_path"] is not None
+    assert foreign_cli["return_path"]["owner"] == "worktree-manager"
+    assert foreign_cli["return_path"]["command"] == "worktree-manager update"
+    assert "service restart" not in foreign_cli["return_path"]["summary"]
+
+    # 3. Same-version CLI verified inside the selected slot -> may recommend `service restart`.
+    verified_cli = evaluate_serving_identity(
+        _health(SOURCE_PROFILE_V1),
+        base="http://127.0.0.1:54321",
+        client_version=CATALOG_V2,
+        install_root=tmp_path,
+        cli_prefix=slot_dir / ".venv",
+        cli_module_path=slot_dir / ".venv" / "lib" / "agent_bridge" / "daemon_skew.py",
+    )
+    assert verified_cli["verdict"] == "mismatch"
+    assert verified_cli["return_path"] is not None
+    assert verified_cli["return_path"]["owner"] == "agent-bridge"
+    assert verified_cli["return_path"]["command"] == "agent-bridge service restart"
 
 
 def test_unknown_cases_never_mistake_source_profile_label_for_deployment_proof(

@@ -188,6 +188,7 @@ def test_status_skew_remediation_adapts_for_forwarded_newer_and_selected_slot(
     # remediation directs to the installation owner rather than relaunching 0.9.600.dev1.
     assert "worktree-manager update" in slot_warn
 
+    slot_dir = tmp_path / "versions" / "0.9.650.dev1"
     verified_cli_slot_warn = format_status_skew_warning(
         {
             "version": "0.9.600.dev1",
@@ -198,6 +199,8 @@ def test_status_skew_remediation_adapts_for_forwarded_newer_and_selected_slot(
         forwarded=False,
         client_version="0.9.650.dev1",
         install_root=tmp_path,
+        cli_prefix=slot_dir / ".venv",
+        cli_module_path=slot_dir / ".venv" / "lib" / "agent_bridge" / "daemon_skew.py",
     )
     assert verified_cli_slot_warn is not None
     assert "agent-bridge service restart" in verified_cli_slot_warn

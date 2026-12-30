@@ -92,17 +92,18 @@ not just the status number:
 - `unsupported_operation` / `unsupported_version` or `peer_mismatch` in
   `agent-bridge list --fleet --json` (`sources.hosts.<host>.peer_mismatch`):
   the remote peer answered, so it is not unreachable, but its Bridge or carrier
-  build lacks a required operation/capability. Run `agent-bridge status` (or
-  `agent-bridge --json service status`) on that host to inspect its
-  `serving_identity` verdict.
+  build lacks a required operation/capability. Run
+  `agent-bridge --json service status` on that host to inspect its
+  `serving_identity` verdict passively without starting a stopped daemon.
 - Accepted prompt, then unavailable result: the send already succeeded.
   Inspect the original receipt and conversation. Do not resend.
 
 ### Serving daemon differs from the installed selected build (`serving_identity`)
 
-Run `agent-bridge status` (or passive `agent-bridge --json service status`) to
-compare the live serving daemon against the installed selected slot without
-triggering any restart or update:
+Run passive `agent-bridge --json service status` to compare the live serving
+daemon against the installed selected slot without starting a stopped daemon or
+triggering any restart or update (plain `agent-bridge status` calls
+`ensure=True` and can start a stopped daemon):
 
 - **`match`**: the live serving build equals the installed selected slot (valid
   for both unqualified catalog builds and exact selected `source_profile` builds).

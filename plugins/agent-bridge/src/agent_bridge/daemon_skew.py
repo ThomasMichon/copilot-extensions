@@ -231,10 +231,10 @@ def _slot_is_usable(root: Path, name: str) -> bool:
 
 def _selected_slot_info(
     install_root: Path | None, *, is_local: bool,
-) -> tuple[str | None, str]:
-    """Read the effective installed slot name and provenance without mutating state."""
+) -> tuple[str | None, str, Path | None]:
+    """Read the effective installed slot name, provenance, and resolved root."""
     if not is_local:
-        return None, "unavailable_non_local"
+        return None, "unavailable_non_local", None
     root = install_root
     if root is None:
         try:
@@ -249,30 +249,59 @@ def _selected_slot_info(
 
                 versions_root = (root / "versions").resolve()
                 if not Path(sys.prefix).resolve().is_relative_to(versions_root):
-                    return None, "unavailable"
+                    return None, "unavailable", None
         except Exception:
-            return None, "unavailable"
+            return None, "unavailable", None
     try:
         selected = _read_marker_name(root / "current-version")
     except OSError:
-        return None, "unavailable"
+        return None, "unavailable", root
 
     if selected and _slot_is_usable(root, selected):
-        return selected, "current-version"
+        return selected, "current-version", root
     try:
         lkg = _read_marker_name(root / "last-known-good")
     except OSError:
         lkg = None
     if lkg and _slot_is_usable(root, lkg):
-        return lkg, "last-known-good"
+        return lkg, "last-known-good", root
     if selected:
-        return None, "unusable"
-    return None, "unavailable"
+        return None, "unusable", root
+    return None, "unavailable", root
+
+
+def _executing_in_selected_slot(
+    install_root: Path | None,
+    selected_version: str | None,
+    *,
+    cli_prefix: Path | None = None,
+    cli_module_path: Path | None = None,
+) -> bool:
+    """True only when both sys.prefix and this module live inside the selected slot."""
+    if install_root is None or not selected_version:
+        return False
+    slot = _resolve_physical_slot(install_root, selected_version)
+    if slot is None:
+        return False
+    import sys
+
+    try:
+        slot_resolved = slot.resolve()
+        prefix_resolved = (cli_prefix if cli_prefix is not None else Path(sys.prefix)).resolve()
+        module_resolved = (
+            cli_module_path if cli_module_path is not None else Path(__file__)
+        ).resolve()
+        return (
+            prefix_resolved.is_relative_to(slot_resolved)
+            and module_resolved.is_relative_to(slot_resolved)
+        )
+    except (OSError, ValueError):
+        return False
 
 
 def _selected_slot_version(install_root: Path | None) -> str | None:
     """Read the effective installed slot name without mutating state."""
-    version, _ = _selected_slot_info(install_root, is_local=True)
+    version, _, _ = _selected_slot_info(install_root, is_local=True)
     return version
 
 
@@ -372,14 +401,15 @@ def _build_return_path(
 
     # Passive responder (incoming candidate or retiring predecessor during cutover):
     # always direct the operator to re-check the active endpoint rather than
-    # recommending a redundant restart/cutover.
-    if slot_role == "passive" and routed_cmp["status"] == "mismatch":
+    # recommending a redundant restart/cutover, even when slot.active matches
+    # or is unavailable.
+    if slot_role == "passive":
         return {
             "owner": "agent-bridge",
             "command": None,
             "summary": (
                 "This endpoint is a passive daemon role during or after cutover; "
-                "wait for cutover completion and re-check 'agent-bridge status' "
+                "wait for cutover completion and re-check 'agent-bridge service status' "
                 "against the active route before initiating another restart."
             ),
         }
@@ -448,6 +478,8 @@ def evaluate_serving_identity(
     client_protocol: int | None = None,
     client_min_protocol: int | None = None,
     install_root: Path | None = None,
+    cli_prefix: Path | None = None,
+    cli_module_path: Path | None = None,
 ) -> dict[str, Any]:
     """Compare live serving daemon identity against installed selected and CLI identities.
 
@@ -482,7 +514,9 @@ def evaluate_serving_identity(
     is_local = endpoint_scope == "local"
 
     routed_active_version, routed_previous_version, slot_role = _routed_slot_fields(info)
-    selected_version, selected_source = _selected_slot_info(install_root, is_local=is_local)
+    selected_version, selected_source, resolved_root = _selected_slot_info(
+        install_root, is_local=is_local,
+    )
 
     serving_desc = _describe_build(daemon_version)
     selected_desc = _describe_build(selected_version)
@@ -593,6 +627,12 @@ def evaluate_serving_identity(
         selected_version is not None
         and client_desc["version"] is not None
         and _compare_versions(client_desc["version"], selected_version) == "current"
+        and _executing_in_selected_slot(
+            resolved_root,
+            selected_version,
+            cli_prefix=cli_prefix,
+            cli_module_path=cli_module_path,
+        )
     )
     return_path = _build_return_path(
         verdict=verdict,
@@ -809,6 +849,8 @@ def format_status_skew_warning(
     client_protocol: int | None = None,
     client_min_protocol: int | None = None,
     install_root: Path | None = None,
+    cli_prefix: Path | None = None,
+    cli_module_path: Path | None = None,
 ) -> str | None:
     """Return an actionable warning when the running daemon is skewed from selected/client."""
     identity = evaluate_serving_identity(
@@ -819,6 +861,8 @@ def format_status_skew_warning(
         client_protocol=client_protocol,
         client_min_protocol=client_min_protocol,
         install_root=install_root,
+        cli_prefix=cli_prefix,
+        cli_module_path=cli_module_path,
     )
     return _format_warning_from_identity(identity)
 
