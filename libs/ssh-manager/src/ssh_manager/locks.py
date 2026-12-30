@@ -42,6 +42,8 @@ from pathlib import Path
 
 log = logging.getLogger("ssh-manager")
 _PENDING_LOCK = threading.Lock()
+_ACQUIRE_SEQ = 0
+_ACTIVE_GENERATIONS: dict[Path, int] = {}
 _DRAIN_BACKOFF_BASE = 0.25
 _DRAIN_BACKOFF_MAX = 30.0
 _DRAIN_INLINE_BUDGET = 0.05
@@ -50,6 +52,7 @@ _DRAIN_INLINE_BUDGET = 0.05
 @dataclass
 class _PendingRelease:
     lock: TargetLock
+    generation: int
     owned_stat: os.stat_result | None = None
     failures: int = 0
     next_attempt_at: float = 0.0
@@ -382,6 +385,7 @@ class TargetLock:
         self._dir = directory or locks_dir()
         self._held = False
         self._owned_stat: os.stat_result | None = None
+        self._generation = 0
 
     @property
     def path(self) -> Path:
@@ -494,6 +498,17 @@ class TargetLock:
             return
         self._force_unlink()
 
+    def _claim_generation(self, owned_stat: os.stat_result | None) -> None:
+        global _ACQUIRE_SEQ
+        with _PENDING_LOCK:
+            _ACQUIRE_SEQ += 1
+            generation = _ACQUIRE_SEQ
+            _ACTIVE_GENERATIONS[self.path] = generation
+            _PENDING_RELEASES.pop(self.path, None)
+            self._owned_stat = owned_stat
+            self._generation = generation
+            self._held = True
+
     def acquire(self, *, force: bool = False) -> TargetLock:
         """Acquire the lock, refusing ``--force`` eviction of protected/ambiguous holders."""
         drain_pending_releases()
@@ -506,10 +521,7 @@ class TargetLock:
             with self._mutation_guard():
                 published_stat = self._publish_self()
                 if published_stat is not None:
-                    with _PENDING_LOCK:
-                        _PENDING_RELEASES.pop(self.path, None)
-                    self._owned_stat = published_stat
-                    self._held = True
+                    self._claim_generation(published_stat)
                     return self
                 holder, holder_stat, raw = self._read_lock_state()
                 if holder_stat is None:
@@ -524,10 +536,7 @@ class TargetLock:
                 elif holder.pid <= 0:
                     raise TargetBusyError(self.target, holder, force_refused=force) from None
                 elif holder.pid == os.getpid():
-                    with _PENDING_LOCK:
-                        _PENDING_RELEASES.pop(self.path, None)
-                    self._owned_stat = holder_stat
-                    self._held = True
+                    self._claim_generation(holder_stat)
                     return self
                 elif not pid_alive(holder.pid):
                     log.info("Reclaiming stale SSH lock on %s (dead pid %d)", self.target, holder.pid)
@@ -574,8 +583,17 @@ class TargetLock:
         _pending_entry: _PendingRelease | None = None,
     ) -> None:
         """Release the lock if this process holds it."""
-        if not self._held:
-            return
+        with _PENDING_LOCK:
+            if _draining and _pending_entry is not None:
+                if _PENDING_RELEASES.get(self.path) is not _pending_entry:
+                    return
+                target_gen = _pending_entry.generation
+                target_stat = _pending_entry.owned_stat
+            else:
+                if not self._held:
+                    return
+                target_gen = self._generation
+                target_stat = self._owned_stat
         if not _draining:
             drain_pending_releases(exclude=self.path)
         attempts = 1 if _draining else 3
@@ -584,28 +602,28 @@ class TargetLock:
         for attempt in range(attempts):
             try:
                 with self._mutation_guard(timeout=guard_timeout):
-                    if _draining:
-                        with _PENDING_LOCK:
+                    with _PENDING_LOCK:
+                        if _draining:
                             pending = _PENDING_RELEASES.get(self.path)
                             if pending is None or (
                                 pending is not _pending_entry
                                 if _pending_entry is not None
-                                else pending.lock is not self
+                                else pending.lock is not self or pending.generation != target_gen
                             ):
                                 return
-                    expected_stat = (
-                        _pending_entry.owned_stat
-                        if _draining and _pending_entry is not None
-                        else self._owned_stat
-                    )
+                        if _ACTIVE_GENERATIONS.get(self.path) != target_gen:
+                            if not _draining and self._generation == target_gen:
+                                self._held = False
+                                self._owned_stat = None
+                            return
                     holder, holder_stat, _ = self._read_lock_state(raise_on_error=True)
                     same_inode = (
                         holder_stat is not None
                         and (
-                            expected_stat is None
+                            target_stat is None
                             or (
-                                holder_stat.st_dev == expected_stat.st_dev
-                                and holder_stat.st_ino == expected_stat.st_ino
+                                holder_stat.st_dev == target_stat.st_dev
+                                and holder_stat.st_ino == target_stat.st_ino
                             )
                         )
                     )
@@ -617,32 +635,47 @@ class TargetLock:
                         and remaining.pid == os.getpid()
                         and remaining_stat is not None
                         and (
-                            expected_stat is None
+                            target_stat is None
                             or (
-                                remaining_stat.st_dev == expected_stat.st_dev
-                                and remaining_stat.st_ino == expected_stat.st_ino
+                                remaining_stat.st_dev == target_stat.st_dev
+                                and remaining_stat.st_ino == target_stat.st_ino
                             )
                         )
                     )
                     if not still_owned:
-                        self._held = False
-                        self._owned_stat = None
                         with _PENDING_LOCK:
+                            if self._generation == target_gen:
+                                self._held = False
+                                self._owned_stat = None
+                            if _ACTIVE_GENERATIONS.get(self.path) == target_gen:
+                                _ACTIVE_GENERATIONS.pop(self.path, None)
                             pending = _PENDING_RELEASES.get(self.path)
                             if pending is not None and (
                                 pending is _pending_entry
                                 if _draining and _pending_entry is not None
-                                else pending.lock is self
+                                else pending.generation == target_gen
                             ):
                                 _PENDING_RELEASES.pop(self.path, None)
                         return
             except OSError as exc:
                 last_error = exc
+            with _PENDING_LOCK:
+                if _ACTIVE_GENERATIONS.get(self.path) != target_gen:
+                    if not _draining and self._generation == target_gen:
+                        self._held = False
+                        self._owned_stat = None
+                    return
             if attempt < attempts - 1:
                 time.sleep(0.05)
         if not _draining:
             with _PENDING_LOCK:
-                _PENDING_RELEASES[self.path] = _PendingRelease(self, owned_stat=self._owned_stat)
+                if _ACTIVE_GENERATIONS.get(self.path) == target_gen:
+                    _PENDING_RELEASES[self.path] = _PendingRelease(
+                        self, generation=target_gen, owned_stat=target_stat,
+                    )
+                elif self._generation == target_gen:
+                    self._held = False
+                    self._owned_stat = None
         if last_error is not None:
             raise last_error
 

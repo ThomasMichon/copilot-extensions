@@ -491,6 +491,105 @@ def test_resumed_drain_preserves_ownership_after_same_instance_reacquire(
     assert lock._held is False
 
 
+def test_stale_normal_release_does_not_delete_fresh_same_instance_reacquire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    import threading
+
+    lock_dir = tmp_path / "locks"
+    lock = _make("cs-stale-normal-rel", lock_dir, op="session-host")
+    lock.acquire()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    orig_guard = lock._mutation_guard
+    release_paused = threading.Event()
+    resume_release = threading.Event()
+    release_tid: list[int] = []
+
+    @contextmanager
+    def pause_old_release(*, timeout: float = 5.0) -> Any:
+        if release_tid and threading.get_ident() == release_tid[0]:
+            release_paused.set()
+            assert resume_release.wait(timeout=5.0)
+        with orig_guard(timeout=timeout):
+            yield
+
+    monkeypatch.setattr(lock, "_mutation_guard", pause_old_release)
+    errors: list[BaseException] = []
+
+    def run_stale_release() -> None:
+        release_tid.append(threading.get_ident())
+        try:
+            lock.release()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_stale_release)
+    worker.start()
+    assert release_paused.wait(timeout=5.0)
+
+    # While old release() is paused before entering the guard, replace and reacquire
+    # the exact same TargetLock instance (updating _owned_stat and generation).
+    lock.path.unlink()
+    lock.acquire()
+    assert lock.path.exists()
+    assert lock._held is True
+
+    # Resuming the stale release must neither delete the fresh lock nor clear _held.
+    resume_release.set()
+    worker.join(timeout=5.0)
+    assert errors == []
+    assert lock.path.exists()
+    assert lock._held is True
+
+    # Fresh release still cleanly removes the live-PID lock.
+    lock.release()
+    assert not lock.path.exists()
+    assert lock._held is False
+
+
+def test_failed_release_does_not_register_pending_after_other_instance_adopts_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    lock_dir = tmp_path / "locks"
+    first = _make("cs-adopt-pending", lock_dir, op="session-host")
+    first.acquire()
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    second = _make("cs-adopt-pending", lock_dir, op="session-host")
+    adopted = False
+
+    @contextmanager
+    def fail_then_adopt(*, timeout: float = 5.0) -> Any:
+        nonlocal adopted
+        if not adopted:
+            adopted = True
+            # Another TargetLock instance adopts the same-PID lock while first.release() fails.
+            second.acquire()
+        raise OSError("temporary guard failure")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(first, "_mutation_guard", fail_then_adopt)
+    first.release()
+
+    # Adoption superseded first's generation: no pending cleanup may be registered for second's lock,
+    # and an unrelated drain must leave second's lock intact.
+    assert first.path not in locks_mod._PENDING_RELEASES
+    assert second.path.exists()
+    assert second._held is True
+    locks_mod.drain_pending_releases(guard_timeout=0.0)
+    assert second.path.exists()
+
+    # Second's own release cleanly removes the lock.
+    second.release()
+    assert not second.path.exists()
+
+
 def test_release_retries_under_guard_and_never_deletes_unguarded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
