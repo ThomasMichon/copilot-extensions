@@ -57,6 +57,96 @@ def test_namespace_list_empty_inventory_is_not_a_failed_query(
         assert "daemon is running and accessible" in captured.err
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "error during connect: open //./pipe/docker_engine: The system cannot find the file specified.",
+        'error during connect: Get "http://%2F%2F.%2Fpipe%2Fdocker_engine/v1.47/containers/json?all=1": '
+        "open //./pipe/docker_engine: The system cannot find the file specified.",
+        r"error during connect: open \\.\pipe\docker_engine: The system cannot find the file specified.",
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        'error during connect: Get "http://%2Fvar%2Frun%2Fdocker.sock/v1.47/containers/json?all=1": '
+        "dial unix /var/run/docker.sock: connect: no such file or directory",
+    ],
+)
+@pytest.mark.parametrize(
+    "config",
+    [
+        ContainersConfig(),
+        ContainersConfig(
+            fleets={
+                "external-cli": FleetConfig(
+                    copilot_auth_mode="host-copilot",
+                    copilot_cli_account="example_user",
+                )
+            }
+        ),
+    ],
+    ids=["empty-config", "auth-only-fleet-override"],
+)
+def test_namespace_list_tolerates_absent_docker_daemon_without_explicit_docker_fleets(
+    capsys: pytest.CaptureFixture[str], stderr: str, config: ContainersConfig,
+) -> None:
+    with (
+        patch("agent_containers.resolver.load_config", return_value=config),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == []
+    assert captured.err == ""
+
+
+def test_namespace_list_fails_closed_when_docker_daemon_absent_for_explicit_docker_fleet(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = ContainersConfig(
+        fleets={"web": FleetConfig(image="ubuntu:24.04")},
+    )
+    stderr = "error during connect: open //./pipe/docker_engine: The system cannot find the file specified."
+    with (
+        patch("agent_containers.resolver.load_config", return_value=config),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "docker_engine" in captured.err
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "Cannot connect to the Docker daemon at tcp://10.0.0.5:2375. Is the docker daemon running?",
+        'error during connect: Get "http://10.0.0.5:2375/v1.47/containers/json?all=1": '
+        "dial tcp 10.0.0.5:2375: connect: connection refused",
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock: permission denied",
+        "error during connect: open //./pipe/docker_engine: Access is denied.",
+    ],
+    ids=["remote-tcp", "remote-http", "unix-permission-denied", "windows-pipe-access-denied"],
+)
+def test_namespace_list_propagates_remote_and_permission_docker_failures(
+    capsys: pytest.CaptureFixture[str], stderr: str,
+) -> None:
+    with (
+        patch("agent_containers.resolver.load_config", return_value=ContainersConfig()),
+        patch(
+            "agent_containers.lifecycle._docker",
+            return_value=subprocess.CompletedProcess(["docker", "ps"], 1, "", stderr),
+        ),
+    ):
+        assert main(["namespace-list"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "docker ps failed:" in captured.err
+
+
 def test_namespace_list_json(capsys: pytest.CaptureFixture[str]) -> None:
     async def _list_specs(self: object) -> list[dict[str, str]]:
         return [{"name": "example-web-1", "display_name": "example-web-1 (example-web)",
