@@ -186,7 +186,14 @@ def _add_stream_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--no-color", action="store_true", help="Disable ANSI color/dim in the rendered feed")
 
 
-def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
+_WORKTREES_LOOKUP_TIMEOUT_S = 8.0
+
+
+def _worktrees_get_probe(
+    key: str,
+    *,
+    timeout: float | None = None,
+) -> tuple[str, str | None]:
     """Run ``agent-worktrees get <key>`` distinguishing absent from probe failure."""
     from .startup_observation import current
     observation = current()
@@ -198,8 +205,9 @@ def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
         return ("absent", None)
     from .provider_process import run_captured
 
+    effective_timeout = _WORKTREES_LOOKUP_TIMEOUT_S if timeout is None else timeout
     try:
-        r = run_captured([exe, "get", key], timeout=8)
+        r = run_captured([exe, "get", key], timeout=effective_timeout)
     except (OSError, subprocess.SubprocessError, TimeoutError, UnicodeError, RuntimeError) as exc:
         logging.getLogger(__name__).warning(
             "Worktree lookup failed (%s): %s", key, type(exc).__name__,
@@ -215,6 +223,9 @@ def _worktrees_get_probe(key: str) -> tuple[str, str | None]:
         return ("error", f"exit-{r.returncode}")
     val = (r.stdout or "").strip()
     return ("ok", val) if val else ("absent", None)
+
+
+_ORIGINAL_WORKTREES_GET_PROBE = _worktrees_get_probe
 
 
 def _worktrees_get(key: str) -> str | None:
@@ -296,10 +307,20 @@ def _get_caller_session_id() -> str | None:
 
 def _verify_caller_custody() -> str | None:
     from .caller_project import CallerProjectContextError, owning_project
+    from .send_outcome import SendRefused, current_send_target
 
     try:
         return owning_project()
     except CallerProjectContextError as exc:
+        send_target = current_send_target()
+        if send_target is not None and exc.reason == "custody_lookup_timeout":
+            raise SendRefused(
+                "refused_unavailable",
+                reason=exc.reason,
+                error=str(exc),
+                retryable=True,
+                target=send_target or None,
+            ) from exc
         print(f"[FAIL] {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
 
