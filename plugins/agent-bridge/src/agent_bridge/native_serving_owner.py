@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 import os
 import re
 import sys
@@ -15,6 +14,7 @@ from . import boot_enrollment
 from .client import BridgeClient, BridgeClientError, BridgeConnectionError
 from .client_read_budget import ReadDeadlineExpired, command_deadline, pinned_loopback
 from .install_paths import systemd_unit_name
+from .native_serving_listener import listener_inode
 from .serving_reconcile import ServingReconcileError, ServingRuntime, existing_auth_token
 
 _OWNER_FIELDS = (
@@ -75,6 +75,9 @@ def _assert_current(serving: ServingRuntime) -> None:
     table = routing.read_table(serving.root, strict=True) or {}
     if refusal := serving.refuse(table.get("active")):
         raise ServingReconcileError(refusal)
+    endpoint = routing.Endpoint.from_dict(serving.route)
+    if endpoint is None or serving.native_listener != listener_inode(endpoint):
+        raise ServingReconcileError("native TCP listener changed during verification")
 
 
 def _verify_authenticated_access(serving: ServingRuntime, endpoint: routing.Endpoint) -> None:
@@ -103,7 +106,7 @@ def verify_native_serving_owner(serving: ServingRuntime) -> dict[str, str | int]
         _assert_current(serving)
         unit, group, invocation = _capture(serving)
         endpoint = routing.Endpoint.from_dict(serving.route)
-        if endpoint is None or not ipaddress.ip_address(endpoint.client_host).is_loopback:
+        if endpoint is None:
             raise ServingReconcileError("native ownership requires an exact loopback endpoint")
         _verify_authenticated_access(serving, endpoint)
         if (unit, group, invocation) != _capture(serving):

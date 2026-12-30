@@ -1120,8 +1120,10 @@ The read-only `deploy --reconcile-serving --probe-serving --probe-native-owner`
 check distinguishes a current serving worker from one owned by the selected
 Linux user service. It requires the enrolled unit definition, the worker's exact
 MainPID and cgroup, a stable native invocation and authenticated access to the
-same local endpoint. A detached worker can be healthy and current while this
-check refuses. It does not start the selected service, move connections, drain
+same literal loopback endpoint. It checks that the worker holds the unique TCP
+listener and that the listener does not change during the proof. A detached
+worker can be healthy and current while this check refuses. It does not start
+the selected service, move connections, drain
 the incumbent or verify consumer continuity. JSON reports consumer continuity
 as `unverified` even when native ownership is verified.
 Explicit required-graceful/serving reconciliation and conditional repair keep

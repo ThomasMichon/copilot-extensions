@@ -125,6 +125,7 @@ class ServingRuntime:
     version: str
     process: process_exit.ProcessExitReference
     protocol_version: int | None = None
+    native_listener: int | None = None
 
     def refuse(self, active: dict[str, Any] | None) -> str | None:
         if active != self.route:
@@ -218,15 +219,20 @@ def observe_serving(
             or endpoint.pid <= 0
             or endpoint.generation <= 0
             or not 0 < endpoint.port < 65536
-            or not _local_bind_supported(endpoint.bind)
+            or (not native_probe and not _local_bind_supported(endpoint.bind))
             or not isinstance(endpoint.version, str)
             or not endpoint.process_start_time
         ):
             raise ServingReconcileError("active route does not identify an adopted local daemon")
         core = _core()
+        inode = None
         if native_probe:
             from .client_read_budget import ReadDeadlineExpired, command_deadline, pinned_loopback
+            from .native_serving_listener import listener_inode
 
+            if sys.platform != "linux":
+                raise ServingReconcileError("native owner verification requires Linux user systemd")
+            inode = listener_inode(endpoint)
             try:
                 with pinned_loopback(), command_deadline(3):
                     health = core._service_health_on_port(endpoint.port, host=endpoint.client_host)
@@ -258,6 +264,7 @@ def observe_serving(
             observed = ServingRuntime(
                 root, active.copy(), health["version"], reference,
                 protocol_version=parse_protocol_version(health),
+                native_listener=inode,
             )
             refusal = observed.refuse((routing.read_table(root, strict=True) or {}).get("active"))
             if refusal:

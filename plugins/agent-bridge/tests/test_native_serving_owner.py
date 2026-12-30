@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import sys
 import threading
 from collections.abc import Iterator
@@ -33,6 +35,7 @@ class BoundService:
     native_calls: list[tuple[str, ...]]
     auth: str = "required"
     health_redirect: bool = False
+    server: ThreadingHTTPServer | None = None
 
 
 @pytest.fixture
@@ -49,12 +52,13 @@ def bound_service(
     fragment.write_text(boot_enrollment.render_unit(root, launcher), encoding="utf-8")
     fragment.chmod(0o644)
     group = f"/user.slice/user-123.slice/user@123.service/app.slice/{unit}"
+    pid = os.getpid()
     fixture = BoundService(
         root,
         {
             "Id": unit, "LoadState": "loaded", "UnitFileState": "enabled",
             "FragmentPath": str(fragment), "DropInPaths": "", "WorkingDirectory": str(root),
-            "ActiveState": "active", "SubState": "running", "MainPID": "1234",
+            "ActiveState": "active", "SubState": "running", "MainPID": str(pid),
             "ControlGroup": group, "InvocationID": "1" * 32, "NeedDaemonReload": "no",
         },
         {group}, [], [],
@@ -102,16 +106,17 @@ def bound_service(
     read_text = Path.read_text
 
     def read_cgroups(path: Path, *args: Any, **kwargs: Any) -> str:
-        if path == Path("/proc/1234/cgroup"):
+        if path == Path(f"/proc/{pid}/cgroup"):
             return "".join(f"0::{entry}\n" for entry in fixture.cgroups) + "2:cpu:/other\n"
         return read_text(path, *args, **kwargs)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        fixture.server = server
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
             route = {
-                "bind": "127.0.0.1", "port": server.server_port, "pid": 1234,
+                "bind": "127.0.0.1", "port": server.server_port, "pid": pid,
                 "generation": 7, "version": "1.2.3", "process_start_time": "123456",
             }
             (root / "auth.yaml").write_text("token: isolated-proof-fixture\n", encoding="utf-8")
@@ -119,13 +124,13 @@ def bound_service(
             health = {
                 "status": "ok", "service": "agent-bridge", "ready": True, "draining": False,
                 "version": "1.2.3", "protocol_version": HTTP_PROTOCOL_VERSION,
-                "slot": {"pid": 1234, "role": "active", "active": route},
+                "slot": {"pid": pid, "role": "active", "active": route},
             }
             core = Mock()
             core._service_health_on_port.side_effect = _service_health_on_port
             core._pid_is_agent_bridge.return_value = True
             core._json_out.side_effect = lambda value: print(json.dumps(value))
-            reference = MagicMock(pid=1234, start_time="123456")
+            reference = MagicMock(pid=pid, start_time="123456")
             reference.__enter__.return_value = reference
             reference.wait.return_value = False
             monkeypatch.setattr(serving_reconcile, "_core", lambda: core)
@@ -170,7 +175,7 @@ def test_native_probe_verifies_current_exact_unit_and_authenticated_access(
     code, outcome = _probe(capsys)
     assert code == 0, outcome
     assert outcome["native_owner"] == {
-        "state": "verified", "unit": bound_service.fields["Id"], "main_pid": 1234,
+        "state": "verified", "unit": bound_service.fields["Id"], "main_pid": os.getpid(),
     }
     assert outcome["consumer_continuity"] == "unverified"
     assert bound_service.requests == [
@@ -181,7 +186,7 @@ def test_native_probe_verifies_current_exact_unit_and_authenticated_access(
 
 @pytest.mark.parametrize(
     "fields,cgroup_matches",
-    [({"ActiveState": "inactive", "MainPID": "0"}, True), ({"MainPID": "1235"}, True),
+    [({"ActiveState": "inactive", "MainPID": "0"}, True), ({"MainPID": "0"}, True),
      ({"NeedDaemonReload": "yes"}, True), ({}, False)],
 )
 def test_current_worker_without_exact_native_ownership_refuses_without_effect(
@@ -246,6 +251,41 @@ def test_native_ownership_change_during_authenticated_observation_refuses(
     monkeypatch.setattr(native_serving_owner, "_verify_authenticated_access", changed_after_auth)
     code, result = _probe(capsys)
     assert code == 1 and "changed" in result["error"]
+
+
+def test_native_proof_rejects_replaced_listener_even_when_pid_is_unchanged(
+    bound_service: BoundService, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    verify = native_serving_owner._verify_authenticated_access
+    original = bound_service.server
+    assert original is not None
+    with socket.socket() as replacement:
+        def rebind(*args: Any) -> None:
+            verify(*args)
+            original.shutdown()
+            original.server_close()
+            replacement.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            replacement.bind(("127.0.0.1", original.server_port))
+            replacement.listen()
+
+        monkeypatch.setattr(native_serving_owner, "_verify_authenticated_access", rebind)
+        code, result = _probe(capsys)
+        assert code == 1 and "listener changed" in result["error"]
+
+
+def test_native_proof_rejects_name_without_resolving_it(
+    bound_service: BoundService, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = bound_service.root / "active.json"
+    table = json.loads(path.read_text(encoding="utf-8"))
+    table["active"]["bind"] = "unresolved.invalid"
+    path.write_text(json.dumps(table), encoding="utf-8")
+    resolver = Mock(side_effect=AssertionError("native proof must not resolve host names"))
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    code, result = _probe(capsys)
+    assert code == 1 and result["ok"] is False
+    resolver.assert_not_called()
+    assert bound_service.requests == []
 
 
 def test_native_owner_flag_cannot_enter_the_mutating_deploy_path() -> None:
