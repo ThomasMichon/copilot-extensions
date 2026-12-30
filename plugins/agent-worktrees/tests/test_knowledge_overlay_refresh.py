@@ -1054,5 +1054,45 @@ def test_git_index_confirms_untracked_fails_closed_on_v4_split_and_sparse(
     idx.write_bytes(orig + b".github/\x00")
     assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
 
+    # Truncated DIRC v2 header declaring 1 entry with 20 zero bytes -> must fail closed.
+    truncated = struct.pack(">4sII", b"DIRC", 2, 1) + b"\x00" * 20
+    idx.write_bytes(truncated)
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+    # Valid-checksum truncated index (header declares 1 entry, zero entry bytes) -> must fail closed.
+    import hashlib
+
+    bad_body = struct.pack(">4sII", b"DIRC", 2, 1)
+    idx.write_bytes(bad_body + hashlib.sha1(bad_body).digest())
+    assert disc.git_index_confirms_untracked(repo, ".github/copilot/settings.local.json") is False
+
+
+def test_collect_managed_checkouts_runs_multi_anchor_discovery_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from agent_worktrees import promoted_footprint_overlay as pfo
+
+    a1 = tmp_path / "anchor-1"
+    a2 = tmp_path / "anchor-2"
+    a1.mkdir()
+    a2.mkdir()
+    barrier = threading.Barrier(2, timeout=5.0)
+    monkeypatch.setattr(
+        installer,
+        "read_projects_registry",
+        lambda strict=False: {
+            "projects": {"p1": {"anchor": str(a1)}, "p2": {"anchor": str(a2)}},
+        },
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(pfo, "_list_live_git_worktrees", lambda anchor: (barrier.wait(), [anchor])[1])
+
+    targets, _stale = pfo._collect_managed_checkouts(
+        suite_root=tmp_path / "suite", anchors=True, worktrees=True, retiring=False,
+    )
+    assert {p.resolve() for p in targets} == {a1.resolve(), a2.resolve()}
+
 
 

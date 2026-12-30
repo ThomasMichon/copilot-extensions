@@ -285,9 +285,18 @@ def refresh_paired_overlays(
     pending: list[tuple[Path, tracking.WorktreeRecord, cfg.Config]] = []
     seen_harnesses: set[str] = set()
     loaded_configs: dict[str, cfg.Config | None] = {}
+    last_heartbeat = time.monotonic()
+
+    def _maybe_heartbeat(label: str) -> None:
+        nonlocal last_heartbeat
+        now = time.monotonic()
+        if now - last_heartbeat >= 15.0:
+            output._human(f"Refreshing paired knowledge overlays ({label})...")
+            last_heartbeat = now
 
     with snapshot_reuse():
         for repo_name in _discover_tracked_repo_names():
+            _maybe_heartbeat(f"{len(pending)} queued")
             try:
                 records = tracking.list_records(
                     cfg.tracking_dir(repo_name), copy_records=False,
@@ -299,6 +308,7 @@ def refresh_paired_overlays(
             project_config: cfg.Config | None = None
             config_loaded = False
             for record in records:
+                _maybe_heartbeat(f"{len(pending)} queued")
                 if record.pair_role == "knowledge" or not record.worktree_path:
                     continue
                 if record.status in {"finalizing", "complete", "completed", "finalized", "archived"}:
@@ -353,12 +363,13 @@ def refresh_paired_overlays(
             ) as exc:
                 return None, {"checkout": str(harness_path), "error": str(exc)}
 
-        last_heartbeat = time.monotonic()
         checked = 0
         if len(pending) <= 1:
             for harness_path, record, project_config in pending:
-                checked += 1
+                _maybe_heartbeat(f"{checked} checked")
                 res_item, err_item = _process_one(harness_path, record, project_config)
+                checked += 1
+                _maybe_heartbeat(f"{checked} checked")
                 if res_item is not None:
                     results.append(res_item)
                 if err_item is not None:
@@ -376,15 +387,13 @@ def refresh_paired_overlays(
                         fut = pool.submit(ctx.run, _process_one, hp, rec, pcfg)
                         in_flight[fut] = next_idx
                         next_idx += 1
-                    done, _ = wait(in_flight, timeout=15.0, return_when=FIRST_COMPLETED)
+                    remaining = max(0.05, 15.0 - (time.monotonic() - last_heartbeat))
+                    done, _ = wait(in_flight, timeout=remaining, return_when=FIRST_COMPLETED)
                     for fut in done:
                         idx = in_flight.pop(fut)
                         ordered[idx] = fut.result()
                         checked += 1
-                    now = time.monotonic()
-                    if now - last_heartbeat >= 15.0:
-                        output._human(f"Refreshing paired knowledge overlays ({checked} checked)...")
-                        last_heartbeat = now
+                    _maybe_heartbeat(f"{checked} checked")
             for res_item, err_item in ordered:
                 if res_item is not None:
                     results.append(res_item)

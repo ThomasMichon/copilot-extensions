@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
+import hashlib
 import os
 import stat
 import struct
@@ -81,11 +83,12 @@ def resolve_git_common_dir(checkout: Path) -> Path | None:
 
 
 def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
-    """Return True only when an uncompressed DIRC v2/v3 index proves ``rel_posix`` is untracked.
+    """Return True only when a validated DIRC v2/v3 index proves ``rel_posix`` is untracked.
 
     Fail-closed: returns False (forcing callers to run authoritative ``git ls-files``) on
-    DIRC v4 prefix-compressed indexes, split indexes (``sharedindex.*``), sparse ancestor
-    directory entries, symlinks, missing/oversized/unreadable indexes, or any case-folded match.
+    truncated/corrupt indexes (bad trailing checksum or entry bounds), DIRC v4 indexes,
+    split indexes (``sharedindex.*`` or ``link`` extension), sparse directory entries/``sdir``,
+    symlinks, missing/oversized/unreadable indexes, or any case-folded path match.
     """
     git_dir = resolve_git_dir(checkout)
     if git_dir is None:
@@ -109,16 +112,58 @@ def git_index_confirms_untracked(checkout: Path, rel_posix: str) -> bool:
         return False
     if len(data) < 32:
         return False
-    magic, version, _count = struct.unpack(">4sII", data[:12])
+    magic, version, count = struct.unpack(">4sII", data[:12])
     if magic != b"DIRC" or version not in (2, 3):
         return False
-    body = data[12:].lower()
+    # Verify trailing SHA-1 (20 B) or SHA-256 (32 B) checksum so truncated/corrupt indexes fail closed.
+    if hashlib.sha1(data[:-20]).digest() == data[-20:]:
+        payload_end, oid_len = len(data) - 20, 20
+    elif len(data) >= 44 and hashlib.sha256(data[:-32]).digest() == data[-32:]:
+        payload_end, oid_len = len(data) - 32, 32
+    else:
+        return False
+    fixed_hdr = 40 + oid_len + 2  # 10*4-byte stat fields + oid + 2-byte flags (62 for SHA-1, 74 for SHA-256)
     normalized = rel_posix.lower()
     parts = normalized.split("/")
-    needles = [normalized.encode("utf-8") + b"\x00"]
-    for depth in range(1, len(parts)):
-        needles.append(("/".join(parts[:depth]) + "/").encode("utf-8") + b"\x00")
-    return not any(needle in body for needle in needles)
+    blocked = {normalized, *("/".join(parts[:depth]) + "/" for depth in range(1, len(parts)))}
+    offset = 12
+    for _ in range(count):
+        entry_start = offset
+        if offset + fixed_hdr > payload_end:
+            return False
+        flags = struct.unpack(">H", data[offset + fixed_hdr - 2 : offset + fixed_hdr])[0]
+        offset += fixed_hdr
+        if version == 3 and (flags & 0x4000):
+            if offset + 2 > payload_end:
+                return False
+            offset += 2
+        nul = data.find(b"\x00", offset, payload_end)
+        if nul < 0:
+            return False
+        try:
+            entry_path = data[offset:nul].decode("utf-8", errors="strict").lower()
+        except UnicodeDecodeError:
+            return False
+        if entry_path in blocked:
+            return False
+        # DIRC v2/v3 pads each entry with 1..8 NUL bytes to an 8-byte boundary from entry_start.
+        entry_len = (nul - entry_start) + 1
+        pad = (8 - (entry_len % 8)) % 8
+        offset = entry_start + entry_len + pad
+        if offset > payload_end:
+            return False
+    # Validate extension headers after entries; refuse split-index ('link') or sparse ('sdir').
+    while offset < payload_end:
+        if offset + 8 > payload_end:
+            return False
+        sig = data[offset : offset + 4]
+        ext_size = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+        if sig in (b"link", b"sdir"):
+            return False
+        offset += 8 + ext_size
+        if offset > payload_end:
+            return False
+    return offset == payload_end
 
 
 def git_exclude_has_rule(checkout: Path, rule: str) -> bool:
@@ -519,9 +564,13 @@ def collect_managed_checkouts(
 
         if worktrees:
             live_anchors = [(k, p) for k, p in project_anchors.items() if p.is_dir()]
-            if len(live_anchors) > 1 and list_worktrees is list_live_git_worktrees:
+            if len(live_anchors) > 1:
                 with ThreadPoolExecutor(max_workers=min(4, len(live_anchors))) as pool:
-                    listed_groups = list(pool.map(lambda item: list_worktrees(item[1]), live_anchors))
+                    futures = [
+                        pool.submit(contextvars.copy_context().run, list_worktrees, p)
+                        for _k, p in live_anchors
+                    ]
+                    listed_groups = [fut.result() for fut in futures]
             else:
                 listed_groups = [list_worktrees(p) for _k, p in live_anchors]
             for (anchor_key, _anchor_path), group in zip(live_anchors, listed_groups):
