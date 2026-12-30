@@ -69,6 +69,15 @@ def test_probe_session_liveness_o1_distinguishes_absent_stale_live_and_unknown(
     bad_dir.mkdir()
     (bad_dir / "inuse.notapid.lock").write_text("", encoding="utf-8")
     assert guard.probe_session_liveness_o1("bad-sid", allow_absent=False) == "unknown"
+    for idx, bad_name in enumerate(("inuse.999991.extra.lock", "inuse.0.lock", "inuse.-5.lock", "inuse.007.lock")):
+        malformed_sid = f"malformed-{idx}"
+        malformed_dir = tmp_path / malformed_sid
+        malformed_dir.mkdir()
+        (malformed_dir / bad_name).write_text("", encoding="utf-8")
+        monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda _pid: False)
+        assert guard.probe_session_liveness_o1(malformed_sid, allow_absent=False) == "unknown"
+        assert guard.probe_session_liveness_o1(malformed_sid, allow_absent=True) == "unknown"
+        assert session_liveness.session_liveness(malformed_sid) == "unknown"
 
 
 def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
@@ -175,12 +184,21 @@ def test_check_fast_cold_admission_refuses_conflicts_and_uncertain_outcomes(
     assert exc_info.value.code == "live-session-holder"
     monkeypatch.setattr(session_liveness, "copilot_pid_state", lambda _pid: False)
 
-    # Conflicting live mux refuses unless own_pane matches active pane
+    # Conflicting live mux refuses unless own_pane AND caller mux session match
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("present", "%7"))
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name(rec.worktree_id))
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
     with pytest.raises(guard.FastLaunchRefusal) as exc_info:
         guard.check_fast_cold_admission(rec, own_pane="%9")
     assert exc_info.value.code == "mux-session-already-live"
     guard.check_fast_cold_admission(rec, own_pane="%7")
+
+    # Foreign server with identical pane ID (%7) still refuses
+    monkeypatch.setenv("PSMUX_SESSION", "wt-foreign-server")
+    with pytest.raises(guard.FastLaunchRefusal) as exc_info:
+        guard.check_fast_cold_admission(rec, own_pane="%7")
+    assert exc_info.value.code == "mux-session-already-live"
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name(rec.worktree_id))
 
     # Unknown mux probe fails closed
     monkeypatch.setattr(guard, "probe_single_mux_session_o1", lambda *_a, **_kw: ("unknown", None))
@@ -560,6 +578,9 @@ def test_setup_phase_native_resume_bypasses_heavy_verify_worktree_active_and_ret
 
     monkeypatch.chdir(checkout)
     monkeypatch.setenv("PSMUX_PANE", "%3")
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name("wt-setup-fast"))
+    monkeypatch.delenv("PSMUX_TARGET_SESSION", raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.setattr(agent_policy, "require", lambda *_a, **_k: None)
     monkeypatch.setattr(agent_policy, "require_record", lambda *_a, **_k: None)
     monkeypatch.setattr(sessions, "_session_state_dir", lambda: tmp_path / "session-state")
@@ -593,4 +614,51 @@ def test_setup_phase_native_resume_bypasses_heavy_verify_worktree_active_and_ret
     assert contract["version"] == 1
     assert "headed-live-owner-v1" in contract["backend_preparation_modes"]
     assert "preadmitted-manifest-v1" in contract["backend_preadmission_modes"]
+
+    # Foreign PSMux server with identical pane ID (%3) MUST be refused (no cross-server exemption).
+    monkeypatch.setenv("PSMUX_SESSION", "wt-foreign-server")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
+
+    # Foreign pane (%9) on the matching server MUST also be refused.
+    monkeypatch.setenv("PSMUX_SESSION", sessions.mux_session_name("wt-setup-fast"))
+    monkeypatch.setenv("PSMUX_PANE", "%9")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
+
+    # Unverified caller session (no PSMUX_SESSION / TMUX server PID) MUST fail closed.
+    monkeypatch.delenv("PSMUX_SESSION", raising=False)
+    monkeypatch.setenv("PSMUX_PANE", "%3")
+    with launch_seed_state.local_launch_custody():
+        with pytest.raises(ValueError, match="refused"):
+            launch_seed_native.prepare(
+                rec.yaml_path,
+                ["pwsh", "-NoProfile", "-NoLogo", "-File", "default-setup.ps1"],
+                seed_id=None,
+                setup=True,
+                admission_only=True,
+                native_resume_session=sid,
+                pid=os.getpid(),
+                process_start_time=birth,
+            )
 

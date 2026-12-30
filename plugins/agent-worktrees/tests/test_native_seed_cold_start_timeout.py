@@ -522,12 +522,27 @@ def test_setup_phase_contract_avoids_redundant_describe_contract_probe_and_ignor
         "    raise SystemExit(0)\n"
         "phase = sys.argv[sys.argv.index('--phase') + 1]\n"
         "if phase == 'setup':\n"
-        "    contract = {'contract':'wrong','version':99} if 'bad' in sys.argv else {\n"
-        "        'contract':'agent-worktrees.native-seed','version':1,\n"
-        "        'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],\n"
-        "        'backend_process_receipts':['direct-v1','headed-native-child-v1'],\n"
-        "        'backend_preadmission_modes':['preadmitted-manifest-v1'],\n"
-        "    }\n"
+        "    rec = sys.argv[sys.argv.index('--record') + 1]\n"
+        "    if rec == 'bad-id':\n"
+        "        contract = {'contract':'wrong','version':99}\n"
+        "    elif rec == 'bad-missing':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1}\n"
+        "    elif rec == 'bad-scalar':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':'headed-live-owner-v1',"
+        "'backend_process_receipts':['headed-native-child-v1']}\n"
+        "    elif rec == 'bad-preadmit-scalar':\n"
+        "        contract = {'contract':'agent-worktrees.native-seed','version':1,"
+        "'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],"
+        "'backend_process_receipts':['direct-v1','headed-native-child-v1'],"
+        "'backend_preadmission_modes':'preadmitted-manifest-v1'}\n"
+        "    else:\n"
+        "        contract = {\n"
+        "            'contract':'agent-worktrees.native-seed','version':1,\n"
+        "            'backend_preparation_modes':['direct-v1','headed-live-owner-v1'],\n"
+        "            'backend_process_receipts':['direct-v1','headed-native-child-v1'],\n"
+        "            'backend_preadmission_modes':['preadmitted-manifest-v1'],\n"
+        "        }\n"
         "    print(json.dumps({'version':1,'argv':['pwsh'],'environment':None,"
         "'attempt_id':'a'*32,'resolution_id':'b'*32,'operation_id':'c'*32,"
         "'parent_id':None,'setup_seed_id':None,'contract':contract}))\n"
@@ -543,21 +558,23 @@ def test_setup_phase_contract_avoids_redundant_describe_contract_probe_and_ignor
         "@('--phase','setup','--record','wt.yaml','--','pwsh') -Runtime $rtGood\n"
         "$diagGood=@{}\n"
         f"$supGood=Test-AwHeadedPreparation {_literal(tmp_path)} $rtGood -Diagnostics $diagGood\n"
-        "$script:AwNativeSeedContracts.Clear()\n"
-        "$script:AwNativeSeedPreadmitContracts.Clear()\n"
-        f"$setupBad=Invoke-AwNativeSeedPhase {_literal(tmp_path)} "
-        "@('--phase','setup','--record','bad','--','pwsh') -Runtime $rtGood\n"
-        "$cachedAfterBad=$script:AwNativeSeedContracts.Count\n"
+        "$badCounts=@()\n"
+        "foreach ($tag in @('bad-id','bad-missing','bad-scalar','bad-preadmit-scalar')) {\n"
+        "  $script:AwNativeSeedContracts.Clear()\n"
+        "  $script:AwNativeSeedPreadmitContracts.Clear()\n"
+        f"  $null=Invoke-AwNativeSeedPhase {_literal(tmp_path)} "
+        "@('--phase','setup','--record',$tag,'--','pwsh') -Runtime $rtGood\n"
+        "  $badCounts += $script:AwNativeSeedContracts.Count\n"
+        "}\n"
         "$diagBad=@{}\n"
         f"$supBad=Test-AwHeadedPreparation {_literal(tmp_path)} $rtGood -Diagnostics $diagBad\n"
         "@{good_ok=($null -ne $setupGood);sup_good=$supGood;diag_good=$diagGood;"
-        "bad_ok=($null -ne $setupBad);cached_after_bad=$cachedAfterBad;"
-        "sup_bad=$supBad;diag_bad=$diagBad} | ConvertTo-Json -Compress -Depth 5\n",
+        "bad_counts=$badCounts;sup_bad=$supBad;diag_bad=$diagBad} | ConvertTo-Json -Compress -Depth 5\n",
         encoding="utf-8",
     )
     result = run_caller_owned(
         [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
-        cwd=tmp_path, timeout=25, max_stdout_bytes=65536, max_stderr_bytes=65536,
+        cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
@@ -565,14 +582,13 @@ def test_setup_phase_contract_avoids_redundant_describe_contract_probe_and_ignor
     assert payload["sup_good"] is True
     assert payload["diag_good"]["status"] == "supported"
     assert payload["diag_good"]["preadmit_supported"] is True
-    assert payload["bad_ok"] is True
-    assert payload["cached_after_bad"] == 0
+    assert payload["bad_counts"] == [0, 0, 0, 0]
     assert payload["sup_bad"] is True
     assert payload["diag_bad"]["preadmit_supported"] is True
     calls = [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
     # Call 0: valid setup (caches contract -> NO --describe-contract!)
-    # Call 1: malformed setup (does NOT poison cache)
-    # Call 2: fallback --describe-contract after malformed setup
+    # Calls 1..4: malformed inline contracts (none poisons cache)
+    # Call 5: fallback --describe-contract after malformed setup
     phases = [c[c.index("--phase") + 1] if "--phase" in c else "describe-contract" for c in calls]
-    assert phases == ["setup", "setup", "describe-contract"]
+    assert phases == ["setup", "setup", "setup", "setup", "setup", "describe-contract"]
 

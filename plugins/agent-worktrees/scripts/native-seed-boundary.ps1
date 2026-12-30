@@ -331,7 +331,26 @@ function Set-AwNativeSeedContract {
         $Contract -and $Contract.contract -ceq 'agent-worktrees.native-seed' -and
         ($Contract.version -is [int] -or $Contract.version -is [long]) -and $Contract.version -eq 1
     )
-    if ($OnlyValid -and -not $valid) { return $false }
+    if ($OnlyValid) {
+        $hasModes = [bool](
+            $valid -and
+            $Contract.PSObject.Properties['backend_preparation_modes'] -and
+            $Contract.backend_preparation_modes -is [array] -and
+            $Contract.PSObject.Properties['backend_process_receipts'] -and
+            $Contract.backend_process_receipts -is [array] -and (
+                -not $Contract.PSObject.Properties['backend_preadmission_modes'] -or
+                $Contract.backend_preadmission_modes -is [array]
+            )
+        )
+        if ($hasModes) {
+            foreach ($list in @($Contract.backend_preparation_modes, $Contract.backend_process_receipts, $Contract.backend_preadmission_modes)) {
+                if ($null -eq $list) { continue }
+                foreach ($item in $list) { if ($item -isnot [string]) { $hasModes = $false; break } }
+                if (-not $hasModes) { break }
+            }
+        }
+        if (-not $hasModes) { return $false }
+    }
     if (-not $script:AwNativeSeedContracts) { $script:AwNativeSeedContracts = @{} }
     if (-not $script:AwNativeSeedPreadmitContracts) { $script:AwNativeSeedPreadmitContracts = @{} }
     $supported = [bool](

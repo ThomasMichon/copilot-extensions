@@ -138,7 +138,9 @@ def prepare(
     fast_admission = preadmitted_requested or (setup and os.name == "nt")
     effective_own_pane = own_pane
     if fast_admission and not effective_own_pane and setup:
-        effective_own_pane = os.environ.get("PSMUX_PANE") or os.environ.get("TMUX_PANE")
+        from . import fast_launch_guard
+
+        effective_own_pane = fast_launch_guard.verified_caller_own_pane(record_path.stem)
     try:
         # Admission-only preparation performs no seed mutation. Seeded preparation
         # uses the existing seed authority's own guards, never a nested lease.
