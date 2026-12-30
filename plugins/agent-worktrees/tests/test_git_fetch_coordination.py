@@ -955,3 +955,87 @@ def test_reftable_repository_shares_joined_reusable_flight_without_include_leak(
     finally:
         release.set()
         git_classification_memo.clear()
+
+
+def test_write_key_resolves_effective_repo_under_inherited_git_env_selectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_repository_environment
+
+    _, wts, wt_gits = _make_linked_worktrees(tmp_path, ("wt-a", "wt-b"))
+    expected_key = git_fetch_coordination.fetch_write_key(wts["wt-a"], "origin", "dev")
+
+    # 1. Non-ref selector (GIT_INDEX_FILE) disables memoization, but siblings still share WriteKey.
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "custom.index"))
+    assert git_classification_memo._inherited_config() is None
+    assert git_fetch_coordination.fetch_write_key(wts["wt-a"], "origin", "dev") == expected_key
+    assert git_fetch_coordination.fetch_write_key(wts["wt-b"], "origin", "dev") == expected_key
+    monkeypatch.delenv("GIT_INDEX_FILE", raising=False)
+
+    # 2. Repository-redirection selectors (GIT_DIR / GIT_COMMON_DIR) direct even unrelated paths
+    #    to the redirected repository's shared WriteKey, unless repository_identity_scope strips them.
+    other_dir = tmp_path / "unrelated"
+    other_dir.mkdir()
+    monkeypatch.setenv("GIT_DIR", str(wt_gits["wt-a"]))
+    assert git_fetch_coordination.fetch_write_key(other_dir, "origin", "dev") == expected_key
+    with git_repository_environment.repository_identity_scope():
+        assert git_fetch_coordination.fetch_write_key(other_dir, "origin", "dev") != expected_key
+
+    alt_common = tmp_path / "alt-common"
+    alt_common.mkdir()
+    monkeypatch.setenv("GIT_COMMON_DIR", str(alt_common))
+    alt_key = git_fetch_coordination.fetch_write_key(other_dir, "origin", "dev")
+    assert alt_key == git_fetch_coordination.fetch_write_key(wts["wt-b"], "origin", "dev")
+    assert alt_key != expected_key
+
+
+def test_forced_fetch_rejects_reusable_publication_when_config_changes_mid_fetch(
+    tmp_path: Path,
+) -> None:
+    common, wts, wt_gits = _make_linked_worktrees(tmp_path, ("wt-a",))
+    git_classification_memo.clear()
+    try:
+        # 1. Editing common/config mid-forced-fetch keeps FetchKey identical, clears its backoff,
+        #    and refuses to pair old-remote refs with the new config fingerprint.
+        key_before = git_classification_memo.fetch_scope_key(wts["wt-a"], "origin", "dev")
+        git_classification_memo.note_fetch_timeout(key_before)
+
+        def mutating_common_config_fetch() -> subprocess.CompletedProcess[str]:
+            (common / "config").write_text(
+                '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = https://example.invalid/new.git\n',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(["git", "fetch"], 0, "", "")
+
+        out1 = git_fetch_coordination.run_scoped_fetch(
+            wts["wt-a"], "origin", "dev",
+            run_fetch=mutating_common_config_fetch, fetch_started=lambda: True,
+        )
+        assert out1.fetch_failed is False
+        assert not git_classification_memo.fetch_backed_off(key_before)
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            assert not git_classification_memo.fetch_satisfied_in_scope(
+                key_before, worktree_path=str(wts["wt-a"]),
+            )
+
+        # 2. Adding config.worktree mid-forced-fetch also refuses reusable publication.
+        def mutating_worktree_config_fetch() -> subprocess.CompletedProcess[str]:
+            (wt_gits["wt-a"] / "config.worktree").write_text(
+                '[remote "origin"]\n\turl = https://example.invalid/wt-remote.git\n',
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(["git", "fetch"], 0, "", "")
+
+        out2 = git_fetch_coordination.run_scoped_fetch(
+            wts["wt-a"], "origin", "dev",
+            run_fetch=mutating_worktree_config_fetch, fetch_started=lambda: True,
+        )
+        assert out2.fetch_failed is False
+        key_after = git_classification_memo.fetch_scope_key(wts["wt-a"], "origin", "dev")
+        assert key_after != key_before
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            assert not git_classification_memo.fetch_satisfied_in_scope(
+                key_after, worktree_path=str(wts["wt-a"]),
+            )
+    finally:
+        git_classification_memo.clear()

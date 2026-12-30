@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import push_timeout
+from . import git_repository_environment, push_timeout
 
 #: Backoff window after a timed-out ``git fetch`` inside background status sweeps.
 FETCH_BACKOFF_SECONDS = 300.0
@@ -155,18 +155,54 @@ def _canonical_dir(target: Path) -> str:
     return os.path.normcase(os.path.normpath(str(resolved)))
 
 
-def fetch_write_key(path: Path, remote: str, default_branch: str) -> WriteKey:
-    """Key in-flight ``git fetch`` write serialization by canonical shared git common dir.
+def _env_value(name: str) -> str:
+    if os.name == "nt":
+        upper = name.upper()
+        for key_name, value in os.environ.items():
+            if key_name.upper() == upper:
+                return value
+        return ""
+    return os.environ.get(name, "")
 
-    Two checkouts sharing one common dir update the same ``refs/remotes/*``
-    namespace even when one has a per-worktree ``config.worktree`` override or
-    is addressed via a relative path, symlink, or junction, so they must
-    serialize writes while keeping reuse keys separate.
-    """
+
+def _effective_write_common_dir(path: Path) -> Path:
+    """Resolve the canonical repository common dir Git will fetch into, independent of cache eligibility."""
     memo = _memo()
-    dirs = memo._git_dirs(path) if memo._inherited_config() is not None else None
-    target = dirs[1] if dirs is not None else path
-    return (_canonical_dir(target), remote, default_branch)
+    if not git_repository_environment.identity_scoped():
+        raw_git_dir = _env_value("GIT_DIR").strip()
+        raw_common = _env_value("GIT_COMMON_DIR").strip()
+        if raw_git_dir:
+            git_dir = Path(raw_git_dir)
+            if not git_dir.is_absolute():
+                git_dir = path / git_dir
+            if raw_common:
+                common = Path(raw_common)
+                return common if common.is_absolute() else (path / common)
+            try:
+                shared = (git_dir / "commondir").read_text(encoding="utf-8").strip(" \t\r\n")
+            except (OSError, UnicodeDecodeError):
+                shared = ""
+            if shared:
+                shared_path = Path(shared)
+                return shared_path if shared_path.is_absolute() else (git_dir / shared_path)
+            return git_dir
+        if raw_common:
+            common = Path(raw_common)
+            return common if common.is_absolute() else (path / common)
+    dirs = memo._git_dirs(path)
+    return dirs[1] if dirs is not None else path
+
+
+def fetch_write_key(path: Path, remote: str, default_branch: str) -> WriteKey:
+    """Key in-flight ``git fetch`` write serialization by effective shared git common dir.
+
+    Two checkouts sharing one effective fetch destination update the same
+    ``refs/remotes/*`` namespace even when one has a per-worktree
+    ``config.worktree`` override, is addressed via a relative path/symlink, or
+    runs with inherited Git environment selectors that disable memoization, so
+    they must serialize writes while keeping reuse keys separate.
+    """
+    return (_canonical_dir(_effective_write_common_dir(path)), remote, default_branch)
 
 
 def _fetch_backed_off_locked(fetch_key: FetchKey, now: float) -> bool:
@@ -405,7 +441,6 @@ def note_fetch_succeeded(
 ) -> None:
     """Record a successful fetch for this sweep and clear any prior backoff."""
     global _recent_generation
-    memo = _memo()
     ctx = (
         _fetch_context(worktree_path, fetch_key[1], fetch_key[2])
         if fetch_key is not None and publish_reusable
@@ -413,9 +448,7 @@ def note_fetch_succeeded(
     )
     common_key_opt: str | None = ctx[0] if ctx is not None else None
     if common_key_opt is None and worktree_path:
-        dirs = memo._git_dirs(Path(worktree_path))
-        if dirs is not None:
-            common_key_opt = _canonical_dir(dirs[1])
+        common_key_opt = _canonical_dir(_effective_write_common_dir(Path(worktree_path)))
     bucket = _SWEEP_FETCHED.get()
     now = time.monotonic()
     with _fetch_lock:
@@ -564,7 +597,7 @@ def _run_leader_fetch(
             note_fetch_succeeded(
                 post_key,
                 worktree_path=worktree_path,
-                publish_reusable=config_stable or not in_backoff_scope,
+                publish_reusable=config_stable,
             )
             leader_outcome = "succeeded"
             if config_stable and post_snap is not None and not post_snap[1]:
