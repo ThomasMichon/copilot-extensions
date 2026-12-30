@@ -1197,6 +1197,35 @@ def test_failure_sharing_respects_reuse_zero_and_include_config_eligibility(
         assert r1.fetch_failed is True
         assert r2.fetch_failed is False
         assert len(calls) == 2
+
+        # 3. Same-sweep conditional [includeIf] remote: wt-a succeeding must NOT publish
+        #    sweep-local reuse that lets sibling wt-b skip fetching its own conditional remote.
+        git_classification_memo.clear()
+        calls.clear()
+        entered.clear()
+        release.set()
+
+        def ok_git(*args: str, cwd: Any = None, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args and args[0] == "fetch":
+                with lock:
+                    calls.append(Path(cwd))
+                return subprocess.CompletedProcess(["git", *args], 0, "", "")
+            if args and args[0] == "rev-list":
+                return subprocess.CompletedProcess(["git", *args], 0, "0\t0\n", "")
+            return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+        monkeypatch.setattr(go, "git", ok_git)
+        with git_classification_memo.fetch_backoff_scope(reuse_seconds=60.0):
+            s1 = go.classify_worktree(
+                str(wts["wt-a"]), "worktree/x", fetch=True,
+                remote="origin", default_branch="dev", active_paths=set(),
+            )
+            s2 = go.classify_worktree(
+                str(wts["wt-b"]), "worktree/x", fetch=True,
+                remote="origin", default_branch="dev", active_paths=set(),
+            )
+        assert not s1.fetch_failed and not s2.fetch_failed
+        assert calls == [wts["wt-a"], wts["wt-b"]]
     finally:
         release.set()
         git_classification_memo.clear()

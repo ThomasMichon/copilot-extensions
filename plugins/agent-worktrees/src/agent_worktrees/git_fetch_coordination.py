@@ -622,6 +622,8 @@ def _run_leader_fetch(
                 post_key == fetch_key
                 and pre_snap is not None
                 and post_snap is not None
+                and not pre_snap[1]
+                and not post_snap[1]
                 and post_snap[0] == pre_snap[0]
             )
             note_fetch_succeeded(
