@@ -60,14 +60,28 @@ REMOTE_LIST_COMMAND = (
 )
 
 
+_GH_STATUS_ACCOUNT_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
+_GH_STATUS_ACCOUNT_RE = re.compile(rf"\baccount\s+({_GH_STATUS_ACCOUNT_PATTERN})")
+_GH_STATUS_FAILURE_RE = re.compile(
+    rf"(failed to|timeout trying to) log in to \S+ account\s+({_GH_STATUS_ACCOUNT_PATTERN})",
+    re.IGNORECASE,
+)
+
+
+def parse_gh_status_account(line: str) -> str | None:
+    """Extract the full GitHub login token from a ``gh auth status`` account line."""
+    match = _GH_STATUS_ACCOUNT_RE.search(line)
+    return match.group(1) if match else None
+
+
 def parse_gh_account_scopes(status_text: str) -> dict[str, set[str]]:
     """Parse ``gh auth status`` into ``{login: {scopes}}``."""
     accounts: dict[str, set[str]] = {}
     current: str | None = None
     for line in status_text.splitlines():
-        match = re.search(r"account\s+([A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)", line)
-        if match:
-            current = match.group(1)
+        matched = parse_gh_status_account(line)
+        if matched is not None:
+            current = matched
             accounts.setdefault(current, set())
         if current and "token scopes" in line.lower():
             accounts[current] |= set(re.findall(r"'([^']+)'", line))
@@ -79,11 +93,7 @@ def gh_account_failures(status_text: str) -> dict[str, str]:
     status`` couldn't verify: a failed login (an invalid or expired token) or a
     timeout reaching GitHub. Plain ``gh auth status`` exits nonzero for either."""
     out: dict[str, str] = {}
-    for kind, login in re.findall(
-        r"(failed to|timeout trying to) log in to \S+ account\s+"
-        r"([A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)",
-        status_text, re.IGNORECASE,
-    ):
+    for kind, login in _GH_STATUS_FAILURE_RE.findall(status_text):
         out[login.casefold()] = "timeout" if kind.lower().startswith("timeout") else "failed"
     return out
 

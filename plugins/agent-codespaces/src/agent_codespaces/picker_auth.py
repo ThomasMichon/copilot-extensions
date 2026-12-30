@@ -1,8 +1,8 @@
 """Read-only account-aware authentication state for the pool contribution."""
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -10,7 +10,11 @@ from agent_procutil import no_window_flags
 import yaml
 
 from .config import RUNTIME_DIR
-from .auth_preflight import gh_account_failures, parse_gh_account_scopes
+from .auth_preflight import (
+    gh_account_failures,
+    parse_gh_account_scopes,
+    parse_gh_status_account,
+)
 from . import oauth_device
 
 
@@ -69,8 +73,8 @@ def classify(rc: int, text: str, login: str) -> dict[str, str]:
     if not login and scopes:
         current = ""
         for line in text.splitlines():
-            if match := re.search(r"\baccount\s+([A-Za-z0-9][A-Za-z0-9-]*)", line):
-                current = match.group(1)
+            if matched := parse_gh_status_account(line):
+                current = matched
             if "active account: true" in line.lower():
                 login = current
                 break
@@ -146,9 +150,11 @@ def blocked_payload(auth: dict[str, object]) -> dict[str, object]:
     return {"entries": [], "summary": summary(auth)}
 
 
-def frames(payload: dict[str, object]):
+def frames(payload: dict[str, object]) -> Iterator[dict[str, object]]:
     yield {"type": "begin"}
-    for entry in payload["entries"]:
-        yield {"type": "row", "entry": entry}
+    entries = payload["entries"]
+    if isinstance(entries, Iterable):
+        for entry in entries:
+            yield {"type": "row", "entry": entry}
     yield {"type": "summary", "summary": payload["summary"]}
     yield {"type": "done"}
