@@ -82,23 +82,47 @@ def _ident(st: os.stat_result) -> tuple[int, int]:
     return (st.st_dev, st.st_ino)
 
 
-def _linked_component(cache_root: str) -> str | None:
-    """Return the first linked runtime-owned component of *cache_root*, if any.
+def _owned_layout_chain(cache_root: str) -> list[str]:
+    """Return runtime-owned directory chain top-down to *cache_root* (excluding home)."""
+    io_root = _io_path(cache_root)
+    cache_dir = os.path.dirname(io_root)
+    runtime_root = os.path.dirname(cache_dir)
+    chain = [runtime_root, cache_dir, io_root]
+    parent = os.path.dirname(runtime_root)
+    parent_name = os.path.normcase(os.path.basename(parent))
+    if parent_name == ".copilot-extensions":
+        chain.insert(0, parent)
+    elif parent_name == "apps":
+        grandparent = os.path.dirname(parent)
+        if os.path.normcase(os.path.basename(grandparent)) == ".copilot-extensions":
+            chain = [grandparent, parent, *chain]
+    return chain
 
-    Checks ``<runtime-root>/cache/python``, ``<runtime-root>/cache`` and the
-    runtime root itself without following reparse points. Ancestors above the
-    runtime root (for example a system-provided temp or home redirection) are
-    the account's own layout and are not second-guessed.
+
+def _inspect_layout_chain(cache_root: str) -> tuple[str | None, list[tuple[str, tuple[int, int]]] | None]:
+    """Inspect runtime-owned containers top-down without following links.
+
+    Returns ``(linked_display_path, chain_idents)``. Returns ``(None, None)``
+    when the cache root (or an owned container above it) does not exist.
+    Ancestors above the runtime root / ``.copilot-extensions`` container (such
+    as a redirected home or temp directory) are never inspected.
     """
-    current = _io_path(cache_root)
-    for _ in range(3):
-        if _is_reparse(os.stat(current, follow_symlinks=False)):
-            return _display(current)
-        parent = os.path.dirname(current)
-        if parent == current:
-            break
-        current = parent
-    return None
+    idents: list[tuple[str, tuple[int, int]]] = []
+    for path in _owned_layout_chain(cache_root):
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            return _display(path), None
+        idents.append((path, _ident(st)))
+    return None, idents
+
+
+def _linked_component(cache_root: str) -> str | None:
+    """Return the first linked runtime-owned component of *cache_root*, if any."""
+    linked, _ = _inspect_layout_chain(cache_root)
+    return linked
 
 
 def _inventory(directory: str) -> tuple[dict[str, _Node], int, int, float]:
@@ -137,7 +161,11 @@ def _inventory(directory: str) -> tuple[dict[str, _Node], int, int, float]:
     return tree, count, total, newest
 
 
-def _remove_posix(directory: str, tree: dict[str, _Node]) -> None:
+def _remove_posix(
+    directory: str,
+    tree: dict[str, _Node],
+    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
+) -> None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
     def walk(fd: int, rel: str) -> None:
@@ -154,6 +182,28 @@ def _remove_posix(directory: str, tree: dict[str, _Node]) -> None:
             os.rmdir(name, dir_fd=fd)
         for name in node.files:
             os.unlink(name, dir_fd=fd)
+
+    if layout_chain:
+        parent_fd = os.open(layout_chain[0][0], flags)
+        try:
+            if _ident(os.fstat(parent_fd)) != layout_chain[0][1]:
+                raise _Unsafe("changed-during-removal")
+            for next_path, expected_ident in layout_chain[1:]:
+                child_fd = os.open(os.path.basename(next_path), flags, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = child_fd
+                if _ident(os.fstat(parent_fd)) != expected_ident:
+                    raise _Unsafe("changed-during-removal")
+            candidate_name = os.path.basename(directory)
+            cand_fd = os.open(candidate_name, flags, dir_fd=parent_fd)
+            try:
+                walk(cand_fd, "")
+            finally:
+                os.close(cand_fd)
+            os.rmdir(candidate_name, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        return
 
     fd = os.open(directory, flags)
     try:
@@ -190,9 +240,20 @@ def _close_guard(handle: Any) -> None:
     close(handle)
 
 
-def _remove_windows(directory: str, tree: dict[str, _Node]) -> None:
+def _remove_windows(
+    directory: str,
+    tree: dict[str, _Node],
+    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
+) -> None:
+    container_guards: list[object] = []
     guards: list[tuple[str, object]] = []
     try:
+        if layout_chain:
+            for container_path, expected_ident in layout_chain:
+                container_guards.append(_open_guard(container_path))
+                st = os.stat(container_path, follow_symlinks=False)
+                if _is_reparse(st) or not stat.S_ISDIR(st.st_mode) or _ident(st) != expected_ident:
+                    raise _Unsafe("changed-during-removal")
         for rel in sorted(tree, key=lambda r: (r.count(os.sep) + bool(r), r)):
             path = os.path.join(directory, rel) if rel else directory
             guards.append((path, _open_guard(path)))
@@ -210,13 +271,20 @@ def _remove_windows(directory: str, tree: dict[str, _Node]) -> None:
     finally:
         for _path, handle in guards:
             _close_guard(handle)
+        for handle in container_guards:
+            _close_guard(handle)
 
 
-def _remove(directory: str, tree: dict[str, _Node]) -> None:
+def _remove(
+    directory: str,
+    tree: dict[str, _Node],
+    *,
+    layout_chain: list[tuple[str, tuple[int, int]]] | None = None,
+) -> None:
     if os.name == "nt":
-        _remove_windows(directory, tree)
+        _remove_windows(directory, tree, layout_chain=layout_chain)
     elif os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
-        _remove_posix(directory, tree)
+        _remove_posix(directory, tree, layout_chain=layout_chain)
     else:
         raise _Unsafe("no-anchored-removal")
 
@@ -293,19 +361,14 @@ def prune_unsealed(
     live_names = set(live) if live is not None else set()
     io_root = _io_path(root_text)
     try:
-        root_stat = os.stat(io_root, follow_symlinks=False)
-    except FileNotFoundError:
-        return report
+        linked, layout_chain = _inspect_layout_chain(root_text)
     except OSError as exc:
         report.candidates.append(Candidate(report.cache_root, "error", reason=_error(exc)))
         return report
-    try:
-        linked = _linked_component(root_text)
-    except OSError as exc:
-        report.candidates.append(Candidate(report.cache_root, "error", reason=_error(exc)))
-        return report
-    if linked is not None or _is_reparse(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
+    if linked is not None:
         report.candidates.append(Candidate(report.cache_root, "skipped", reason="cache-root-linked-or-not-directory"))
+        return report
+    if layout_chain is None:
         return report
     current_time = time.time() if now is None else now
     try:
@@ -344,7 +407,7 @@ def prune_unsealed(
             if _before_remove is not None:
                 _before_remove(candidate_path)
             try:
-                _remove(candidate_path, tree)
+                _remove(candidate_path, tree, layout_chain=layout_chain)
             except _Unsafe as exc:
                 item.status = "error"
                 item.reason = str(exc)
@@ -384,7 +447,10 @@ def default_cache_roots(home: str | os.PathLike[str] | None = None) -> list[Path
         runtime_roots.extend(sorted(base.glob(pattern)))
     ext_dir = base / ".copilot-extensions"
     if _container_is_ordinary_dir(ext_dir):
-        runtime_roots.extend(sorted(ext_dir.glob("*")))
+        runtime_roots.extend(
+            entry for entry in sorted(ext_dir.glob("*"))
+            if os.path.normcase(entry.name) != "apps"
+        )
         apps_dir = ext_dir / "apps"
         if _container_is_ordinary_dir(apps_dir):
             runtime_roots.extend(sorted(apps_dir.glob("*")))

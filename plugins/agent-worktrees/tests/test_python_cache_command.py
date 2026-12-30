@@ -181,10 +181,11 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     assert measured["legacy_root"]["summary"]["measured_bytes"] == 4096
     python_cache_diagnostics.render(measured)
     rendered_cached = capsys.readouterr().out
+    assert "[cache/python: present]" in rendered_cached
     assert "4096 measured bytes" in rendered_cached
     assert "referenced-by-live-process: 1" in rendered_cached
 
-    # 4. Inaccessible legacy cache/python fails closed and surfaces without traversal.
+    # 4. Inaccessible legacy cache/python fails closed and surfaces live state alongside cached totals.
     orig_lstat = os.lstat
 
     def deny_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
@@ -195,6 +196,10 @@ def test_app_footprint_diagnostics_surfaces_legacy_root_without_scanning(
     monkeypatch.setattr(os, "lstat", deny_lstat)
     inaccessible = python_cache_diagnostics.report()
     assert inaccessible["legacy_root"]["cache_dir_state"] == "inaccessible"
+    python_cache_diagnostics.render(inaccessible)
+    rendered_inaccessible = capsys.readouterr().out
+    assert "[cache/python: inaccessible]" in rendered_inaccessible
+    assert "4096 measured bytes" in rendered_inaccessible
 
 
 def test_legacy_cache_state_detects_linked_root_without_traversing(tmp_path: Path) -> None:

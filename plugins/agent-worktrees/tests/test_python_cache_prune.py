@@ -266,16 +266,79 @@ def test_default_cache_roots_discovers_app_footprint_and_legacy_roots(tmp_path: 
     assert app_cache in discovered
 
 
-def test_default_cache_roots_does_not_traverse_linked_apps_container(tmp_path: Path) -> None:
+def test_default_cache_roots_does_not_traverse_linked_apps_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     outside = tmp_path / "outside"
+    (outside / "cache" / "python").mkdir(parents=True)
     outside_cache = outside / "agent-worktrees" / "cache" / "python"
     outside_cache.mkdir(parents=True)
     ext_dir = tmp_path / ".copilot-extensions"
     ext_dir.mkdir()
+    apps_link = ext_dir / "apps"
+    _link_directory(apps_link, outside)
+
+    probed_under_apps: list[Path] = []
+    original_stat = os.stat
+
+    def record_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(path, (str, os.PathLike)):
+            candidate = Path(prune._display(os.fspath(path)))
+            if candidate != apps_link and apps_link in candidate.parents:
+                probed_under_apps.append(candidate)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(prune.os, "stat", record_stat)
+    discovered = prune.default_cache_roots(tmp_path)
+    assert probed_under_apps == []
+    assert all("apps" not in path.parts for path in discovered)
+
+
+def test_prune_skips_linked_layout_container_and_aborts_post_inventory_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Existing linked apps container is skipped before scanning cache/python.
+    outside = tmp_path / "outside"
+    outside_target = _bytecode_dir(
+        outside / "agent-worktrees" / "cache" / "python", "unsealed-" + "6" * 32,
+    )
+    ext_dir = tmp_path / ".copilot-extensions"
+    ext_dir.mkdir()
     _link_directory(ext_dir / "apps", outside)
 
-    discovered = prune.default_cache_roots(tmp_path)
-    assert all("apps" not in path.parts for path in discovered)
+    skipped = prune.prune_unsealed(
+        ext_dir / "apps" / "agent-worktrees" / "cache" / "python",
+        apply=True,
+        liveness=PROVEN,
+    )
+    assert [(c.status, c.reason) for c in skipped.candidates] == [
+        ("skipped", "cache-root-linked-or-not-directory"),
+    ]
+    assert outside_target.is_dir()
+
+    # 2. Swapping the apps container into a link right before removal fails closed.
+    swap_base = tmp_path / "swap"
+    real_ext = swap_base / ".copilot-extensions"
+    real_apps = real_ext / "apps"
+    real_cache = real_apps / "agent-worktrees" / "cache" / "python"
+    cand_name = "unsealed-" + "7" * 32
+    _bytecode_dir(real_cache, cand_name)
+    decoy = swap_base / "decoy"
+    decoy_target = _bytecode_dir(
+        decoy / "agent-worktrees" / "cache" / "python", cand_name,
+    )
+
+    def swap_apps(_candidate: str) -> None:
+        moved = real_ext / "apps-old"
+        real_apps.rename(moved)
+        _link_directory(real_apps, decoy)
+
+    monkeypatch.setattr(prune, "_before_remove", swap_apps)
+    swapped = prune.prune_unsealed(real_cache, apply=True, liveness=PROVEN)
+    assert [(c.status, c.reason) for c in swapped.candidates] == [
+        ("error", "changed-during-removal"),
+    ]
+    assert decoy_target.is_dir()
 
 
 def test_replacement_during_removal_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -57,14 +57,15 @@ def report() -> dict[str, Any]:
 
 def _render_entry(value: dict[str, Any], *, label: str, stream: TextIO) -> None:
     summary = value.get("summary")
+    state = value.get("cache_dir_state")
     if not summary:
-        state = value.get("cache_dir_state")
         detail = f" (cache/python {state})" if state and state != "absent" else ""
         print(f"{label}: {value['observation']}{detail}; size unknown.", file=stream)
     else:
         unmeasured = summary.get("unmeasured_prefixes")
+        state_note = f" [cache/python: {state}]" if state else ""
         print(
-            f"{label} (cached): "
+            f"{label} (cached){state_note}: "
             f"{summary.get('measured_bytes', 'unknown')} measured bytes; "
             f"{summary.get('eligible_bytes', 'unknown')} snapshot-eligible; "
             f"{summary.get('held_bytes', 'unknown')} held; "
