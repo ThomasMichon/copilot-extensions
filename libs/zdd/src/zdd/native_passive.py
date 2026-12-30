@@ -43,6 +43,8 @@ class SelectedService:
     def verify_unit(self, unit: NativeUnit) -> None:
         if unit.name != self.unit or unit.working_directory != self.root:
             raise NativePreparationError("native definition does not belong to this selection")
+        if unit.refusal_restart_prevented is not True:
+            raise NativePreparationError("selected native unit has no verified non-restart policy for staging refusal")
 
 
 @dataclass(frozen=True)

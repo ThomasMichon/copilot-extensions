@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import os
 import re
-import signal
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
 
 from .diagnostics import process_start_time
 from .private_protocol import PeerIdentity
+
+REFUSED_EXIT = 78
 
 
 class NativePreparationError(RuntimeError):
@@ -35,6 +35,7 @@ class NativeUnit:
     invocation: str
     fragment: Path
     working_directory: Path
+    refusal_restart_prevented: bool = False
 
     def peer(self) -> PeerIdentity:
         group = PurePosixPath(self.cgroup)
@@ -64,7 +65,8 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
     if not re.fullmatch(r"agent-(bridge|dispatch)(?:-[a-f0-9]{12})?\.service", name):
         raise NativePreparationError("unsupported selected service name")
     fields = (
-        "Id", "Type", "Restart", "RestartForceExitStatus", "LoadState", "UnitFileState",
+        "Id", "Type", "Restart", "RestartForceExitStatus", "RestartPreventExitStatus",
+        "LoadState", "UnitFileState",
         "NeedDaemonReload", "ActiveState",
         "SubState", "MainPID", "ControlGroup", "InvocationID", "FragmentPath", "WorkingDirectory",
     )
@@ -91,29 +93,7 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             name, values["ActiveState"], values["SubState"], int(values["MainPID"]),
             values["ControlGroup"], values["InvocationID"], Path(values["FragmentPath"]),
             Path(values["WorkingDirectory"]),
+            str(REFUSED_EXIT) in values["RestartPreventExitStatus"].split(),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         raise NativePreparationError("selected native service definition is unavailable") from None
-
-
-def refuse_entry(root: Path, name: str) -> NoReturn:
-    """Distinguish a refusal from success without restarting the rejected standby."""
-    invocation = os.environ.get("INVOCATION_ID")
-    selected_self = False
-    if sys.platform == "linux" and invocation:
-        try:
-            unit = read_native_unit(name, 2)
-            selected_self = (
-                unit.working_directory == root and unit.invocation == invocation
-                and unit.peer().pid == os.getpid()
-            )
-        except (OSError, ValueError, RuntimeError):
-            pass
-        if selected_self:
-            # systemd's Restart=on-failure treats SIGTERM as clean for this
-            # service type, while ExecMainStatus still distinguishes refusal.
-            # Signal only this pre-application process, never either route owner.
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-            signal.raise_signal(signal.SIGTERM)
-    raise SystemExit(78)

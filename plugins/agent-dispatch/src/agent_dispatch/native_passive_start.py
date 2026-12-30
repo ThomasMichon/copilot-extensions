@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 
 from zdd.native_passive import SelectedService, preparation_pending, serve_requested_preparation
-from zdd.native_passive_unit import refuse_entry
+from zdd.native_passive_unit import REFUSED_EXIT
 from zdd.native_passive_unit import NativePreparationError
 
 from . import __version__, config
@@ -29,4 +29,4 @@ def run_if_pending() -> bool:
         return True
     except (OSError, ValueError, RuntimeError):
         print("agent-dispatch: native passive preparation refused; queue startup withheld", file=sys.stderr)
-        refuse_entry(root, name)
+        raise SystemExit(REFUSED_EXIT) from None

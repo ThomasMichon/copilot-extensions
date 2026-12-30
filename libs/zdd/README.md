@@ -791,10 +791,11 @@ settled receipt. It is not application readiness, activation authority, or a
 replacement for the cutover orchestrator's publication and rollback. Ordinary
 startup without a request is unchanged. An uncertain start retains the request
 and refuses replay or ordinary startup; a restarted unit cannot consume the
-same request again. A refusal is nonzero for an ordinary invoker. An exact
-selected simple service terminates its own refused pre-application process
-with SIGTERM, distinct from a completed standby, without an on-failure restart.
-The owner must resolve retained evidence before a retry.
+same request again. Refused startup exits with status 78. Preparation refuses
+before requesting a native start unless the loaded selected unit already
+prevents restart for that status. The adapter does not install or change this
+policy; service owners must supply and qualify it before use. The owner must
+resolve retained evidence before a retry.
 
 ### `zdd.diagnostics` -- daemon-health audit + repair
 

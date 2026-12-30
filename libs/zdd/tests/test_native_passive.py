@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -40,7 +39,7 @@ NativeUnit.peer = lambda self: PeerIdentity(
 def inspect(name, timeout):
     return NativeUnit(
         name, "active", "running", os.getpid(), "/" + name, "1" * 32,
-        root / name, root,
+        root / name, root, refusal_restart_prevented=True,
     )
 if unit == "agent-bridge.service":
     listen = socket.socket.listen
@@ -94,8 +93,10 @@ def test_prepare_authenticates_the_actual_standby_and_preserves_old_route(
         def inspect(name: str, timeout: float) -> NativeUnit:
             assert name == unit and timeout > 0
             if child is None:
-                return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root)
-            return NativeUnit(unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root)
+                return NativeUnit(unit, "inactive", "dead", 0, "", "", root / unit, root, True)
+            return NativeUnit(
+                unit, "active", "running", child.pid, "/" + unit, "1" * 32, root / unit, root, True,
+            )
 
         def start(name: str, timeout: float) -> None:
             nonlocal child
@@ -137,7 +138,7 @@ def test_uncertain_start_neither_replays_nor_removes_the_preparation_fence(short
     starts: list[str] = []
 
     def inspect(name: str, timeout: float) -> NativeUnit:
-        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root)
+        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, True)
 
     def start(name: str, timeout: float) -> None:
         starts.append(name)
@@ -200,24 +201,23 @@ def test_sibling_thread_cannot_use_cutover_lease_to_prepare(short_root: Path) ->
     assert not selected.stage.exists()
 
 
-def test_exact_native_refusal_exits_as_a_nonrestarting_signal(short_root: Path) -> None:
-    code = """
-import os, sys
-from pathlib import Path
-from zdd import diagnostics, native_passive_unit as native
-from zdd.private_protocol import PeerIdentity
+def test_missing_restart_refusal_policy_prevents_request_and_unit_start(short_root: Path) -> None:
+    root = short_root
+    old = _incumbent(root, 9101)
+    before = routing.routing_table_path(root).read_bytes()
+    unit = "agent-bridge.service"
+    selected = native_passive.SelectedService(root, root, unit, "1.2.3")
 
-root = Path(sys.argv[1])
-native.NativeUnit.peer = lambda self: PeerIdentity(
-    self.main_pid, diagnostics.process_start_time(self.main_pid), str(os.getuid()),
-)
-native.read_native_unit = lambda name, timeout: native.NativeUnit(
-    name, "active", "running", os.getpid(), "/" + name, "1" * 32, root / name, root,
-)
-native.refuse_entry(root, "agent-bridge.service")
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", code, str(short_root)],
-        env={**os.environ, "INVOCATION_ID": "1" * 32}, timeout=5, check=False,
-    )
-    assert result.returncode == -signal.SIGTERM
+    def inspect(name: str, timeout: float) -> NativeUnit:
+        return NativeUnit(name, "inactive", "dead", 0, "", "", root / unit, root, False)
+
+    def start(name: str, timeout: float) -> None:
+        pytest.fail("native manager must not be asked to start without a refusal exit fence")
+
+    with CutoverLock(root) as lease, pytest.raises(NativePreparationError, match="non-restart policy"):
+        native_passive.prepare_native_unit(
+            selected, old, 9102, lease=lease, verify_definition=selected.verify_unit,
+            start_selected=start, timeout=5, read_unit=inspect,
+        )
+    assert not selected.stage.exists()
+    assert routing.routing_table_path(root).read_bytes() == before
