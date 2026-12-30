@@ -164,6 +164,10 @@ def test_real_selection_preview_never_calls_installed_dispatch(tmp_path: Path, m
     )
     report: dict[str, Any] = {}
     assert recovery.recover(value, tmp_path / "work", report) == 0
+    if os.name == "nt":
+        checkouts = list((tmp_path / "work" / "acquisition" / "s").glob("*/.git"))
+        assert len(checkouts) == 1
+        assert len(checkouts[0].parent.name) == 8
     assert report["selection"]["source_commit"] == (current if mode == "main" else older)
     assert report["selection"]["source_tree"] == git(
         root, "rev-parse", (current if mode == "main" else older) + "^{tree}",
