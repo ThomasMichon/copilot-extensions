@@ -249,6 +249,7 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
         self._project_map: dict[str, str] = dict(project_map or {})
         self._path_map: dict[tuple[str, str], str | None] = {}
         self._pair_map: dict[tuple[str, str], tuple[str, str, str, str | None, str | None] | None] = {}
+        self._pair_map_runtime_key: tuple[Any, ...] | None = None
         self._keyed_lookup = keyed_lookup
         self._owner_ref = owner_ref
         self._supervisor_id = (
@@ -260,7 +261,7 @@ class WorktreesWorkspaceAuthority(_WorktreesLifecycleMixin):
         self._capability_failure_cooldown_s = max(0.0, float(capability_failure_cooldown_s))
         self._clock: Callable[[], float] = clock or time.monotonic
         self._reconcile_cap_cache: tuple[tuple[Any, ...], bool, float] | None = None
-        self._dehydrate_cap_cache: tuple[tuple[Any, ...], bool, float] | None = None
+        self._hydration_caps_cache: tuple[tuple[Any, ...], dict[str, bool], float] | None = None
 
     def _prefix(self) -> list[str]:
         if self._explicit_prefix is not None:

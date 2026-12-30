@@ -1003,3 +1003,247 @@ def test_malformed_snapshot_is_a_hold_not_a_traceback(env: SimpleNamespace, corr
     with pytest.raises(hydration.HydrationRefused) as caught:
         hydration.rehydrate(WT_ID, env.config)
     assert caught.value.code == "hold" and not env.checkout.exists() and env.entry.exists()
+
+
+def _setup_paired_knowledge(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> SimpleNamespace:
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    k_anchor = tmp_path / "k-anchor"
+    k_anchor.mkdir()
+    _git(k_anchor, "init", "-q", "-b", "main")
+    _git(k_anchor, "config", "user.email", "test@example.com")
+    _git(k_anchor, "config", "user.name", "Test")
+    (k_anchor / "README.md").write_text("knowledge\n", encoding="utf-8")
+    _git(k_anchor, "add", "README.md")
+    _git(k_anchor, "commit", "-q", "-m", "init")
+    k_root = tmp_path / "k-worktrees"
+    k_root.mkdir()
+    k_id = f"{WT_ID}-k"
+    k_checkout = k_root / k_id
+    k_branch = f"worktree/{k_id}"
+    _git(k_anchor, "worktree", "add", "-q", "-b", k_branch, str(k_checkout), "main")
+    k_config = cfg.Config(
+        srcroot=str(tmp_path),
+        machine="fixture",
+        platform=detect_platform(),
+        repo_name="knowledge",
+        repos={"knowledge": cfg.RepoConfig(anchor=str(k_anchor), worktree_root=str(k_root))},
+    )
+    k_project = tmp_path / "k-project"
+    k_tracking = k_project / "worktrees"
+    k_tracking.mkdir(parents=True)
+    k_ledger = k_tracking / f"{k_id}.yaml"
+    h_rec = tracking.load_record(env.ledger)
+    machine = h_rec.execution_machine or "fixture"
+    h_rec.pair_id = WT_ID
+    h_rec.pair_role = "harness"
+    h_rec.pair_kind = "worktree"
+    h_rec.pair_ref = f"{machine}/knowledge/{k_id}"
+    h_rec.machine = machine
+    tracking.save_record(h_rec, env.ledger)
+    k_rec = tracking.WorktreeRecord(
+        worktree_id=k_id,
+        repo="knowledge",
+        branch=k_branch,
+        worktree_path=str(k_checkout),
+        machine=machine,
+        platform=detect_platform(),
+        started_at=h_rec.started_at,
+        last_resumed_at=h_rec.last_resumed_at,
+        resume_count=0,
+        title="knowledge sibling",
+        status="active",
+        completed_at=None,
+        creation_nonce="k-nonce-1",
+        pair_id=WT_ID,
+        pair_role="knowledge",
+        pair_kind="worktree",
+        pair_ref=f"{machine}/sample/{WT_ID}",
+    )
+    tracking.save_record(k_rec, k_ledger)
+
+    orig_tracking_dir = cfg.tracking_dir
+    orig_project_dir = cfg.project_dir
+    monkeypatch.setattr(
+        cfg,
+        "tracking_dir",
+        lambda repo_name=None: k_tracking if repo_name == "knowledge" else orig_tracking_dir(repo_name),
+    )
+    monkeypatch.setattr(
+        cfg,
+        "project_dir",
+        lambda repo_name=None: k_project if repo_name == "knowledge" else orig_project_dir(repo_name),
+    )
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+    monkeypatch.setattr(
+        cfg,
+        "load_project_config",
+        lambda project, **_k: k_config if project == "knowledge" else env.config,
+    )
+    monkeypatch.setattr(
+        execution_spaces,
+        "project_record_config",
+        lambda rec, **_k: k_config if rec.repo == "knowledge" else env.config,
+    )
+    policy_modes = {"sample": auto.MODE_MANUAL, "knowledge": auto.MODE_MANUAL}
+    monkeypatch.setattr(auto, "policy_mode", lambda repo_name=None: policy_modes[repo_name or "sample"])
+    return SimpleNamespace(
+        k_id=k_id, k_checkout=k_checkout, k_ledger=k_ledger, k_config=k_config,
+        h_rec=h_rec, machine=machine, policy_modes=policy_modes,
+    )
+
+
+def test_paired_dehydrate_plan_enforces_policy_and_serializers_export_pair_ref(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Provider serializers emit pair_ref, capabilities advertise paired hydration, and
+    --plan enforces --automatic and --paired admission checks read-only."""
+    import argparse
+
+    from agent_worktrees import __main__ as main_mod
+    from agent_worktrees import checkout_hydration_auto as auto
+    from agent_worktrees import creation_reconcile
+
+    pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+    proj_dict = creation_reconcile._worktree_projection(pair.h_rec)
+    list_dict = main_mod._worktree_to_dict(pair.h_rec)
+    assert proj_dict["pair_ref"] == f"{pair.machine}/knowledge/{pair.k_id}" and proj_dict["machine"] == pair.machine
+    assert list_dict["pair_ref"] == f"{pair.machine}/knowledge/{pair.k_id}" and list_dict["machine"] == pair.machine
+
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", "--capabilities", "--json"])) == 0
+    caps = json.loads(capsys.readouterr().out)
+    assert caps["automatic_paired_dehydrate"] is True and caps["paired_rehydrate"] is True
+
+    # --plan enforces --automatic on both harness and companion projects.
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "policy-manual"
+    pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "policy-manual"
+
+    # --plan refuses dirty companion without modifying either checkout.
+    pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    (pair.k_checkout / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "dirty-checkout"
+    assert env.checkout.exists() and pair.k_checkout.exists()
+    (pair.k_checkout / "dirty.txt").unlink()
+
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 0
+    plan_out = json.loads(capsys.readouterr().out)
+    assert plan_out["admissible"] is True and plan_out["paired"]["admissible"] is True
+    assert env.checkout.exists() and pair.k_checkout.exists()
+
+
+def test_paired_dehydrate_locks_both_members_retries_idempotently_and_rehydrates_paired(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Paired dehydration holds both members' guards across companion removal, retries
+    partial/already-dehydrated pairs idempotently, and restores pairs via rehydrate --paired."""
+    import argparse
+    import contextlib
+    from typing import Any
+
+    from agent_worktrees import checkout_hydration_auto as auto
+    from agent_worktrees import launch_admission, worktree_lifecycle
+
+    pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+    pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+    pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+
+    active_lifecycle: set[Path] = set()
+    active_admission: set[Path] = set()
+    observed_during_companion: list[tuple[bool, bool]] = []
+    real_lc = worktree_lifecycle.guard
+    real_la = launch_admission.guard
+    real_dehydrate_locked = hydration._dehydrate_locked
+
+    @contextlib.contextmanager
+    def _spy_lc(ledger: Path) -> Iterator[None]:
+        active_lifecycle.add(ledger.resolve())
+        try:
+            with real_lc(ledger):
+                yield
+        finally:
+            active_lifecycle.discard(ledger.resolve())
+
+    @contextlib.contextmanager
+    def _spy_la(ledger: Path) -> Iterator[None]:
+        active_admission.add(ledger.resolve())
+        try:
+            with real_la(ledger):
+                yield
+        finally:
+            active_admission.discard(ledger.resolve())
+
+    fail_harness_once = [True]
+
+    def _spy_dehydrate(wt_id: str, config: Any, **kw: Any) -> dict[str, Any]:
+        if wt_id == pair.k_id:
+            observed_during_companion.append((
+                env.ledger.resolve() in active_lifecycle,
+                env.ledger.resolve() in active_admission,
+            ))
+        if wt_id == WT_ID and fail_harness_once[0]:
+            fail_harness_once[0] = False
+            raise hydration.HydrationRefused("remove-failed", "simulated interruption")
+        return real_dehydrate_locked(wt_id, config, **kw)
+
+    monkeypatch.setattr(worktree_lifecycle, "guard", _spy_lc)
+    monkeypatch.setattr(launch_admission, "guard", _spy_la)
+    monkeypatch.setattr(hydration, "_dehydrate_locked", _spy_dehydrate)
+
+    # Partial completion: companion removed while harness guards held; harness removal interrupted.
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "remove-failed"
+    assert not pair.k_checkout.exists() and env.checkout.exists()
+    assert observed_during_companion == [(True, True)]
+
+    # Retry succeeds even though companion is already dehydrated.
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 0
+    retry_out = json.loads(capsys.readouterr().out)
+    assert retry_out["complete"] is True and retry_out["paired"]["already"] is True
+    assert not env.checkout.exists() and not pair.k_checkout.exists()
+
+    # Repeated call and --plan on already-dehydrated pair both succeed idempotently.
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--plan", "--json"])) == 0
+    plan_dehyd = json.loads(capsys.readouterr().out)
+    assert plan_dehyd["already"] is True and plan_dehyd["paired"]["already"] is True
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 0
+    repeat_out = json.loads(capsys.readouterr().out)
+    assert repeat_out["already"] is True and repeat_out["paired"]["already"] is True
+
+
+def test_rehydrate_paired_restores_both_members_and_prepares_pair(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`rehydrate <harness> --paired --json` restores both checkouts and runs pair preparation."""
+    import argparse
+
+    from agent_worktrees import checkout_hydration_auto as auto
+
+    pair = _setup_paired_knowledge(env, monkeypatch, tmp_path)
+    pair.policy_modes["sample"] = auto.MODE_AUTOMATIC
+    pair.policy_modes["knowledge"] = auto.MODE_AUTOMATIC
+    parser = argparse.ArgumentParser()
+    cli.add_parsers(parser.add_subparsers(dest="command", required=True))
+
+    assert cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--automatic", "--paired", "--json"])) == 0
+    capsys.readouterr()
+    assert not env.checkout.exists() and not pair.k_checkout.exists()
+
+    prepared_calls: list[str] = []
+    monkeypatch.setattr(auto, "_prepare_pair", lambda rec, _cfg: prepared_calls.append(rec.worktree_id))
+    assert cli.cmd_hydration(parser.parse_args(["rehydrate", WT_ID, "--paired", "--json"])) == 0
+    reh_out = json.loads(capsys.readouterr().out)
+    assert reh_out["complete"] is True and reh_out["paired"] is True
+    assert env.checkout.exists() and pair.k_checkout.exists()
+    assert prepared_calls == [WT_ID]

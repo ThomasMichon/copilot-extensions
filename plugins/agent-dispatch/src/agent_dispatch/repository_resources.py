@@ -228,6 +228,7 @@ class RepositoryResourceSnapshot:
         """Share this operation's cache/deadline, not its admission mode."""
         view = RepositoryResourceSnapshot(execution=execution, budget=self._budget)
         view._roots = self._roots
+        view._preloaded_names = self._preloaded_names
         view._errors = self._errors
         view._deadline = self._deadline
         return view

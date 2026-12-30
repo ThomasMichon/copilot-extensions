@@ -410,6 +410,8 @@ class LocalControlServer:
         self._win_api: WinPipeAPI | None = None
         self._win_accept_stop_event: int | None = None
         self._win_stop_event: int | None = None
+        self._win_pipe_lock = threading.Lock()
+        self._win_retired_pipe: int | None = None
         self._accept_thread: threading.Thread | None = None
 
         pid = os.getpid()
@@ -662,6 +664,31 @@ class LocalControlServer:
         finally:
             self._unregister_stream(stream)
 
+    def _retire_windows_pipe(self, handle: int) -> None:
+        """Keep at most one disconnected server handle open until a replacement instance exists."""
+        if self._win_api is None:
+            return
+        to_close: int | None = None
+        with self._win_pipe_lock:
+            if self._stop.is_set():
+                to_close = handle
+            else:
+                to_close = self._win_retired_pipe
+                self._win_retired_pipe = handle
+        if to_close is not None:
+            with suppress(Exception):
+                self._win_api.native.k.CloseHandle(to_close)
+
+    def _close_retired_windows_pipe(self) -> None:
+        if self._win_api is None:
+            return
+        with self._win_pipe_lock:
+            retired = self._win_retired_pipe
+            self._win_retired_pipe = None
+        if retired is not None:
+            with suppress(Exception):
+                self._win_api.native.k.CloseHandle(retired)
+
     def _accept_windows_loop(self, first_pipe: int, pipe_name: str) -> None:
         if self._win_api is None or self._win_accept_stop_event is None:
             return
@@ -681,6 +708,7 @@ class LocalControlServer:
                 if pending is None:
                     try:
                         pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
+                        self._close_retired_windows_pipe()
                     except OSError:
                         slot.release()
                         if self._stop.is_set():
@@ -704,6 +732,7 @@ class LocalControlServer:
                     try:
                         pending = self._win_api.create_server_pipe(pipe_name, first_instance=False)
                         pending_slot = next_slot
+                        self._close_retired_windows_pipe()
                     except OSError:
                         next_slot.release()
                         pending = None
@@ -715,6 +744,7 @@ class LocalControlServer:
                 pending_slot.release()
             if pending is not None:
                 self._win_api.native.k.CloseHandle(pending)
+            self._close_retired_windows_pipe()
 
     def _handle_windows_client(self, pipe: int, slot: _WorkerSlot) -> None:
         from .local_control_ipc_win import WinPipeStream
@@ -722,7 +752,11 @@ class LocalControlServer:
         if self._win_api is None:
             return
         stream = WinPipeStream(
-            self._win_api, pipe, server_side=True, stop_event=self._win_stop_event,
+            self._win_api,
+            pipe,
+            server_side=True,
+            stop_event=self._win_stop_event,
+            on_release_handle=self._retire_windows_pipe,
         )
         if not self._register_stream(stream):
             stream.shutdown()
@@ -852,6 +886,7 @@ class LocalControlServer:
                 active.shutdown()
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=max(0.0, shutdown_deadline - time.monotonic()))
+        self._close_retired_windows_pipe()
         with self._workers_lock:
             workers = list(self._workers)
         for worker in workers:

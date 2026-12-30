@@ -90,6 +90,98 @@ class _SupervisorDehydrationMixin:
             kw["timeout_budget_s"] = timeout_budget_s
         return bool(fn(worktree_id, **kw))
 
+    def _rehydrate_workspace_scoped(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        sup = cast("SupervisorV2", self)
+        if sup._workspaces is None:
+            return True
+        fn = getattr(sup._workspaces, "rehydrate_workspace", None)
+        if not callable(fn):
+            return True
+        params = inspect.signature(fn).parameters
+        kw: dict[str, Any] = {"task_id": task_id}
+        if "repo" in params:
+            kw["repo"] = repo
+        if "timeout_budget_s" in params and timeout_budget_s is not None:
+            kw["timeout_budget_s"] = timeout_budget_s
+        return bool(fn(worktree_id, **kw))
+
+    def _ensure_workspace_hydrated_for_resume(
+        self,
+        claimed: TaskRecordV2,
+        att_id: int,
+        bridge_state: str,
+        *,
+        delivery_attempted: bool,
+        ts: float,
+    ) -> tuple[bool, bool] | None:
+        """Restore a dehydrated paired workspace before resuming a parked/stopped Bridge session.
+
+        Returns ``None`` when the workspace is ready for resume, or ``(False, holds_slot)``
+        after yielding the attempt when rehydration fails so Bridge never launches in a
+        missing checkout directory.
+        """
+        sup = cast("SupervisorV2", self)
+        if sup._workspaces is None or not callable(
+            getattr(sup._workspaces, "rehydrate_workspace", None)
+        ):
+            return None
+        needs_check = (
+            att_id in sup._dehydrated_attachments
+            or claimed.parked_at is not None
+            or bridge_state.lower() in {"stopped", "stopping", "disconnected"}
+        )
+        if not needs_check:
+            return None
+        active_att = sup._store.active_attachment(claimed.id)
+        worktree_id = (
+            active_att.worktree_id
+            if active_att is not None and active_att.id == att_id
+            else None
+        )
+        if not worktree_id:
+            return None
+        try:
+            ok = self._rehydrate_workspace_scoped(
+                worktree_id,
+                task_id=claimed.id,
+                repo=claimed.execution_project or claimed.repo,
+            )
+        except Exception as exc:
+            ok = False
+            log.warning(
+                "Workspace rehydration raised before resuming %s (%s): %s",
+                claimed.id,
+                worktree_id,
+                exc,
+            )
+        if ok:
+            sup._dehydrated_attachments.discard(att_id)
+            return None
+        log.warning(
+            "Deferring resume for %s (%s): workspace rehydration did not complete",
+            claimed.id,
+            worktree_id,
+        )
+        yielded = sup._store.yield_claimed_attempt(
+            claimed.id,
+            sup._supervisor_id,
+            expected_attempt=claimed.attempt,
+            note="workspace_rehydrate_failed",
+            retry_after=5.0,
+            preserve_pending=True,
+            launch_attempted=delivery_attempted,
+            count_failure=False,
+            now=ts,
+        )
+        return False, bool(yielded)
+
     def _maybe_dehydrate_parked_workspace(
         self,
         task: TaskRecordV2,

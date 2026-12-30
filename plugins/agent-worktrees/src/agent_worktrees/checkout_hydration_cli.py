@@ -28,6 +28,11 @@ def add_parsers(sub: Any) -> None:
                 "--paired", action="store_true",
                 help="Also dehydrate a paired knowledge sibling under joint pair admission",
             )
+        elif name == "rehydrate":
+            p.add_argument(
+                "--paired", action="store_true",
+                help="Restore the worktree plus any paired sibling and run pair preparation for entry",
+            )
         p.add_argument("--capabilities", action="store_true")
         p.add_argument("--json", action="store_true")
     p = sub.add_parser("hydration", help="Reconcile interrupted dehydration or recover tracking from the catalog")
@@ -106,6 +111,7 @@ def _run_dehydrate(
     *,
     automatic: bool,
     paired: bool,
+    plan_only: bool = False,
 ) -> dict[str, Any]:
     from . import checkout_hydration as hydration
     from . import checkout_hydration_auto as auto_hydration
@@ -124,48 +130,38 @@ def _run_dehydrate(
             f"automatic dehydration is disabled for {config.repo_name} (checkout_dehydration.mode != automatic)",
         )
     harness_ledger = hydration._ledger(worktree_id, config)
-    harness_record = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
+    _harness_anchor, harness_root = hydration._repo(config)
+    initial_harness = tracking.load_record(harness_ledger) if paired and harness_ledger.exists() else None
     pair_claim = (
-        harness_record.pair_claim_ref
+        initial_harness.pair_claim_ref
         if (
             paired
-            and harness_record is not None
-            and harness_record.pair_kind == "worktree"
-            and harness_record.pair_role == "harness"
+            and initial_harness is not None
+            and initial_harness.pair_kind == "worktree"
+            and initial_harness.pair_role == "harness"
         )
         else None
     )
     if pair_claim is None or not pair_claim.project or not pair_claim.worktree_id:
+        if plan_only:
+            with hydration._locked(harness_ledger, harness_root):
+                if automatic and _policy_gate(config.repo_name) is not None:
+                    raise hydration.HydrationRefused(
+                        "policy-manual",
+                        f"automatic dehydration is disabled for {config.repo_name}",
+                    )
+                return hydration.inspect_or_already_dehydrated_locked(
+                    worktree_id, config, reconcile_existing=False,
+                )
         return hydration.dehydrate(
             worktree_id,
             config,
             final_check=(lambda: _policy_gate(config.repo_name)) if automatic else None,
         )
 
-    assert harness_record is not None
-    # Validate BOTH members, policies, reciprocal pair identity, and admission plans
-    # BEFORE removing either checkout so a companion refusal never leaves a half-dehydrated pair.
     pair_config = cfg.load_project_config(pair_claim.project)
-    if automatic and _policy_gate(pair_config.repo_name) is not None:
-        raise hydration.HydrationRefused(
-            "policy-manual",
-            f"automatic dehydration is disabled for paired project {pair_config.repo_name}",
-        )
     sibling_ledger = hydration._ledger(pair_claim.worktree_id, pair_config)
-    sibling_record = tracking.load_record(sibling_ledger)
-    sibling_back = sibling_record.pair_claim_ref
-    if (
-        sibling_record.pair_id != harness_record.pair_id
-        or sibling_record.pair_role != "knowledge"
-        or sibling_record.pair_kind != "worktree"
-        or sibling_back is None
-        or sibling_back.project != harness_record.repo
-        or sibling_back.worktree_id != harness_record.worktree_id
-    ):
-        raise hydration.HydrationRefused(
-            "pair-mismatch",
-            f"paired companion {pair_claim.project}/{pair_claim.worktree_id} does not reciprocally match {worktree_id}",
-        )
+    _sibling_anchor, sibling_root = hydration._repo(pair_config)
 
     def _joint_final_check() -> str | None:
         if automatic:
@@ -184,23 +180,101 @@ def _run_dehydrate(
             return "record-unreadable"
         return None
 
-    with paired_cleanup.admit_joint_dehydration(harness_record, sibling_record):
-        # Plan both members upfront before any destructive checkout removal.
-        hydration.plan(worktree_id, config)
-        hydration.plan(pair_claim.worktree_id, pair_config)
-        # Dehydrate the knowledge companion FIRST while the harness checkout is still intact
-        # (and re-verified inactive inside _joint_final_check), then dehydrate the harness.
-        pair_result = hydration.dehydrate(
-            pair_claim.worktree_id,
-            pair_config,
-            final_check=_joint_final_check,
-        )
-        result = hydration.dehydrate(
-            worktree_id,
-            config,
-            final_check=_joint_final_check,
-        )
+    # Hold BOTH members' finalize/lifecycle/launch-admission guards in consistent order
+    # across reciprocal pair verification, admission validation, and both removals so a
+    # concurrent harness launch can never use the knowledge sibling mid-removal.
+    with hydration._locked_many([(harness_ledger, harness_root), (sibling_ledger, sibling_root)]):
+        if automatic and _policy_gate(config.repo_name) is not None:
+            raise hydration.HydrationRefused(
+                "policy-manual",
+                f"automatic dehydration is disabled for {config.repo_name}",
+            )
+        if automatic and _policy_gate(pair_config.repo_name) is not None:
+            raise hydration.HydrationRefused(
+                "policy-manual",
+                f"automatic dehydration is disabled for paired project {pair_config.repo_name}",
+            )
+        harness_record = hydration._load_admitted(harness_ledger, config, recover_receiving=not plan_only)
+        sibling_record = hydration._load_admitted(sibling_ledger, pair_config, recover_receiving=not plan_only)
+        fresh_claim = harness_record.pair_claim_ref
+        sibling_back = sibling_record.pair_claim_ref
+        if (
+            harness_record.pair_role != "harness"
+            or harness_record.pair_kind != "worktree"
+            or fresh_claim is None
+            or fresh_claim.project != pair_claim.project
+            or fresh_claim.worktree_id != pair_claim.worktree_id
+            or sibling_record.pair_id != harness_record.pair_id
+            or sibling_record.pair_role != "knowledge"
+            or sibling_record.pair_kind != "worktree"
+            or sibling_back is None
+            or sibling_back.project != harness_record.repo
+            or sibling_back.worktree_id != harness_record.worktree_id
+            or (
+                fresh_claim.machine
+                and sibling_record.execution_machine
+                and fresh_claim.machine.casefold() != sibling_record.execution_machine.casefold()
+            )
+            or (
+                sibling_back.machine
+                and harness_record.execution_machine
+                and sibling_back.machine.casefold() != harness_record.execution_machine.casefold()
+            )
+        ):
+            raise hydration.HydrationRefused(
+                "pair-mismatch",
+                f"paired companion {pair_claim.project}/{pair_claim.worktree_id} does not reciprocally match {worktree_id}",
+            )
+
+        with paired_cleanup.admit_joint_dehydration(harness_record, sibling_record):
+            # Validate BOTH members (accepting already-dehydrated catalog-backed members so
+            # partial completion or repeated retries succeed idempotently) BEFORE removal.
+            harness_check = hydration.inspect_or_already_dehydrated_locked(
+                worktree_id, config, reconcile_existing=not plan_only,
+            )
+            sibling_check = hydration.inspect_or_already_dehydrated_locked(
+                pair_claim.worktree_id, pair_config, reconcile_existing=not plan_only,
+            )
+            joint_refusal = _joint_final_check()
+            if joint_refusal is not None:
+                raise hydration.HydrationRefused(
+                    joint_refusal,
+                    "paired dehydration admission check refused",
+                )
+            if plan_only:
+                return {**harness_check, "paired": sibling_check}
+            # Dehydrate the knowledge companion FIRST while the harness checkout is still intact
+            # (and guarded under _locked_many), then dehydrate the harness.
+            pair_result = hydration._dehydrate_locked(
+                pair_claim.worktree_id,
+                pair_config,
+                final_check=_joint_final_check,
+            )
+            result = hydration._dehydrate_locked(
+                worktree_id,
+                config,
+                final_check=_joint_final_check,
+            )
     return {**result, "paired": pair_result}
+
+
+def _run_rehydrate(worktree_id: str, config: Any, *, paired: bool) -> dict[str, Any]:
+    from . import checkout_hydration as hydration
+    from . import checkout_hydration_auto as auto_hydration
+
+    if not paired:
+        return hydration.rehydrate(worktree_id, config)
+    ledger = hydration._ledger(worktree_id, config)
+    record = hydration._load_admitted(ledger, config)
+    reports = auto_hydration.ensure_entry(record, config)
+    return {
+        "schema": hydration.SCHEMA,
+        "worktree_id": worktree_id,
+        "state": "hydrated",
+        "complete": True,
+        "paired": True,
+        "reports": reports,
+    }
 
 
 def cmd_hydration(args: argparse.Namespace) -> int:
@@ -218,19 +292,21 @@ def cmd_hydration(args: argparse.Namespace) -> int:
         if args.command == "dehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "dehydrate requires an exact worktree ID")
-            if args.plan:
-                result = hydration.plan(args.worktree_id, config)
-            else:
-                result = _run_dehydrate(
-                    args.worktree_id,
-                    config,
-                    automatic=bool(getattr(args, "automatic", False)),
-                    paired=bool(getattr(args, "paired", False)),
-                )
+            result = _run_dehydrate(
+                args.worktree_id,
+                config,
+                automatic=bool(getattr(args, "automatic", False)),
+                paired=bool(getattr(args, "paired", False)),
+                plan_only=bool(getattr(args, "plan", False)),
+            )
         elif args.command == "rehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "rehydrate requires an exact worktree ID")
-            result = hydration.rehydrate(args.worktree_id, config)
+            result = _run_rehydrate(
+                args.worktree_id,
+                config,
+                paired=bool(getattr(args, "paired", False)),
+            )
         elif getattr(args, "dry_run", False) and not (
             getattr(args, "hold", None) or getattr(args, "clear_hold", None) or getattr(args, "set_mode", None)
         ):

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .worktree_adapter import CommandRunner
+
+log = logging.getLogger("agent-dispatch.core-v2.worktree-adapter")
 
 
 def _parse_qualified_pair_ref(pair_ref: object) -> tuple[str, str, str] | None:
@@ -40,23 +43,33 @@ class _WorktreesLifecycleMixin:
         _clock: Callable[[], float]
         _path_map: dict[tuple[str, str], str | None]
         _pair_map: dict[tuple[str, str], tuple[str, str, str, str | None, str | None] | None]
-        _dehydrate_cap_cache: tuple[tuple[Any, ...], bool, float] | None
+        _pair_map_runtime_key: tuple[Any, ...] | None
+        _hydration_caps_cache: tuple[tuple[Any, ...], dict[str, bool], float] | None
 
         def _prefix(self) -> list[str]: ...
         def resolve_project(
             self, repo: str | None, *, timeout_budget_s: float | None = None,
         ) -> str: ...
 
-    def _supports_automatic_paired_dehydrate(
+    def _sync_pair_map_runtime(self) -> None:
+        """Invalidate cached pair lookups whenever the selected agent-worktrees runtime changes."""
+        from .worktree_adapter import _runtime_generation_key
+
+        runtime_key = _runtime_generation_key(self._prefix())
+        if self._pair_map_runtime_key != runtime_key:
+            self._pair_map.clear()
+            self._pair_map_runtime_key = runtime_key
+
+    def _hydration_capabilities(
         self, project: str, *, timeout_budget_s: float | None = None,
-    ) -> bool:
-        """Discover whether the selected agent-worktrees runtime advertises automatic_paired_dehydrate."""
+    ) -> dict[str, bool]:
+        """Discover explicit hydration CLI capabilities on the selected agent-worktrees runtime."""
         from .worktree_adapter import _extract_last_json_object, _runtime_generation_key
 
         prefix = self._prefix()
         runtime_key = _runtime_generation_key(prefix)
         now = self._clock()
-        cached = self._dehydrate_cap_cache
+        cached = self._hydration_caps_cache
         if cached is not None and cached[0] == runtime_key and now < cached[2]:
             return cached[1]
         eff_timeout = (
@@ -65,29 +78,42 @@ class _WorktreesLifecycleMixin:
             else self._reconcile_timeout_s
         )
         argv = [*prefix, "-p", project, "dehydrate", "--capabilities", "--json"]
+        empty = {"automatic_paired_dehydrate": False, "paired_rehydrate": False}
         try:
             res = self._runner(argv, eff_timeout)
         except Exception:
-            self._dehydrate_cap_cache = (
-                runtime_key, False, self._clock() + self._capability_failure_cooldown_s,
+            self._hydration_caps_cache = (
+                runtime_key, empty, self._clock() + self._capability_failure_cooldown_s,
             )
-            return False
+            return empty
         payload = _extract_last_json_object(res.stdout or "")
         done_now = self._clock()
-        if (
-            res.returncode == 0
-            and isinstance(payload, dict)
-            and payload.get("automatic_paired_dehydrate") is True
-        ):
-            self._dehydrate_cap_cache = (runtime_key, True, done_now + self._capability_cache_ttl_s)
-            return True
-        if res.returncode == 2 or (res.returncode == 0 and isinstance(payload, dict)):
-            self._dehydrate_cap_cache = (runtime_key, False, done_now + self._capability_cache_ttl_s)
-            return False
-        self._dehydrate_cap_cache = (
-            runtime_key, False, done_now + self._capability_failure_cooldown_s,
+        if res.returncode == 0 and isinstance(payload, dict):
+            caps = {
+                "automatic_paired_dehydrate": payload.get("automatic_paired_dehydrate") is True,
+                "paired_rehydrate": payload.get("paired_rehydrate") is True,
+            }
+            self._hydration_caps_cache = (
+                runtime_key, caps, done_now + self._capability_cache_ttl_s,
+            )
+            return caps
+        if res.returncode == 2:
+            self._hydration_caps_cache = (
+                runtime_key, empty, done_now + self._capability_cache_ttl_s,
+            )
+            return empty
+        self._hydration_caps_cache = (
+            runtime_key, empty, done_now + self._capability_failure_cooldown_s,
         )
-        return False
+        return empty
+
+    def _supports_automatic_paired_dehydrate(
+        self, project: str, *, timeout_budget_s: float | None = None,
+    ) -> bool:
+        """Return whether the selected agent-worktrees runtime advertises automatic_paired_dehydrate."""
+        return self._hydration_capabilities(
+            project, timeout_budget_s=timeout_budget_s,
+        ).get("automatic_paired_dehydrate", False)
 
     def _read_exact_record_meta(
         self,
@@ -126,6 +152,7 @@ class _WorktreesLifecycleMixin:
         """Resolve and reciprocally verify a LOCAL paired knowledge sibling ``(project, worktree_id)``."""
         from .worktree_adapter import _extract_last_json_object
 
+        self._sync_pair_map_runtime()
         cache_key = (project, worktree_id)
         started = self._clock()
 
@@ -136,12 +163,14 @@ class _WorktreesLifecycleMixin:
             return min(self._timeout_s, max(1.0, left)) if left > 0.0 else 0.0
 
         candidate = self._pair_map.get(cache_key)
-        if cache_key not in self._pair_map:
+        # Re-discover if uncached, cached negative, or cached without verified harness machine.
+        if candidate is None or candidate[4] is None:
             rec_timeout = _rem()
             if rec_timeout <= 0.0:
                 return None
             wt_obj = self._read_exact_record_meta(project, worktree_id, timeout_budget_s=rec_timeout)
             if wt_obj is not None and "pair_ref" in wt_obj:
+                candidate = None
                 if wt_obj.get("pair_kind") == "worktree" and wt_obj.get("pair_role") == "harness":
                     parsed = _parse_qualified_pair_ref(wt_obj.get("pair_ref"))
                     if parsed is not None:
@@ -163,6 +192,7 @@ class _WorktreesLifecycleMixin:
                 entries = payload.get("worktrees") if isinstance(payload, dict) else None
                 if not isinstance(entries, list):
                     return None
+                candidate = None
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
@@ -179,14 +209,19 @@ class _WorktreesLifecycleMixin:
                         if parsed is not None:
                             pair_id = entry.get("pair_id") if isinstance(entry.get("pair_id"), str) else None
                             entry_pair = (*parsed, pair_id, _extract_record_machine(entry))
-                    self._pair_map[(project, cleaned_id)] = entry_pair
+                    # Only cache positive pairs from list fallback so an older runtime omitting
+                    # pair_ref never poisons negative entries across upgrades or retries.
+                    if entry_pair is not None:
+                        self._pair_map[(project, cleaned_id)] = entry_pair
                     if cleaned_id == worktree_id:
                         candidate = entry_pair
 
         if candidate is None:
             return None
         pair_machine, pair_project, pair_wt_id, expected_pair_id, harness_machine = candidate
-        if harness_machine is not None and pair_machine.casefold() != harness_machine.casefold():
+        # Fail closed unless both the harness and companion carry explicit matching local
+        # machine identity and exact reciprocal pair references.
+        if not harness_machine or pair_machine.casefold() != harness_machine.casefold():
             return None
         ver_timeout = _rem()
         if ver_timeout <= 0.0:
@@ -195,7 +230,7 @@ class _WorktreesLifecycleMixin:
         if companion is None:
             return None
         comp_machine = _extract_record_machine(companion)
-        if comp_machine is not None and comp_machine.casefold() != pair_machine.casefold():
+        if not comp_machine or comp_machine.casefold() != pair_machine.casefold():
             return None
         if companion.get("pair_kind") != "worktree" or companion.get("pair_role") != "knowledge":
             return None
@@ -207,7 +242,7 @@ class _WorktreesLifecycleMixin:
         back_machine, back_project, back_wt_id = back_ref
         if back_project != project or back_wt_id != worktree_id:
             return None
-        if harness_machine is not None and back_machine.casefold() != harness_machine.casefold():
+        if back_machine.casefold() != harness_machine.casefold():
             return None
         return pair_project, pair_wt_id
 
@@ -216,11 +251,15 @@ class _WorktreesLifecycleMixin:
         project: str,
         worktree_id: str,
         *,
+        paired: bool = False,
         timeout_budget_s: float | None = None,
     ) -> bool:
         from .worktree_adapter import _extract_last_json_object
 
-        argv = [*self._prefix(), "-p", project, "rehydrate", worktree_id, "--json"]
+        argv = [*self._prefix(), "-p", project, "rehydrate", worktree_id]
+        if paired:
+            argv.append("--paired")
+        argv.append("--json")
         eff_timeout = (
             min(self._timeout_s, max(1.0, float(timeout_budget_s)))
             if timeout_budget_s is not None
@@ -235,6 +274,52 @@ class _WorktreesLifecycleMixin:
             return True
         return isinstance(payload, dict) and payload.get("code") == "not-dehydrated"
 
+    def rehydrate_workspace(
+        self,
+        worktree_id: str,
+        *,
+        task_id: str,
+        repo: str | None = None,
+        timeout_budget_s: float | None = None,
+    ) -> bool:
+        """Restore a dehydrated workspace (and its paired sibling + pair preparation) before resume."""
+        _ = task_id
+        started = self._clock()
+
+        def _remaining() -> float | None:
+            if timeout_budget_s is None:
+                return None
+            return float(timeout_budget_s) - max(0.0, self._clock() - started)
+
+        project = self.resolve_project(repo, timeout_budget_s=_remaining())
+        rem_cap = _remaining()
+        if rem_cap is not None and rem_cap <= 0.0:
+            return False
+        caps = self._hydration_capabilities(project, timeout_budget_s=rem_cap)
+        if caps.get("paired_rehydrate"):
+            rem_run = _remaining()
+            if rem_run is not None and rem_run <= 0.0:
+                return False
+            return self._run_rehydrate(project, worktree_id, paired=True, timeout_budget_s=rem_run)
+        # Fallback for runtimes without ``rehydrate --paired``: restore primary + verified sibling.
+        rem_main = _remaining()
+        if rem_main is not None and rem_main <= 0.0:
+            return False
+        if not self._run_rehydrate(project, worktree_id, paired=False, timeout_budget_s=rem_main):
+            return False
+        rem_pair = _remaining()
+        if rem_pair is not None and rem_pair <= 0.0:
+            return False
+        sibling = self._lookup_paired_knowledge_sibling(
+            project, worktree_id, timeout_budget_s=rem_pair,
+        )
+        if sibling is None:
+            return True
+        rem_sib = _remaining()
+        if rem_sib is not None and rem_sib <= 0.0:
+            return False
+        return self._run_rehydrate(sibling[0], sibling[1], paired=False, timeout_budget_s=rem_sib)
+
     @staticmethod
     def _is_dehydrated_refusal(
         res: subprocess.CompletedProcess[str], payload: dict[str, Any] | None,
@@ -244,7 +329,11 @@ class _WorktreesLifecycleMixin:
             if "dehydrat" in err_code:
                 return True
         combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
-        return "checkout-dehydrated" in combined or "rehydrate" in combined
+        return (
+            "checkout-dehydrated" in combined
+            or "is dehydrated" in combined
+            or "rehydrate" in combined
+        )
 
     def _run_safe_finalize(
         self,
@@ -431,6 +520,12 @@ class _WorktreesLifecycleMixin:
         if rem_cap is not None and rem_cap <= 0.0:
             return False
         if not self._supports_automatic_paired_dehydrate(project, timeout_budget_s=rem_cap):
+            log.info(
+                "Skipping automatic paired dehydration for %s/%s: selected agent-worktrees runtime "
+                "does not advertise automatic_paired_dehydrate",
+                project,
+                worktree_id,
+            )
             return False
         rem_main = _remaining()
         if rem_main is not None and rem_main <= 0.0:

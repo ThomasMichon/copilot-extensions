@@ -1752,13 +1752,13 @@ def test_worktrees_workspace_authority_dispatch_provenance_paired_finalize_and_d
 
     # Older worktrees runtime without automatic_paired_dehydrate skips safely without invoking dehydrate.
     supports_auto_paired_dehydrate[0] = False
-    auth._dehydrate_cap_cache = None
+    auth._hydration_caps_cache = None
     assert auth.dehydrate_workspace("wt-paired", task_id="task-123", repo="my-project") is False
     assert dehydrated_cmds == []
 
     # Capable runtime invokes `--automatic --paired` and requires both members to succeed.
     supports_auto_paired_dehydrate[0] = True
-    auth._dehydrate_cap_cache = None
+    auth._hydration_caps_cache = None
     fail_paired_dehydrate[0] = True
     assert auth.dehydrate_workspace("wt-paired", task_id="task-123", repo="my-project") is False
     fail_paired_dehydrate[0] = False
@@ -1896,4 +1896,231 @@ def test_supervisor_v2_dehydrates_parked_suspended_workspace_after_one_hour(tmp_
         assert [row[0] for row in ws.dehydrated] == ["wt-susp-1", "wt-susp-2", "wt-susp-1"]
     finally:
         store.close()
+
+
+def test_worktrees_pair_discovery_retries_after_runtime_upgrade_and_rejects_missing_machine(
+    tmp_path: Path,
+) -> None:
+    """Upgrading an older runtime that omitted pair_ref invalidates cached negative lookups,
+    and missing machine identity fails closed rather than finalizing an unverified local sibling."""
+    bin_path = tmp_path / "fake-aw.bin"
+    bin_path.write_text("v1", encoding="utf-8")
+    runtime_upgraded = [False]
+    finalized: list[tuple[str, str]] = []
+
+    def _runner(argv: Sequence[str], _timeout: float) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if "record" in cmd:
+            proj = cmd[cmd.index("-p") + 1]
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            if not runtime_upgraded[0]:
+                # Older runtime omits pair_ref completely.
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"ok": True, "worktree": {"id": wt_id}}), "",
+                )
+            if wt_id == "wt-no-machine":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "ok": True,
+                        "worktree": {
+                            "id": wt_id,
+                            "pair_id": wt_id,
+                            "pair_kind": "worktree",
+                            "pair_role": "harness",
+                            "pair_ref": "other-host/knowledge-repo/wt-no-machine-k",
+                        },
+                    }),
+                    "",
+                )
+            if proj == "knowledge-repo":
+                base = wt_id[:-2]
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    json.dumps({
+                        "ok": True,
+                        "worktree": {
+                            "id": wt_id,
+                            "machine": "host-a",
+                            "pair_id": base,
+                            "pair_kind": "worktree",
+                            "pair_role": "knowledge",
+                            "pair_ref": f"host-a/my-project/{base}",
+                        },
+                    }),
+                    "",
+                )
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps({
+                    "ok": True,
+                    "worktree": {
+                        "id": wt_id,
+                        "machine": "host-a",
+                        "pair_id": wt_id,
+                        "pair_kind": "worktree",
+                        "pair_role": "harness",
+                        "pair_ref": f"host-a/knowledge-repo/{wt_id}-k",
+                    },
+                }),
+                "",
+            )
+        if "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"worktrees": [{"id": "wt-upg", "path": "/tmp/wt-upg"}]}), "",
+            )
+        if "finalize" in cmd:
+            proj = cmd[cmd.index("-p") + 1]
+            wt_id = cmd[cmd.index("--worktree-id") + 1]
+            if wt_id in {"wt-upg", "wt-no-machine"} and ("knowledge-repo", f"{wt_id}-k") not in finalized:
+                return subprocess.CompletedProcess(cmd, 1, json.dumps({"success": False}), "pair held")
+            finalized.append((proj, wt_id))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"success": True}), "")
+        return subprocess.CompletedProcess(cmd, 1, "", "unexpected")
+
+    auth = WorktreesWorkspaceAuthority(launch_prefix=[str(bin_path)], runner=_runner)
+    # 1. Older runtime omits pair_ref -> cleanup returns False.
+    assert auth.release_workspace("wt-upg", task_id="t1", repo="my-project") is False
+    assert finalized == []
+
+    # 2. Runtime binary upgraded in place -> next retry rediscovers pair_ref without restart!
+    runtime_upgraded[0] = True
+    bin_path.write_text("v2-with-pair-ref", encoding="utf-8")
+    assert auth.release_workspace("wt-upg", task_id="t1", repo="my-project") is True
+    assert finalized == [("knowledge-repo", "wt-upg-k"), ("my-project", "wt-upg")]
+
+    # 3. Record missing machine identity fails closed (never finalizes local companion).
+    assert auth.release_workspace("wt-no-machine", task_id="t2", repo="my-project") is False
+    assert ("knowledge-repo", "wt-no-machine-k") not in finalized
+
+
+def test_supervisor_v2_rehydrates_parked_workspace_before_waking_and_on_abandon_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Waking a dehydrated suspended task rehydrates before Bridge resume (even after restart)
+    and fails closed without calling resume_session if rehydration fails; abandoning cleans up."""
+    from agent_dispatch.core_v2 import BridgeSessionRef, BridgeSessionStatus, SupervisorV2, TaskStoreV2
+
+    events: list[str] = []
+    rehydrate_ok = [False]
+
+    class _WakeBridge:
+        def ensure_session(self, **_kw: Any) -> BridgeSessionRef:
+            return BridgeSessionRef(session_id="sid-wake", state="idle")
+
+        def get_session_status(self, sid: str) -> BridgeSessionStatus:
+            return BridgeSessionStatus(session_id=sid, state="stopped")
+
+        def resume_session(self, sid: str, **_kw: Any) -> BridgeSessionRef:
+            events.append(f"resume:{sid}")
+            return BridgeSessionRef(session_id=sid, state="idle")
+
+        def submit_prompt(
+            self, sid: str, prompt: str, *, idempotency_key: str, **_kw: Any,
+        ) -> str:
+            _ = (prompt, idempotency_key)
+            events.append(f"submit:{sid}")
+            return sid
+
+        def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+            _ = (bridge_session_id, dedup_key)
+
+        def stop_session_by_dedup_key(self, dedup_key: str, *, stop_dedup_key: str) -> bool:
+            _ = (dedup_key, stop_dedup_key)
+            return True
+
+    class _WakeWorkspaces:
+        def ensure_workspace(self, *, repo: str, task_id: str, dedup_key: str) -> str:
+            _ = (repo, task_id, dedup_key)
+            return "wt-wake"
+
+        def dehydrate_workspace(
+            self, worktree_id: str, *, task_id: str, repo: str | None = None,
+            timeout_budget_s: float | None = None,
+        ) -> bool:
+            _ = (task_id, repo, timeout_budget_s)
+            events.append(f"dehydrate:{worktree_id}")
+            return True
+
+        def rehydrate_workspace(
+            self, worktree_id: str, *, task_id: str, repo: str | None = None,
+            timeout_budget_s: float | None = None,
+        ) -> bool:
+            _ = (task_id, repo, timeout_budget_s)
+            events.append(f"rehydrate:{worktree_id}:{rehydrate_ok[0]}")
+            return rehydrate_ok[0]
+
+        def release_workspace(self, worktree_id: str, *, task_id: str, repo: str | None = None) -> bool:
+            _ = (task_id, repo)
+            events.append(f"release:{worktree_id}")
+            return True
+
+        def release_workspace_by_dedup_key(
+            self, dedup_key: str, *, task_id: str, repo: str | None = None,
+        ) -> bool:
+            _ = (dedup_key, task_id, repo)
+            return True
+
+    store = TaskStoreV2(tmp_path / "wake.db")
+    try:
+        t = store.create_task(
+            title="Wake test", prompt="Review", repo="org/repo", dedup_key="pr-wake-1", now=100.0,
+        ).task
+        store.claim_next("sup-1", lease_seconds=600.0, now=101.0)
+        store.attach_session(t.id, bridge_session_id="sid-wake", worktree_id="wt-wake", now=102.0)
+        store.start_task(t.id, "sup-1", now=103.0)
+        store.suspend_task(t.id, "sup-1", reason="waiting_on_pr", expected_attempt=1, now=110.0)
+        store.mark_suspended_parked(t.id, expected_attempt=1, now=110.0)
+
+        ws = _WakeWorkspaces()
+        bridge = _WakeBridge()
+        sup1 = SupervisorV2(
+            store=store, bridge=bridge, workspaces=ws, supervisor_id="sup-1",
+            suspended_dehydrate_after_seconds=3600.0,
+        )
+        sup1.run_cycle(now=3720.0)
+        assert events == ["dehydrate:wt-wake"]
+
+        # Wake the task on a FRESH SupervisorV2 instance (simulating supervisor restart!).
+        woke = store.update_or_wake_task(
+            repo="org/repo", dedup_key="pr-wake-1", steer_body="Author pushed fixes", now=3800.0,
+        )
+        assert woke is not None and woke.action == "woke_suspended"
+        sup2 = SupervisorV2(
+            store=store, bridge=bridge, workspaces=ws, supervisor_id="sup-1",
+            suspended_dehydrate_after_seconds=3600.0,
+        )
+        # First attempt: rehydrate fails -> MUST NOT call resume_session!
+        rep_fail = sup2.run_cycle(now=3801.0)
+        assert rep_fail.resumed_tasks == []
+        assert events == ["dehydrate:wt-wake", "rehydrate:wt-wake:False"]
+
+        # Second attempt: rehydrate succeeds -> rehydrate runs BEFORE resume_session + submit!
+        rehydrate_ok[0] = True
+        rep_ok = sup2.run_cycle(now=3810.0)
+        assert rep_ok.resumed_tasks == [t.id]
+        assert events == [
+            "dehydrate:wt-wake",
+            "rehydrate:wt-wake:False",
+            "rehydrate:wt-wake:True",
+            "resume:sid-wake",
+            "submit:sid-wake",
+        ]
+
+        # Suspend -> dehydrate -> abandon -> cleanup runs release_workspace cleanly.
+        cur_t = store.get_task(t.id)
+        assert cur_t is not None
+        store.suspend_task(t.id, "sup-1", reason="waiting", expected_attempt=cur_t.attempt, now=4000.0)
+        store.mark_suspended_parked(t.id, expected_attempt=cur_t.attempt, now=4000.0)
+        sup2.run_cycle(now=7605.0)
+        assert events[-1] == "dehydrate:wt-wake"
+        store.abandon_task(t.id, now=7610.0)
+        sup2.run_cycle(now=7615.0)
+        assert events[-1] == "release:wt-wake"
+    finally:
+        store.close()
+
 

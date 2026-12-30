@@ -682,10 +682,14 @@ class _SupervisorRoundsMixin:
                     now=ts,
                 )
                 return False, False
-            # Verify receiver-side deduplication and recovery support BEFORE marking the
-            # attempt or resuming the parked child so unsupported peers never launch a child.
+            # Verify dedup, recovery, and workspace hydration before resuming a parked child.
             self._require_idempotent_delivery_support()
             self._require_resume_support(cur_status.state)
+            rehydrate_yield = sup._ensure_workspace_hydrated_for_resume(
+                claimed, att_id, cur_status.state, delivery_attempted=delivery_attempted, ts=ts,
+            )
+            if rehydrate_yield is not None:
+                return rehydrate_yield
             if claimed.pending_delivery_key is not None and claimed.pending_delivery_prompt is not None:
                 delivery_key = claimed.pending_delivery_key
                 wake_prompt = claimed.pending_delivery_prompt
@@ -988,12 +992,6 @@ class _SupervisorRoundsMixin:
             sup._steer_failures[eff_key] = fails
             backoff = min(300.0, sup._steer_retry_base_seconds * (2 ** min(fails - 1, 5)))
             sup._steer_next_retry[eff_key] = ts + backoff
-            log.warning(
-                "Closeout-only delivery failed for %s (attempt %d, backoff %.1fs): %s",
-                task.id,
-                fails,
-                backoff,
-                exc,
-            )
+            log.warning("Closeout delivery failed for %s (attempt %d, backoff %.1fs): %s", task.id, fails, backoff, exc)
             report.errors.append(f"closeout:{task.id}:{exc}")
             return False

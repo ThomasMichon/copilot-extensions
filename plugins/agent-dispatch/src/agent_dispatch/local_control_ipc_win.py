@@ -402,12 +402,14 @@ class WinPipeStream:
         server_side: bool,
         stop_event: int | None = None,
         drain_timeout: float = 2.0,
+        on_release_handle: Any = None,
     ) -> None:
         self._api = api
         self._handle: int | None = handle
         self._server_side = server_side
         self._stop_event = stop_event
         self._drain_timeout = max(0.05, drain_timeout)
+        self._on_release_handle = on_release_handle
         self._wrote = False
         self._peer_eof = False
 
@@ -550,6 +552,9 @@ class WinPipeStream:
         if self._server_side:
             with suppress(Exception):
                 self._api.native.k.DisconnectNamedPipe(handle)
+        if self._on_release_handle is not None:
+            self._on_release_handle(handle)
+            return
         with suppress(Exception):
             self._api.native.k.CloseHandle(handle)
 

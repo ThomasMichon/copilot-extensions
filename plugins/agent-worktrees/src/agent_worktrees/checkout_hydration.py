@@ -17,8 +17,8 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NoReturn
@@ -59,6 +59,7 @@ def capabilities() -> dict[str, Any]:
         # managed entry always hydrates before resume.
         "trigger": ["manual", "automatic-post-exit"], "automatic": True,
         "automatic_paired_dehydrate": True,
+        "paired_rehydrate": True,
         "automatic_policy": {"key": "checkout_dehydration.mode", "default": "manual"},
         "entry_hydration": True,
         "holds": True,
@@ -155,14 +156,42 @@ def _load_admitted(ledger: Path, config: Any, *, recover_receiving: bool = True)
 
 
 @contextmanager
-def _locked(ledger: Path, worktree_root: Path) -> Iterator[None]:
+def _locked_many(targets: Sequence[tuple[Path, Path]]) -> Iterator[None]:
+    """Hold FinalizeLock, worktree_lifecycle, and launch_admission guards across all targets in deterministic order."""
     from . import launch_admission, worktree_lifecycle
     from .finalize_lock import FinalizeLock
 
-    with FinalizeLock(
-        worktree_root / ".finalize.lock", timeout=3,
-        on_stale=lambda message: print(message, file=sys.stderr),
-    ), worktree_lifecycle.guard(ledger), launch_admission.guard(ledger):
+    def _norm_key(p: Path) -> str:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        return os.path.normcase(str(resolved))
+
+    roots_by_key: dict[str, Path] = {}
+    ledgers_by_key: dict[str, Path] = {}
+    for ledger, worktree_root in targets:
+        roots_by_key.setdefault(_norm_key(worktree_root), worktree_root)
+        ledgers_by_key.setdefault(_norm_key(ledger), ledger)
+    with ExitStack() as stack:
+        for key in sorted(roots_by_key):
+            stack.enter_context(
+                FinalizeLock(
+                    roots_by_key[key] / ".finalize.lock",
+                    timeout=3,
+                    on_stale=lambda message: print(message, file=sys.stderr),
+                )
+            )
+        for key in sorted(ledgers_by_key):
+            ledger_path = ledgers_by_key[key]
+            stack.enter_context(worktree_lifecycle.guard(ledger_path))
+            stack.enter_context(launch_admission.guard(ledger_path))
+        yield
+
+
+@contextmanager
+def _locked(ledger: Path, worktree_root: Path) -> Iterator[None]:
+    with _locked_many(((ledger, worktree_root),)):
         yield
 
 
@@ -485,6 +514,149 @@ def _read_for(worktree_id: str, entry_path: Path) -> dict[str, Any] | None:
                                report=_hold(worktree_id, None, str(exc))) from exc
 
 
+def inspect_or_already_dehydrated_locked(
+    worktree_id: str,
+    config: Any,
+    *,
+    reconcile_existing: bool,
+) -> dict[str, Any]:
+    """Validate admission (or confirm an already-dehydrated catalog) under caller-held locks.
+
+    When ``reconcile_existing`` is False (``--plan``), performs a strictly read-only check
+    without modifying any catalog entry or checkout.
+    """
+    from . import checkout_hydration_controls
+
+    ledger = _ledger(worktree_id, config)
+    anchor, root = _repo(config)
+    record = _load_admitted(ledger, config, recover_receiving=reconcile_existing)
+    entry_path = _entry_location(record, root, worktree_id)
+    existing = _read_for(worktree_id, entry_path)
+    if existing is not None:
+        if reconcile_existing:
+            report = _reconcile_locked(worktree_id, record, anchor, entry_path, existing, ledger=ledger)
+            if report["state"] == catalog.STATE_DEHYDRATED:
+                return {**report, "admissible": True, "already": True}
+            if report["state"] != catalog.STATE_HYDRATED:
+                raise HydrationRefused("hold", "dehydration catalog needs inspection", report=report)
+            record = _load_admitted(ledger, config)
+        else:
+            conflict = _identity_conflict(existing, entry_path, record, worktree_id, anchor)
+            checkout = Path(record.worktree_path)
+            branch = existing["git"]["branch"]
+            head = existing["git"]["head"]
+            if (
+                conflict is None
+                and existing.get("stage") == catalog.STAGE_DEHYDRATED
+                and not checkout.exists()
+                and not _is_registered(anchor, checkout)
+                and _branch_tip(anchor, branch) == head
+            ):
+                return {
+                    "schema": SCHEMA, "worktree_id": worktree_id,
+                    "state": catalog.STATE_DEHYDRATED, "admissible": True, "already": True,
+                }
+            raise HydrationRefused(
+                "hold",
+                conflict or "dehydration catalog needs inspection",
+                report=_hold(worktree_id, existing, conflict or "incomplete dehydration catalog"),
+            )
+    _require_no_entry(ledger)
+    checkout_hydration_controls.require_not_held(ledger)
+    git = _inspect(record, Path(record.worktree_path), anchor)
+    return {"schema": SCHEMA, "worktree_id": worktree_id, "admissible": True, "already": False, "git": git}
+
+
+def _dehydrate_locked(
+    worktree_id: str, config: Any, *, final_check: Callable[[], str | None] | None = None,
+) -> dict[str, Any]:
+    """Execute dehydration assuming caller already holds ``_locked`` / ``_locked_many``."""
+    from . import checkout_data, checkout_hydration_controls
+
+    ledger = _ledger(worktree_id, config)
+    anchor, root = _repo(config)
+    record = _load_admitted(ledger, config)
+    entry_path = _entry_location(record, root, worktree_id)
+    existing = _read_for(worktree_id, entry_path)
+    if existing is not None:
+        report = _reconcile_locked(worktree_id, record, anchor, entry_path, existing, ledger=ledger)
+        if report["state"] == catalog.STATE_DEHYDRATED:
+            return {**report, "complete": True, "already": True}
+        if report["state"] != catalog.STATE_HYDRATED:
+            raise HydrationRefused("hold", "dehydration catalog needs inspection", report=report)
+        record = _load_admitted(ledger, config)
+        entry_path = _entry_location(record, root, worktree_id)
+    _require_no_entry(ledger)
+    checkout_hydration_controls.require_not_held(ledger)
+    checkout = Path(record.worktree_path)
+    git = _inspect(record, checkout, anchor)
+    entry: dict[str, Any] = {
+        "schema": catalog.SCHEMA, "schema_version": catalog.SCHEMA_VERSION,
+        "operation_id": catalog.new_operation_id(), "stage": catalog.STAGE_REMOVING,
+        "prior_state": checkout_hydration_controls.snapshot_prior_state(record, anchor, git["branch"], config),
+        "created_at": _now(),
+        "identity": {
+            "repo": record.repo, "worktree_id": worktree_id, "creation_nonce": record.creation_nonce,
+            "checkout_path": str(checkout), "anchor": str(anchor), "catalog_path": str(entry_path),
+        },
+        "git": git,
+        "agency": _agency(record, worktree_id),
+    }
+    try:
+        # The registry must name this root before its first entry exists.
+        catalog.register_root(record.repo, entry_path.parent.parent)
+        reservation = catalog.reservation_lock(anchor)
+        reservation.__enter__()
+    except (catalog.CatalogError, OSError, TimeoutError) as exc:
+        raise HydrationRefused("catalog-unavailable", f"cannot publish the dehydration catalog: {exc}") from exc
+    try:
+        # Managed branch writes recheck the reservation under this lock, so none
+        # can move or delete the branch between publication and removal.
+        catalog.write_entry(entry_path, entry)
+        try:
+            # Entry publishes its lease before reading the catalog; checking it after
+            # publishing ours means at least one side observes the other.
+            _require_no_entry(ledger)
+            checkout_hydration_controls.require_not_held(ledger)
+            refusal = final_check() if final_check is not None else None
+            if refusal is not None:
+                # Seed staging and entry withdrawal serialize with these locks.
+                raise HydrationRefused(refusal, "the automatic request's final pre-removal check refused")
+            _require_clean(checkout)
+            # Retained data can appear while the registry and lock were awaited.
+            hold = checkout_data.preservation_hint(checkout)
+            if hold:
+                raise HydrationRefused("retained-data", hold)
+            _require_no_credential_config(checkout)
+        except HydrationRefused:
+            catalog.delete_entry(entry_path)
+            raise
+        try:
+            _require_not_in_use(checkout)
+        except HydrationRefused as exc:
+            if exc.code == "checkout-in-use":
+                catalog.delete_entry(entry_path)
+            raise
+        from . import venv_reclaim
+
+        if ignored_blocker := venv_reclaim.predelete_blocker(checkout):
+            _abandon_removal(worktree_id, record, anchor, entry_path, entry, ignored_blocker, ledger=ledger)
+        removed = _git(anchor, "worktree", "remove", str(checkout), check=False)
+        if removed.returncode != 0:
+            _abandon_removal(worktree_id, record, anchor, entry_path, entry, removed.stderr, ledger=ledger)
+        if checkout.exists() or _is_registered(anchor, checkout):
+            raise HydrationRefused("removal-unverified", "checkout still present after removal; catalog retained")
+        entry["stage"] = catalog.STAGE_DEHYDRATED
+        entry["dehydrated_at"] = _now()
+        catalog.write_entry(entry_path, entry)
+    finally:
+        reservation.__exit__(None, None, None)
+    return {
+        "schema": SCHEMA, "worktree_id": worktree_id, "state": catalog.STATE_DEHYDRATED,
+        "complete": True, "catalog": str(entry_path), "branch": git["branch"], "head": git["head"],
+    }
+
+
 def dehydrate(
     worktree_id: str, config: Any, *, final_check: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
@@ -494,91 +666,10 @@ def dehydrate(
     locks after catalog publication, immediately before removal; a returned
     refusal code withdraws the entry and raises :class:`HydrationRefused`.
     """
-    from . import checkout_data, checkout_hydration_controls
-
     ledger = _ledger(worktree_id, config)
-    anchor, root = _repo(config)
+    _anchor, root = _repo(config)
     with _locked(ledger, root):
-        record = _load_admitted(ledger, config)
-        entry_path = _entry_location(record, root, worktree_id)
-        existing = _read_for(worktree_id, entry_path)
-        if existing is not None:
-            report = _reconcile_locked(worktree_id, record, anchor, entry_path, existing, ledger=ledger)
-            if report["state"] == catalog.STATE_DEHYDRATED:
-                return {**report, "complete": True, "already": True}
-            if report["state"] != catalog.STATE_HYDRATED:
-                raise HydrationRefused("hold", "dehydration catalog needs inspection", report=report)
-            record = _load_admitted(ledger, config)
-            entry_path = _entry_location(record, root, worktree_id)
-        _require_no_entry(ledger)
-        checkout_hydration_controls.require_not_held(ledger)
-        checkout = Path(record.worktree_path)
-        git = _inspect(record, checkout, anchor)
-        entry: dict[str, Any] = {
-            "schema": catalog.SCHEMA, "schema_version": catalog.SCHEMA_VERSION,
-            "operation_id": catalog.new_operation_id(), "stage": catalog.STAGE_REMOVING,
-            "prior_state": checkout_hydration_controls.snapshot_prior_state(record, anchor, git["branch"], config),
-            "created_at": _now(),
-            "identity": {
-                "repo": record.repo, "worktree_id": worktree_id, "creation_nonce": record.creation_nonce,
-                "checkout_path": str(checkout), "anchor": str(anchor), "catalog_path": str(entry_path),
-            },
-            "git": git,
-            "agency": _agency(record, worktree_id),
-        }
-        try:
-            # The registry must name this root before its first entry exists.
-            catalog.register_root(record.repo, entry_path.parent.parent)
-            reservation = catalog.reservation_lock(anchor)
-            reservation.__enter__()
-        except (catalog.CatalogError, OSError, TimeoutError) as exc:
-            raise HydrationRefused("catalog-unavailable", f"cannot publish the dehydration catalog: {exc}") from exc
-        try:
-            # Managed branch writes recheck the reservation under this lock, so none
-            # can move or delete the branch between publication and removal.
-            catalog.write_entry(entry_path, entry)
-            try:
-                # Entry publishes its lease before reading the catalog; checking it after
-                # publishing ours means at least one side observes the other.
-                _require_no_entry(ledger)
-                checkout_hydration_controls.require_not_held(ledger)
-                refusal = final_check() if final_check is not None else None
-                if refusal is not None:
-                    # Seed staging and entry withdrawal serialize with these locks.
-                    raise HydrationRefused(refusal, "the automatic request's final pre-removal check refused")
-                _require_clean(checkout)
-                # Retained data can appear while the registry and lock were awaited.
-                hold = checkout_data.preservation_hint(checkout)
-                if hold:
-                    raise HydrationRefused("retained-data", hold)
-                _require_no_credential_config(checkout)
-            except HydrationRefused:
-                catalog.delete_entry(entry_path)
-                raise
-            try:
-                _require_not_in_use(checkout)
-            except HydrationRefused as exc:
-                if exc.code == "checkout-in-use":
-                    catalog.delete_entry(entry_path)
-                raise
-            from . import venv_reclaim
-
-            if ignored_blocker := venv_reclaim.predelete_blocker(checkout):
-                _abandon_removal(worktree_id, record, anchor, entry_path, entry, ignored_blocker, ledger=ledger)
-            removed = _git(anchor, "worktree", "remove", str(checkout), check=False)
-            if removed.returncode != 0:
-                _abandon_removal(worktree_id, record, anchor, entry_path, entry, removed.stderr, ledger=ledger)
-            if checkout.exists() or _is_registered(anchor, checkout):
-                raise HydrationRefused("removal-unverified", "checkout still present after removal; catalog retained")
-            entry["stage"] = catalog.STAGE_DEHYDRATED
-            entry["dehydrated_at"] = _now()
-            catalog.write_entry(entry_path, entry)
-        finally:
-            reservation.__exit__(None, None, None)
-        return {
-            "schema": SCHEMA, "worktree_id": worktree_id, "state": catalog.STATE_DEHYDRATED,
-            "complete": True, "catalog": str(entry_path), "branch": git["branch"], "head": git["head"],
-        }
+        return _dehydrate_locked(worktree_id, config, final_check=final_check)
 
 
 def _abandon_removal(
