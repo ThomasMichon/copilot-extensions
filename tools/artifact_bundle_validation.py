@@ -533,9 +533,9 @@ def validate_source_binding(
     source_builder = SimpleNamespace(
         uer=builder.uer,
         resolve_vendored_libs=partial(builder.resolve_vendored_libs, root=root),
-        compute_payload_hash=partial(
-            builder.compute_payload_hash, root=root,
-            **({"_digest_out": _file_digests} if _file_digests is not None else {}),
+        compute_payload_hash=(
+            partial(builder.compute_payload_hash, root=root, _digest_out=_file_digests)
+            if _file_digests is not None else partial(builder.compute_payload_hash, root=root)
         ),
     )
     label = _artifact_label(manifest)

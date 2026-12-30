@@ -16,43 +16,32 @@ if TYPE_CHECKING:
 def _materialize_interpreter(_installer: ModuleType, slot: Path) -> None:
     if sys.platform == "win32":
         return
-    environment = slot / ".venv"
-    directory = environment / "bin"
+    environment, directory = slot / ".venv", slot / ".venv" / "bin"
     if environment.is_symlink() or directory.is_symlink():
         raise RuntimeError("application interpreter directory must not be indirect")
-    aliases = (
-        "python",
-        f"python{_installer.sys.version_info.major}",
-        f"python{_installer.sys.version_info.major}.{_installer.sys.version_info.minor}",
-    )
+    v = _installer.sys.version_info
+    aliases = ("python", f"python{v.major}", f"python{v.major}.{v.minor}")
     links = [directory / name for name in aliases if (directory / name).is_symlink()]
     if not links:
         return
     import fcntl
 
     descriptor = _installer.os.open(
-        directory,
-        _installer.os.O_RDONLY | _installer.os.O_DIRECTORY | _installer.os.O_NOFOLLOW,
+        directory, _installer.os.O_RDONLY | _installer.os.O_DIRECTORY | _installer.os.O_NOFOLLOW,
     )
     try:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RuntimeError(
-                "application interpreter preparation is already in progress"
-            ) from error
-        links = [
-            directory / name for name in aliases if (directory / name).is_symlink()
-        ]
+            raise RuntimeError("application interpreter preparation is already in progress") from error
+        links = [directory / name for name in aliases if (directory / name).is_symlink()]
         if not links:
             return
         if (slot / ".install-complete.json").exists():
             raise RuntimeError("completed application contains a linked interpreter")
         source = Path(_installer.sys.executable).resolve(strict=True)
-        if any((not path.resolve(strict=True).samefile(source) for path in links)):
-            raise RuntimeError(
-                "application interpreter link differs from its running interpreter"
-            )
+        if any(not path.resolve(strict=True).samefile(source) for path in links):
+            raise RuntimeError("application interpreter link differs from its running interpreter")
         content = _installer._read(source, limit=128 << 20)
         if content is None:
             raise RuntimeError("application running interpreter is unavailable")
@@ -550,35 +539,20 @@ def _qualified(
 
 
 def publication_directory(
-    _installer: ModuleType, directory: Path, *, root: Path | None = None
+    _installer: ModuleType, directory: Path, *, root: Path | None = None,
 ) -> Path:
     """Validate an explicit publication selection without creating its ancestry."""
-    if (
-        not directory.is_absolute()
-        or ".." in directory.parts
-        or any((char in str(directory) for char in "\r\n\x00"))
-    ):
-        raise ValueError(
-            "application command directory must be an absolute ordinary path"
-        )
+    if not directory.is_absolute() or ".." in directory.parts or any(c in str(directory) for c in "\r\n\x00"):
+        raise ValueError("application command directory must be an absolute ordinary path")
     for parent in reversed((directory, *directory.parents)):
         try:
             info = parent.lstat()
         except FileNotFoundError:
             continue
-        if (
-            not _installer.stat.S_ISDIR(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & 1024
-        ):
-            raise ValueError(
-                "application command directory must have ordinary directory ancestry"
-            )
-    if root is not None and directory.resolve().is_relative_to(
-        (root / "versions").resolve()
-    ):
-        raise ValueError(
-            "application command directory cannot overlap runtime version slots"
-        )
+        if not _installer.stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024:
+            raise ValueError("application command directory must have ordinary directory ancestry")
+    if root is not None and directory.resolve().is_relative_to((root / "versions").resolve()):
+        raise ValueError("application command directory cannot overlap runtime version slots")
     return directory
 
 

@@ -319,14 +319,15 @@ def export(
         shutil.copystat(origin, target)
         return target
     import inspect
-    ro = {"read_only": True} if "read_only" in inspect.signature(source_inputs.project_inputs).parameters else {}
+    use_ro = "read_only" in inspect.signature(source_inputs.project_inputs).parameters
     with ExitStack() as retained:
         for component, snapshot in snapshots.items():
             preparation._remaining(deadline)
             project = projects.get(component, component)
-            selected, inputs = retained.enter_context(source_inputs.project_inputs(
-                snapshot, project, deadline=deadline, **ro,
-            ))
+            selected, inputs = retained.enter_context(
+                source_inputs.project_inputs(snapshot, project, deadline=deadline, read_only=True)
+                if use_ro else source_inputs.project_inputs(snapshot, project, deadline=deadline)
+            )
             profiles._verify_application(snapshot, project, selected.record, selected, inputs)
             application = source_inputs._member(snapshot, selected.project["application"])
             declaration = source_inputs._read(application / "application.json")
