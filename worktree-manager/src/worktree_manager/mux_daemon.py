@@ -27,7 +27,7 @@ from work_coalescing_singleton import CoalescingServer
 from zdd import routing
 from zdd.diagnostics import process_start_time
 
-from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff
+from . import mux_daemon_cutover, mux_daemon_live, mux_daemon_process, mux_discovery, mux_footprint_handoff, mux_host_creation
 from .mux_child_process import run as run_mux_child
 from .mux_attached_clients import AttachedClientObserver
 from .mux_mapping_registry import (
@@ -426,8 +426,6 @@ def build_compute(
         if kind == HOST_CREATE_KIND:
             if runtime is None or runtime.passive or not runtime.accepting_requests():
                 return {"contract": kind, "status": "rejected"}
-            from . import mux_host_creation
-
             return mux_host_creation.create(payload)
         if kind != KIND:
             if kind == mux_discovery.KIND:
@@ -718,6 +716,7 @@ class MuxDaemonRuntime:
             "pid": os.getpid(),
             "process_start_time": process_start_time(os.getpid()),
             "active": not self.passive and self.accepting_requests(),
+            "windows_worktree_mux_create": HOST_CREATE_KIND if mux_host_creation.supported() else None,
             "attached_clients": attached_clients,
             "busy": active_handlers > 0 or self.picker_sessions.busy,
             "restart_recovery": self.restart_notifications.status,

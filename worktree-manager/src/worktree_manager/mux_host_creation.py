@@ -10,6 +10,12 @@ from typing import Any
 from agent_remote_driver import mux_creation, worktree_mux_request
 
 
+def supported() -> bool:
+    return sys.platform == "win32" and not any(
+        os.environ.get(name) for name in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY")
+    )
+
+
 def create(payload: dict[str, Any]) -> dict[str, str]:
     contract = worktree_mux_request.KIND
     dispatched = False
@@ -20,10 +26,8 @@ def create(payload: dict[str, Any]) -> dict[str, str]:
         return ()
 
     try:
-        if sys.platform != "win32" or any(
-            os.environ.get(name) for name in ("SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY")
-        ):
-            raise ValueError("Host-side PSMux creation requires Windows")
+        if not supported():
+            raise ValueError("Host-side PSMux creation requires a local Windows resident")
         session, command = worktree_mux_request.parse(payload)
         i = command.index("-c", 4)
         if not Path(command[i + 1]).is_dir():

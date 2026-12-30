@@ -1,5 +1,6 @@
 """Native PSMux lifetime across a strict launching-caller Job."""
 
+import importlib
 import json
 import os
 from pathlib import Path
@@ -21,15 +22,30 @@ from worktree_manager import mux_daemon
 _CALLER = """
 import json, os, subprocess, time
 from pathlib import Path
+import sys
+from agent_procutil import no_window_kwargs
+sys.path.insert(0, os.environ["FIXTURE_TOOLKIT"])
+from plugin_test_command_safety import SANDBOX_ENV, install_command_guard, validate_private_mux_args
+sandbox = Path(os.environ[SANDBOX_ENV])
+install_command_guard(sandbox)
+scope = validate_private_mux_args(json.loads(os.environ["FIXTURE_MUX_SCOPE"]),
+                                  sandbox=sandbox, cwd=Path.cwd())
 argv = json.loads(os.environ["FIXTURE_MUX_REQUEST"])
 if argv:
+    if argv[1:3] != scope:
+        raise ValueError("Mismatched fixture namespace")
     subprocess.run(argv, check=True, timeout=15, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                   stderr=subprocess.DEVNULL, **no_window_kwargs())
     result = {}
 else:
     from work_coalescing_singleton import client
     address, request = json.loads(os.environ["FIXTURE_MUX_HOST"])
     host, _, port = address["endpoint"].partition(":")
+    health = client.request(host, int(port), address["token"],
+                            kind="mux-cutover-health-v1", key="health",
+                            payload={}, request_deadline_s=3)
+    if health.get("windows_worktree_mux_create") != "windows-worktree-mux-create-v1":
+        raise RuntimeError("Host mux launch capability unavailable")
     result = client.request(host, int(port), address["token"],
                             kind="windows-worktree-mux-create-v1", key=request["session"],
                             payload=request, request_deadline_s=20)
@@ -89,8 +105,13 @@ def test_psmux_and_pane_lifetime_follow_the_server_creator(
 ) -> None:
     if sys.platform != "win32" or os.environ.get("COPILOT_DRIVER_HEADED_MUX_E2E") != "1":
         pytest.skip("Explicitly select the isolated Windows PSMux lane")
-    test_sandbox = os.environ.get("COPILOT_EXTENSIONS_TEST_SANDBOX")
-    assert test_sandbox and tmp_path.resolve().is_relative_to(Path(test_sandbox).resolve())
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    monkeypatch.syspath_prepend(str(tools))
+    guard = importlib.import_module("plugin_test_command_safety")
+    sandbox = Path(os.environ[guard.SANDBOX_ENV])
+    guard.install_command_guard(sandbox)
+    scope = guard.private_mux_args(tmp_path)
+    guard.validate_private_mux_args(scope, sandbox=sandbox, cwd=tmp_path)
     binary = os.environ.get("PSMUX_TEST_BIN") or shutil.which("psmux.exe")
     assert binary
     for key, value in {
@@ -122,7 +143,7 @@ def test_psmux_and_pane_lifetime_follow_the_server_creator(
 
     def query(action: str, *args: str) -> subprocess.CompletedProcess[str]:
         assert action in {"has-session", "display-message", "kill-session"}
-        return subprocess.run([binary, action, *args, "-t", target],
+        return subprocess.run([binary, *scope, action, *args, "-t", target],
                               cwd=tmp_path, capture_output=True, text=True, timeout=5,
                               **no_window_kwargs())
 
@@ -137,15 +158,26 @@ def test_psmux_and_pane_lifetime_follow_the_server_creator(
 
     # The production inventory covers the host; this test owns only its private registry.
     monkeypatch.setattr(mux_creation, "has_session", fixture_has_session)
+    run_session = mux_creation.run_session
+
+    def scoped_session(
+        argv: list[str], session: str, release: Callable[[], None],
+        *, environment: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        assert session == target
+        return run_session([argv[0], *scope, *argv[1:]], session, release, environment=environment)
+
+    monkeypatch.setattr(mux_creation, "run_session", scoped_session)
     create = ["new-session", "-d", "-s", target, "-c", str(tmp_path), "pwsh.exe",
               "-NoProfile", "-NoLogo", "-File", quoted(pane_launch), "-Manifest", quoted(manifest)]
     if host_side:
         create[4:4] = ["-P", "-F", "#{pane_id}"]
     identity = ["-p", "#{pid}|#{session_id}:#{session_created}|#{pane_id}"]
     assert query("has-session").returncode == 1
-    request = [] if host_side else [binary, *create]
+    request = [] if host_side else [binary, *scope, *create]
     caller_env = dict(os.environ, **{
         "FIXTURE_MUX_REQUEST": json.dumps(request), "FIXTURE_CALLER_READY": str(caller_ready),
+        "FIXTURE_MUX_SCOPE": json.dumps(scope), "FIXTURE_TOOLKIT": str(tools),
     })
     runtime = None
     caller = job = None

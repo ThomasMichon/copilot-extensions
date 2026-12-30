@@ -50,10 +50,17 @@ def _submit(argv: list[str], session: str) -> subprocess.CompletedProcess[str] |
             raise RuntimeError("The selected Manager changed before mux creation")
         if not mux_status_link._ensure_selected_manager(manifest, root)["applied"]:
             raise RuntimeError("The selected Manager is not ready for host-side mux creation")
+    endpoint = mux_status_link.active_loopback_endpoint(root)
+    if endpoint is None:
+        raise RuntimeError("No active Manager route for host-side mux creation")
+    health = mux_status_link.request_at_endpoint(
+        endpoint, "mux-cutover-health-v1", uuid4().hex, {}, request_deadline_s=3.0,
+    )
+    if health.get("active") is not True or health.get("windows_worktree_mux_create") != worktree_mux_request.KIND:
+        raise RuntimeError("The active Manager does not support host-side mux creation")
     try:
-        result = mux_status_link._push_via_daemon(
-            worktree_mux_request.KIND, uuid4().hex, payload, root=root, request_deadline_s=35.0,
-            require_active_loopback=True,
+        result = mux_status_link.request_at_endpoint(
+            endpoint, worktree_mux_request.KIND, uuid4().hex, payload, request_deadline_s=35.0,
         )
     except (OSError, RuntimeError) as exc:
         raise mux_creation.CreationUncertain("No confirmed host-side mux creation result") from exc
