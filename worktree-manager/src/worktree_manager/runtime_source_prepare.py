@@ -701,8 +701,8 @@ def _application_provider_command(
         raise ValueError("Application producer requires an ordinary recovery tool dependency directory")
     return [
         python, "-I", "-S", "-B", "-X", "utf8", "-c",
-        "import runpy,sys;sys.path.append(sys.argv[1]);"
-        "sys.argv=sys.argv[2:];runpy.run_path(sys.argv[0],run_name='__main__')",
+        "import runpy,sys;root=sys.argv[1];sys.path.append(root);sys.argv=sys.argv[2:];"
+        "runpy.run_path(sys.argv[0],run_name='__main__',init_globals={'_recovery_tool_dependencies':root})",
         native(tool_dependencies), script,
     ]
 

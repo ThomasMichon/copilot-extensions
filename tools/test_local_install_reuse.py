@@ -52,6 +52,48 @@ def test_profile_worker_starts_in_preparer_runtime_not_build_only_environment(
     assert len(calls) == 1 and calls[0][0] == sys.executable
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+def test_recovery_profile_worker_uses_admitted_tools_without_site_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reuse: bool,
+) -> None:
+    import build_toolchain_lock as locks
+    import packaging
+    from packaging.markers import default_environment
+
+    tools = tmp_path / "tool-dependencies"
+    tools.mkdir()
+    assert packaging.__file__ is not None
+    shutil.copytree(Path(packaging.__file__).parent, tools / "packaging")
+    marker = tmp_path / "site-hook-ran"
+    (tools / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).touch()\n", encoding="utf-8",
+    )
+    output = tmp_path / "prepared"
+    reuse_source = tmp_path / "reused" if reuse else None
+    expected = {"demo": str((reuse_source or output) / "profiles/demo/snapshot")}
+
+    def start_worker(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        assert argv[1:4] == ["-I", "-S", "-B"]
+        assert str(tools) in argv
+        started = subprocess.run(
+            [*argv[:argv.index("--install-source")], "--help"], env=options["env"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        assert started.returncode == 0, started.stderr
+        assert "--application-components" in started.stdout
+        assert ("--reuse-applications" in argv) == reuse
+        return subprocess.CompletedProcess(argv, 0, json.dumps(expected), "")
+
+    monkeypatch.setattr(locks, "_query_marker_environment", lambda *a, **k: default_environment())
+    monkeypatch.setattr(preparation_process, "run", start_worker)
+    assert local._prepare_profiles(
+        tmp_path, {}, output, ("demo",), {}, cast(Any, SimpleNamespace(record={})),
+        uv="unused", deadline=time.monotonic() + 30, tool_dependencies=tools,
+        reuse_source=reuse_source,
+    ) == expected
+    assert not marker.exists()
+
+
 @pytest.fixture
 def application_portfolio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     import build_toolchain_lock as locks

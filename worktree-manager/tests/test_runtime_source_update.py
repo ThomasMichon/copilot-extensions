@@ -305,6 +305,7 @@ def test_recovery_application_producer_imports_only_admitted_tools(
         "# --main-head prepare_released_snapshots\n"
         "import sys, json\nfrom pathlib import Path\nfrom recovery_probe import VALUE\n"
         "assert VALUE == 42 and sys.flags.isolated and sys.flags.no_site\n"
+        "assert Path(_recovery_tool_dependencies).name == 'tool-dependencies'\n"
         "assert 'sitecustomize' not in sys.modules\n"
         "assert Path(sys.argv[0]).resolve() == Path(__file__).resolve()\n"
         "output = Path(sys.argv[sys.argv.index('--output') + 1])\n"
