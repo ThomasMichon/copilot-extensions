@@ -90,8 +90,12 @@ def _slot_has_python(slot: Path, runtime: Any) -> bool:
     for rel in subpaths:
         for base in (slot / ".venv", slot):
             candidate = base / rel
-            if _is_ordinary_regular_file(candidate):
-                return True
+            try:
+                # POSIX venv interpreters are commonly symlinks to the base Python binary.
+                if candidate.is_file():
+                    return True
+            except OSError:
+                continue
     return False
 
 
@@ -247,11 +251,23 @@ def _prune_retired_version_slots(
         _drain_detached_dir(app_root, pruning_dir, state, allow_posix_venv_links=True)
         if state.exhausted():
             return
+        shared_fp_paths = (
+            versions_dir,
+            app_root / "current-version",
+            app_root / "last-known-good",
+            app_root / "current",
+            app_root / "runtime-references.json",
+            app_root / "dev-claim.json",
+            app_root / "running-version.json",
+            app_root / ".reference-transaction-leases",
+        )
+        initial_shared_fp = _stat_fingerprint(shared_fp_paths)
         protected = _protected_app_versions(app_root, runtime, state)
-        if protected is None:
+        if protected is None or initial_shared_fp is None:
             if not state.budget_exhausted:
                 state.skip(versions_dir, "unverifiable-selectors")
             return
+        cached_shared_fp = initial_shared_fp
         norm_version: Callable[[str], str] = getattr(runtime, "_norm_version", lambda v: v)
         candidates: list[tuple[float, str, str]] = []
         try:
@@ -294,17 +310,7 @@ def _prune_retired_version_slots(
             if state.exhausted():
                 return
             candidate = versions_dir / phys_name
-            fp_paths = (
-                candidate,
-                versions_dir,
-                app_root / "current-version",
-                app_root / "last-known-good",
-                app_root / "current",
-                app_root / "runtime-references.json",
-                app_root / "dev-claim.json",
-                app_root / "running-version.json",
-                app_root / ".reference-transaction-leases",
-            )
+            fp_paths = (candidate, *shared_fp_paths)
             before_fp = _stat_fingerprint(fp_paths)
             before_launchers = _launcher_fingerprint(app_root, state.home, state)
             if before_fp is None or before_launchers is None:
@@ -316,10 +322,15 @@ def _prune_retired_version_slots(
             pre_latest = _latest_mtime(candidate, state)
             if pre_latest is None or state.now - pre_latest < state.min_age_seconds:
                 continue
-            pre_protected = _protected_app_versions(app_root, runtime, state)
-            if pre_protected is None or _is_protected_slot(
-                phys_name, logical_name, pre_protected, norm_version,
-            ):
+            # Only recompute the protected set when selectors/versions/metadata changed.
+            current_shared_fp = before_fp[1:]
+            if current_shared_fp != cached_shared_fp:
+                refreshed = _protected_app_versions(app_root, runtime, state)
+                if refreshed is None:
+                    continue
+                protected = refreshed
+                cached_shared_fp = current_shared_fp
+            if _is_protected_slot(phys_name, logical_name, protected, norm_version):
                 continue
             needles = (
                 (f"versions/{phys_name}", f"versions\\{phys_name}")
