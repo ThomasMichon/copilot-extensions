@@ -158,6 +158,10 @@ def test_runtime_component_origin_requires_the_canonical_receiver(file: str, ext
     "from os import path as native_paths\nnamespace = native_paths.__dict__",
     "native_paths = os.path.__getattribute__('__dict__')",
     "from os.path import __dict__ as namespace\nalias = namespace",
+    "setattr(Path, 'with_name', replacement)",
+    "path_class = Path\npath_class.with_name = replacement",
+    "from pathlib import Path as PathType\npath_class = PathType",
+    "import pathlib\npath_class = pathlib.Path",
 ])
 def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"

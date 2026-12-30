@@ -226,6 +226,41 @@ def indirect_component_reference(node: ast.AST, region: set[ast.AST]) -> bool:
 _PATH_NAMESPACES = {"os", "os.path", "sys", "stat", "pathlib"}
 
 
+def _path_type_use(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST], path: str) -> bool:
+    parent = parents.get(node)
+    if isinstance(parent, ast.Call) and parent.func is node:
+        return True
+    if isinstance(parent, ast.Attribute) and parent.attr in {"cwd", "home"}:
+        call = parents.get(parent)
+        return isinstance(call, ast.Call) and call.func is parent
+    if isinstance(parent, ast.keyword):
+        call = parents.get(parent)
+        if not isinstance(call, ast.Call):
+            return False
+        if parent.arg == "type" and isinstance(call.func, ast.Attribute):
+            return call.func.attr == "add_argument"
+        return (
+            path == RUNTIME + "versioned_runtime_fingerprint.py" and parent.arg == "path_type"
+            and isinstance(call.func, ast.Name) and call.func.id == "_fingerprint_entries"
+        )
+    child: ast.AST = node
+    while isinstance(parent, (ast.Tuple, ast.List, ast.Subscript, ast.BinOp)):
+        child, parent = parent, parents.get(parent)
+    if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name):
+        index = {"cast": 0, "isinstance": 1, "issubclass": 1}.get(parent.func.id)
+        return index is not None and len(parent.args) > index and parent.args[index] is child
+    if isinstance(parent, (ast.arg, ast.AnnAssign)):
+        return parent.annotation is child
+    if (
+        path == RUNTIME + "versioned_runtime_publication.py" and isinstance(parent, ast.Assign)
+        and parent.value is child and isinstance(child, ast.Subscript)
+        and isinstance(child.value, ast.Name) and child.value.id == "dict" and len(parent.targets) == 1
+        and isinstance(target := parent.targets[0], ast.Name)
+    ):
+        return target.id in {"_RecoveryEntries", "_PublicationProofs"}
+    return isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is child
+
+
 def native_namespace_allowed(
     node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST],
     origins: dict[str, str], imports: dict[str, set[str]], path: str,
@@ -237,14 +272,17 @@ def native_namespace_allowed(
         root = root.value
     if not isinstance(root, ast.Name):
         return True
-    targets = {".".join((base, *reversed(members))) for base in (
-        {origins.get(root.id, ""), *imports.get(root.id, ())}
-    )}
+    bases = {origins.get(root.id, ""), *imports.get(root.id, ())}
+    if root.id == "Path" and path.startswith(CONTEXT + "_installation_context_"):
+        bases.add("pathlib.Path")
+    targets = {".".join((base, *reversed(members))) for base in bases}
     owned = {target for target in targets if target.partition(".")[0] in _PATH_NAMESPACES}
     if any(member.startswith("__") for target in owned for member in target.split(".")[1:]):
         return False
     if not isinstance(node.ctx, ast.Load):
         return isinstance(node, ast.Name) or not owned
+    if "pathlib.Path" in targets:
+        return _path_type_use(node, parents, path)
     if not targets & _PATH_NAMESPACES:
         return True
     parent = parents.get(node)
