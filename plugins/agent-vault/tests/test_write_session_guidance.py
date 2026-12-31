@@ -157,6 +157,8 @@ def test_vault_engagement_protocol_documented() -> None:
         "agent-vault cache-status --json",
         "agent-vault cache-verify",
         "in-memory unlocked RAM cache only",
+        "when `owner` is `selected-service`, use the configured service/consumer route",
+        "declaring the entry in `cache_entries` or `cache_manifests`",
         "Prepare ONE consolidated Vault Docket",
         "Send ONE operator-reachable notification packet",
     ):

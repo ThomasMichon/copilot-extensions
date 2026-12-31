@@ -226,24 +226,30 @@ asking for an unlock:
    ancestor selecting the wrong named vault also masquerades as a locked-vault
    cache miss.
 2. **Use any already-cached or non-Vault authorized route.**
-   If `cache-verify` shows the entry is readable in the persistent cache, use
-   the cached route (`--cache-only` or the configured consumer) with no unlock.
-   If `which --json` resolved the wrong vault, fix the repo/caller context
-   instead of asking for an unlock.
+   If `cache-verify` shows the entry is readable, match the read route to the
+   cache owner reported by `cache-status --json`: when `owner` is
+   `selected-service`, use the configured service/consumer route (do not pass
+   `--cache-only`, which reads only the caller-local cache and never contacts
+   the service); reserve `--cache-only` for caller-local caches. If
+   `which --json` resolved the wrong vault, fix the repo/caller context instead
+   of asking for an unlock.
 3. **Exhaust unblocked work and architectural/caching decisions first.**
    Finish all code, tests, docs, and local commits that do not need an unlock.
-   Evaluate whether an architectural fix removes the recurring lock dependency
-   (adding a repo-local `.agent-vault.json`, adding the entry to the persistent
-   cache target list via `cache-populate`, using an approved `agent-vault curl`
-   binding, or moving the consumer to vendor OAuth / GCM / a central relay).
+   Evaluate whether an architectural fix removes the recurring lock dependency:
+   adding a repo-local `.agent-vault.json`, declaring the entry in
+   `cache_entries` or `cache_manifests` (so future unlock-triggered and
+   no-argument warming keeps it warm) and separately warming it with
+   `cache-populate`, using an approved `agent-vault curl` binding, or moving
+   the consumer to vendor OAuth / GCM / a central relay.
 4. **Prepare ONE consolidated Vault Docket.**
    Never ask the operator to unlock for one entry only to hit another missing
    or uncached entry immediately after. Batch every pending Vault need into one
    concise docket naming, per item: (a) **consumer and purpose** (plus why
    persistent cache or non-Vault auth cannot serve it), (b) **action class**
-   (`one-time read`, `provision new entry`, `cache-populate` for future locked
-   runs, or `architectural migration`), and (c) **exact copy-paste operator
-   commands** for a single unlock window.
+   (`one-time read`, `provision new entry`, `declare in cache_entries /
+   cache_manifests + cache-populate` for future locked runs, or `architectural
+   migration`), and (c) **exact copy-paste operator commands** for a single
+   unlock window.
 5. **Send ONE operator-reachable notification packet, then park or switch work.**
    Deliver the complete Vault Docket once through a channel the operator will
    actually see (an active front-door session or configured broker/push
