@@ -415,15 +415,23 @@ def _populate_released_inputs(
 def prepare_snapshot(checkout: Path, commit: str, repository: str, output: Path, uv: Path, deadline: float,
                      *, component: str, extras: tuple[str, ...] = (),
                      runner: discovery.ReleaseRunner | None = None) -> Path:
+    import inspect
     inputs, _record = _populate_released_inputs(
         checkout, commit, repository, output, deadline,
         components=(component,), main_head=None, runner=runner,
     )
     _emit_progress(f"{component}: resolving native dependencies")
-    result = profiles.prepare_registry_lock(
-        inputs, output / "profile", uv=str(uv), deadline=deadline,
-        prepare_profile=True, component=component, extras=extras,
-    )
+    if "move_closed_source" in inspect.signature(profiles.prepare_registry_lock).parameters:
+        result = profiles.prepare_registry_lock(
+            inputs, output / "profile", uv=str(uv), deadline=deadline,
+            prepare_profile=True, component=component, extras=extras,
+            move_closed_source=True,
+        )
+    else:
+        result = profiles.prepare_registry_lock(
+            inputs, output / "profile", uv=str(uv), deadline=deadline,
+            prepare_profile=True, component=component, extras=extras,
+        )
     return Path(result["snapshot"])
 
 
@@ -438,6 +446,7 @@ def prepare_released_snapshots(
     runner: discovery.ReleaseRunner | None = None,
 ) -> dict[str, Path]:
     """Prepare 1..N component snapshots from CI-published attested release wheels."""
+    import inspect
     inputs, record = _populate_released_inputs(
         checkout, commit, repository, output, deadline,
         components=components, main_head=main_head, runner=runner,
@@ -445,11 +454,18 @@ def prepare_released_snapshots(
     selected_extras = {c: list(v) for c, v in (extras or {}).items() if v}
     digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
     _emit_progress(f"resolving native dependencies ({len(components)} component(s))")
-    snapshots = profiles.prepare_applications(
-        inputs, output / "profiles", list(components),
-        extras=selected_extras, uv=str(uv), deadline=deadline,
-        source_record_sha256=digest,
-    )
+    if "move_closed_source" in inspect.signature(profiles.prepare_applications).parameters:
+        snapshots = profiles.prepare_applications(
+            inputs, output / "profiles", list(components),
+            extras=selected_extras, uv=str(uv), deadline=deadline,
+            source_record_sha256=digest, move_closed_source=True,
+        )
+    else:
+        snapshots = profiles.prepare_applications(
+            inputs, output / "profiles", list(components),
+            extras=selected_extras, uv=str(uv), deadline=deadline,
+            source_record_sha256=digest,
+        )
     return {name: Path(path) for name, path in snapshots.items()}
 
 

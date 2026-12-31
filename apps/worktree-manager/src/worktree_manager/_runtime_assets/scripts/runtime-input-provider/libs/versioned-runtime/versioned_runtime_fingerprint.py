@@ -42,6 +42,7 @@ def fingerprint_entries(
     io_path: Callable[[Path], Path] = lambda path: path,
     reported_path: Callable[[Path], Path] = lambda path: path,
     _os_module: ModuleType = os,
+    parallel_reads: bool = False,
 ) -> str:
     """Hash validated entries with the unchanged ordered, length-framed format."""
     import hashlib
@@ -52,7 +53,7 @@ def fingerprint_entries(
 
     labels = {entry: label(entry) for entry in entries}
     ordered = sorted(entries, key=labels.__getitem__)
-    parallel = on_file is None and len(ordered) > 1
+    parallel = (on_file is None or parallel_reads) and len(ordered) > 1
     digest = hashlib.sha256()
     with ThreadPoolExecutor(max_workers=4) if parallel else nullcontext() as readers:
         def submit(entry: Path) -> Future[bytes] | None:
@@ -112,6 +113,7 @@ def fingerprint_source(
     file_hashes: MutableMapping[Path, str] | None = None,
     on_file: Callable[[Path, bytes], None] | None = None,
     _os_module: ModuleType = os,
+    parallel_reads: bool = False,
 ) -> str:
     """Return a stable sha256 fingerprint over a frozen set of source paths.
 
@@ -278,20 +280,17 @@ def fingerprint_source(
     # reached via two overlapping roots is always discovered at the exact
     # same path both times (`root_path` is already resolved up front), so
     # the dict naturally collapses it to one entry.
+    def _unsupported(path: Path, *, declared: bool = False) -> ValueError:
+        loc = f"declared root {path}" if declared else str(path)
+        return ValueError(
+            f"fingerprint_source: unsupported filesystem object type at {loc} "
+            f"(not a regular file, directory, or symlink)"
+        )
+
     entries: dict[Path, str] = {}
     for root_path in roots:
         mode = root_modes[root_path]
         if stat.S_ISLNK(mode):
-            # Unlike a NESTED symlink discovered mid-walk (hashed as its
-            # own identity -- see docstring), a DECLARED ROOT that is
-            # itself a symlink is rejected outright, never silently
-            # reduced to link-target text: a root is the caller's own
-            # attributable content declaration, so quietly fingerprinting
-            # only "where this points" -- while never hashing what is
-            # actually read through that path -- would recreate exactly
-            # the content-drift blind spot this function exists to close
-            # (#5472). The caller must declare the real resolved path (or
-            # the symlink's target) instead.
             raise ValueError(
                 f"fingerprint_source: declared root is a symlink, not a "
                 f"resolved content path: {root_path} -> "
@@ -299,64 +298,30 @@ def fingerprint_source(
                 f"path so its actual content is covered"
             )
         elif stat.S_ISDIR(mode):
-            # os.walk with onerror=_raise (NOT Path.rglob/is_file, which
-            # silently swallow scandir/stat PermissionError on the
-            # supported Python versions) so an unreadable subdirectory
-            # fails closed instead of being quietly omitted from the
-            # fingerprint. followlinks=False is explicit: a symlinked
-            # directory is never descended into (see docstring).
+            # os.walk with onerror=_raise and followlinks=False fails closed on
+            # unreadable dirs without descending into symlinked directories.
             for dirpath, dirnames, filenames in _os.walk(
                 _native_path(root_path), onerror=_raise, followlinks=False
             ):
                 dirpath = _normalize_windows_extended_path(dirpath)
-                for dname in dirnames:
-                    candidate = Path(dirpath) / dname
-                    cmode = _lstat_mode(candidate, "nested directory entry")
-                    if stat.S_ISLNK(cmode):
-                        _require_target_within_declared_roots(candidate)
-                        entries[candidate] = "symlink"
-                    elif not stat.S_ISDIR(cmode):
-                        # os.walk placed this name in dirnames, but an
-                        # explicit lstat here disagrees it is a plain
-                        # directory (e.g. a device/FIFO/socket, or a
-                        # TOCTOU race) -- fail closed rather than
-                        # silently traverse or skip it.
-                        raise ValueError(
-                            f"fingerprint_source: unsupported filesystem "
-                            f"object type at {candidate} (not a regular "
-                            f"file, directory, or symlink)"
-                        )
-                for name in filenames:
-                    candidate = Path(dirpath) / name
-                    cmode = _lstat_mode(candidate, "nested file entry")
-                    if stat.S_ISLNK(cmode):
-                        _require_target_within_declared_roots(candidate)
-                        entries[candidate] = "symlink"
-                    elif stat.S_ISREG(cmode):
-                        entries[candidate] = "file"
-                    else:
-                        # A FIFO/device/socket/etc. discovered mid-walk
-                        # must never be silently omitted from the
-                        # fingerprint (a FIFO could also block indefinitely
-                        # if ever read) -- only a regular file, directory,
-                        # or symlink is a supported attributable input.
-                        raise ValueError(
-                            f"fingerprint_source: unsupported filesystem "
-                            f"object type at {candidate} (not a regular "
-                            f"file, directory, or symlink)"
-                        )
+                for is_dir, names in ((True, dirnames), (False, filenames)):
+                    ctx = "nested directory entry" if is_dir else "nested file entry"
+                    for name in names:
+                        candidate = Path(dirpath) / name
+                        cmode = _lstat_mode(candidate, ctx)
+                        if stat.S_ISLNK(cmode):
+                            _require_target_within_declared_roots(candidate)
+                            entries[candidate] = "symlink"
+                        elif is_dir and stat.S_ISDIR(cmode):
+                            continue
+                        elif not is_dir and stat.S_ISREG(cmode):
+                            entries[candidate] = "file"
+                        else:
+                            raise _unsupported(candidate)
         elif stat.S_ISREG(mode):
             entries[root_path] = "file"
         else:
-            # A declared root that is a FIFO/device/socket/etc. is not a
-            # supported attributable input -- fail closed instead of
-            # silently reading it as an ordinary file (a FIFO could block
-            # indefinitely).
-            raise ValueError(
-                f"fingerprint_source: unsupported filesystem object type "
-                f"at declared root {root_path} (not a regular file, "
-                f"directory, or symlink)"
-            )
+            raise _unsupported(root_path, declared=True)
 
     def _reported_path(entry: Path) -> Path:
         if entry in reported_roots:
@@ -384,4 +349,5 @@ def fingerprint_source(
         normalize_link=_normalize_windows_extended_path if os.name == "nt" else str,
         path_type=Path, io_path=_native_path, reported_path=_reported_path,
         file_hashes=file_hashes, on_file=on_file, on_progress=on_progress,
+        **({"parallel_reads": True} if parallel_reads else {}),
     )

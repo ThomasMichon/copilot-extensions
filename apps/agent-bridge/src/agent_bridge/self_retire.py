@@ -30,7 +30,8 @@ _IsListening = Callable[[str, int], bool]
 _ForwardIsLive = Callable[["dict[str, Any]"], bool]
 
 __all__ = [
-    "_is_listening", "initial_self_retire_status", "is_replaced_by_forward",
+    "_is_listening", "cutover_transition_owns_retirement",
+    "initial_self_retire_status", "is_replaced_by_forward",
     "is_superseded", "retire_check",
     "slot_descriptor",
 ]
@@ -61,6 +62,27 @@ def is_superseded(
     ))
 
 
+def cutover_transition_owns_retirement(config_dir: Any) -> str | None:
+    """Return a deferral reason while a rollback-capable cutover owns the route."""
+    from pathlib import Path
+    from zdd import breadcrumb, cutover_lock
+
+    root = Path(config_dir)
+    if breadcrumb.breadcrumb_path(root).exists():
+        return "Cutover breadcrumb present; deferring self-retire until cutover settles"
+    if cutover_lock.lock_path(root).exists():
+        probe = cutover_lock.CutoverLock(root)
+        try:
+            probe.acquire(timeout=0.0)
+        except cutover_lock.CutoverLockedError:
+            return "Cutover lock held; deferring self-retire until cutover settles"
+        except OSError:
+            return "Cutover lock unreadable; deferring self-retire"
+        else:
+            probe.release()
+    return None
+
+
 def retire_check(
     config_dir: Any, my_pid: int, my_generation: int, count_active: Callable[[], int],
 ) -> tuple[bool, bool, str]:
@@ -69,11 +91,16 @@ def retire_check(
     A route an explicit live forward replaced retires at once: the daemon's
     only registrations are the ones it took from the host, so waiting for them
     to go idle would never end. A newer generation waits for idle
-    (``count_active()`` -- only called when superseded -- reaching 0)."""
+    (``count_active()`` -- only called when superseded -- reaching 0), and
+    defers while a rollback-capable cutover (breadcrumb or held cutover lock)
+    still owns the transition."""
     if is_replaced_by_forward(config_dir):
         return True, True, "Route replaced by a live forward (not waiting for idle registrations)"
     if not is_superseded(config_dir, my_pid, my_generation):
         return False, False, ""
+    defer_reason = cutover_transition_owns_retirement(config_dir)
+    if defer_reason is not None:
+        return True, False, defer_reason
     return True, count_active() == 0, "Superseded by a live newer generation and idle"
 
 

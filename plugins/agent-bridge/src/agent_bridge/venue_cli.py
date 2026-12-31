@@ -183,6 +183,8 @@ def _cmd_deploy(
     args: argparse.Namespace, *, conditional: ConditionalCutover | None = None,
     routing_dir: Path | None = None,
     serving: ServingRuntime | None = None,
+    held_lock: Any | None = None,
+    auto_adopt_request: dict[str, Any] | None = None,
 ) -> None:
     from zdd import breadcrumb, routing
     from zdd.cutover import CutoverOrchestrator, CutoverResult
@@ -192,6 +194,20 @@ def _cmd_deploy(
     from .client import BridgeClient
     from .config import config_dir, load_config, load_or_create_auth_token
     from .routing_state import active_route_is_forward
+
+    if getattr(args, "auto_adopt_request", None) and (
+        not getattr(args, "reconcile_serving", False)
+        or getattr(args, "probe_serving", False)
+        or getattr(args, "probe_native_owner", False)
+        or getattr(args, "probe_adoption", False)
+        or getattr(args, "require_live_predecessor", False)
+        or getattr(args, "force", False)
+        or getattr(args, "recover", False)
+        or conditional is not None
+    ):
+        raise ValueError(
+            "auto-adopt request requires --reconcile-serving without conflicting flags"
+        )
 
     if getattr(args, "probe_native_owner", False) and (
         not getattr(args, "probe_serving", False)
@@ -312,7 +328,26 @@ def _cmd_deploy(
 
     def spawn_passive(port: int) -> Any:
         nonlocal candidate
-        cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
+        if auto_adopt_request is not None:
+            cmd = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-X",
+                "utf8",
+                str(auto_adopt_request["expected_runtime_launcher"]),
+                "--runtime-identity",
+                str(auto_adopt_request["expected_runtime_identity"]),
+                "-m",
+                "agent_bridge",
+                "start",
+                "--port",
+                str(port),
+                "--passive",
+            ]
+        else:
+            cmd = [sys.executable, "-m", "agent_bridge", "start", "--port", str(port), "--passive"]
         if serving is not None:
             from .serving_candidate import ServingCandidate
 
@@ -448,6 +483,17 @@ def _cmd_deploy(
             candidate.verify_health(core._service_health_on_port(candidate.port, host=host))
         except Exception as exc:
             return f"successor identity changed before publication ({type(exc).__name__})"
+        if auto_adopt_request is not None:
+            from .auto_adopt_gates import check_auto_adopt_selection_fast
+            from .install_paths import install_dir
+
+            # Bounded O(1) selector recheck under routing lock; full slot/receipt
+            # verification already ran under the outer publication lease.
+            fast_err = check_auto_adopt_selection_fast(
+                install_dir().resolve(), str(auto_adopt_request["target_version"]),
+            )
+            if fast_err is not None:
+                return f"auto-adopt forward admission refused ({fast_err})"
         return None
 
     def verify_predecessor_for_rollback() -> None:
@@ -480,6 +526,49 @@ def _cmd_deploy(
             ordinary_predecessor = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if ordinary_predecessor is None and isinstance(table.get("previous"), dict):
                 unconfirmed_previous = table["previous"]
+        routing_adapter: Any = routing
+        if auto_adopt_request is not None:
+            from .auto_adopt_gates import revalidate_auto_adopt_request
+            from .install_paths import install_dir
+            from .source_start import _publication_lease_for
+
+            inst_root = install_dir().resolve()
+            cfg_root = Path(config_dir()).resolve()
+            req_snapshot = auto_adopt_request
+
+            class _LeasedRoutingProxy:
+                """Hold installer publication lease outside routing lock on forward publish only."""
+
+                _wrapped = routing
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(routing, name)
+
+                def publish_active_with_previous_guarded(
+                    self, *p_args: Any, **p_kwargs: Any,
+                ) -> Any:
+                    if not successor_published:
+                        with _publication_lease_for(inst_root):
+                            ok_valid, defer_reason = revalidate_auto_adopt_request(
+                                req_snapshot,
+                                running_version=__version__,
+                                install_root=inst_root,
+                                config_root=cfg_root,
+                                check_breadcrumb=False,
+                            )
+                            if not ok_valid:
+                                raise routing.ActivePublicationRefused(
+                                    f"auto-adopt forward admission refused ({defer_reason})"
+                                )
+                            return routing.publish_active_with_previous_guarded(
+                                *p_args, **p_kwargs,
+                            )
+                    return routing.publish_active_with_previous_guarded(
+                        *p_args, **p_kwargs,
+                    )
+
+            routing_adapter = _LeasedRoutingProxy()
+
         orch = CutoverOrchestrator(
             config_dir(),
             bind=cfg.bind,
@@ -488,6 +577,7 @@ def _cmd_deploy(
             health_check=health_check,
             make_client=make_client,
             pick_free_port=pick_free_port,
+            routing_mod=routing_adapter,
             refuse_old=refuse_serving if serving is not None else refuse_ordinary,
             expected_old=predecessor if serving is not None else ordinary_predecessor,
             on_published=(
@@ -522,7 +612,7 @@ def _cmd_deploy(
                 finally:
                     lock.release()
         else:
-            res = run_cutover()
+            res = run_cutover(held_lock)
     finally:
         if candidate is not None:
             candidate.close(completed=res is not None and res.ok)
@@ -629,6 +719,35 @@ def _cmd_deploy(
             res.ok = False
             res.error = str(exc)
 
+    if auto_adopt_request is not None:
+        from datetime import datetime, timezone
+
+        from .auto_adopt import sanitize_auto_adopt_reason, write_auto_adopt_outcome
+
+        final_active = routing.read_active_endpoint(config_dir(), verify_listener=False)
+        safe_reason = (
+            None
+            if res.ok
+            else sanitize_auto_adopt_reason(res.error, rolled_back=bool(res.rolled_back))
+        )
+        write_auto_adopt_outcome(
+            Path(auto_adopt_request["config_root"]),
+            {
+                "schema_version": 1,
+                "attempt_id": auto_adopt_request["attempt_id"],
+                "target_version": auto_adopt_request["target_version"],
+                "incumbent_pid": auto_adopt_request["incumbent_pid"],
+                "successor_pid": final_active.pid if res.ok and final_active is not None else None,
+                "successor_generation": (
+                    final_active.generation if res.ok and final_active is not None else None
+                ),
+                "outcome": "succeeded" if res.ok else ("rolled_back" if res.rolled_back else "failed"),
+                "rolled_back": bool(res.rolled_back),
+                "reason": safe_reason,
+                "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+
     if args.json:
         core._json_out(res.to_dict())
     else:
@@ -697,6 +816,10 @@ def add_deploy_cutover_flags(
         parser.add_argument(
             "--probe-adoption", action="store_true",
             help="Report relaunch selection, live serving, and adoption state as distinct read-only evidence.",
+        )
+        parser.add_argument(
+            "--auto-adopt-request", default=None, metavar="PATH",
+            help=argparse.SUPPRESS,
         )
     # `default=argparse.SUPPRESS`, not `False`: the top-level `--json` flag
     # (`build_parser()`) already sets `args.json` in the shared Namespace

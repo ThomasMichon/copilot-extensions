@@ -85,6 +85,21 @@ def bridge_daemon_argv(arguments: list[str]) -> bool:
     if (
         index < len(arguments)
         and _absolute(arguments[index])
+        and _basename(arguments[index]) == "runtime_launcher.py"
+    ):
+        rest = arguments[index + 1:]
+        if rest[:1] == ["--gui-runtime"]:
+            rest = rest[1:]
+        if (
+            rest[:1] == ["--runtime-identity"]
+            and len(rest) >= 2
+            and re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", rest[1])
+        ):
+            rest = rest[2:]
+        return rest[:2] == ["-m", "agent_bridge"] and _starts_daemon(rest[2:])
+    if (
+        index < len(arguments)
+        and _absolute(arguments[index])
         and _basename(arguments[index]) == "command-errors.pyz"
         and arguments[index + 1:index + 6] == [
             "run", "agent-bridge", "agent-bridge-runtime", "agent_bridge", "--",

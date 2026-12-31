@@ -53,11 +53,17 @@ rungs, so that a slow recovery is not mistaken for a failure. Stop climbing as
 soon as the target consumes input or makes a delta.
 
 A resume or restart that times out after being accepted is not proven to have
-failed, and a failed readback alone does not establish failure. Before
-resuming, retrying or climbing, reconcile the original operation and the
-target's current head through the owner, as in the
-[recovery rules](repair-escalation.md#recovery-rules). Keep an unavailable outcome unresolved
-rather than repeating the operation.
+failed, and a failed readback alone does not establish failure. Capture
+diagnostic evidence (logs, stderr, exit status, process state) before restarting
+or retrying so recovery does not destroy what went wrong the first time. Before
+resuming, retrying or climbing, reconcile any outstanding recovery operation and
+the target's current head through the owner, as in the
+[recovery rules](repair-escalation.md#recovery-rules). Keep an uncertain or
+in-flight recovery operation reconciled rather than blindly repeating it. Once
+failure evidence is preserved, proceed with the supported recovery rung: an
+identity-verified R3 restart or R4 termination acts on a live wedged target,
+while confirming conflicting execution has ended applies before R3 resume or R4
+successor admission.
 
 | Rung | Purpose | Allowed effects |
 |------|---------|-----------------|

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -191,6 +192,9 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
         config_dir(),
         self_retire_status=getattr(request.app.state, "self_retire_status", None),
     )
+    from ..auto_adopt import snapshot_auto_adopt_status
+
+    body["auto_adopt"] = snapshot_auto_adopt_status(request.app.state, Path(config_dir()))
     status_runtime = getattr(request.app.state, "status_runtime", None)
     body["host_status"] = {
         "availability": "unavailable" if (

@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from packaging.version import InvalidVersion, Version
 from zdd import diagnostics, process_exit, routing
@@ -94,7 +94,7 @@ def _previous_has_exited(previous: dict[str, Any] | None) -> bool:
         with process_exit.open_process(
             endpoint.pid, endpoint.process_start_time, allow_exited=True,
         ) as reference:
-            return reference.wait(0)
+            return bool(reference.wait(0))
     except OSError as exc:
         if exc.errno == errno.ESRCH or getattr(exc, "winerror", None) == 87:
             return True
@@ -319,7 +319,190 @@ def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: 
     return BridgeClient(base_url, token, timeout=timeout)
 
 
+def _run_pinned_auto_adopt(args: argparse.Namespace, request_arg: str) -> None:
+    """Execute a service-initiated, selection-and-incumbent-pinned cutover."""
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    import os
+
+    from agent_procutil.daemon_instances import INSTANCE_ENV, admit_daemon_instance
+    from zdd.cutover_lock import CutoverLock, CutoverLockedError
+
+    from . import __version__
+    from .auto_adopt import (
+        is_valid_request_path,
+        read_auto_adopt_request,
+        revalidate_auto_adopt_request,
+        sanitize_auto_adopt_reason,
+        write_auto_adopt_outcome,
+    )
+    from .config import config_dir
+    from .daemon_skew import _compare_versions
+    from .install_paths import install_dir, normalized_path
+    from .venue_cli import _cmd_deploy
+
+    req_path = Path(request_arg)
+    claimed_req_path: Path | None = None
+    attempt_id: str | None = None
+    target_version: str | None = None
+    incumbent_pid: int | None = None
+    cfg_root = Path(config_dir()).resolve()
+    can_write_outcome = False
+
+    def _finish_json(
+        payload: dict[str, Any], *, exit_code: int, outcome: str, reason: str | None = None,
+    ) -> NoReturn:
+        safe_reason = (
+            None
+            if outcome == "succeeded"
+            else sanitize_auto_adopt_reason(
+                reason, rolled_back=bool(payload.get("rolled_back", False)),
+            )
+        )
+        if can_write_outcome:
+            write_auto_adopt_outcome(
+                cfg_root,
+                {
+                    "schema_version": 1,
+                    "attempt_id": attempt_id,
+                    "target_version": target_version,
+                    "incumbent_pid": incumbent_pid,
+                    "outcome": outcome,
+                    "rolled_back": bool(payload.get("rolled_back", False)),
+                    "reason": safe_reason,
+                    "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            )
+        if getattr(args, "json", False):
+            _core()._json_out(payload)
+        else:
+            stream = sys.stdout if exit_code == 0 else sys.stderr
+            tag = "[OK]" if exit_code == 0 else "[FAIL]"
+            print(f"{tag} Auto-adopt reconcile: {safe_reason or outcome}", file=stream)
+        sys.exit(exit_code)
+
+    with ExitStack() as stack:
+        if os.environ.get(INSTANCE_ENV):
+            stack.enter_context(
+                admit_daemon_instance("agent-bridge", source=__file__, purpose="production")
+            )
+        try:
+            if (
+                getattr(args, "force", False)
+                or getattr(args, "recover", False)
+                or getattr(args, "probe_serving", False)
+                or getattr(args, "probe_native_owner", False)
+                or getattr(args, "probe_adoption", False)
+            ):
+                raise ServingReconcileError(
+                    "auto-adopt request is incompatible with force/recover/probe flags"
+                )
+            if not is_valid_request_path(req_path, cfg_root):
+                raise ServingReconcileError("auto-adopt request path is outside config root")
+            req = read_auto_adopt_request(req_path)
+            if normalized_path(Path(req["config_root"])) != normalized_path(cfg_root):
+                raise ServingReconcileError("auto-adopt request config root mismatch")
+            claimed_req_path = req_path
+            can_write_outcome = True
+            attempt_id = str(req["attempt_id"])
+            target_version = str(req["target_version"])
+            incumbent_pid = int(req["incumbent_pid"])
+            inst_root = install_dir().resolve()
+
+            lock = CutoverLock(cfg_root)
+            try:
+                lock.acquire(timeout=5.0)
+            except CutoverLockedError:
+                _finish_json(
+                    {"ok": False, "auto_adopt_deferred": True, "reason": "cutover_lock_held"},
+                    exit_code=1,
+                    outcome="deferred",
+                    reason="cutover_lock_held",
+                )
+            try:
+                ok_valid, defer_reason = revalidate_auto_adopt_request(
+                    req,
+                    running_version=__version__,
+                    install_root=inst_root,
+                    config_root=cfg_root,
+                    check_breadcrumb=True,
+                )
+                if not ok_valid:
+                    _finish_json(
+                        {"ok": False, "auto_adopt_deferred": True, "reason": defer_reason},
+                        exit_code=1,
+                        outcome="deferred",
+                        reason=defer_reason or "revalidation_failed",
+                    )
+                with observe_serving(cfg_root) as serving:
+                    if serving is None:
+                        _finish_json(
+                            {
+                                "ok": False,
+                                "auto_adopt_deferred": True,
+                                "reason": "no_serving_incumbent",
+                            },
+                            exit_code=1,
+                            outcome="deferred",
+                            reason="no_serving_incumbent",
+                        )
+                    if (
+                        serving.process.pid != int(req["incumbent_pid"])
+                        or serving.process.start_time != str(req["incumbent_process_start_time"])
+                        or serving.route.get("generation") != int(req["incumbent_generation"])
+                    ):
+                        _finish_json(
+                            {
+                                "ok": False,
+                                "auto_adopt_deferred": True,
+                                "reason": "incumbent_changed",
+                            },
+                            exit_code=1,
+                            outcome="deferred",
+                            reason="incumbent_changed",
+                        )
+                    relation = _compare_versions(serving.version, target_version)
+                    if relation not in ("older", "different_build"):
+                        _finish_json(
+                            {
+                                "ok": False,
+                                "auto_adopt_deferred": True,
+                                "reason": f"relation_{relation}",
+                            },
+                            exit_code=1,
+                            outcome="deferred",
+                            reason=f"relation_{relation}",
+                        )
+                    _cmd_deploy(
+                        args,
+                        serving=serving,
+                        held_lock=lock,
+                        auto_adopt_request=req,
+                    )
+                    return
+            finally:
+                lock.release()
+        except (ServingReconcileError, ValueError, OSError) as exc:
+            _finish_json(
+                {"ok": False, "error": str(exc)},
+                exit_code=1,
+                outcome="failed",
+                reason=str(exc),
+            )
+        finally:
+            if claimed_req_path is not None:
+                try:
+                    claimed_req_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
 def reconcile_serving(args: argparse.Namespace) -> None:
+    auto_adopt_req = getattr(args, "auto_adopt_request", None)
+    if auto_adopt_req:
+        _run_pinned_auto_adopt(args, str(auto_adopt_req))
+        return
+
     from . import __version__
     from .config import config_dir
     from .venue_cli import _cmd_deploy

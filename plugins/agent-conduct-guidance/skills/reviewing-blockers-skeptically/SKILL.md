@@ -103,8 +103,14 @@ working call rather than by a catalog listing or memory:
   not just restate the error. Rerunning the same failing command unchanged is
   not a test.
 - Stop testing a route as soon as it hits a hard stop (Step 1).
-- Never replay an uncertain write, retry "until green", or loosen a test to
-  make a failure disappear.
+- Capture diagnostic evidence (logs, stderr, exit status, process/custody state)
+  before any restart or retry so recovery does not destroy what went wrong the
+  first time. Once evidence is preserved, an authorized owner may restart an
+  identity-verified live wedged service, use the owner's idempotency-key
+  recovery after a lost acknowledgement, or run a bounded retry once no
+  conflicting run/recovery is in flight; still never blindly repeat an
+  unverified non-idempotent external write, retry "until green", or loosen a
+  test to make a failure disappear.
 
 Common assumed stops and the cheap check that usually clears or confirms
 them:

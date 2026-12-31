@@ -176,7 +176,13 @@ qualifying or recovering authority; no mandatory schema or sibling is required.
 
 Reuse within current scope across ordinary revisions and bounded retries.
 Explicit pins, single attempts, budgets, expiry, revocation and holds remain
-binding; unknown effects need owner-led reconciliation, not replay. A plan or
+binding; unknown effects need diagnostic evidence capture and owner-led
+reconciliation before any retry -- not blind replay that destroys failure
+evidence or duplicates an unverified non-idempotent write. Once failure evidence
+is preserved, an authorized owner may restart an identity-verified live wedged
+service, use owner-supported idempotency-key recovery, or run a bounded retry
+once no conflicting run/recovery is in flight rather than stopping at a log
+entry. A plan or
 receipt is not permission. Carry references, limits and current changes through
 every checkpoint/handoff, and continue independent authorized work rather than
 asking another generic continue-or-pause question. Prepare a pending decision
