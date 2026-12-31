@@ -117,7 +117,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
 ) -> None:
     from agent_bridge.db import Database
-    from agent_bridge.routing_state import RetirementPublicationRouting, repair_ordinary_deploy_route
+    from agent_bridge.routing_state import RetirementPublicationRouting, repair_retirement_safe_route
 
     monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
     path = tmp_path / "bridge.db"
@@ -134,7 +134,7 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
         db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
         if retained:
             assert db.retain_worktree_for_exact_end("held")
-        observed = repair_ordinary_deploy_route(tmp_path, path)
+        observed = repair_retirement_safe_route(tmp_path, path)
         if not retained:
             assert observed["active"]["pid"] == older.pid
             return
@@ -144,10 +144,57 @@ def test_ordinary_deploy_does_not_promote_older_route_over_crashed_writer_custod
             tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302",
             expected_active=crashed, demote_existing=True,
         )
-        observe.assert_called_once_with(crashed.pid, crashed.process_start_time)
+        assert observe.call_count == 2
+        observe.assert_called_with(crashed.pid, crashed.process_start_time)
         assert prior == crashed
         assert (routing.read_table(tmp_path) or {})["active"] == active.to_dict()
         assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("race", ["steady", "route-changed", "lock-contended"])
+def test_stale_route_repair_probes_before_writer_lock_and_compares_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str,
+) -> None:
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_bridge.db import Database
+    from agent_bridge.routing_state import repair_retirement_safe_route
+
+    path = tmp_path / "bridge.db"
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: str(pid))
+    older = routing.publish_active(tmp_path, bind="127.0.0.1", port=31000, pid=300, process_start_time="300")
+    crashed, _ = routing.publish_active_with_previous(
+        tmp_path, bind="127.0.0.1", port=31001, pid=301, process_start_time="301", demote_existing=True,
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", Mock(return_value=True))
+    monkeypatch.setattr(routing, "_pid_alive", lambda pid: pid == older.pid)
+    probes: list[int] = []
+
+    def listening(_host: str, port: int) -> bool:
+        probes.append(port)
+        with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+        if race == "route-changed" and port == crashed.port:
+            routing.publish_active(tmp_path, bind="127.0.0.1", port=31002, pid=302, process_start_time="302")
+        return port == older.port
+
+    monkeypatch.setattr(routing, "_listening", listening)
+    db = Database(path)
+    try:
+        if race == "lock-contended":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with routing.routing_lock(tmp_path, deadline=time.monotonic() + 1):
+                    result = pool.submit(repair_retirement_safe_route, tmp_path, path).result(timeout=1)
+                    with contextlib.closing(sqlite3.connect(path, timeout=0, isolation_level=None)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+            assert result["active"] == crashed.to_dict()
+        else:
+            result = repair_retirement_safe_route(tmp_path, path)
+            assert result["active"]["pid"] == (302 if race == "route-changed" else older.pid)
+        assert probes == [crashed.port, older.port]
     finally:
         db.close()
 

@@ -556,10 +556,10 @@ def _cmd_deploy(
         nonlocal ordinary_predecessor, unconfirmed_previous
         if serving is None:
             import sqlite3
-            from .routing_state import repair_ordinary_deploy_route
+            from .routing_state import repair_retirement_safe_route
 
             try:
-                table = repair_ordinary_deploy_route(Path(config_dir()), Path(cfg.db_path).expanduser())
+                table = repair_retirement_safe_route(Path(config_dir()), Path(cfg.db_path).expanduser())
                 routing._validate_endpoint_rows(table)
             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                 return CutoverResult(ok=False, error=f"routing reconciliation refused ({type(exc).__name__})")

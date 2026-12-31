@@ -270,7 +270,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)
-        await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir())
+        await asyncio.to_thread(lifecycle_hooks.startup_sweep, config_dir(), database=db_path)
         try:
             published_endpoint, previous_endpoint = await asyncio.to_thread(
                 _publish_selected_route, install_dir(), config_dir(), bind=cfg.bind,
