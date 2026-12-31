@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import importlib.util
 import logging
 import os
@@ -94,6 +94,7 @@ async def complete_source_start(
             port=app.state.bound_port,
             pid=os.getpid(),
             version=__version__,
+            source_retirement_db=Path(app.state.config.db_path).expanduser(),
         )
         if not is_subdaemon():
             write_running_version(
@@ -290,8 +291,10 @@ def _publish_selected_route(
     pid: int,
     version: str,
     require_selector: bool = True,
+    source_retirement_db: Path | None = None,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Verify selection and publish ``active.json`` under the root publication lease."""
+    from .db_end_retirement import source_retirement_admission
     from .routing_state import publish_daemon_route_unless_forwarded
 
     with _publication_lease_for(root):
@@ -299,9 +302,14 @@ def _publish_selected_route(
             _check_selection(root, version)
         else:
             _check_ordinary_selection(root, version)
-        return publish_daemon_route_unless_forwarded(
-            cfg_dir, bind=bind, port=port, pid=pid, version=version,
+        custody = (
+            source_retirement_admission(source_retirement_db)
+            if source_retirement_db is not None else nullcontext(False)
         )
+        with custody as held:
+            return publish_daemon_route_unless_forwarded(
+                cfg_dir, bind=bind, port=port, pid=pid, version=version, source_retirement_held=held,
+            )
 
 
 def _selected_endpoint(core: ModuleType, version: str) -> Endpoint | None:

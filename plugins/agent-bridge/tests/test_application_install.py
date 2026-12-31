@@ -30,6 +30,14 @@ def _app(**state: Any) -> FastAPI:
     return app
 
 
+def _source_config(root: Path, *, relay: bool) -> SimpleNamespace:
+    from agent_bridge.db import Database
+
+    path = root / "bridge.db"
+    Database(path).close()
+    return SimpleNamespace(bind="127.0.0.1", enable_credential_relay=relay, db_path=path)
+
+
 @pytest.mark.parametrize("exit_code", [0, 1, 78])
 def test_application_start_uses_installed_callback_and_retains_failure(
     monkeypatch: pytest.MonkeyPatch, exit_code: int,
@@ -664,7 +672,7 @@ async def test_source_adopts_tcp_relay_only_after_fresh_start_or_predecessor_exi
     app = _app(
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
         ready=True, shutting_down=False, bound_port=32001,
-        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=True),
+        config=_source_config(tmp_path, relay=True),
         session_manager=SimpleNamespace(_generation_id="new", reattach_session_hosts=reattach),
         adopt_relay=adopt_relay,
     )
@@ -718,7 +726,7 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     app = _app(
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
         ready=True, shutting_down=False, bound_port=32001,
-        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=False),
+        config=_source_config(tmp_path, relay=False),
         session_manager=SimpleNamespace(_generation_id="new", reattach_session_hosts=reattach),
     )
     published = asyncio.Event()
@@ -728,6 +736,60 @@ async def test_source_retries_host_attachment_after_native_exit_without_stopping
     assert published.is_set() and app.state.cold_recovery_ready
     assert not app.state.uvicorn_server.should_exit
     assert (routing.read_table(tmp_path) or {})["active"]["version"] == GENERATION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proved_exit", [False, True])
+async def test_source_publication_preserves_a_held_predecessor_until_native_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proved_exit: bool,
+) -> None:
+    import time
+    from unittest.mock import AsyncMock
+
+    from agent_bridge import app as app_module, runtime_version, source_start
+    from agent_bridge.db import Database
+    from zdd import process_exit, routing
+
+    monkeypatch.setattr(agent_bridge, "__version__", GENERATION)
+    monkeypatch.setattr(runtime_version, "__version__", GENERATION)
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "current-version").write_text(GENERATION, encoding="utf-8")
+    native_start = diagnostics.process_start_time
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda pid: "101" if pid == 101 else native_start(pid))
+    old = routing.publish_active(
+        tmp_path, bind="127.0.0.1", port=32000, pid=101, version="old", process_start_time="101",
+    )
+    config = _source_config(tmp_path, relay=False)
+    db = Database(config.db_path)
+    try:
+        db.create_session("held", "held", None, str(tmp_path), "local", "idle", time.time())
+        assert db.retain_worktree_for_exact_end("held")
+
+        def proof(pid: int, birth: str) -> bool:
+            assert (pid, birth) == (101, "101")
+            return proved_exit
+
+        monkeypatch.setattr(process_exit, "observe_original_exit", proof)
+        retirement = AsyncMock()
+        monkeypatch.setattr(app_module, "_retire_previous_daemon", retirement)
+        app = _app(
+            uvicorn_server=SimpleNamespace(started=True, should_exit=False),
+            ready=True, shutting_down=False, bound_port=32001, config=config,
+            session_manager=SimpleNamespace(_generation_id="new"),
+        )
+        published = asyncio.Event()
+        await source_start.complete_source_start(app, published, None)
+        assert db.exact_end_worktree_held("held")
+        active = (routing.read_table(tmp_path) or {})["active"]
+        if proved_exit:
+            assert published.is_set() and active["version"] == GENERATION
+            retirement.assert_awaited_once()
+        else:
+            assert not published.is_set() and active == old.to_dict()
+            retirement.assert_not_awaited()
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
@@ -762,7 +824,7 @@ async def test_complete_source_start_serializes_route_publication_with_publicati
     app = _app(
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
         ready=True, shutting_down=False, bound_port=32001,
-        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=False),
+        config=_source_config(tmp_path, relay=False),
         session_manager=SimpleNamespace(_generation_id="new"),
     )
     published = asyncio.Event()

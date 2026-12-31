@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 import sqlite3
 import time
 
 _HOLD_PATH = "$.exact_end_retirement"
+
+
+@contextmanager
+def source_retirement_admission(path: Path) -> Iterator[bool]:
+    """Keep assignment holds from changing during Source publication or a central-only signal."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=.25, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        # A guard and its matching assignment marker commit in the same transaction.
+        has_guard = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='exact_end_legacy_guard'"
+        ).fetchone()
+        guarded = has_guard is not None and conn.execute(
+            "SELECT 1 FROM exact_end_legacy_guard LIMIT 1"
+        ).fetchone() is not None
+        retained = guarded or conn.execute(
+            f"SELECT 1 FROM sessions s WHERE {retirement_held_sql()} LIMIT 1"
+        ).fetchone() is not None
+        yield retained
+    finally:
+        conn.close()
 
 
 def _ensure_rollback_guards(conn: sqlite3.Connection) -> None:

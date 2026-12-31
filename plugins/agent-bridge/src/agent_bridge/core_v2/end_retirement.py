@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .end_observer import ObserverBundle
 
 if TYPE_CHECKING:
+    from .facade import CoreV2SessionFacade
     from .session_view import SessionRegistryStore
 
 _FENCE = "exact_end_transport_fence"
@@ -33,6 +34,33 @@ class UnqualifiedEndFence(ValueError):
 
 def end_stop_scope(session_id: str, *, internal: bool) -> str:
     return f"unkeyed-end:{session_id}" if internal else f"session:{session_id}"
+
+
+async def read_end_stop_witness(
+    facade: CoreV2SessionFacade, sid: str, key: str | None, *, internal: bool,
+) -> tuple[str | None, bool]:
+    from .operations import OperationStatus
+    from .transports import TransportUnavailableError
+
+    if key is None:
+        return None, False
+    coordinator = facade._engine._coordinator
+    scope = end_stop_scope(sid, internal=internal)
+    receipt = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=key)
+    if (
+        receipt is None or receipt.kind != "end-stop"
+        or receipt.status is not OperationStatus.PENDING or receipt.result is None
+    ):
+        return None, False
+    local_teardown = "local_teardown" in receipt.result
+    raw = receipt.result.get("local_teardown" if local_teardown else "attempted")
+    if type(raw) is dict and type(raw.get("launch_id")) is str:
+        return cast(str, raw["launch_id"]), local_teardown
+    if local_teardown and raw is None:
+        return None, True
+    if not local_teardown and "attempted" not in receipt.result and type(receipt.result.get("preparing")) is str:
+        return None, False
+    raise TransportUnavailableError("session-end-target-unconfirmed")
 
 
 def discard_caller_end_metadata(metadata: dict[str, Any]) -> None:

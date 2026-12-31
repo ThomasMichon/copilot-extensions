@@ -9,6 +9,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
@@ -317,6 +318,7 @@ async def retire_previous_daemon(
                 cleanup = await settled_thread_call(
                     retire_predecessor, config_dir(), previous, successor,
                     make_client=make_client,
+                    source_retirement_db=Path(app.state.config.db_path).expanduser(),
                 )
                 app.state.predecessor_cleanup = cleanup
                 if cleanup.get("exit_confirmed") is True:

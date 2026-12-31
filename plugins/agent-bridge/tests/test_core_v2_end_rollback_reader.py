@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
+from agent_bridge_contract_git import clean_git_environment, require_local_object_reads
 from test_core_v2_end_retirement import reopen_facade as _reopen_facade
 from test_core_v2_routes import _FakeTransport
 
@@ -31,23 +32,25 @@ async def test_prior_runtime_cannot_resume_or_reassign_then_current_reconciles(
     git = shutil.which("git")
     if git is None:
         pytest.skip("git is required to read the prior source fixture")
-    location = subprocess.run(  # noqa: S603 - fixed Git arguments
-        [git, "rev-parse", "--show-toplevel"], cwd=Path(__file__).parent,
-        capture_output=True, text=True,
-    )
-    if location.returncode != 0:
-        pytest.skip("the prior source fixture requires the repository checkout")
-    repo = location.stdout.strip()
-    present = subprocess.run(  # noqa: S603 - fixed baseline revision
-        [git, "cat-file", "-e", f"{_PRIOR}^{{commit}}"], cwd=repo, capture_output=True,
-    )
-    if present.returncode != 0:
+    env = clean_git_environment()
+    try:
+        require_local_object_reads()
+        location = subprocess.run(  # noqa: S603 - fixed Git arguments
+            [git, "rev-parse", "--show-toplevel"], cwd=Path(__file__).parent,
+            capture_output=True, text=True, env=env, timeout=5,
+        )
+        if location.returncode != 0:
+            pytest.skip("the prior source fixture requires the repository checkout")
+        archive = subprocess.run(  # noqa: S603 - fixed revision and source subtree
+            [git, "archive", _PRIOR, "plugins/agent-bridge/src"], cwd=location.stdout.strip(),
+            capture_output=True, env=env, timeout=15,
+        )
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        pytest.skip("bounded local-only source extraction is unavailable")
+    if archive.returncode != 0:
         pytest.skip("prior Bridge source is not present in this checkout")
     prior = tmp_path / "prior"
-    archive = subprocess.check_output(  # noqa: S603 - fixed revision and source subtree
-        [git, "archive", _PRIOR, "plugins/agent-bridge/src"], cwd=repo,
-    )
-    with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as files:
         for info in files:
             if not info.isfile():
                 continue

@@ -11,6 +11,7 @@ from pathlib import Path
 import os
 import sys
 import textwrap
+import time
 from types import ModuleType, SimpleNamespace
 from typing import Any, Protocol
 import urllib.request
@@ -103,6 +104,34 @@ def test_unresponsive_predecessor_is_forced_through_native_central_pin(generatio
         "pin", ("wait", 0), ("wait", 5.0),
         ("terminate-central", 5.0), "close",
     ]
+
+
+def test_source_fallback_refuses_retirement_hold_committed_during_native_wait(
+    generations: Generations, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.central_retirement import retire_predecessor
+    from agent_bridge.db import Database
+    from agent_procutil import process_retirement
+
+    root, old, new, client, calls = generations
+    path = root / "bridge.db"
+    db = Database(path)
+    try:
+        db.create_session("held", "held", None, str(root), "local", "idle", time.time())
+
+        def claim_at_wait(_process: Any, timeout: float = 0) -> bool:
+            if timeout:
+                assert db.retain_worktree_for_exact_end("held")
+            return False
+
+        monkeypatch.setattr(process_retirement.PinnedProcess, "exited", claim_at_wait)
+        outcome = retire_predecessor(root, old, new, make_client=client, source_retirement_db=path)
+        assert outcome["exit_confirmed"] is False
+        assert outcome["detail"] == "exact retirement keeps predecessor active"
+        assert ("terminate-central", 5.0) not in calls
+        assert db.exact_end_worktree_held("held")
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize("old_exited", [False, True])
@@ -650,6 +679,7 @@ async def test_selected_start_does_not_wait_forever_for_predecessor(
     app = FastAPI()
     app.state.independent_runtime_start = True
     app.state.auth_token = "fixture-token"
+    app.state.config = SimpleNamespace(db_path=root / "bridge.db")
     await asyncio.wait_for(app_module._retire_previous_daemon(app, old, new), 2)
     assert calls == [
         ("self-retire-wait", 1.0), "bounded-retirement", "recover", "close-reference",
@@ -688,8 +718,12 @@ async def test_selected_start_adopts_relay_before_slow_host_reattach(
         raise TimeoutError("slow remote host must not hold relay adoption")
 
     monkeypatch.setattr(app_module, "_retire_previous_daemon", retired)
+    from agent_bridge.db import Database
+
+    path = root / "bridge.db"
+    Database(path).close()
     state = SimpleNamespace(
-        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=True),
+        config=SimpleNamespace(bind="127.0.0.1", enable_credential_relay=True, db_path=path),
         ready=True, shutting_down=False, bound_port=new.port,
         uvicorn_server=SimpleNamespace(started=True, should_exit=False),
         session_manager=SimpleNamespace(reattach_session_hosts=reattach),

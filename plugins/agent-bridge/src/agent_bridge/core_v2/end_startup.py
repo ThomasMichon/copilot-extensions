@@ -95,8 +95,8 @@ async def reattach_admission(
         )
 
     async def hold_admission() -> None:
-        reserved, interrupted = await run_held(lambda: coordinator._run_store(reserve), "exact-reattach-admission")
         try:
+            reserved, interrupted = await run_held(lambda: coordinator._run_store(reserve), "exact-reattach-admission")
             if not interrupted and reserved and not release.is_set() and loop.time() < deadline:
                 ready.set_result(await coordinator._run_store(still_eligible))
                 await release.wait()
@@ -200,7 +200,7 @@ async def retry_transferred_end(
         payload = op.result if op is not None else None
         if (
             op is None or op.kind != "end-stop" or op.status is not OperationStatus.PENDING
-            or payload is None or "attempted" in payload
+            or payload is None or "attempted" in payload or "local_teardown" in payload
         ):
             return None
         fence = read_fence(facade._registry, sid)
@@ -232,7 +232,7 @@ def _claim_dead_preparation(store: OperationStore, op: OperationRecord) -> str |
     payload = op.result
     if (
         payload is None or type(owner := payload.get("preparing")) is not str
-        or "attempted" in payload
+        or "attempted" in payload or "local_teardown" in payload
     ):
         return None
     birth = capture_stop_preparer()

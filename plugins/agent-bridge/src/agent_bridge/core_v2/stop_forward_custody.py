@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import math
 import os
-import socket
+import plistlib
+import subprocess
 import sys
+import threading
+import time
 from uuid import UUID
 
 import psutil
@@ -14,6 +17,10 @@ from agent_procutil._interactive_groups import SessionCensus
 
 from .local_driver_transport import _probe_proc_start_ticks, _ProcTicksState, _read_local_boot_id
 from .transports import TransportUnavailableError, TunnelHandle, UnixForwardTunnel
+
+_PORTABLE_MACHINE_LOCK = threading.Lock()
+_portable_machine: str | None = None
+_portable_retry_at = 0.0
 
 
 def original_venue_is_pinned(transport: object) -> bool:
@@ -79,31 +86,75 @@ def stop_preparer_boot_changed(evidence: object) -> bool:
         return False
 
 
+def _read_portable_machine_id() -> str:
+    raw: object = None
+    if sys.platform == "win32":
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+            access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+        ) as key:
+            raw, _ = winreg.QueryValueEx(key, "MachineGuid")
+    elif sys.platform == "darwin":
+        result = subprocess.run(
+            ["/usr/sbin/ioreg", "-a", "-d", "1", "-r", "-c", "IOPlatformExpertDevice"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=1.0,
+        )
+        entries = plistlib.loads(result.stdout)
+        raw = entries[0].get("IOPlatformUUID") if (
+            isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict)
+        ) else None
+    else:
+        raise ValueError("No native reattach process domain")
+    if not isinstance(raw, str) or not (value := UUID(raw)).int:
+        raise ValueError("Missing native reattach process domain")
+    return str(value)
+
+
+def _portable_machine_id() -> str:
+    global _portable_machine, _portable_retry_at
+    with _PORTABLE_MACHINE_LOCK:
+        if _portable_machine is None:
+            now = time.monotonic()
+            if now < _portable_retry_at:
+                raise ValueError("Native reattach process domain unavailable")
+            _portable_retry_at = now + 2.0
+            _portable_machine = _read_portable_machine_id()
+        return _portable_machine
+
+
 def capture_reattach_owner(venue_id: str) -> dict[str, object] | None:
     if sys.platform == "linux":
         return capture_stop_preparer()
     if not venue_id.startswith(("ssh:", "container:")):
         return None
-    pid, host = os.getpid(), socket.gethostname()
+    pid = os.getpid()
     try:
+        machine = _portable_machine_id()
         started = psutil.Process(pid).create_time()
-    except (OSError, psutil.Error):
+    except (OSError, psutil.Error, ValueError, subprocess.SubprocessError):
         return None
-    if pid <= 1 or not host or not math.isfinite(started) or started <= 0:
+    if pid <= 1 or not math.isfinite(started) or started <= 0:
         return None
-    return {"platform": sys.platform, "host": host, "pid": pid, "started": started}
+    return {"platform": sys.platform, "machine": machine, "pid": pid, "started": started}
 
 
 def reattach_owner_absent(evidence: object) -> bool:
     if sys.platform == "linux":
         return stop_preparer_absent(evidence)
     if (
-        not isinstance(evidence, dict) or set(evidence) != {"platform", "host", "pid", "started"}
-        or evidence["platform"] != sys.platform or evidence["host"] != socket.gethostname()
-        or not evidence["host"] or type(evidence["pid"]) is not int or evidence["pid"] <= 1
+        not isinstance(evidence, dict) or set(evidence) != {"platform", "machine", "pid", "started"}
+        or evidence["platform"] != sys.platform or type(evidence["machine"]) is not str
+        or type(evidence["pid"]) is not int or evidence["pid"] <= 1
         or type(evidence["started"]) is not float or not math.isfinite(evidence["started"])
         or evidence["started"] <= 0
     ):
+        return False
+    try:
+        if evidence["machine"] != _portable_machine_id():
+            return False
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
     try:
         proc = psutil.Process(evidence["pid"])

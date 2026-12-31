@@ -279,6 +279,7 @@ def publish_daemon_route_unless_forwarded(
     port: int,
     pid: int,
     version: str | None,
+    source_retirement_held: bool = False,
 ) -> tuple[Endpoint, Endpoint | None]:
     """Publish a local daemon route unless active.json is a venue forward.
 
@@ -293,6 +294,18 @@ def publish_daemon_route_unless_forwarded(
     def refuse_forward(active: dict[str, Any] | None) -> str | None:
         if active_route_is_forward(active):
             return "active route is a venue-forwarded host bridge"
+        if source_retirement_held:
+            from zdd import process_exit
+            from .serving_reconcile import ServingReconcileError
+
+            raw = active if active is not None else (routing.read_table(config_dir, strict=True) or {}).get("previous")
+            if raw is not None:
+                previous = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+                if (
+                    previous is None or previous.pid is None or not previous.process_start_time
+                    or not process_exit.observe_original_exit(previous.pid, previous.process_start_time)
+                ):
+                    raise ServingReconcileError("Exact retirement keeps the current Source predecessor active")
         from .source_build import is_source_build_version
 
         if version is not None and is_source_build_version(version):

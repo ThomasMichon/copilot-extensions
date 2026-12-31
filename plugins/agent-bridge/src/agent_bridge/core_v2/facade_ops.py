@@ -570,8 +570,6 @@ class _FacadeOpsMixin:
                 facade._event_log_for(sid).append("turn_recovery_unknown", {
                     "turn_index": int(turn["turn_index"]), "dedup_key": turn.get("dedup_key"),
                 })
-            if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
-                return False
             actor = await asyncio.wait_for(
                 facade._ensure_actor_for_record(record), max(0.0, deadline - _monotonic()),
             )
@@ -623,9 +621,10 @@ class _FacadeOpsMixin:
                     if recovered is None:
                         return False
                     record = recovered
-                if record.state is not SessionState.STOPPED or record.background_recovery_enabled:
-                    eligible_states[sid] = record.state
-                    facade._reattach_pending.add(sid)
+                if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+                    return False
+                eligible_states[sid] = record.state
+                facade._reattach_pending.add(sid)
                 async with reattach_admission(facade, record, timeout=deadline - _monotonic()) as allowed:
                     if not allowed or not await _reattach_admitted(record):
                         return False

@@ -25,8 +25,9 @@ _OWNERSHIP_CHANGED = "central retirement ownership changed"
 _NO_NATIVE_IDENTITY = "central predecessor has no native identity"
 _PREDECESSOR_UNAVAILABLE = "central predecessor identity is unavailable"
 _SUCCESSOR_NOT_READY = "central successor is not ready"
+_EXACT_RETIREMENT_HELD = "exact retirement keeps predecessor active"
 _REFUSALS = frozenset({
-    _OWNERSHIP_CHANGED, _NO_NATIVE_IDENTITY, _PREDECESSOR_UNAVAILABLE, _SUCCESSOR_NOT_READY,
+    _OWNERSHIP_CHANGED, _NO_NATIVE_IDENTITY, _PREDECESSOR_UNAVAILABLE, _SUCCESSOR_NOT_READY, _EXACT_RETIREMENT_HELD,
 })
 
 
@@ -42,8 +43,11 @@ def _failure(exc: Exception) -> dict[str, Any]:
 def retire_predecessor(
     root: Path, previous: Endpoint, successor: Endpoint, *,
     make_client: Callable[[Endpoint], _Client], graceful_timeout: float = 5.0,
+    source_retirement_db: Path | None = None,
 ) -> dict[str, Any]:
     """Keep cleanup failure separate from the incoming generation's readiness."""
+    from contextlib import nullcontext
+    from .db_end_retirement import source_retirement_admission
     from .service_process_cli import _pid_is_agent_bridge
 
     def verify_route(*, require_previous: bool = True) -> None:
@@ -101,7 +105,13 @@ def retire_predecessor(
             # native handle/pidfd prevents PID reuse; no group or tree is signaled.
             # The command line was checked after pinning (verify_previous above);
             # under the lock, re-check start time only so no slow query holds it.
-            with routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+            custody = (
+                source_retirement_admission(source_retirement_db)
+                if source_retirement_db is not None else nullcontext(False)
+            )
+            with custody as held, routing.routing_lock(root, deadline=time.monotonic() + 2.0):
+                if held:
+                    raise RuntimeError(_EXACT_RETIREMENT_HELD)
                 verify_route()
                 verify_previous(command=False)
                 verify_successor_health()

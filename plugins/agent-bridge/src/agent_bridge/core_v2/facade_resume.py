@@ -253,27 +253,11 @@ class _FacadeResumeMixin:
         return f"{record.created_at.hex()}:{lineage or '-'}"
 
     async def _end_stop_attempt(self, sid: str, key: str | None, *, internal: bool = False) -> str | None:
-        from .end_retirement import end_stop_scope
-        from .operations import OperationStatus
-        from .transports import TransportUnavailableError
+        from .end_retirement import read_end_stop_witness
 
-        if key is None:
-            return None
         facade = cast("CoreV2SessionFacade", self)
-        coordinator = facade._engine._coordinator
-        scope = end_stop_scope(sid, internal=internal)
-        receipt = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=key)
-        if (
-            receipt is not None and receipt.kind == "end-stop"
-            and receipt.status is OperationStatus.PENDING and receipt.result is not None
-        ):
-            raw = receipt.result.get("attempted")
-            if type(raw) is dict and type(raw.get("launch_id")) is str:
-                return cast(str, raw["launch_id"])
-            if "attempted" not in receipt.result and type(receipt.result.get("preparing")) is str:
-                return None
-            raise TransportUnavailableError("session-end-target-unconfirmed")
-        return None
+        attempt, _local_teardown = await read_end_stop_witness(facade, sid, key, internal=internal)
+        return attempt
 
     @staticmethod
     async def _discover_idle_end(sid: str, actor: SessionActor) -> None:
@@ -358,7 +342,8 @@ class _FacadeResumeMixin:
         ):
             raise TransportUnavailableError("session-end-target-unconfirmed")
         if previous is None or previous.status is not OperationStatus.SUCCEEDED:
-            recovering_attempt = previous is not None and type((previous.result or {}).get("attempted")) is dict
+            witness = (previous.result or {}) if previous is not None else {}
+            recovering_attempt = type(witness.get("attempted")) is dict or "local_teardown" in witness
             durable_stopped = (
                 recovering_attempt and record.launch_id is None and record.state is SessionState.STOPPED
                 and not record.background_recovery_enabled
@@ -371,6 +356,8 @@ class _FacadeResumeMixin:
                 or (current is not None and current.launch_id != target and not already_locally_stopped)
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
+            if require_known_target and target is None and actor is None and durable_stopped:
+                actor = await facade._ensure_actor_for_record(record)
             require_known_launch(target, actor)
             if require_known_target and target is None and actor is not None:
                 await actor._verify_unbound_end_absence(remember=False)
@@ -563,7 +550,7 @@ class _FacadeResumeMixin:
     ) -> SessionSnapshot:
         from agent_bridge.session_manager import SessionBusyError
         from .actor_lifecycle import _EndStopUnconfirmed
-        from .end_retirement import end_stop_scope
+        from .end_retirement import end_stop_scope, read_end_stop_witness
         from .operations import OperationStatus, end_binding_scope
         from .session_lineage import last_launch
         from .transports import TransportUnavailableError
@@ -587,7 +574,7 @@ class _FacadeResumeMixin:
             ):
                 raise TransportUnavailableError("session-end-target-unconfirmed")
             launch_id, lineage, created_at = target["launch_id"], target["lineage"], target["created_at"]
-        attempted_launch = await self._end_stop_attempt(sid, dedup_key, internal=internal)
+        attempted_launch, local_teardown = await read_end_stop_witness(facade, sid, dedup_key, internal=internal)
         if attempted_launch is not None and attempted_launch != launch_id:
             raise TransportUnavailableError("session-end-launch-changed")
 
@@ -596,7 +583,8 @@ class _FacadeResumeMixin:
                 current = facade._require_record(sid)
                 current_lineage = last_launch(facade._registry, sid)
             already_stopped = (
-                attempted_launch is not None and current.launch_id is None and current.state is SessionState.STOPPED
+                (attempted_launch is not None or local_teardown)
+                and current.launch_id is None and current.state is SessionState.STOPPED
                 and not current.background_recovery_enabled
             )
             if (
@@ -616,7 +604,7 @@ class _FacadeResumeMixin:
                 raise SessionBusyError(sid, ["draining"])
             if sid in facade._handoffs_in_progress:
                 raise SessionBusyError(sid, ["handoff_in_progress"])
-            if attempted_launch is not None:
+            if attempted_launch is not None or local_teardown:
                 # The actor reaches admission for an attempted key only after
                 # read-only proof that the original launch is absent.
                 facade._reattach_pending.discard(sid)

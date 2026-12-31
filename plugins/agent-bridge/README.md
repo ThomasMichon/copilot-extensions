@@ -749,7 +749,8 @@ reattach a live Host to create an ACP observer. Before stop
 admission a retry can continue only against the original launch and lineage.
 The assignment is held before the terminate handshake. A cutoff before proof
 leaves the unsent attempt retryable and queued work untouched. A confirmed stop
-or verified absence permits local queue cleanup. After an unconfirmed dispatch,
+or verified absence permits local queue cleanup only after its receipt records
+the stop or absence-only teardown. After an unconfirmed dispatch,
 a retry checks absence and settles cleanup without sending another stop. A
 retained current Host claim or hint cannot prove absence from PID
 death alone. A retry cannot inherit a replacement. Regular and native exact
@@ -775,6 +776,9 @@ previous reader cannot rebuild the held venue or move its worktree assignment.
 The drain contract does not authenticate a successor's ability to preserve
 those fences. Until it can, an unresolved retirement blocks cutover rather
 than assuming a version or a reachable endpoint is proof of safe ownership.
+Source startup also checks the shared assignment store under its write lease
+before publishing over a live predecessor or taking the central-only fallback.
+Confirmed predecessor exit remains eligible for ordinary durable recovery.
 Startup can defer a slow retirement check without unlocking its worker or
 allowing a retry to race the assignment hold. Remote recovery can revalidate
 the previously verified observer recorded in the fence after a bundle upgrade;

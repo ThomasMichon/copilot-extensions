@@ -114,9 +114,10 @@ class PrivateUnixForward:
                         stored.cancel()
                         raise
 
+                pinned_env = ssh_process_env(self._config)
                 start = partial(
                     lease.caller_owned.start, args, os.getcwd(),
-                    ssh_process_env(self._config) or dict(os.environ),
+                    dict(os.environ) if pinned_env is None else pinned_env,
                     **({"before_exec": persist_guardian} if before_exec is not None else {}),
                 )
                 # The gated callback's durable write may itself need the default executor.

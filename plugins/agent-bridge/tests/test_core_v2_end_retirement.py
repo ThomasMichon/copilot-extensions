@@ -1149,6 +1149,59 @@ async def test_reattach_cannot_attach_when_preparation_wins_after_census(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached_registration", [False, True])
+async def test_local_teardown_crash_retains_custody_and_retries_without_a_stop(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached_registration: bool,
+) -> None:
+    class AbsentHost(_FakeTransport):
+        async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: Any) -> bool:
+            self.registrations.pop(reg.session_id)
+            return True
+
+        async def confirm_end_absence(self, sid: str, original: HostRegistration) -> bool:
+            return original.session_id == sid and sid not in self.registrations
+
+    transport = AbsentHost()
+    before, db = reopen_facade(transport)
+    sid, key = "local-teardown-interrupted", "stop-key"
+    scope = f"session:{sid}"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        if not cached_registration:
+            await before.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        stops_before = transport.stop_calls
+        assert db.reserve_worktree_ownership("retained-local", sid, now=time.time())
+        before._registry.enqueue_pending_prompt(sid, "remove only after the witness", caller_id=None)
+        store = before.engine._store
+
+        def interrupted_commit(**_kwargs: Any) -> bool:
+            saved = store.get(scope=scope, dedup_key=key)
+            assert saved is not None and saved.result is not None and "local_teardown" in saved.result
+            assert before._registry.count_pending_prompts(sid) == 0
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(store, "complete_end_stop", interrupted_commit)
+        with pytest.raises(asyncio.CancelledError):
+            await before.end_session(sid, force=True, dedup_key=key)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        after.mark_startup_reattach_pending()
+        assert await after.reattach_session_hosts() == 0
+        assert db.exact_end_worktree_held(sid)
+        assert db.get_worktree_ownership("retained-local") is not None
+        ended = await after.end_session(sid, force=True, dedup_key=key)
+        assert ended.status.value == "ended" and transport.stop_calls == stops_before
+        assert db.get_worktree_ownership("retained-local") is None
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_turn_busy", [False, True])
 async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1225,6 +1278,9 @@ async def test_retained_remote_heartbeat_without_linux_stop_preparer(
     after, db = reopen_facade(transport)
     try:
         monkeypatch.setattr(stop_forward_custody, "sys", SimpleNamespace(platform=platform))
+        monkeypatch.setattr(
+            stop_forward_custody, "_portable_machine_id", lambda: "d195ad32-5bcf-4999-97f9-3d3f0b970812",
+        )
         monkeypatch.setattr(stop_forward_custody, "capture_stop_preparer", lambda: None)
         monkeypatch.setattr(adopted_turn, "backed_off", lambda _: False)
         opened = AsyncMock(side_effect=OSError("temporarily offline"), wraps=transport.open_tunnel)
@@ -1275,6 +1331,31 @@ def test_linux_preparer_can_prove_custody_as_container_init(monkeypatch: pytest.
     assert not custody.stop_preparer_absent(birth)
 
 
+@pytest.mark.parametrize("same_machine", [True, False])
+def test_portable_reattach_owner_survives_rename_without_authorizing_foreign_liveness(
+    monkeypatch: pytest.MonkeyPatch, same_machine: bool,
+) -> None:
+    import socket
+
+    import psutil
+
+    from agent_bridge.core_v2 import stop_forward_custody as custody
+
+    machine = "d195ad32-5bcf-4999-97f9-3d3f0b970812"
+    monkeypatch.setattr(custody, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(custody, "_portable_machine_id", lambda: machine)
+    monkeypatch.setattr(socket, "gethostname", lambda: "old-name")
+    birth = custody.capture_reattach_owner("ssh:fixture")
+    assert birth is not None
+    monkeypatch.setattr(socket, "gethostname", lambda: "new-name")
+    if not same_machine:
+        monkeypatch.setattr(custody, "_portable_machine_id", lambda: "83fd4f6c-b37f-4ab4-91d1-1b272ea3883e")
+    process = Mock(side_effect=psutil.NoSuchProcess(cast(int, birth["pid"])))
+    monkeypatch.setattr(psutil, "Process", process)
+    assert custody.reattach_owner_absent(birth) is same_machine
+    assert process.call_count == int(same_machine)
+
+
 @pytest.mark.asyncio
 async def test_heartbeat_batches_retirement_lookup_without_withholding_unrelated_attach(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -1313,6 +1394,59 @@ async def test_heartbeat_batches_retirement_lookup_without_withholding_unrelated
         }
         opened.assert_awaited_once_with(transport.registrations[healthy])
         assert after.engine.get_actor(held) is None and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_skips_inert_rows_and_releases_a_failed_admission_worker(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.committed_cleanup import run_held
+    from agent_bridge.core_v2 import end_startup
+
+    inert, broken, healthy = "inert-startup", "broken-admission", "healthy-reattach"
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    try:
+        for sid in (inert, broken, healthy):
+            workspace = tmp_path / sid
+            workspace.mkdir()
+            await before.start_session(session_id=sid, cwd=str(workspace))
+        await before.stop_session(inert, force=True, reap_host=True, allow_background_recovery=False)
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        store = after.engine._store
+        admit = store.reserve_reattach_admission
+        queried: list[str] = []
+
+        def reserve(**kwargs: Any) -> bool:
+            scope = str(kwargs["scope"])
+            queried.append(scope)
+            won = admit(**kwargs)
+            if scope == f"session:{broken}":
+                assert won
+                raise OSError("fixture: admission wrapper failed after writing")
+            return won
+
+        async def reservation_boundary(step: Any, label: str) -> tuple[Any, bool]:
+            if label == "exact-reattach-admission":
+                return await step(), False
+            return await run_held(step, label)
+
+        monkeypatch.setattr(store, "reserve_reattach_admission", reserve)
+        monkeypatch.setattr(end_startup, "run_held", reservation_boundary)
+        opened = AsyncMock(wraps=transport.open_tunnel)
+        monkeypatch.setattr(transport, "open_tunnel", opened)
+        assert await asyncio.wait_for(after.reattach_session_hosts(remote_recovery_timeout=3), 1.5) == 1
+        assert set(queried) == {f"session:{broken}", f"session:{healthy}"}
+        assert store.read_reattach_admission(f"session:{broken}") is None
+        opened.assert_awaited_once_with(transport.registrations[healthy])
     finally:
         await after.shutdown_core_v2()
         db.close()

@@ -188,11 +188,13 @@ class _SessionActorLifecycleMixin:
             actor._stop_settled_event.clear()
             dispatched = False
             wire_attempted = False
+            marking_local_teardown = False
             try:
                 async with actor._stop_lock:
                     attempted: HostRegistration | None = None
                     retained_forward: object = None
                     expected_terminal: dict[str, Any] | None = None
+                    local_teardown = False
                     if recover_pending:
                         assert dedup_key is not None
                         fresh = await coordinator._run_store(coordinator._store.get, scope=scope, dedup_key=dedup_key)
@@ -216,9 +218,12 @@ class _SessionActorLifecycleMixin:
                                     "session-end-unsent-cleanup-complete; retry the same end"
                                     if settled == "settled" else settled or "session-end-preparation-custody-pending"
                                 )
-                            if "preparing" in fresh.result and "attempted" not in fresh.result:
+                            local_teardown = "local_teardown" in fresh.result
+                            if "preparing" in fresh.result and "attempted" not in fresh.result and not local_teardown:
                                 raise _EndStopUnconfirmed("session-end-preparation-custody-pending")
-                            attempted = actor._recorded_end_attempt(fresh.result, launch_id)
+                            raw = fresh.result.get("local_teardown" if local_teardown else "attempted")
+                            if not local_teardown or raw is not None:
+                                attempted = actor._recorded_end_attempt(raw, launch_id)
                             retained_forward = fresh.result.get("forward")
                             expected_terminal = fresh.result
                     other_attempt, other_completed = await coordinator._run_store(
@@ -231,7 +236,13 @@ class _SessionActorLifecycleMixin:
                         await actor._confirm_previous_end(attempted, forward=retained_forward)
                         reg = None
                     else:
-                        reg = await actor._verify_end_target(launch_id, verify_cached_absence=if_idle)
+                        if local_teardown and actor._launch_id is None and launch_id is not None:
+                            await actor._verify_unbound_end_absence(remember=False)
+                            reg = None
+                        else:
+                            reg = await actor._verify_end_target(launch_id, verify_cached_absence=if_idle or local_teardown)
+                        if reg is not None and local_teardown:
+                            raise _EndStopUnconfirmed("session-end-stop-unconfirmed")
                         if reg is not None and other_completed:
                             raise _EndStopUnconfirmed("session-end-conflicts-with-completed-stop")
                     verify_admission()
@@ -353,8 +364,25 @@ class _SessionActorLifecycleMixin:
 
                     try:
                         async def finish_local_teardown() -> None:
+                            nonlocal expected_terminal, marking_local_teardown
                             if not dispatched:
                                 check_target(sends_stop=False)
+                                if on_stop is not None and dedup_key is not None and expected_terminal is None:
+                                    marker = {"local_teardown": asdict(reg) if reg is not None else None}
+                                    marking_local_teardown = True
+                                    marked, interrupted = await run_held(
+                                        lambda: coordinator._run_store(
+                                            coordinator._store.mark_end_local_teardown, scope=scope, alternate=alternate,
+                                            dedup_key=dedup_key, owner=owner, marker=marker,
+                                        ),
+                                        "exact-end-local-teardown",
+                                    )
+                                    if interrupted:
+                                        raise asyncio.CancelledError
+                                    if marked is not True:
+                                        raise _EndStopUnconfirmed("session-end-teardown-unconfirmed")
+                                    expected_terminal = marker
+                                    check_target(sends_stop=False)
                                 begin_dispatch()
                             actor._state = SessionState.STOPPED
                             if on_stop is not None and (
@@ -410,7 +438,7 @@ class _SessionActorLifecycleMixin:
                             before_local_teardown=finish_local_teardown,
                         )
                     except BaseException as exc:
-                        if not wire_attempted:
+                        if not wire_attempted and not marking_local_teardown:
                             if reserved:
                                 assert dedup_key is not None and owner is not None
                                 debt = _UnsentPreparation(
@@ -542,9 +570,8 @@ class _SessionActorLifecycleMixin:
                 if settled == "settled" else settled or "session-end-preparation-custody-pending"
             )
 
-    def _recorded_end_attempt(self, result: dict[str, Any], launch_id: str | None) -> HostRegistration:
+    def _recorded_end_attempt(self, raw: object, launch_id: str | None) -> HostRegistration:
         actor = cast("SessionActor", self)
-        raw = result.get("attempted")
         if type(raw) is not dict:
             raise TransportUnavailableError("session-end-target-unconfirmed")
         try:

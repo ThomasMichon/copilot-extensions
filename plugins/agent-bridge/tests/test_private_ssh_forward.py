@@ -125,6 +125,30 @@ def _owner() -> PrivateUnixForward:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pinned", [None, {}])
+async def test_caller_owned_forward_distinguishes_empty_environment_from_inheritance(
+    monkeypatch: pytest.MonkeyPatch, pinned: dict[str, str] | None,
+) -> None:
+    start = Mock()
+    pipe = SimpleNamespace(start=start, close=Mock())
+    monkeypatch.setattr(private_forward, "CommandPipe", lambda: pipe)
+    monkeypatch.setattr(private_forward, "ssh_process_env", lambda _config: pinned)
+    monkeypatch.setenv("FIXTURE_PARENT_ONLY", "present")
+    forward = PrivateUnixForward(SSHConfig(_ALIAS), 43126, caller_owned=True)
+    monkeypatch.setattr(forward, "_wait_ready", AsyncMock())
+    endpoint = await forward.establish()
+    try:
+        start.assert_called_once()
+        env = start.call_args.args[2]
+        if pinned is None:
+            assert env["FIXTURE_PARENT_ONLY"] == "present"
+        else:
+            assert env == {}
+    finally:
+        await forward.cancel(endpoint)
+
+
+@pytest.mark.asyncio
 async def test_refresh_has_a_new_path_and_stale_cancel_cannot_touch_it(runner: _Runner) -> None:
     owner = _owner()
     first = await owner.establish()
@@ -267,8 +291,8 @@ async def test_remote_adapter_keeps_failed_forward_owner_until_cleanup(
     import ssh_manager
 
     class ShortPrivateForward(PrivateUnixForward):
-        def __init__(self, config: SSHConfig, port: int) -> None:
-            super().__init__(config, port, ready_timeout=.10, probe_interval=.01)
+        def __init__(self, config: SSHConfig, port: int, *, caller_owned: bool = False) -> None:
+            super().__init__(config, port, ready_timeout=.10, probe_interval=.01, caller_owned=caller_owned)
 
     monkeypatch.setattr(ssh_manager, "PrivateUnixForward", ShortPrivateForward)
     runner.listen = False

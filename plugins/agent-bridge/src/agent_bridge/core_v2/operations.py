@@ -423,7 +423,7 @@ class OperationStore:
             "'$.forward_pending',json('true'),'$.forward',json(?)), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
-            "AND json_type(result_json,'$.recovery') IS NULL",
+            "AND json_type(result_json,'$.recovery') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (json.dumps(forward), time.time(), scope, dedup_key, owner),
         )
 
@@ -438,7 +438,7 @@ class OperationStore:
             "'$.forward_settled',json('true')), updated_at=? "
             "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
             "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
-            "AND json(result_json)=json(?)",
+            "AND json_type(result_json,'$.local_teardown') IS NULL AND json(result_json)=json(?)",
             (replacement, json.dumps(birth), time.time(), scope, dedup_key, owner, json.dumps(expected)),
         )
 
@@ -446,7 +446,7 @@ class OperationStore:
         return self._write_end_result(
             "UPDATE v2_operations SET result_json=NULL, updated_at=? WHERE scope=? AND dedup_key=? "
             "AND kind='end-stop' AND status='pending' AND json_extract(result_json,'$.preparing')=? "
-            "AND json_type(result_json,'$.attempted') IS NULL",
+            "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (time.time(), scope, dedup_key, owner),
         )
 
@@ -456,7 +456,7 @@ class OperationStore:
                 "SELECT DISTINCT scope FROM v2_operations WHERE scope IN (SELECT value FROM json_each(?)) "
                 "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL "
                 "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
-                "AND json_type(result_json,'$.attempted') IS NULL "
+                "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL "
                 "OR json_type(result_json)!='object' ELSE 1 END",
                 (json.dumps(scopes),),
             ).fetchall()
@@ -468,7 +468,7 @@ class OperationStore:
                 "SELECT * FROM v2_operations WHERE scope IN (?, ?) AND kind='end-stop' "
                 "AND status='pending' AND result_json IS NOT NULL "
                 "AND CASE WHEN json_valid(result_json) THEN json_type(result_json,'$.preparing')='text' "
-                "AND json_type(result_json,'$.attempted') IS NULL "
+                "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL "
                 "OR json_type(result_json)!='object' ELSE 1 END",
                 (scope, alternate),
             ).fetchall()
@@ -521,6 +521,32 @@ class OperationStore:
             )
         if not changed:
             raise RuntimeError("End stop receipt changed before dispatch")
+
+    def mark_end_local_teardown(
+        self, *, scope: str, alternate: str, dedup_key: str, owner: str | None,
+        marker: dict[str, Any],
+    ) -> bool:
+        """Record absence-only teardown before consuming any durable queued work."""
+        encoded = json.dumps(marker)
+        where = " WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending'"
+        if owner is not None:
+            return self._write_end_result(
+                "UPDATE v2_operations SET result_json=json_set(result_json,'$.local_teardown',"
+                "json_extract(json(?),'$.local_teardown')), updated_at=?"
+                + where + " AND json_extract(result_json,'$.preparing')=? "
+                "AND json_type(result_json,'$.attempted') IS NULL "
+                "AND json_type(result_json,'$.local_teardown') IS NULL "
+                "AND json_type(result_json,'$.recovery') IS NULL",
+                (encoded, time.time(), scope, dedup_key, owner),
+            )
+        return self._write_end_result(
+            "UPDATE v2_operations SET result_json=?, updated_at=?" + where
+            + " AND result_json IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM v2_reattach_admission WHERE scope IN (?,?)) "
+            "AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing WHERE scope IN (?,?) "
+            "AND kind='end-stop' AND status='pending' AND result_json IS NOT NULL)",
+            (encoded, time.time(), scope, dedup_key, scope, alternate, scope, alternate),
+        )
 
     def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
         with self._lock:
