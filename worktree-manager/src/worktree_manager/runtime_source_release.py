@@ -249,6 +249,21 @@ def prepared(
         }
 
 
+def _with_registry_wheel_cache(child_env: dict[str, str], *, environment: dict[str, str] | None) -> dict[str, str]:
+    from worktree_manager.source_config import default_root
+
+    eff = os.environ if environment is None else environment
+    if child_env.get("COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE") or eff.get("COPILOT_EXTENSIONS_CONTEXT", "").strip() or os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return child_env
+    try:
+        apps = default_root().resolve() / "runtime-sources" / "applications"
+        if apps.is_dir() and not apps.is_symlink():
+            child_env["COPILOT_EXTENSIONS_REGISTRY_WHEEL_CACHE"] = str(apps / ".registry-wheel-cache")
+    except OSError:
+        pass
+    return child_env
+
+
 def try_prepare_released_applications(
     tool: Path, resolved: ResolvedSource, names: tuple[str, ...], output: Path, *,
     installer: Any, selected_uv: str, deadline: float,
@@ -292,7 +307,7 @@ def try_prepare_released_applications(
             command.extend(["--application-extras", json.dumps(non_empty, sort_keys=True)])
     _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
-    child_env = _engine_environment(environment)
+    child_env = _with_registry_wheel_cache(_engine_environment(environment), environment=environment)
     try:
         try:
             with _preparation_heartbeat("prepare-released-applications"):
@@ -382,7 +397,7 @@ def try_prepare_released_footprint(
             command.extend(["--application-extras", json.dumps(non_empty, sort_keys=True)])
     _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
-    child_env = _engine_environment(environment)
+    child_env = _with_registry_wheel_cache(_engine_environment(environment), environment=environment)
     try:
         try:
             with _preparation_heartbeat("prepare-released-footprint"):

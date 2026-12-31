@@ -814,6 +814,138 @@ def test_source_preparation_never_overwrites_reserved_identity(application: dict
     assert (application["output"] / "source/app" / reserved.name).read_bytes() == reserved.read_bytes()
 
 
+def test_registry_wheel_cache_48h_reuse_tamper_fallback_and_bounded_pruning(tmp_path: Path) -> None:
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from installer_wheel_snapshot import WheelInstallInputs, retain_wheel_inputs
+
+    cache_dir = tmp_path / ".registry-wheel-cache"
+    cache_dir.mkdir()
+    src_dir = tmp_path / "upstream"
+    src_dir.mkdir()
+
+    def _make_whl(name: str, ver: str) -> tuple[str, str, bytes, Path, dict[str, Any]]:
+        fn = f"{name.replace('-', '_')}-{ver}-py3-none-any.whl"
+        body = wheel_bytes(
+            name=name, prefix=f"{name.replace('-', '_')}-{ver}.dist-info/",
+            metadata=f"Metadata-Version: 2.3\nName: {name}\nVersion: {ver}\nRequires-Python: >=3.10\n\n".encode(),
+        )
+        sh = "sha256:" + hashlib.sha256(body).hexdigest()
+        p = src_dir / fn
+        p.write_bytes(body)
+        ev_row = {
+            "filename": fn, "sha256": sh, "size": len(body),
+            "feed": "sha256:" + "1" * 64, "uploaded": "2026-12-10T00:00:00+00:00",
+            "source_origins": ["2" * 64], "yanked": False, "withdrawn": False,
+        }
+        return fn, sh, body, p, ev_row
+
+    fn_a, sh_a, body_a, path_a, ev_a = _make_whl("alpha-pkg", "1.0.0")
+    fn_b, sh_b, body_b, path_b, ev_b = _make_whl("beta-pkg", "2.0.0")
+    fn_b2, sh_b2, body_b2, path_b2, ev_b2 = _make_whl("beta-pkg", "2.1.0")
+    policy_id = "sha256:" + "a" * 64
+    tk_hash = "b" * 64
+    cutoff = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+    cutoffs = {"alpha-pkg": cutoff, "beta-pkg": cutoff}
+    by_fn = {fn_a: (path_a, ev_a), fn_b: (path_b, ev_b), fn_b2: (path_b2, ev_b2)}
+
+    downloaded_batches: list[list[str]] = []
+
+    @contextmanager
+    def _fake_acquire(expected: list[dict[str, Any]], **_kw: Any) -> Iterator[Any]:
+        fns = [r["filename"] for r in expected]
+        downloaded_batches.append(fns)
+        ev_files = [by_fn[fn][1] for fn in fns]
+        wb = sum(r["size"] for r in ev_files)
+        ev_doc = {
+            "schema": "copilot-extensions.wheel-acquisition", "version": 1, "policy_id": policy_id,
+            "files": ev_files, "metadata_bytes": 100, "wheel_bytes": wb,
+            "request_count": len(fns), "redirect_count": 0, "control_bytes": 50,
+            "temporary_highwater_bytes": max(50 + wb, 2 * wb),
+        }
+        yield SimpleNamespace(
+            snapshot=SimpleNamespace(paths={fn: by_fn[fn][0] for fn in fns}),
+            evidence=(lambda d=ev_doc: d),
+        )
+
+    kw = {"policy_id": policy_id, "deadline": time.monotonic() + 60.0}
+    rows_v1 = [
+        {"name": "alpha-pkg", "filename": fn_a, "sha256": sh_a},
+        {"name": "beta-pkg", "filename": fn_b, "sha256": sh_b},
+    ]
+
+    # 1. Cold cache: downloads both wheels and populates cache.
+    with ExitStack() as owner:
+        res1 = closed.acquire_with_registry_cache(
+            owner, rows_v1, cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+    assert downloaded_batches == [[fn_a, fn_b]]
+    assert len(res1) == 1
+
+    # 2. Warm cache (<48h) with unchanged alpha + changed beta (2.1.0): downloads ONLY beta 2.1.0!
+    downloaded_batches.clear()
+    rows_v2 = [
+        {"name": "alpha-pkg", "filename": fn_a, "sha256": sh_a},
+        {"name": "beta-pkg", "filename": fn_b2, "sha256": sh_b2},
+    ]
+    with ExitStack() as owner:
+        res2 = closed.acquire_with_registry_cache(
+            owner, rows_v2, cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+        assert downloaded_batches == [[fn_b2]]
+        # Verify cached acquisition.json passes strict WheelInstallInputs._acquisition().
+        hit_sfiles, hit_paths, hit_ev = res2[0]
+        assert [r["filename"] for r in hit_sfiles] == [fn_a]
+        raw_ev = closed._component_acquisition_bytes(policy_id, hit_ev["files"], [hit_ev]).decode("ascii")
+        with retain_wheel_inputs(
+            {fn_a: hit_paths[fn_a]}, {fn_a: sh_a},
+            max_wheels=8, max_archive_bytes=16 << 20, max_total_bytes=16 << 20,
+            max_snapshot_bytes=32 << 20, deadline=time.monotonic() + 30.0,
+        ) as retained_snap:
+            validated = WheelInstallInputs(
+                snapshot=retained_snap, binding_json="{}", distributions=(), acquisition_json=raw_ev,
+            )._acquisition()
+            assert validated["wheel_bytes"] == len(body_a)
+
+    # 3. Tampered cached wheel fails SHA-256 verification and falls back cleanly to download.
+    hex_a = sh_a.removeprefix("sha256:")
+    cached_a = cache_dir / hex_a[:2] / hex_a / fn_a
+    cached_a.write_bytes(b"corrupted" + body_a[9:])
+    downloaded_batches.clear()
+    with ExitStack() as owner:
+        closed.acquire_with_registry_cache(
+            owner, [rows_v1[0]], cutoffs, acquire_fn=_fake_acquire, kwargs=kw,
+            transport_key_sha256=tk_hash, cache_dir=cache_dir,
+        )
+    assert downloaded_batches == [[fn_a]]
+
+    # 4. Different policy_id or stricter cutoff misses cache.
+    hits_diff_pol, misses_diff_pol = closed.lookup_registry_wheel_cache(
+        cache_dir, [rows_v1[0]], policy_id="f" * 64, transport_key_sha256=tk_hash, cutoffs=cutoffs,
+    )
+    assert hits_diff_pol == {} and len(misses_diff_pol) == 1
+    strict_cutoff = {"alpha-pkg": datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)}
+    hits_cut, misses_cut = closed.lookup_registry_wheel_cache(
+        cache_dir, [rows_v1[0]], policy_id=policy_id, transport_key_sha256=tk_hash, cutoffs=strict_cutoff,
+    )
+    assert hits_cut == {} and len(misses_cut) == 1
+
+    # 5. >48h TTL expires on lookup and is deleted by prune_registry_wheel_cache.
+    future = time.time() + closed.REGISTRY_WHEEL_CACHE_TTL_S + 60.0
+    hits_exp, misses_exp = closed.lookup_registry_wheel_cache(
+        cache_dir, [rows_v1[0]], policy_id=policy_id, transport_key_sha256=tk_hash, cutoffs=cutoffs, now=future,
+    )
+    assert hits_exp == {} and len(misses_exp) == 1
+    pruned_lru = closed.prune_registry_wheel_cache(cache_dir, max_entries=1)
+    assert pruned_lru["evicted"] >= 2 and pruned_lru["kept"] <= 1
+    pruned_exp = closed.prune_registry_wheel_cache(cache_dir, now=future)
+    assert pruned_exp["expired"] >= 1 and pruned_exp["kept"] == 0
+    assert list(cache_dir.iterdir()) == []
+
+
 def test_isolated_preparation_provider_uses_its_own_siblings(tmp_path: Path) -> None:
     (tmp_path / "local_install_source.py").write_text(
         'raise AssertionError("caller must not supply preparation code")\n',
