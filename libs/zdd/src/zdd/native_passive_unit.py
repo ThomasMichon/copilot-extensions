@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
 
 from .diagnostics import process_start_time
@@ -15,21 +16,34 @@ from .private_protocol import PeerIdentity
 REFUSED_EXIT = 78
 
 
+class PreparationReason(Enum):
+    UNCONFIRMED = "unconfirmed-evidence"
+    REQUEST_DEADLINE = "request-deadline-unavailable"
+    NATIVE_INVOCATION = "native-invocation-mismatch"
+    NATIVE_MANAGER = "native-manager-evidence-unavailable"
+    INCUMBENT = "incumbent-ownership-changed"
+    CUTOVER_OWNER = "cutover-owner-changed"
+    MAINTENANCE = "maintenance-inhibited"
+
+
 class NativePreparationError(RuntimeError):
     """The native owner cannot establish passive preparation."""
 
     def __init__(
         self, message: str, *, state: str = "preparation-unconfirmed",
         next_action: str = "inspect-selected-unit-and-retained-request",
+        reason: PreparationReason = PreparationReason.UNCONFIRMED,
     ) -> None:
         super().__init__(message)
         self.state = state
         self.next_action = next_action
+        self.reason = reason
 
     def report(self) -> dict[str, object]:
         return {
             "schema": "zdd.native-passive-result", "version": 1,
-            "state": self.state, "next_action": self.next_action, "ready": False,
+            "state": self.state, "reason": self.reason.value,
+            "next_action": self.next_action, "ready": False,
         }
 
 
@@ -131,6 +145,10 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             or not Path(values["WorkingDirectory"]).is_absolute()
         ):
             raise ValueError
+        for field in ("MainPID", "Job", "NRestarts", "ExecMainPID", "ExecMainCode", "ExecMainStatus"):
+            value = (values[field] or "0") if field == "Job" else values[field]
+            if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 2**32 - 1:
+                raise ValueError
         return NativeUnit(
             name, values["ActiveState"], values["SubState"], int(values["MainPID"]),
             values["ControlGroup"], values["InvocationID"], Path(values["FragmentPath"]),
@@ -139,4 +157,6 @@ def read_native_unit(name: str, timeout: float) -> NativeUnit:
             int(values["ExecMainPID"]), int(values["ExecMainCode"]), int(values["ExecMainStatus"]),
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        raise NativePreparationError("selected native service definition is unavailable") from None
+        raise NativePreparationError(
+            "selected native service definition is unavailable", reason=PreparationReason.NATIVE_MANAGER,
+        ) from None

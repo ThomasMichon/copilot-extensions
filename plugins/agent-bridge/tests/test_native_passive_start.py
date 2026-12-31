@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 from zdd.native_passive import RetryReadback, SelectedService
 from zdd.native_passive_runtime import emit_contract, probe_runtime
-from zdd.native_passive_unit import NativePreparationError
+from zdd.native_passive_unit import NativePreparationError, PreparationReason
 
 from agent_bridge import __version__, native_passive_start, service_start_cli
 from agent_bridge.install_paths import systemd_unit_name
@@ -36,7 +36,9 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
             RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
             if case == "native-retry" else True
         ),
-        side_effect=NativePreparationError("fixture refusal") if case == "refused" else None,
+        side_effect=NativePreparationError(
+            "fixture refusal", reason=PreparationReason.REQUEST_DEADLINE,
+        ) if case == "refused" else None,
     )
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     create_app = Mock(side_effect=AssertionError("preparation must never open the application"))
@@ -53,6 +55,8 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
         assert report["state"] == (
             "native-retry-reconciled" if case == "native-retry" else "preparation-unconfirmed"
         )
+        if case == "refused":
+            assert report["reason"] == "request-deadline-unavailable"
     create_app.assert_not_called()
     prepare.assert_called_once_with(SelectedService(
         tmp_path, tmp_path, systemd_unit_name(tmp_path), __version__,

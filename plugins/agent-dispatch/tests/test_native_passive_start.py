@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 from zdd.native_passive import RetryReadback, SelectedService
 from zdd.native_passive_runtime import emit_contract, probe_runtime
-from zdd.native_passive_unit import NativePreparationError
+from zdd.native_passive_unit import NativePreparationError, PreparationReason
 
 from agent_dispatch import __version__, config, coordinator_cli, native_passive_start, source_start
 
@@ -38,7 +38,9 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
             RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
             if case == "native-retry" else True
         ),
-        side_effect=NativePreparationError("fixture refusal") if case == "refused" else None,
+        side_effect=NativePreparationError(
+            "fixture refusal", reason=PreparationReason.NATIVE_INVOCATION,
+        ) if case == "refused" else None,
     )
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     serve = Mock(side_effect=AssertionError("preparation must never open the queue"))
@@ -56,6 +58,8 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
         assert report["state"] == (
             "native-retry-reconciled" if case == "native-retry" else "preparation-unconfirmed"
         )
+        if case == "refused":
+            assert report["reason"] == "native-invocation-mismatch"
     serve.assert_not_called()
     expected_suffix = hashlib.sha256(os.fsencode(root).lower()).hexdigest()[:12]
     prepare.assert_called_once_with(SelectedService(

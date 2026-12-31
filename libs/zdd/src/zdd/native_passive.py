@@ -22,7 +22,7 @@ from .cutover_lock import CutoverBorrowError, CutoverLock, lock_path
 from .diagnostics import process_start_time
 from .native_passive_runtime import RuntimeSupport, probe_runtime
 from .native_passive_stage import locked_stage, sync_directory
-from .native_passive_unit import NativePreparationError, NativeUnit, linux_uid, read_native_unit
+from .native_passive_unit import NativePreparationError, NativeUnit, PreparationReason, linux_uid, read_native_unit
 from .private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
 
 _DIRECTORY = ".native-passive"
@@ -105,7 +105,10 @@ class _Request:
     def deadline(self) -> Deadline:
         left = self.expires - time.monotonic()
         if not 0 < left <= 120:
-            raise NativePreparationError("native preparation request expired or has an invalid budget")
+            raise NativePreparationError(
+                "native preparation request expired or has an invalid budget",
+                reason=PreparationReason.REQUEST_DEADLINE,
+            )
         return Deadline(left)
 
 
@@ -202,10 +205,12 @@ def _verify_incumbent(selected: SelectedService, request: _Request) -> None:
         or old.client_host != _LOOPBACK or table.get("active") != old.to_dict()
         or os.path.lexists(breadcrumb.breadcrumb_path(selected.routing_root))
     ):
-        raise NativePreparationError("incumbent ownership changed during preparation")
+        raise NativePreparationError(
+            "incumbent ownership changed during preparation", reason=PreparationReason.INCUMBENT,
+        )
     with process_exit.open_process(old.pid, old.process_start_time) as process:
         if process.wait(0):
-            raise NativePreparationError("incumbent exited during preparation")
+            raise NativePreparationError("incumbent exited during preparation", reason=PreparationReason.INCUMBENT)
 
 
 def _verify_predecessor(selected: SelectedService, request: _Request) -> None:
@@ -215,7 +220,7 @@ def _verify_predecessor(selected: SelectedService, request: _Request) -> None:
         not _holds_cutover_lock(lock_path(selected.routing_root), request.owner.pid)
         or process_start_time(request.owner.pid) != request.owner.start_time
     ):
-        raise NativePreparationError("cutover owner changed during preparation")
+        raise NativePreparationError("cutover owner changed during preparation", reason=PreparationReason.CUTOVER_OWNER)
 
 
 def _holds_cutover_lock(path: Path, pid: int) -> bool:
@@ -397,7 +402,10 @@ def serve_requested_preparation(
         selected.verify_unit(unit)
         peer = unit.peer()
         if peer.pid != os.getpid() or unit.invocation != os.environ.get("INVOCATION_ID"):
-            raise NativePreparationError("preparation did not start in the selected native invocation")
+            raise NativePreparationError(
+                "preparation did not start in the selected native invocation",
+                reason=PreparationReason.NATIVE_INVOCATION,
+            )
         claim = _claim_data(request, peer, unit)
         with locked_stage(selected.stage, Deadline(2)) as current:
             if (
@@ -539,6 +547,7 @@ def _require_start_admission(admit: Callable[[], StartAdmission]) -> None:
         raise NativePreparationError(
             "explicit maintenance inhibits native preparation", state=decision.value,
             next_action="recheck-owner-maintenance-window",
+            reason=PreparationReason.MAINTENANCE,
         )
     if decision is not StartAdmission.ALLOWED:
         raise NativePreparationError("native preparation admission is unavailable")
