@@ -1,0 +1,9 @@
+{
+  "comment": "Bind a restricted native reader to exact Bridge session receipts and callback continuity observations.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "dev"
+    }
+  ]
+}
