@@ -392,6 +392,8 @@ def test_successor_health_lost_during_exit_wait_preserves_predecessor(
     "slow-reattach",
     "unknown-previous",
     "retirement-held",
+    "held-unknown-previous",
+    "held-exited-previous",
     pytest.param(
         "interrupted",
         marks=[pytest.mark.portfolio_tier("T2"), pytest.mark.effect("filesystem"), pytest.mark.effect("process")],
@@ -408,7 +410,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
     root, _, _, _, calls = generations
     path = root / "bridge.db"
     database = Database(path)
-    if case == "retirement-held":
+    if case in ("retirement-held", "held-unknown-previous", "held-exited-previous"):
         database.create_session("held", "held", None, str(root), "local", "idle", time.time())
         assert database.retain_worktree_for_exact_end("held")
     database.close()
@@ -420,13 +422,15 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             process_start_time="404", demote_existing=True,
         )
         monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, _birth: pid == 404)
-    if case == "unknown-previous":
+    if case in ("unknown-previous", "held-unknown-previous", "held-exited-previous"):
         table = routing.read_table(root)
         assert table is not None
         active = routing.Endpoint.from_dict(table["active"])
         assert active is not None
-        previous = replace(active, pid=None, process_start_time=None)
+        previous = active if case == "held-exited-previous" else replace(active, pid=None, process_start_time=None)
         routing._atomic_write(routing.routing_table_path(root), {"previous": previous.to_dict()})
+        if case == "held-exited-previous":
+            monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (202, "202"))
     monkeypatch.setattr(config, "config_dir", lambda: root)
     monkeypatch.setattr(config, "load_config", lambda: SimpleNamespace(bind="127.0.0.1", db_path=path))
     monkeypatch.setattr(config, "load_or_create_auth_token", lambda: "fixture-token")
@@ -491,7 +495,7 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
             pytest.fail("an interrupted no-drain deploy cannot release another drain gate")
 
         def adopt_relay(self) -> dict[str, bool]:
-            if case == "unknown-previous":
+            if case in ("unknown-previous", "held-exited-previous"):
                 calls.append("relay-unconfirmed")
                 return {"adopted": False}
             assert "request-central" in calls
@@ -573,14 +577,27 @@ def test_ordinary_deploy_bounds_retirement_before_relay_and_host_adoption(
     with pytest.raises(SystemExit) as result:
         venue_cli._cmd_deploy(args)
     outcome = json.loads(capsys.readouterr().out)
-    if case == "retirement-held":
+    if case in ("retirement-held", "held-unknown-previous"):
         assert result.value.code != 0 and not outcome["ok"]
         assert "retirement keeps the current predecessor active" in outcome["error"]
-        assert (routing.read_table(root) or {})["active"]["pid"] == 202
+        route = routing.read_table(root) or {}
+        if case == "retirement-held":
+            assert route["active"]["pid"] == 202
+        else:
+            assert route.get("active") is None and route["previous"]["pid"] is None
         assert "request-central" not in calls and "relay" not in calls
         return
     assert result.value.code == 0
     assert outcome["ok"]
+    if case == "held-exited-previous":
+        assert (routing.read_table(root) or {})["active"]["pid"] == 303
+        assert "request-central" not in calls
+        retained = Database(path)
+        try:
+            assert retained.exact_end_worktree_held("held")
+        finally:
+            retained.close()
+        return
     if case == "unknown-previous":
         assert outcome["retirement_pending"]
         assert outcome["predecessor_cleanup"]["exit_confirmed"] is False

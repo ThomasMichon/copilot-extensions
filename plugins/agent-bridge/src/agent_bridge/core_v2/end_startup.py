@@ -187,7 +187,7 @@ async def wait_startup_end_record(
     facade: CoreV2SessionFacade, record: CoreV2SessionRecord, *, timeout: float,
 ) -> CoreV2SessionRecord | None:
     if facade._closed or timeout <= 0:
-        return None
+        raise TransportUnavailableError("session-end-startup-recovery-deferred")
     workers: dict[str, asyncio.Task[tuple[CoreV2SessionRecord | None] | None]] = facade.__dict__.setdefault(
         "_startup_end_workers", {},
     )

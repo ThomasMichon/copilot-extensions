@@ -1481,6 +1481,40 @@ async def test_withdrawing_a_retirement_hold_reschedules_both_drains_after_stopp
 
 
 @pytest.mark.asyncio
+async def test_post_exit_recovery_can_retry_after_census_exhausts_its_budget(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import end_startup
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "stopped-preparation-after-exit", "key"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        await facade.stop_session(sid, force=True, reap_host=True, allow_background_recovery=False)
+        scope = f"session:{sid}"
+        facade.engine._store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={"launch_id": None})
+        assert await facade._hold_end_assignment(sid, (scope, key))
+        assert facade._require_record(sid).state is SessionState.STOPPED
+
+        async def late_census(*_args: Any, **_kwargs: Any) -> set[str]:
+            await asyncio.sleep(.03)
+            return {sid}
+
+        with monkeypatch.context() as patch:
+            patch.setattr(end_startup, "startup_end_candidates", late_census)
+            assert not await end_startup.recover_startup_end_fences(facade, timeout=.01)
+        assert db.exact_end_worktree_held(sid)
+        assert await end_startup.recover_startup_end_fences(facade)
+        assert not db.exact_end_worktree_held(sid)
+        assert facade._require_record(sid).exact_end_phase is None and transport.stop_calls == 1
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dormant", [False, True])
 async def test_startup_reconciles_pending_receipts_without_attaching_or_waking_a_host(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

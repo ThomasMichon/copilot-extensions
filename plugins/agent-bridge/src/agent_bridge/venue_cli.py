@@ -607,7 +607,7 @@ def _cmd_deploy(
 
             routing_adapter = _LeasedRoutingProxy()
 
-        if ordinary_predecessor is not None:
+        if ordinary_predecessor is not None or unconfirmed_previous is not None:
             from .routing_state import RetirementPublicationRouting
 
             routing_adapter = RetirementPublicationRouting(
