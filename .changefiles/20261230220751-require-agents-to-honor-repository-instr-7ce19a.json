@@ -1,0 +1,9 @@
+{
+  "comment": "Require agents to honor repository instructions before editing or publishing",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}
