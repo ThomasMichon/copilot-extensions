@@ -120,36 +120,115 @@ def _port_is_listening(host: str, port: int, *, timeout: float = 1.0) -> bool:
         return True
 
 
-def _pending_passive_process_exists(new_port: int, *, active_pid: int | None) -> bool:
-    """Return True if any live agent-bridge process is starting passively for ``new_port``."""
+def _is_potentially_relevant_worker_name(name: str) -> bool:
+    lower = name.casefold()
+    return lower.startswith(("python", "agent-bridge")) or lower in ("py", "py.exe")
+
+
+def _pending_passive_process_exists(new_port: int, *, active_pid: int | None) -> bool | None:
+    """Tri-state check for a live passive worker starting on ``new_port``.
+
+    Returns:
+      - ``True`` when a matching ``agent-bridge --passive --port <new_port>`` worker is found.
+      - ``False`` when every potentially relevant same-owner worker was inspected and none matched.
+      - ``None`` when process inspection is unavailable or incomplete for a potentially relevant
+        same-owner worker (never conflated with absence).
+    """
     from .service_process_identity import bridge_daemon_argv
 
     try:
         import psutil
     except ImportError:
-        return False
+        return None
+    self_pid = os.getpid()
+    current_uid = os.geteuid() if hasattr(os, "geteuid") else None
+    current_user: str | None = None
+    try:
+        raw_me = psutil.Process(self_pid).username()
+        if isinstance(raw_me, str) and raw_me:
+            current_user = raw_me.casefold()
+    except (psutil.Error, OSError):
+        current_user = None
+
+    attrs = ["pid", "name", "username", "cmdline"]
+    if current_uid is not None:
+        attrs.append("uids")
+    try:
+        iterator = psutil.process_iter(attrs)
+    except (psutil.Error, OSError):
+        return None
+
     port_str = str(new_port)
-    for proc in psutil.process_iter(["pid", "cmdline"]):
+    saw_unknown = False
+    for proc in iterator:
         try:
-            pid = proc.info.get("pid")
-            cmdline = proc.info.get("cmdline")
+            info = proc.info
+            pid = info.get("pid")
+            if type(pid) is not int or pid <= 0 or pid == active_pid or pid == self_pid:
+                continue
+            same_owner: bool | None = None
+            if current_uid is not None:
+                uids = info.get("uids")
+                if uids is not None:
+                    same_owner = uids.real == current_uid or uids.effective == current_uid
+            if same_owner is None and current_user is not None:
+                raw_user = info.get("username")
+                if isinstance(raw_user, str) and raw_user:
+                    same_owner = raw_user.casefold() == current_user
+            if same_owner is False:
+                continue
+
+            raw_name = info.get("name")
+            has_name = isinstance(raw_name, str) and bool(raw_name)
+            relevant_name = _is_potentially_relevant_worker_name(raw_name) if has_name else False
+            if has_name and not relevant_name:
+                continue
+            if not has_name and same_owner is None:
+                # OS-protected/foreign process where name, owner, and cmdline are all hidden.
+                continue
+
+            cmdline = info.get("cmdline")
             if (
-                type(pid) is not int
-                or pid <= 0
-                or pid == active_pid
-                or not isinstance(cmdline, list)
-                or not bridge_daemon_argv(cmdline)
-                or "--passive" not in cmdline
+                not isinstance(cmdline, list)
+                or not cmdline
+                or any(not isinstance(arg, str) for arg in cmdline)
             ):
+                try:
+                    if not proc.is_running():
+                        continue
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    continue
+                except (psutil.Error, OSError):
+                    pass
+                saw_unknown = True
+                continue
+            if not bridge_daemon_argv(cmdline) or "--passive" not in cmdline:
                 continue
             for idx, arg in enumerate(cmdline):
                 if arg == "--port" and idx + 1 < len(cmdline) and cmdline[idx + 1] == port_str:
                     return True
                 if arg == f"--port={port_str}":
                     return True
-        except (psutil.Error, OSError, ValueError):
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
-    return False
+        except (psutil.AccessDenied, psutil.Error, OSError, ValueError):
+            saw_unknown = True
+            continue
+    return None if saw_unknown else False
+
+
+def _assert_no_pending_passive_process(new_port: int, *, active_pid: int | None) -> None:
+    pending = _pending_passive_process_exists(new_port, active_pid=active_pid)
+    if pending is True:
+        raise WriterReconcileError(
+            f"detached passive worker for port {new_port} is still starting; "
+            "refusing premature breadcrumb clearance"
+        )
+    if pending is not False:
+        raise WriterReconcileError(
+            f"cannot verify absence of pending passive worker for port {new_port} "
+            "(relevant process evidence unavailable); refusing breadcrumb clearance"
+        )
 
 
 def _endpoint_matches_old(active: routing.Endpoint, old: object) -> bool:
@@ -397,11 +476,7 @@ def _probe_passive_candidate(
                 f"port {new_port} is still occupied by an unresponsive or foreign listener"
             )
         if new_pid_rec is None:
-            if _pending_passive_process_exists(new_port, active_pid=active_ep.pid):
-                raise WriterReconcileError(
-                    f"detached passive worker for port {new_port} is still starting; "
-                    "refusing premature breadcrumb clearance"
-                )
+            _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
             age = breadcrumb._record_age_seconds(record)
             if age is None or age < breadcrumb.DEFAULT_ABANDONED_PASSIVE_GRACE_S:
                 raise WriterReconcileError(
@@ -742,36 +817,32 @@ def reconcile_writer(
             except ServingReconcileError as exc:
                 raise WriterReconcileError(str(exc)) from exc
             rev_before = int(launch_state_before["revision"])
+            legacy_launch = not bool(launch_state_before["pending_enforced"])
             fresh_receipts = _parse_launch_receipts(root)
             cleaned_receipts = _reconcile_launch_receipts(fresh_receipts, active_ep)
             new_port = record.get("new_port")
-            if (
-                type(new_port) is int
-                and new_port != active_ep.port
-                and _pending_passive_process_exists(new_port, active_pid=active_ep.pid)
-            ):
-                raise WriterReconcileError(
-                    f"detached passive worker for port {new_port} is still starting; "
-                    "breadcrumb retained"
-                )
+            if type(new_port) is int and new_port != active_ep.port:
+                _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
 
-            # Hold the short, deadline-bounded routing lock ONLY across O(1) verification,
-            # launch-revision CAS + delayed-launch fence publication, late legacy-receipt
-            # recheck, and breadcrumb clearance.
+            def _verify_locked_invariants() -> None:
+                if routing.read_table(root, strict=True) != table:
+                    raise WriterReconcileError(
+                        "active routing changed during writer reconciliation; breadcrumb retained"
+                    )
+                if active_ref.wait(0):
+                    raise WriterReconcileError(
+                        "active daemon exited before breadcrumb clearance; breadcrumb retained"
+                    )
+                if breadcrumb.read_breadcrumb(root) != record:
+                    raise WriterReconcileError(
+                        "cutover breadcrumb changed during reconciliation; clearance refused"
+                    )
+
+            # Hold the short, deadline-bounded routing lock ONLY across O(1) operations
+            # (never perform directory walks under routing_lock).
             try:
                 with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
-                    if routing.read_table(root, strict=True) != table:
-                        raise WriterReconcileError(
-                            "active routing changed during writer reconciliation; breadcrumb retained"
-                        )
-                    if active_ref.wait(0):
-                        raise WriterReconcileError(
-                            "active daemon exited before breadcrumb clearance; breadcrumb retained"
-                        )
-                    if breadcrumb.read_breadcrumb(root) != record:
-                        raise WriterReconcileError(
-                            "cutover breadcrumb changed during reconciliation; clearance refused"
-                        )
+                    _verify_locked_invariants()
                     # Persist the delayed-launch fence BEFORE removing cutover.json so a
                     # failed fence write or crash never leaves queued workers admissible
                     # without a retained breadcrumb to drive retry.
@@ -781,20 +852,39 @@ def reconcile_writer(
                         raise WriterReconcileError(
                             f"failed to persist delayed-launch fence; breadcrumb retained: {exc}"
                         ) from exc
-                    # Re-scan for any serving-launch-*.json written AFTER fresh_receipts
-                    # (including delayed pre-change workers that bypass routing_lock and
-                    # serving-launches.revision.json) before clearing cutover.json.
+                    if not legacy_launch:
+                        if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
+                            raise WriterReconcileError(
+                                "failed to clear retained cutover breadcrumb; file remains on disk"
+                            )
+                        cleared = True
+                if legacy_launch:
+                    # Legacy (pre-change) workers cannot honor serving-launches.revision.json
+                    # or routing_lock; re-verify receipts and process inventory OUTSIDE the
+                    # lock after fence publication, then clear cutover.json in an O(1) lock.
                     late_receipts = _find_launch_receipt_names(root)
                     if late_receipts:
                         raise WriterReconcileError(
                             f"late serving-launch receipt ({late_receipts[0]}) appeared before "
                             "breadcrumb clearance; breadcrumb retained"
                         )
-                    if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
-                        raise WriterReconcileError(
-                            "failed to clear retained cutover breadcrumb; file remains on disk"
-                        )
-                    cleared = True
+                    if type(new_port) is int and new_port != active_ep.port:
+                        _assert_no_pending_passive_process(new_port, active_pid=active_ep.pid)
+                    with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+                        _verify_locked_invariants()
+                        try:
+                            state_now = read_launch_state(root)
+                        except ServingReconcileError as exc:
+                            raise WriterReconcileError(str(exc)) from exc
+                        if int(state_now["revision"]) != rev_before + 1:
+                            raise WriterReconcileError(
+                                "serving-launch state changed during reconciliation; breadcrumb retained"
+                            )
+                        if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
+                            raise WriterReconcileError(
+                                "failed to clear retained cutover breadcrumb; file remains on disk"
+                            )
+                        cleared = True
             except routing.RoutingLockTimeout as exc:
                 raise WriterReconcileError(
                     "routing lock unavailable during final breadcrumb clearance; breadcrumb retained"

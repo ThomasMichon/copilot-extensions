@@ -15,6 +15,8 @@ from zdd.cutover_lock import CutoverLock
 from agent_bridge import serving_reconcile, venue_cli, writer_reconcile
 from agent_bridge.protocol import HTTP_PROTOCOL_VERSION
 
+_REAL_PENDING_PASSIVE_SCANNER = writer_reconcile._pending_passive_process_exists
+
 
 @pytest.fixture(autouse=True)
 def _isolate_host_pending_passive_scan(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -999,10 +1001,36 @@ def test_reconcile_writer_rejects_late_legacy_receipt_published_after_inventory(
         _mark_with_concurrent_legacy_receipt,
     )
 
+    from contextlib import contextmanager
+    from zdd import routing
+
+    in_routing_lock = [False]
+    scan_lock_states: list[bool] = []
+    real_lock = routing.routing_lock
+    real_scan = writer_reconcile._find_launch_receipt_names
+
+    @contextmanager
+    def _tracking_lock(*a: Any, **kw: Any) -> Any:
+        with real_lock(*a, **kw):
+            in_routing_lock[0] = True
+            try:
+                yield
+            finally:
+                in_routing_lock[0] = False
+
+    def _tracking_scan(r: Path) -> list[str]:
+        scan_lock_states.append(in_routing_lock[0])
+        return real_scan(r)
+
+    monkeypatch.setattr(routing, "routing_lock", _tracking_lock)
+    monkeypatch.setattr(writer_reconcile, "_find_launch_receipt_names", _tracking_scan)
+
     with pytest.raises(writer_reconcile.WriterReconcileError, match="late serving-launch receipt"):
         writer_reconcile.reconcile_writer(tmp_path)
     assert (tmp_path / "cutover.json").exists()
     assert late_receipt.exists()
+    # Directory scan ran strictly outside routing_lock.
+    assert scan_lock_states == [False]
 
 
 def test_reconcile_writer_dry_run_previews_plan_without_mutating_state_or_daemons(
@@ -1183,4 +1211,117 @@ def test_reconcile_writer_cli_rejects_non_string_breadcrumb_state_as_json(
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False
     assert "unsupported cutover breadcrumb state" in out["error"]
+
+
+def test_pending_passive_process_exists_distinguishes_unknown_from_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing/denied cmdline on a potentially relevant same-owner worker returns None (unknown)
+    and blocks clearance of an aged breadcrumb with new_pid=None, while unrelated inaccessible
+    processes (foreign users, OS-protected PPL, non-Python/bridge apps) are not blockers."""
+    import psutil
+
+    # Restore the real scanner (overriding the module autouse fixture).
+    real_scanner = _REAL_PENDING_PASSIVE_SCANNER
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", real_scanner)
+
+    class _FakeProc:
+        def __init__(
+            self,
+            info: dict[str, Any],
+            *,
+            running: bool = True,
+            access_denied: bool = False,
+            no_such: bool = False,
+        ) -> None:
+            self._info = info
+            self._running = running
+            self._access_denied = access_denied
+            self._no_such = no_such
+
+        @property
+        def info(self) -> dict[str, Any]:
+            if self._no_such:
+                raise psutil.NoSuchProcess(self._info.get("pid", 9999))
+            if self._access_denied:
+                raise psutil.AccessDenied(self._info.get("pid", 9999))
+            return self._info
+
+        def is_running(self) -> bool:
+            return self._running
+
+    class _SelfProc:
+        def username(self) -> str:
+            return "alice"
+
+    monkeypatch.setattr(psutil, "Process", lambda _pid=None: _SelfProc())
+    if hasattr(writer_reconcile.os, "geteuid"):
+        monkeypatch.setattr(writer_reconcile.os, "geteuid", lambda: 1000)
+
+    class _Uids:
+        def __init__(self, uid: int) -> None:
+            self.real = uid
+            self.effective = uid
+
+    # 1. Unrelated inaccessible processes (OS PPL with empty name/user/cmd, other-owner python,
+    #    same-owner non-python app with missing cmdline, exited NoSuchProcess) -> False (absent).
+    unrelated = [
+        _FakeProc({"pid": 4, "name": "", "username": None, "uids": None, "cmdline": None}),
+        _FakeProc({"pid": 500, "name": "python.exe", "username": "SYSTEM", "uids": _Uids(0), "cmdline": None}),
+        _FakeProc({"pid": 600, "name": "chrome.exe", "username": "alice", "uids": _Uids(1000), "cmdline": None}),
+        _FakeProc({"pid": 700, "name": "python.exe", "username": "alice", "uids": _Uids(1000), "cmdline": ["python", "-m", "http.server"]}),
+        _FakeProc({"pid": 701, "name": "python.exe", "username": "alice", "uids": _Uids(1000), "cmdline": None}, no_such=True),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(unrelated))
+    assert real_scanner(63248, active_pid=1001) is False
+
+    # 2. Same-owner Python process with missing/empty cmdline -> None (unknown)!
+    same_owner_missing_cmd = [
+        *unrelated,
+        _FakeProc({"pid": 800, "name": "python.exe", "username": "alice", "uids": _Uids(1000), "cmdline": None}),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(same_owner_missing_cmd))
+    assert real_scanner(63248, active_pid=1001) is None
+
+    # 3. Same-owner AccessDenied -> None (unknown), which blocks reconciliation of aged new_pid=None!
+    denied_proc = [*unrelated, _FakeProc({"pid": 801}, access_denied=True)]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(denied_proc))
+    assert real_scanner(63248, active_pid=1001) is None
+
+    active = _active_row()
+    _write_table(tmp_path, active)
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None, state="started")
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 900.0)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="relevant process evidence unavailable"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+
+    # 4. Matching same-owner passive worker -> True even when another process is unknown!
+    matching_plus_unknown = [
+        *same_owner_missing_cmd,
+        _FakeProc({
+            "pid": 802,
+            "name": "python.exe",
+            "username": "alice",
+            "uids": _Uids(1000),
+            "cmdline": ["python.exe", "-m", "agent_bridge", "start", "--port", "63248", "--passive"],
+        }),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: iter(matching_plus_unknown))
+    assert real_scanner(63248, active_pid=1001) is True
+
 
