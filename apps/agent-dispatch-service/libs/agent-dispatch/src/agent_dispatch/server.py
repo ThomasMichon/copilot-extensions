@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -30,7 +31,9 @@ from .config import (
 )
 from .control_authority import ControlAuthority, as_control_authority
 from .coordinator import create_app
+from .epoch_task_queue import EpochTaskQueue
 from .queue import TaskQueue
+from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
 from .registrar_discovery import RegistrarSources
 from .rendezvous import clear_endpoint, write_endpoint
 from .single_instance import SingleInstance
@@ -112,9 +115,13 @@ def build_app(
     *,
     replay_consumer_factory: Callable[..., Any] | None = None,
     local_control_ipc: bool = False,
+    writer_epoch: QueueWriterEpoch | None = None,
 ) -> FastAPI:
-    """Construct the coordinator; only a trusted embedding selects replay."""
+    """Construct the coordinator; only a trusted embedding selects replay or an epoch."""
     cfg = cfg or _default_config()
+    database = Path(cfg.db_path).expanduser()
+    if writer_epoch is not None and writer_epoch.database != database.absolute():
+        raise WriterEpochRefused("coordinator database does not match the selected writer epoch")
     from .assignment_admission import configured_writer
 
     ordinary_local = cfg.relationship_admission == "local-ordinary"
@@ -136,12 +143,15 @@ def build_app(
     if telemetry_policy is LEGACY:
         if not telemetry.load_sink_from_config():
             telemetry.load_sink_from_env()
-    Path(cfg.db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
-    queue = TaskQueue(
-        Path(cfg.db_path).expanduser(), worker_admission=require_worker_admission,
-        relationship_writer=relationship_writer,
-        relationship_authority=cfg.relationship_authority,
-        reuse_connections=True,
+    queue_factory: Callable[..., TaskQueue]
+    if writer_epoch is None:
+        database.parent.mkdir(parents=True, exist_ok=True)
+        queue_factory = partial(TaskQueue, database)
+    else:
+        queue_factory = partial(EpochTaskQueue, writer_epoch)
+    queue = queue_factory(
+        worker_admission=require_worker_admission, relationship_writer=relationship_writer,
+        relationship_authority=cfg.relationship_authority, reuse_connections=True,
     )
     if ordinary_local:
         from .assignment_local_ordinary import LocalOrdinaryRelationshipWriter

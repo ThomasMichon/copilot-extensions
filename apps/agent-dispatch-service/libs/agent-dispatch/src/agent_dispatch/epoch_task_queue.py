@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, overload
 from weakref import WeakSet
 
+from .assignment_workspace import RelationshipWriter
 from .queue import TaskQueue, _ClosingConnection, _PooledConnection
 from .queue_common import CreationOutcome, Task
 from .queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused
 
 _Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
-_OPEN_LEASE: ContextVar[tuple[TaskQueue, QueueWriterLease]] = ContextVar("queue_open_lease")
+_OPEN_LEASE: ContextVar[tuple[TaskQueue | None, QueueWriterLease]] = ContextVar("queue_open_lease")
 
 
 class _EpochConnection(sqlite3.Connection):
@@ -139,12 +140,47 @@ class _EpochPooledConnection(_PooledConnection, _EpochConnection):
             self.release_epoch()
 
 
+def open_epoch_store_connection(
+    epoch: QueueWriterEpoch, *, prepare: Callable[[QueueWriterLease], None],
+) -> _EpochConnection:
+    """Open a long-lived store handle with no admitted SQLite operation outstanding."""
+    lease = epoch.acquire()
+    context = _OPEN_LEASE.set((None, lease))
+    try:
+        prepare(lease)
+        connection = sqlite3.connect(
+            str(epoch.database), isolation_level=None, check_same_thread=False,
+            factory=_EpochConnection,
+        )
+        try:
+            connection.set_authorizer(connection._authorize_epoch)
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+    finally:
+        _OPEN_LEASE.reset(context)
+        lease.close()
+
+
 class EpochTaskQueue(TaskQueue):
     """Run the actual TaskQueue operations under a receiver's explicit writer epoch."""
 
-    def __init__(self, epoch: QueueWriterEpoch, *, reuse_connections: bool = False) -> None:
+    def __init__(
+        self,
+        epoch: QueueWriterEpoch,
+        *,
+        worker_admission: Callable[[], None] | None = None,
+        relationship_writer: RelationshipWriter | None = None,
+        relationship_authority: str | None = None,
+        reuse_connections: bool = False,
+    ) -> None:
         self._writer_epoch = epoch
-        super().__init__(epoch.database, reuse_connections=reuse_connections)
+        super().__init__(
+            epoch.database, worker_admission=worker_admission,
+            relationship_writer=relationship_writer, relationship_authority=relationship_authority,
+            reuse_connections=reuse_connections,
+        )
 
     def create(self, title: str, **kwargs: Any) -> Task | CreationOutcome:
         # Creation may spill a committed payload and re-read its result
