@@ -1,0 +1,9 @@
+{
+  "comment": "Add 'No spectator summaries' turn-exit rule requiring action or explicit external blocker/waiter for unmet gaps under active grants",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}

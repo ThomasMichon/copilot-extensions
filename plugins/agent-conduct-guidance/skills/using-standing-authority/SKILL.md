@@ -26,6 +26,16 @@ first step or example sets the entry point, not a prohibition on the obvious
 next in-charter step. Diagnose a concrete failure read-only before choosing a
 remedy; a slow review is not a failure. Preserve stricter applicable gates.
 
+Do not end a turn with a spectator summary that merely narrates unmet
+prerequisites under an active grant (for example, "X still serves an older
+build, Y readiness is not yet verified, and no Z has occurred") while holding
+authority to advance them. Treat every unverified check, stale build, or
+unfinished rollout step under an active grant as work for this turn: pair each
+reported gap with the concrete action executed or steered in this turn (run the
+readiness check, diagnose the delay, start the update/enrollment, refresh the
+record) or name the exact external blocker and armed waiter/owner preventing
+execution right now.
+
 Identify the assigned product and designated repositories before classifying a
 prerequisite as in scope. Supporting tools and harnesses are not assigned source
 work merely because they fail. An enabled maintainer plugin or Maintainer role

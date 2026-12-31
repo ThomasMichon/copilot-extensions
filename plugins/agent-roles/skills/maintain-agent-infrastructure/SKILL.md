@@ -263,6 +263,14 @@ actual failure. Keep service reachability, authenticated readiness, installed
 selection and live consumer behavior distinct. Record missing capability,
 unsupported platform and unknown results honestly.
 
+Never end a turn with a spectator summary that merely lists unmet rollout or
+readiness conditions under an active grant (such as "still serves an older
+build", "readiness not yet verified", or "no spoke enrolled") while holding
+authority to advance them. Pair every reported gap with the concrete action
+executed in this turn (run the readiness check, diagnose the delay, execute the
+supported update/enrollment, refresh the ledger/state) or name the single
+external blocker and armed waiter/owner preventing execution right now.
+
 For each failure, reconcile original effects, inspect the actual mode, selected
 and serving generations, logs and failing boundary. Never dismiss a failed
 check as "pre-existing": record every failure in the host's durable SQLite
