@@ -654,9 +654,14 @@ class _FacadeOpsMixin:
         deadline = time.monotonic() + max(0.0, float(timeout))
 
         set_draining = getattr(facade._legacy, "set_draining", None)
+        owned_gate = None
         if callable(set_draining):
             with contextlib.suppress(Exception):
+                prior = getattr(facade._legacy, "drain_gate_revision", None)
                 set_draining(True, reason=reason, source=source)
+                current = getattr(facade._legacy, "drain_gate_revision", None)
+                if current != prior:
+                    owned_gate = current
 
         v2_preserved: list[str] = []
         if cancel_mode:
@@ -723,7 +728,11 @@ class _FacadeOpsMixin:
             raise legacy_error
         if v2_error is not None:
             raise v2_error
-        return facade._graceful_retirement_refusal() or legacy_result
+        if refusal := facade._graceful_retirement_refusal():
+            if owned_gate is not None and getattr(facade._legacy, "drain_gate_revision", None) == owned_gate:
+                facade.set_draining(False, source="exact-end-retirement-refusal")
+            return refusal
+        return legacy_result
 
     def has_v2_sessions(self) -> bool:
         """True when any ``core_v2``-owned session exists or is mid-start/mid-admission."""

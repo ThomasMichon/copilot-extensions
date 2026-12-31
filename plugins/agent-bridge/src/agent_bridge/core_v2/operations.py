@@ -17,6 +17,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -470,6 +471,18 @@ class OperationStore:
             "AND json_type(result_json,'$.attempted') IS NULL AND json_type(result_json,'$.local_teardown') IS NULL",
             (time.time(), scope, dedup_key, owner),
         )
+
+    def has_retirement_witness(self) -> bool:
+        """Check committed end custody without waiting on the coordinator's writer."""
+        try:
+            uri = self._db_path.absolute().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as conn:
+                return conn.execute(
+                    "SELECT 1 FROM v2_operations WHERE kind='end-stop' AND status='pending' "
+                    "AND result_json IS NOT NULL LIMIT 1"
+                ).fetchone() is not None
+        except sqlite3.Error:
+            return True
 
     def pending_end_preparation_scopes(self, scopes: list[str]) -> set[str]:
         with self._lock:

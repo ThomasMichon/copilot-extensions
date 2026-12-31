@@ -41,6 +41,10 @@ class _SessionDrainGateMixin:
         """True once drain() has begun -- new sessions/turns are refused."""
         return self._draining
 
+    @property
+    def drain_gate_revision(self) -> int:
+        return getattr(self, "_drain_gate_revision", 0)
+
     def set_draining(
         self, value: bool, *, reason: str | None = None, source: str | None = None,
     ) -> None:
@@ -76,6 +80,7 @@ class _SessionDrainGateMixin:
         if value == self._draining:
             return
         self._draining = value
+        self._drain_gate_revision = self.drain_gate_revision + 1
         db = getattr(self, "_db", None) or getattr(self, "db", None)
         wakeup = getattr(db, "live_inbox_wakeup", None)
         if wakeup is not None:

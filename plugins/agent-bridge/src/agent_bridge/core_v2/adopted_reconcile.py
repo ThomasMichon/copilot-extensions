@@ -32,7 +32,11 @@ def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
     status while ``reattach_session_hosts()`` is still reconnecting surviving
     Session Hosts asynchronously.
     """
-    for record in facade._registry.list_all():
+    from .end_startup import mark_startup_receipt_debt
+
+    records = facade._registry.list_all()
+    mark_startup_receipt_debt(facade, records)
+    for record in records:
         if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
             continue
         facade._reattach_pending.add(record.session_id)
@@ -327,7 +331,7 @@ async def inspect_adopted_hosts_due(
     )
     if eff_budget <= 0.0:
         return []
-    from .end_startup import retirement_safe_reattach, startup_end_candidates
+    from .end_startup import reconcile_startup_receipts_locked, retirement_safe_reattach, startup_end_candidates
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + eff_budget
@@ -405,6 +409,10 @@ async def inspect_adopted_hosts_due(
                     fresh is not None and fresh.created_at == rec.created_at
                     and fresh.launch_id == rec.launch_id and fresh.venue_id == rec.venue_id
                     and retry_is_current(sid, stop_seq)
+                    and reconcile_startup_receipts_locked(
+                        facade, fresh, restore_progress=True,
+                        is_current=lambda: loop.time() < deadline and retry_is_current(sid, stop_seq),
+                    )
                 ):
                     return await _reattach_with_admission(sid, fresh, stop_seq)
         return None, None, None

@@ -67,6 +67,100 @@ def reopen_facade(
 
 
 @pytest.mark.asyncio
+async def test_private_drain_refuses_a_restarted_preparation_without_registry_fence(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]], tmp_path: Path,
+) -> None:
+    sid, key = "private-drain-durable-preparation", "key"
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        store = before.engine._store
+        scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="other")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    try:
+        assert after._require_record(sid).exact_end_phase is None
+        assert not after.engine._coordinator.has_pending_end_stop()
+        control = cast(RuntimeControls, SimpleNamespace(_app=SimpleNamespace(state=SimpleNamespace(session_manager=after))))
+        with pytest.raises(PrivateIPCError, match=Refusal.CAPACITY.value):
+            RuntimeControls._drain(control)
+        assert not after._is_draining() and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_post_exit_recovery_defers_when_unsent_preparation_remains(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import end_startup
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid, key = "recover-receipt-still-owns-preparation", "key"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._registry.update_runtime(
+            sid, state=SessionState.STOPPED, launch_id=None, last_acked=0, background_recovery_enabled=False,
+        )
+        store = facade.engine._store
+        scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+        store.acquire(scope=scope, dedup_key=key, kind="end-stop", payload={})
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner="other")
+        revision = persist_fence(facade._registry, sid, "stopping", receipt=(scope, key))
+        assert db.retain_worktree_for_exact_end(sid, revision=revision)
+        monkeypatch.setattr(end_startup, "_claim_dead_preparation", Mock(return_value=None))
+        assert not await end_startup.recover_startup_end_fences(facade, timeout=1)
+        assert db.exact_end_worktree_held(sid)
+        assert store.pending_end_preparation_scopes([scope]) == {scope}
+        assert transport.stop_calls == 0
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ownership", ["ours", "prior", "replaced"])
+async def test_late_drain_refusal_restores_only_the_gate_opened_by_that_request(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    monkeypatch: pytest.MonkeyPatch, ownership: str,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    legacy = facade.legacy_manager
+    blocks = False
+
+    async def late_refusal(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal blocks
+        if ownership == "replaced":
+            legacy.set_draining(False, source="original-released")
+            legacy.set_draining(True, source="another-drain")
+        blocks = True
+        return {"drained": True}
+
+    monkeypatch.setattr(facade, "exact_end_cutover_blocked", lambda: blocks)
+    monkeypatch.setattr(legacy, "drain", late_refusal)
+    try:
+        if ownership == "prior":
+            legacy.set_draining(True, source="existing-drain")
+        reply = await facade.drain(timeout=0)
+        assert reply["reason"] == "exact_end_retirement_pending"
+        assert facade._is_draining() is (ownership != "ours")
+        if ownership != "ours":
+            assert legacy.drain_status()["source"] == ("existing-drain" if ownership == "prior" else "another-drain")
+    finally:
+        legacy.set_draining(False)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_child_exit_keeps_pending_exact_end_and_queue_until_receipt_settles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3163,6 +3257,41 @@ async def test_receipt_wait_does_not_change_turns_after_explicit_detach(
 
 
 @pytest.mark.asyncio
+async def test_heartbeat_reconciles_startup_turns_before_retrying_blocked_attach(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
+    transport = _FakeTransport()
+    before, db = reopen_facade(transport)
+    sid = "startup-recovery-before-heartbeat-attach"
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        before._registry.allocate_turn_index(sid, prompt="sent", dedup_key="old", initial_status="dispatched")
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    attach = AsyncMock(side_effect=_fake_attach)
+    monkeypatch.setattr(after.engine._reconciler, "_attach_fn", attach)
+    try:
+        after.mark_startup_reattach_pending()
+        async with after._turn_lock_for(sid):
+            assert await after.reattach_session_hosts() == 0
+            assert after._registry.list_turns_by_status(sid, "dispatched")
+            attach.assert_not_awaited()
+        await inspect_adopted_hosts_due(after, budget_seconds=2)
+        attach.assert_awaited_once()
+        assert not after._registry.list_turns_by_status(sid, "dispatched")
+        assert after._registry.list_turns_by_status(sid, "unknown_interrupted")
+        assert transport.launch_calls == 1
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("local_turn_busy", [False, True])
 async def test_startup_reconciles_pending_receipts_only_before_retirement_can_take_admission(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
@@ -3201,7 +3330,7 @@ async def test_startup_reconciles_pending_receipts_only_before_retirement_can_ta
         async with AsyncExitStack() as stack:
             if local_turn_busy:
                 await stack.enter_async_context(after._turn_lock_for(sid))
-            assert await after.reattach_session_hosts() == 1
+            assert await after.reattach_session_hosts() == int(not local_turn_busy)
         expected = pending if local_turn_busy else []
         assert observed_at_retirement == [expected]
         assert after._registry.list_pending_receipt_turns(sid) == expected

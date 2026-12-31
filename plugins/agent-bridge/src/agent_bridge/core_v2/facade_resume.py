@@ -698,6 +698,7 @@ class _FacadeResumeMixin:
             bool(facade.__dict__.get("_exact_end_fence_counts"))
             or facade._engine._coordinator.has_pending_end_stop()
             or any(record.exact_end_phase is not None for record in facade._registry.list_all())
+            or facade._engine._store.has_retirement_witness()
         )
 
     def _graceful_retirement_refusal(self) -> dict[str, Any] | None:
