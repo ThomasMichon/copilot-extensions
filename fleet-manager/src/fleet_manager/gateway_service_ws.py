@@ -9,12 +9,10 @@ connectors remain completely unaffected.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import logging
 import secrets
 import time
-from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -22,15 +20,11 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import WSMsgType, web
 
 from .gateway_service_channel import (
-    CHUNK_BYTES,
     REQUEST_HEADERS,
-    SEND_TIMEOUT,
     ServerSocket,
     TransportError,
-    binary,
     check,
     close_socket,
-    encode_frame,
     headers,
     shape,
     target,
@@ -38,332 +32,68 @@ from .gateway_service_channel import (
 from .gateway_service_context import ServicePolicyError
 from .gateway_service_handler import CallerContext, RequestLifetime
 from .gateway_service_policy import CallerGrant
+from .gateway_service_ws_framing import (
+    CHANNEL_WEBSOCKETS,
+    GLOBAL_WEBSOCKETS,
+    MAX_WS_OPENING,
+    WS_CLOSE_DRAIN_TIMEOUT,
+    WS_GLOBAL_REASSEMBLY_BYTES,
+    WS_HANDLER_PROFILE,
+    WS_MESSAGE_BYTES,
+    WS_OPEN_TIMEOUT,
+    WS_REASON_BYTES,
+    WS_REJECTION_CODES,
+    WS_STALL_TIMEOUT,
+    WS_WINDOW,
+    ChannelWriter,
+    OrderlyClose,
+    ReassemblyBudget,
+    ReassemblyBuffer,
+    WindowFlow,
+    is_orderly_ws_close_code,
+    is_ws_upgrade_candidate,
+    sanitize_ws_reason,
+    send_chunked_ws_message,
+    valid_ws_close_code,
+)
+
+__all__ = [
+    "CHANNEL_WEBSOCKETS",
+    "GLOBAL_WEBSOCKETS",
+    "MAX_WS_OPENING",
+    "WS_CLOSE_DRAIN_TIMEOUT",
+    "WS_GLOBAL_REASSEMBLY_BYTES",
+    "WS_HANDLER_PROFILE",
+    "WS_MESSAGE_BYTES",
+    "WS_OPEN_TIMEOUT",
+    "WS_REASON_BYTES",
+    "WS_REJECTION_CODES",
+    "WS_STALL_TIMEOUT",
+    "WS_WINDOW",
+    "ChannelWriter",
+    "OrderlyClose",
+    "PendingWebSocket",
+    "ReassemblyBudget",
+    "ReassemblyBuffer",
+    "WebSocketSession",
+    "WindowFlow",
+    "checkpoint_ws",
+    "handle_server_ws_frame",
+    "is_orderly_ws_close_code",
+    "is_ws_upgrade_candidate",
+    "public_websocket",
+    "run_ws_handler",
+    "sanitize_ws_reason",
+    "send_chunked_ws_message",
+    "valid_ws_close_code",
+]
 
 if TYPE_CHECKING:
     from .gateway_service_channel import Channel
     from .gateway_service_server import ServiceRuntime
 
 LOG = logging.getLogger(__name__)
-
-WS_HANDLER_PROFILE = "caller-context-ws-v1"
-CHANNEL_WEBSOCKETS = 48
-GLOBAL_WEBSOCKETS = 64
-MAX_WS_OPENING = 16
-WS_OPEN_TIMEOUT = 15.0
-WS_STALL_TIMEOUT = 15.0
-WS_CLOSE_DRAIN_TIMEOUT = 5.0
-WS_MESSAGE_BYTES = 4 * 1024 * 1024
-WS_GLOBAL_REASSEMBLY_BYTES = 16 * 1024 * 1024
-WS_WINDOW = 8
-WS_REASON_BYTES = 123
-WS_REJECTION_CODES = frozenset({
-    "websocket-rejected",
-    "authorization-denied",
-    "route-unavailable",
-    "service-unavailable",
-    "caller-context-expired",
-    "request-disconnected",
-    "invalid-request",
-})
-_RESERVED_CLOSE_CODES = frozenset({1004, 1005, 1006, 1015})
 _EMPTY_BODY_SHA256 = hashlib.sha256(b"").hexdigest()
-
-
-def valid_ws_close_code(code: object) -> int:
-    if (
-        type(code) is int
-        and (code == 1000 or (1001 <= code <= 4999 and code not in _RESERVED_CLOSE_CODES))
-    ):
-        return code
-    return 1011
-
-
-def sanitize_ws_reason(reason: object) -> str:
-    if not isinstance(reason, str):
-        return ""
-    encoded = reason.encode("ascii", errors="ignore")[:WS_REASON_BYTES]
-    return encoded.decode("ascii")
-
-
-def is_ws_upgrade_candidate(request: web.Request) -> bool:
-    """True only for GET requests proposing a WebSocket upgrade (never CONNECT/POST)."""
-    if request.method != "GET":
-        return False
-    upgrades = request.headers.getall("Upgrade", [])
-    if not upgrades:
-        return False
-    return any(
-        part.strip().lower() == "websocket"
-        for value in upgrades
-        for part in value.split(",")
-    )
-
-
-class ChannelWriter:
-    """Fair priority writer ensuring HTTP and control frames never starve behind ws_data."""
-
-    def __init__(self, ws: Any) -> None:
-        self._ws = ws
-        self._high: deque[tuple[str, asyncio.Future[None]]] = deque()
-        self._low: deque[tuple[str, asyncio.Future[None]]] = deque()
-        self._wake = asyncio.Event()
-        self._closed = False
-        self._error: BaseException | None = None
-        self._task: asyncio.Task[None] | None = None
-
-    def _ensure_started(self) -> None:
-        if self._task is None and not self._closed:
-            self._task = asyncio.create_task(self._pump())
-
-    async def send(self, value: dict[str, Any], *, high_priority: bool = True) -> None:
-        await self.send_encoded(encode_frame(value), high_priority=high_priority)
-
-    async def send_encoded(self, raw: str, *, high_priority: bool = True) -> None:
-        if self._closed:
-            raise TransportError("channel-disconnected", 502)
-        self._ensure_started()
-        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        if high_priority:
-            self._high.append((raw, fut))
-        else:
-            self._low.append((raw, fut))
-        self._wake.set()
-        await fut
-
-    def send_nowait(self, value: dict[str, Any], *, high_priority: bool = True) -> None:
-        """Schedule a fire-and-forget control frame without awaiting from the receive loop."""
-        if self._closed:
-            return
-        try:
-            raw = encode_frame(value)
-        except TransportError:
-            return
-        self._ensure_started()
-        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        if high_priority:
-            self._high.append((raw, fut))
-        else:
-            self._low.append((raw, fut))
-        self._wake.set()
-
-    async def _pump(self) -> None:
-        try:
-            while not self._closed:
-                while self._high or self._low:
-                    raw, fut = self._high.popleft() if self._high else self._low.popleft()
-                    if fut.cancelled():
-                        continue
-                    try:
-                        await asyncio.wait_for(self._ws.send_str(raw), SEND_TIMEOUT)
-                    except BaseException as exc:  # noqa: BLE001
-                        if not fut.done():
-                            fut.set_exception(exc)
-                        self._fail_pending(exc)
-                        return
-                    if not fut.done():
-                        fut.set_result(None)
-                self._wake.clear()
-                if self._closed:
-                    return
-                if not self._high and not self._low:
-                    await self._wake.wait()
-        except asyncio.CancelledError:
-            self._fail_pending(TransportError("channel-disconnected", 502))
-            raise
-
-    def _fail_pending(self, exc: BaseException) -> None:
-        self._closed = True
-        self._error = exc
-        for queue in (self._high, self._low):
-            while queue:
-                _, fut = queue.popleft()
-                if not fut.done():
-                    fut.set_exception(exc)
-
-    async def close(self) -> None:
-        self._closed = True
-        self._wake.set()
-        self._fail_pending(TransportError("channel-disconnected", 502))
-        task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-
-class ReassemblyBudget:
-    """Shared bounded memory budget for partial multi-chunk WS messages across all tunnels."""
-
-    def __init__(self, limit: int = WS_GLOBAL_REASSEMBLY_BYTES) -> None:
-        self.limit = limit
-        self.used = 0
-
-    def reserve(self, size: int) -> None:
-        if size < 0 or self.used + size > self.limit:
-            raise TransportError("ws-reassembly-limit", 502)
-        self.used += size
-
-    def release(self, size: int) -> None:
-        if size > 0:
-            self.used = max(0, self.used - size)
-
-
-class ReassemblyBuffer:
-    """Strict one-message-at-a-time chunk reassembler for one WS direction."""
-
-    def __init__(self, budget: ReassemblyBudget) -> None:
-        self._budget = budget
-        self._opcode: str | None = None
-        self._chunks: list[bytes] = []
-        self._size = 0
-        self.next_seq = 1
-
-    def feed(self, frame: dict[str, Any]) -> tuple[str, bytes] | None:
-        shape(frame, {"type", "id", "seq", "opcode", "data", "fin"})
-        seq = frame["seq"]
-        opcode = frame["opcode"]
-        fin = frame["fin"]
-        check(type(seq) is int and seq == self.next_seq, "invalid-ws-seq")
-        check(opcode in ("text", "binary"), "invalid-ws-opcode")
-        check(type(fin) is bool, "invalid-ws-fin")
-        data = binary(frame["data"], CHUNK_BYTES)
-        if not fin:
-            check(bool(data), "empty-ws-continuation")
-        if self._opcode is None:
-            self._opcode = opcode
-        else:
-            check(opcode == self._opcode, "mismatched-ws-opcode")
-        check(self._size + len(data) <= WS_MESSAGE_BYTES, "ws-message-limit")
-        self._budget.reserve(len(data))
-        self._chunks.append(data)
-        self._size += len(data)
-        self.next_seq += 1
-        if not fin:
-            return None
-        payload = b"".join(self._chunks)
-        finished_opcode = self._opcode
-        self._chunks.clear()
-        self._opcode = None
-        self._budget.release(self._size)
-        self._size = 0
-        if finished_opcode == "text":
-            try:
-                payload.decode("utf-8")
-            except UnicodeDecodeError:
-                raise TransportError("invalid-ws-utf8", 400) from None
-        return finished_opcode, payload
-
-    def clear(self) -> None:
-        if self._size:
-            self._budget.release(self._size)
-            self._size = 0
-        self._chunks.clear()
-        self._opcode = None
-
-
-class WindowFlow:
-    """Sliding-window credit tracker for one outbound WS direction."""
-
-    def __init__(self, window: int = WS_WINDOW) -> None:
-        self._window = window
-        self.sent_seq = 0
-        self.acked_seq = 0
-        self._credit = asyncio.Event()
-        self._credit.set()
-        self._closed = False
-
-    def next_seq(self) -> int:
-        self.sent_seq += 1
-        if self.sent_seq - self.acked_seq >= self._window:
-            self._credit.clear()
-        return self.sent_seq
-
-    def on_ack(self, seq: object) -> None:
-        check(
-            type(seq) is int and self.acked_seq < seq <= self.sent_seq,
-            "invalid-ws-ack",
-        )
-        assert isinstance(seq, int)
-        self.acked_seq = seq
-        if self.sent_seq - self.acked_seq < self._window:
-            self._credit.set()
-
-    async def wait_credit(self, timeout: float | None = None) -> None:
-        if self._closed:
-            raise TransportError("ws-closed", 503)
-        if self.sent_seq - self.acked_seq < self._window:
-            return
-        effective = WS_STALL_TIMEOUT if timeout is None else timeout
-        try:
-            await asyncio.wait_for(self._credit.wait(), effective)
-        except TimeoutError:
-            raise TransportError("ws-stalled", 504) from None
-        if self._closed:
-            raise TransportError("ws-closed", 503)
-
-    def close(self) -> None:
-        self._closed = True
-        self._credit.set()
-
-
-async def send_chunked_ws_message(
-    writer: ChannelWriter,
-    tunnel_id: str,
-    flow: WindowFlow,
-    opcode: str,
-    payload: bytes,
-    *,
-    before_chunk: Callable[[], None] | None = None,
-) -> None:
-    """Split a text/binary payload into <=16 KiB decoded chunks respecting window credit."""
-    check(opcode in ("text", "binary"), "invalid-ws-opcode")
-    check(len(payload) <= WS_MESSAGE_BYTES, "ws-message-limit")
-    if not payload:
-        if before_chunk is not None:
-            before_chunk()
-        await flow.wait_credit()
-        seq = flow.next_seq()
-        await writer.send(
-            {
-                "type": "ws_data",
-                "id": tunnel_id,
-                "seq": seq,
-                "opcode": opcode,
-                "data": "",
-                "fin": True,
-            },
-            high_priority=False,
-        )
-        return
-    total = len(payload)
-    for offset in range(0, total, CHUNK_BYTES):
-        if before_chunk is not None:
-            before_chunk()
-        await flow.wait_credit()
-        chunk = payload[offset : offset + CHUNK_BYTES]
-        seq = flow.next_seq()
-        fin = offset + CHUNK_BYTES >= total
-        await writer.send(
-            {
-                "type": "ws_data",
-                "id": tunnel_id,
-                "seq": seq,
-                "opcode": opcode,
-                "data": base64.b64encode(chunk).decode("ascii"),
-                "fin": fin,
-            },
-            high_priority=False,
-        )
-
-
-@dataclass(frozen=True)
-class OrderlyClose:
-    code: int
-    reason: str
-
-
-def is_orderly_ws_close_code(code: int) -> bool:
-    return code == 1000 or 4000 <= code <= 4999
 
 
 # -- Server-side WebSocket tunnel state & handler -----------------------------
@@ -380,7 +110,7 @@ class PendingWebSocket:
         default_factory=lambda: asyncio.get_running_loop().create_future(),
     )
     inbox: asyncio.Queue[dict[str, Any] | TransportError | OrderlyClose | None] = field(
-        default_factory=lambda: asyncio.Queue(WS_WINDOW + 8),
+        default_factory=lambda: asyncio.Queue(WS_WINDOW + 16),
     )
     outbound: WindowFlow = field(default_factory=WindowFlow)
     reassembly: ReassemblyBuffer = field(init=False)
@@ -389,6 +119,7 @@ class PendingWebSocket:
     close_sent: bool = False
     close_code: int = 1000
     close_reason: str = ""
+    pending_orderly_close: OrderlyClose | None = None
     client_ws: ServerSocket | None = None
 
     def __post_init__(self) -> None:
@@ -407,17 +138,20 @@ class PendingWebSocket:
             self.fail(1008, "ws-window-overflow")
 
     def enqueue_orderly_close(self, code: int = 1000, reason: str = "") -> None:
-        if self.closed:
+        if self.closed or self.pending_orderly_close is not None:
             return
         safe_code = valid_ws_close_code(code)
         safe_reason = sanitize_ws_reason(reason)
         if not self.open_result.done():
             self.fail(safe_code, safe_reason)
             return
+        orderly = OrderlyClose(safe_code, safe_reason)
+        self.pending_orderly_close = orderly
         try:
-            self.inbox.put_nowait(OrderlyClose(safe_code, safe_reason))
+            self.inbox.put_nowait(orderly)
         except asyncio.QueueFull:
-            self.fail(safe_code, safe_reason)
+            # Never drop preceding queued data; _s2c checks pending_orderly_close when inbox empties.
+            return
 
     def fail(self, code: int = 1011, reason: str = "channel-disconnected") -> None:
         if self.closed:
@@ -509,11 +243,7 @@ async def public_websocket(state: ServiceRuntime, request: web.Request) -> web.S
         400,
     )
     content_lengths = request.headers.getall("Content-Length", [])
-    check(
-        not content_lengths or content_lengths == ["0"],
-        "unsupported-upgrade",
-        400,
-    )
+    check(not content_lengths or content_lengths == ["0"], "unsupported-upgrade", 400)
     check(not request.headers.getall("Transfer-Encoding", []), "unsupported-upgrade", 400)
 
     ws = ServerSocket(
@@ -660,13 +390,19 @@ async def _pump_server_ws(
     tunnel: PendingWebSocket,
     ws: ServerSocket,
 ) -> None:
-    async def _c2s() -> None:
+    def _abort_partial_c2s() -> None:
+        tunnel.fail(1011, "ws-send-aborted")
+        channel.close_ws_nowait(tunnel, 1011, "ws-send-aborted")
+
+    async def _c2s() -> bool:
+        """Return True on orderly client close so _s2c can finish draining final frames."""
         try:
-            async for msg in ws:
+            while not tunnel.closed:
+                msg = await ws.receive()
                 if tunnel.closed:
-                    return
-                checkpoint_ws(state, channel, tunnel)
+                    return False
                 if msg.type == WSMsgType.TEXT:
+                    checkpoint_ws(state, channel, tunnel)
                     payload = msg.data.encode("utf-8")
                     await send_chunked_ws_message(
                         channel.writer,
@@ -675,8 +411,11 @@ async def _pump_server_ws(
                         "text",
                         payload,
                         before_chunk=lambda: checkpoint_ws(state, channel, tunnel),
+                        on_partial_abort=_abort_partial_c2s,
+                        stall_timeout=WS_STALL_TIMEOUT,
                     )
                 elif msg.type == WSMsgType.BINARY:
+                    checkpoint_ws(state, channel, tunnel)
                     await send_chunked_ws_message(
                         channel.writer,
                         tunnel.id,
@@ -684,6 +423,8 @@ async def _pump_server_ws(
                         "binary",
                         bytes(msg.data),
                         before_chunk=lambda: checkpoint_ws(state, channel, tunnel),
+                        on_partial_abort=_abort_partial_c2s,
+                        stall_timeout=WS_STALL_TIMEOUT,
                     )
                 elif msg.type == WSMsgType.CLOSE:
                     code = valid_ws_close_code(msg.data)
@@ -691,30 +432,53 @@ async def _pump_server_ws(
                     tunnel.close_code = code
                     tunnel.close_reason = reason
                     channel.close_ws_nowait(tunnel, code, reason)
-                    return
+                    return is_orderly_ws_close_code(code)
+                elif msg.type in (WSMsgType.CLOSED, WSMsgType.CLOSING):
+                    code = valid_ws_close_code(ws.close_code) if ws.close_code is not None else 1000
+                    tunnel.close_code = code
+                    tunnel.close_reason = ""
+                    channel.close_ws_nowait(tunnel, code, "")
+                    return is_orderly_ws_close_code(code)
                 elif msg.type == WSMsgType.ERROR:
                     tunnel.fail(1011, "client-ws-error")
-                    return
-            tunnel.close_code = 1000
-            tunnel.close_reason = ""
-            channel.close_ws_nowait(tunnel, 1000, "")
+                    return False
+            return False
         except ServicePolicyError:
             tunnel.fail(1008, "authorization-withdrawn")
+            return False
         except TransportError as exc:
             code = 1009 if exc.code in ("ws-message-limit", "ws-reassembly-limit") else (
                 1008 if exc.code == "authorization-withdrawn" else 1011
             )
             tunnel.fail(code, exc.code)
+            return False
         except (TimeoutError, OSError):
             tunnel.fail(1011, "channel-disconnected")
+            return False
 
     async def _s2c() -> None:
         try:
             while not tunnel.closed:
-                item = await tunnel.inbox.get()
+                if tunnel.inbox.empty() and tunnel.pending_orderly_close is not None:
+                    orderly = tunnel.pending_orderly_close
+                    tunnel.close_code = orderly.code
+                    tunnel.close_reason = orderly.reason
+                    tunnel.closed = True
+                    return
+                if tunnel.reassembly.in_progress:
+                    try:
+                        item = await asyncio.wait_for(tunnel.inbox.get(), WS_STALL_TIMEOUT)
+                    except TimeoutError:
+                        tunnel.fail(1011, "ws-partial-timeout")
+                        return
+                else:
+                    item = await tunnel.inbox.get()
                 if item is None:
                     return
                 if isinstance(item, OrderlyClose):
+                    if tunnel.reassembly.in_progress:
+                        tunnel.fail(1002, "ws-incomplete-message")
+                        return
                     tunnel.close_code = item.code
                     tunnel.close_reason = item.reason
                     tunnel.closed = True
@@ -755,18 +519,23 @@ async def _pump_server_ws(
             await asyncio.sleep(remaining)
         tunnel.fail(1008, "authorization-withdrawn")
 
-    tasks = [
-        asyncio.create_task(_c2s()),
-        asyncio.create_task(_s2c()),
-        asyncio.create_task(_expiry_watch()),
-    ]
+    c2s_task = asyncio.create_task(_c2s())
+    s2c_task = asyncio.create_task(_s2c())
+    exp_task = asyncio.create_task(_expiry_watch())
+    all_tasks: list[asyncio.Task[Any]] = [c2s_task, s2c_task, exp_task]
     try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+        if c2s_task in done and not c2s_task.cancelled() and c2s_task.result() and not s2c_task.done():
+            # Allow bounded drain for any final server frames queued ahead of peer close.
+            try:
+                await asyncio.wait_for(asyncio.shield(s2c_task), WS_CLOSE_DRAIN_TIMEOUT)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
     finally:
-        for task in tasks:
+        for task in all_tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*all_tasks, return_exceptions=True)
 
 
 # -- Connector-side WebSocket session -----------------------------------------
@@ -799,8 +568,9 @@ class WebSocketSession:
         self._reassembly = ReassemblyBuffer(budget)
         self._send_lock = asyncio.Lock()
         self._inbox: asyncio.Queue[dict[str, Any] | OrderlyClose | None] = asyncio.Queue(
-            WS_WINDOW + 8,
+            WS_WINDOW + 16,
         )
+        self._pending_orderly_close: OrderlyClose | None = None
         self._accepted = False
         self._rejected = False
         self._closed = False
@@ -820,6 +590,13 @@ class WebSocketSession:
         self.lifetime.check()
         check(not self._closed, "request-disconnected", 503)
         check(self.context.expires_at > time.time(), "caller-context-expired", 401)
+
+    def _abort_partial_send(self) -> None:
+        self.disconnect(1011, "ws-send-aborted")
+        self._writer.send_nowait(
+            {"type": "ws_close", "id": self.id, "code": 1011, "reason": "ws-send-aborted"},
+            high_priority=True,
+        )
 
     def enqueue_frame(self, frame: dict[str, Any]) -> None:
         if self._closed:
@@ -851,6 +628,29 @@ class WebSocketSession:
                 break
         self._inbox.put_nowait(None)
 
+    def notify_closed_nowait(self, code: int = 1001, reason: str = "request-disconnected") -> None:
+        """Non-cancellable notification used when a handler task is cancelled mid-flight."""
+        if self._closed:
+            return
+        safe_code = valid_ws_close_code(code)
+        safe_reason = sanitize_ws_reason(reason)
+        if not self._accepted and not self._rejected:
+            self._rejected = True
+            self._closed = True
+            self.lifetime.close()
+            self._outbound.close()
+            self._reassembly.clear()
+            self._writer.send_nowait(
+                {"type": "ws_reject", "id": self.id, "status": 503, "code": "request-disconnected"},
+                high_priority=True,
+            )
+            return
+        self.disconnect(safe_code, safe_reason)
+        self._writer.send_nowait(
+            {"type": "ws_close", "id": self.id, "code": safe_code, "reason": safe_reason},
+            high_priority=True,
+        )
+
     async def accept(self) -> None:
         self._check_standing()
         check(not self._accepted and not self._rejected, "ws-already-settled")
@@ -872,26 +672,50 @@ class WebSocketSession:
         )
 
     def enqueue_orderly_close(self, code: int = 1000, reason: str = "") -> None:
-        if self._closed or self._peer_closed:
+        if self._closed or self._peer_closed or self._pending_orderly_close is not None:
             return
         safe_code = valid_ws_close_code(code)
         safe_reason = sanitize_ws_reason(reason)
+        orderly = OrderlyClose(safe_code, safe_reason)
+        self._pending_orderly_close = orderly
         try:
-            self._inbox.put_nowait(OrderlyClose(safe_code, safe_reason))
+            self._inbox.put_nowait(orderly)
         except asyncio.QueueFull:
-            self.disconnect(safe_code, safe_reason)
+            return
 
     async def receive(self) -> tuple[str, bytes] | None:
         check(self._accepted, "ws-not-accepted")
         while not self._closed and not self._peer_closed:
             self._check_standing()
-            item = await self._inbox.get()
+            if self._inbox.empty() and self._pending_orderly_close is not None:
+                orderly = self._pending_orderly_close
+                self._peer_closed = True
+                self.close_code = orderly.code
+                self.close_reason = orderly.reason
+                if self._reassembly.in_progress:
+                    self._reassembly.clear()
+                    self.notify_closed_nowait(1002, "ws-incomplete-message")
+                    raise TransportError("ws-incomplete-message", 400)
+                return None
+            if self._reassembly.in_progress:
+                try:
+                    item = await asyncio.wait_for(self._inbox.get(), WS_STALL_TIMEOUT)
+                except TimeoutError:
+                    self._reassembly.clear()
+                    self.notify_closed_nowait(1011, "ws-partial-timeout")
+                    raise TransportError("ws-partial-timeout", 504) from None
+            else:
+                item = await self._inbox.get()
             if item is None:
                 return None
             if isinstance(item, OrderlyClose):
                 self._peer_closed = True
                 self.close_code = item.code
                 self.close_reason = item.reason
+                if self._reassembly.in_progress:
+                    self._reassembly.clear()
+                    self.notify_closed_nowait(1002, "ws-incomplete-message")
+                    raise TransportError("ws-incomplete-message", 400)
                 return None
             self._check_standing()
             seq = item.get("seq")
@@ -915,6 +739,8 @@ class WebSocketSession:
                 "text",
                 text.encode("utf-8"),
                 before_chunk=self._check_standing,
+                on_partial_abort=self._abort_partial_send,
+                stall_timeout=WS_STALL_TIMEOUT,
             )
 
     async def send_bytes(self, data: bytes) -> None:
@@ -928,6 +754,8 @@ class WebSocketSession:
                 "binary",
                 data,
                 before_chunk=self._check_standing,
+                on_partial_abort=self._abort_partial_send,
+                stall_timeout=WS_STALL_TIMEOUT,
             )
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
@@ -955,13 +783,17 @@ async def run_ws_handler(
         await handler(session)
     except TransportError as exc:
         if not session.accepted and not session.closed:
-            code = "caller-context-expired" if exc.code == "caller-context-expired" else "websocket-rejected"
+            code = (
+                "caller-context-expired"
+                if exc.code == "caller-context-expired"
+                else "websocket-rejected"
+            )
             await session.reject(exc.status if 400 <= exc.status <= 599 else 503, code)
         elif not session.closed:
             await session.close(1011, exc.code)
     except asyncio.CancelledError:
         if not session.closed:
-            session.disconnect(1001, "channel-disconnected")
+            session.notify_closed_nowait(1001, "request-disconnected")
         raise
     except Exception:  # noqa: BLE001
         LOG.error("service-ws-handler-refused code=handler-failed")
@@ -974,6 +806,6 @@ async def run_ws_handler(
             try:
                 await session.reject(503, "websocket-rejected")
             except (TransportError, OSError, TimeoutError):
-                session.disconnect(1011, "websocket-rejected")
+                session.notify_closed_nowait(1011, "websocket-rejected")
         elif not session.closed:
             await session.close(1000, "")

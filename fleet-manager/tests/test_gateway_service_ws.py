@@ -778,6 +778,287 @@ def test_global_reassembly_budget_is_shared_across_multiple_slots(tmp_path: Path
             ch2 = rig.state.channels["bridge-two"]
             assert ch1.ws_budget is rig.state.ws_budget
             assert ch2.ws_budget is rig.state.ws_budget
+            # Simultaneous partial messages on two different slots share the single global budget.
+            import base64
+
+            chunk_16k = base64.b64encode(b"z" * 16384).decode("ascii")
+            small_budget = ReassemblyBudget(limit=24576)
+            buf_slot1 = ReassemblyBuffer(small_budget)
+            buf_slot2 = ReassemblyBuffer(small_budget)
+            assert buf_slot1.feed({
+                "type": "ws_data", "id": "a" * 48, "seq": 1,
+                "opcode": "binary", "data": chunk_16k, "fin": False,
+            }) is None
+            with pytest.raises(TransportError, match="ws-reassembly-limit"):
+                buf_slot2.feed({
+                    "type": "ws_data", "id": "b" * 48, "seq": 1,
+                    "opcode": "binary", "data": chunk_16k, "fin": False,
+                })
+            buf_slot1.clear()
+            assert small_budget.used == 0
+
+    asyncio.run(scenario())
+
+
+def test_review_fixes_client_close_handler_cancel_partial_abort_and_writer_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ws_mod, "WS_STALL_TIMEOUT", 0.25)
+    monkeypatch.setattr(ws_mod, "WS_CLOSE_DRAIN_TIMEOUT", 0.5)
+
+    async def scenario() -> None:
+        observed_client_close: list[tuple[int, str]] = []
+        cancel_target_task: list[asyncio.Task[None]] = []
+        cancel_ready = asyncio.Event()
+        partial_abort_error: list[str] = []
+
+        async def http_handler(req: ServiceRequest) -> ServiceResponse:
+            return ServiceResponse(200, (("content-type", "application/json"),), b'{"ok":true}')
+
+        async def ws_handler(session: WebSocketSession) -> None:
+            await session.accept()
+            if session.target == "/client-close":
+                msg = await session.receive()
+                assert msg is None
+                observed_client_close.append((session.close_code, session.close_reason))
+                return
+            if session.target == "/cancel-me":
+                current = asyncio.current_task()
+                assert current is not None
+                cancel_target_task.append(current)
+                cancel_ready.set()
+                await asyncio.Event().wait()
+            if session.target == "/partial-abort":
+                send_task = asyncio.create_task(session.send_text("Q" * (16384 * 20)))
+                await asyncio.sleep(0.01)
+                send_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await send_task
+                try:
+                    await session.send_text("after-cancel")
+                except TransportError as exc:
+                    partial_abort_error.append(exc.code)
+                return
+            if session.target == "/idle":
+                # Stay idle longer than WS_STALL_TIMEOUT; idle sockets must remain alive.
+                msg = await session.receive()
+                if msg is not None:
+                    await session.send_text("alive:" + msg[1].decode("utf-8"))
+                return
+
+        binding = HandlerBinding("test-fleet", "test-gw", http_handler, websocket_handle=ws_handler)
+        async with _MachineGatewayRig(tmp_path) as rig:
+            connector = await rig.attach("bridge", "fleet-bridge", binding)
+            tls = verified_tls(str(rig.ca_path))
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                # 1. Client-originated custom close code + reason preserved verbatim.
+                hdr_cc = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/client-close",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/client-close",
+                    headers=hdr_cc,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_cc:
+                    await ws_cc.close(code=4409, message=b"client-bye")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not observed_client_close:
+                    await asyncio.sleep(0.02)
+                assert observed_client_close == [(4409, "client-bye")]
+
+                # 2. Handler task cancelled while channel stays connected notifies Gateway cleanly.
+                hdr_can = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/cancel-me",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/cancel-me",
+                    headers=hdr_can,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_can:
+                    await asyncio.wait_for(cancel_ready.wait(), 3.0)
+                    cancel_target_task[0].cancel()
+                    close_frame = await asyncio.wait_for(ws_can.receive(), 3.0)
+                    assert close_frame.type in (
+                        aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSED,
+                    )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and rig.state.active_ws != 0:
+                    await asyncio.sleep(0.02)
+                assert rig.state.active_ws == 0
+                assert connector.connected.is_set()
+
+                # 3. Idle socket stays open past WS_STALL_TIMEOUT.
+                hdr_idle = await rig.auth_headers(
+                    client,
+                    principal="spoke-b",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/idle",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/idle",
+                    headers=hdr_idle,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_idle:
+                    await asyncio.sleep(0.4)
+                    await ws_idle.send_str("ping")
+                    assert await asyncio.wait_for(ws_idle.receive_str(), 2.0) == "alive:ping"
+
+                # 4. Cancelled multi-chunk send aborts tunnel instead of concatenating next send.
+                hdr_pa = await rig.auth_headers(
+                    client,
+                    principal="spoke-a",
+                    slot="bridge",
+                    method="GET",
+                    path_and_query="/api/v1/bridge/partial-abort",
+                )
+                async with client.ws_connect(
+                    rig.origin + "/api/v1/bridge/partial-abort",
+                    headers=hdr_pa,
+                    ssl=tls,
+                    compress=0,
+                ) as ws_pa:
+                    async for msg in ws_pa:
+                        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                            break
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not partial_abort_error:
+                    await asyncio.sleep(0.02)
+                assert partial_abort_error == ["request-disconnected"]
+
+    asyncio.run(scenario())
+
+
+def test_connector_capacity_rejection_writer_close_and_partial_receive_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    async def scenario() -> None:
+        # 1. ChannelWriter closes underlying socket on write failure and bounds low-priority wait.
+        closed_codes: list[int] = []
+
+        class _FailingSocket:
+            async def send_str(self, raw: str) -> None:
+                raise OSError("broken pipe")
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                closed_codes.append(code)
+                return True
+
+        writer = ws_mod.ChannelWriter(_FailingSocket())
+        with pytest.raises(OSError):
+            await writer.send({"type": "ping"})
+        await asyncio.sleep(0.02)
+        assert closed_codes == [1011]
+
+        # 2. Low-priority queue wait times out cleanly and removes expired entry.
+        block_first = asyncio.Event()
+
+        class _SlowSocket:
+            async def send_str(self, raw: str) -> None:
+                await block_first.wait()
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        slow_writer = ws_mod.ChannelWriter(_SlowSocket())
+        high_task = asyncio.create_task(slow_writer.send({"type": "h"}, high_priority=True))
+        await asyncio.sleep(0.01)
+        with pytest.raises(TransportError, match="ws-stalled"):
+            await slow_writer.send({"type": "l"}, high_priority=False, timeout=0.05)
+        assert not slow_writer._low
+        block_first.set()
+        await high_task
+        await slow_writer.close()
+
+        # 3. Partial receive timeout expires stalled incomplete message and frees shared budget.
+        monkeypatch.setattr(ws_mod, "WS_STALL_TIMEOUT", 0.15)
+        budget = ReassemblyBudget(limit=65536)
+        sent_frames: list[dict[str, Any]] = []
+
+        class _CaptureSocket:
+            async def send_str(self, raw: str) -> None:
+                sent_frames.append(json.loads(raw))
+
+            async def close(self, *, code: int = 1000, message: bytes = b"") -> bool:
+                return True
+
+        cap_writer = ws_mod.ChannelWriter(_CaptureSocket())
+        from fleet_manager.gateway_service_handler import CallerContext
+
+        sess = WebSocketSession(
+            tunnel_id="c" * 48,
+            context=CallerContext("f", "g", "s", "p", int(time.time()) + 60),
+            target_path="/ws",
+            request_headers=(),
+            writer=cap_writer,
+            budget=budget,
+        )
+        await sess.accept()
+        sess.enqueue_frame({
+            "type": "ws_data",
+            "id": "c" * 48,
+            "seq": 1,
+            "opcode": "binary",
+            "data": base64.b64encode(b"x" * 16384).decode("ascii"),
+            "fin": False,
+        })
+        with pytest.raises(TransportError, match="ws-partial-timeout"):
+            await sess.receive()
+        assert budget.used == 0
+        await asyncio.sleep(0.02)
+        assert any(f.get("type") == "ws_close" and f.get("code") == 1011 for f in sent_frames)
+        await cap_writer.close()
+
+        # 4. Concurrent add_slot_to_policy calls serialize and preserve both slots cleanly.
+        from concurrent.futures import ThreadPoolExecutor
+
+        from fleet_manager.gateway_bootstrap import GatewaySlotTemplate
+
+        bundle_dir = tmp_path / "concurrent-policy"
+        now = 1_766_100_000
+        init_gateway_bundle(
+            output_dir=bundle_dir, fleet="demo", gateway="gw", now_epoch=now,
+        )
+        p_path = bundle_dir / "config" / "policy.json"
+        k_dir = bundle_dir / "keys"
+        slot_a = GatewaySlotTemplate(
+            "slot-alpha", "slot-alpha", "fleet-alpha", "/api/v1/alpha",
+            ("GET", "POST"), ("http", "websocket"),
+        )
+        slot_b = GatewaySlotTemplate(
+            "slot-beta", "slot-beta", "fleet-beta", "/api/v1/beta",
+            ("GET", "POST"), ("http", "websocket"),
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(
+                add_slot_to_policy,
+                policy_path=p_path, keys_dir=k_dir, slot=slot_a,
+                callers=[("alpha-caller", ("GET",))], now_epoch=now + 10,
+            )
+            f2 = pool.submit(
+                add_slot_to_policy,
+                policy_path=p_path, keys_dir=k_dir, slot=slot_b,
+                callers=[("beta-caller", ("GET",))], now_epoch=now + 10,
+            )
+            r1, r2 = f1.result(), f2.result()
+        assert sorted((r1["revision"], r2["revision"])) == [2, 3]
+        final_ctx, _ = parse_context(p_path.read_bytes(), lambda: now + 20)
+        slot_names = {s.name for s in final_ctx.manifest.slots}
+        assert {"slot-alpha", "slot-beta"} <= slot_names
 
     asyncio.run(scenario())
 

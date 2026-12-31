@@ -392,8 +392,21 @@ class ServiceConnector:
         assert self.handler is not None and self.handler.websocket_handle is not None
         if kind == "ws_open":
             shape(value, {"type", "id", "target", "headers", "context"})
-            check(correlation not in self.active_ws and correlation not in self.retired_ws
-                  and len(self.active_ws) < CHANNEL_WEBSOCKETS, "ws-limit")
+            check(correlation not in self.active_ws and correlation not in self.retired_ws,
+                  "ws-limit")
+            from . import gateway_service_ws as _ws_mod
+            if len(self.active_ws) >= _ws_mod.CHANNEL_WEBSOCKETS:
+                self.retired_ws.append(correlation)
+                self._channel_writer.send_nowait(
+                    {
+                        "type": "ws_reject",
+                        "id": correlation,
+                        "status": 429,
+                        "code": "request-limit",
+                    },
+                    high_priority=True,
+                )
+                return
             path, query = target(value["target"])
             selected = wire_headers(value["headers"], REQUEST_HEADERS)
             context = self.handler.context(value["context"], self.slot)
