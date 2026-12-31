@@ -68,14 +68,20 @@ async def hangup_stdio(
             await terminate(proc)
 
 
-def write_guarded_input(proc: asyncio.subprocess.Process, data: bytes | None) -> None:
-    if data is None:
-        return
-    if proc.stdin is None:
-        raise RuntimeError("SSH command input stream is unavailable")
-    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-        proc.stdin.write(data)
-    proc.stdin.close()
+async def write_guarded_input(
+    proc: asyncio.subprocess.Process, data: bytes | None, lock: asyncio.Lock,
+    is_current: Callable[[], bool], admit: Callable[[], Awaitable[None]],
+) -> None:
+    async with lock:
+        if not is_current():
+            raise RuntimeError("SSH connection retired before command input")
+        if data is not None and proc.stdin is None:
+            raise RuntimeError("SSH command input stream is unavailable")
+        await admit()
+        if data is not None and proc.stdin is not None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                proc.stdin.write(data)
+            proc.stdin.close()
 
 
 def carrier_transport_identity(info: ConnectionInfo) -> str:

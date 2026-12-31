@@ -1777,10 +1777,10 @@ async def test_known_unsent_launch_leaves_no_origin_after_reopen(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("local", [False, True])
-async def test_detach_before_launcher_input_never_starts_host(
+@pytest.mark.parametrize("mode", ["local-detach", "ssh-detach", "ssh-retire"])
+async def test_lost_admission_before_launcher_input_never_starts_host(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
     from ssh_manager import manager as ssh_manager_module
     from ssh_manager.generated_profile import GeneratedHostProfile
@@ -1794,7 +1794,8 @@ async def test_detach_before_launcher_input_never_starts_host(
     sid = "detach-before-launch-input"
     spawning, release = asyncio.Event(), asyncio.Event()
     venue: LocalDriverVenueTransport | DriverRemoteVenueTransport
-    if local:
+    mesh: MeshSshTransport | None = None
+    if mode == "local-detach":
         venue = LocalDriverVenueTransport(venue_id="fixture", child_argv=["copilot"])
     else:
         profile = GeneratedHostProfile(
@@ -1835,7 +1836,7 @@ async def test_detach_before_launcher_input_never_starts_host(
         await release.wait()
         return helper
 
-    if local:
+    if mesh is None:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     else:
         async def kill_ssh_helper(proc: Any, **_kwargs: Any) -> None:
@@ -1852,9 +1853,15 @@ async def test_detach_before_launcher_input_never_starts_host(
         actor = await facade._ensure_actor_for_record(record)
         running = asyncio.create_task(actor.ensure())
         await asyncio.wait_for(spawning.wait(), 2)
-        await asyncio.wait_for(facade.stop_session(sid, force=True, cancel_turn=False), 2)
+        if mode == "ssh-retire":
+            assert mesh is not None
+            with pytest.raises(TimeoutError):
+                await mesh._manager.disconnect(mesh._key, require_exit=True)
+        else:
+            await asyncio.wait_for(facade.stop_session(sid, force=True, cancel_turn=False), 2)
         release.set()
-        with pytest.raises(SessionStoppedError):
+        error = TransportUnavailableError if mode == "ssh-retire" else SessionStoppedError
+        with pytest.raises(error):
             await running
         helper.stdin.write.assert_not_called()
         helper.communicate.assert_not_awaited()

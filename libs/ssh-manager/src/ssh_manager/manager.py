@@ -551,12 +551,12 @@ class ConnectionManager:
             timed_out = False
             try:
                 if before_input is not None:
-                    await before_input()
-                if self._connections.get(host) is not info:
-                    raise RuntimeError("SSH connection retired before command input")
-                if before_input is not None:
-                    write_guarded_input(proc, input_bytes)
+                    await write_guarded_input(
+                        proc, input_bytes, await self._get_lock(host), lambda: self._connections.get(host) is info, before_input,
+                    )
                     input_bytes = None
+                elif self._connections.get(host) is not info:
+                    raise RuntimeError("SSH connection retired before command input")
                 if on_output is None:
                     capture = proc.communicate(input=input_bytes)
                 else:

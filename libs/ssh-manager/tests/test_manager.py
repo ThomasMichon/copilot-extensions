@@ -559,6 +559,47 @@ class TestConnectionManagerDirect:
         await manager.disconnect("test-host")
 
     @pytest.mark.asyncio
+    async def test_guarded_exec_serializes_admission_and_input_with_retirement(
+        self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from ssh_manager import manager as manager_module
+
+        manager = ConnectionManager(platform=win_platform)
+        await manager.ensure_connected("test-host", source)
+        entered, release = asyncio.Event(), asyncio.Event()
+        observed: list[str | bytes] = []
+        pipe = SimpleNamespace(write=observed.append, close=lambda: None)
+        process = SimpleNamespace(
+            stdin=pipe, returncode=None, communicate=AsyncMock(return_value=(b"fixture", b"")),
+        )
+
+        async def admit() -> None:
+            entered.set()
+            await release.wait()
+            observed.append("admitted")
+
+        async def terminate(_child: asyncio.subprocess.Process, **_kwargs: object) -> None:
+            observed.append("retired")
+            process.returncode = 0
+
+        monkeypatch.setattr(manager_module, "create_ssh_subprocess", AsyncMock(return_value=process))
+        monkeypatch.setattr(manager_module, "_terminate_process_tree", terminate)
+        running = asyncio.create_task(
+            manager.exec_command("test-host", "fixture", input_bytes=b"data", before_input=admit)
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        retirement = asyncio.create_task(manager.disconnect("test-host", require_exit=True))
+        try:
+            finished, _ = await asyncio.wait({retirement}, timeout=.05)
+            assert not finished and not observed
+            release.set()
+            await asyncio.gather(running, retirement)
+            assert observed == ["admitted", b"data", "retired"]
+        finally:
+            release.set()
+            await asyncio.gather(running, retirement, return_exceptions=True)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("stdio", [False, True])
     async def test_confirmed_disconnect_waits_for_admitted_spawn(
         self, win_platform: PlatformInfo, source: SSHProfileSource, monkeypatch: pytest.MonkeyPatch, stdio: bool,
