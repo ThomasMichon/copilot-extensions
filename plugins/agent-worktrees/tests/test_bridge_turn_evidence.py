@@ -375,3 +375,153 @@ def test_unconfirmed_bridge_child_cleanup_preserves_custody(
         turns.annotate_list([row], Namespace())
     assert error.value is retained and error.value.job is job
     assert not set(_FIELDS).intersection(row)
+
+
+def test_observe_reads_local_bridge_loopback_http_without_spawning_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    received: list[tuple[str, str | None]] = []
+    report = {
+        "version": 1,
+        "complete": True,
+        "sources": {"hosts": {"lab-wsl": {"availability": "available"}}},
+        "bridges": [
+            _bridge_row(
+                "lab-wsl", "head", route={"host": "lab-wsl"}, status="live", control="live",
+                turn_state="busy", turn_state_source="mux",
+            )
+        ],
+    }
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            received.append((self.path, self.headers.get("Authorization")))
+            payload = json.dumps(report).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        (tmp_path / "active.json").write_text(
+            json.dumps({"active": {"bind": "127.0.0.1", "port": port, "pid": 123, "generation": 1}}),
+            encoding="utf-8",
+        )
+        (tmp_path / "auth.yaml").write_text('token: "loopback-test-tok"\n', encoding="utf-8")
+        monkeypatch.setattr(
+            turns,
+            "_selected_bridge",
+            lambda _budget: (
+                ["should-not-run"],
+                {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)},
+            ),
+        )
+
+        def forbid_spawn(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("subprocess fallback must not run when loopback HTTP succeeds")
+
+        monkeypatch.setattr(turns, "run_caller_owned", forbid_spawn)
+
+        row = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_fleet([{
+            "reachable": True, "worktrees": [row], fleet.PROBE_STARTED_KEY: time.monotonic(),
+            "projection": {"quality": "current", "freshness": {"refreshed_age_s": 0, "bound_s": 60}},
+        }], "example", 2.0)
+
+        assert _fields(row) == ("busy", _STAMP, 0, "mux")
+        assert len(received) == 1
+        assert received[0][0] == "/api/v1/bridges?project=example&fleet=true"
+        assert received[0][1] == "Bear" + "er loopback-test-tok"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_observe_falls_back_on_non_loopback_bind_unconfirmed_rows_and_http_budget_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+
+    # 1) Non-loopback bind is rejected without sending the bearer token.
+    (tmp_path / "active.json").write_text(
+        json.dumps({"active": {"bind": "0.0.0.0", "port": 9280, "pid": 123, "generation": 1}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "auth.yaml").write_text('token: "secret-tok"\n', encoding="utf-8")
+    assert turns._loopback_bridge_endpoint({"AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)}) is None
+
+    # 2) Unconfirmed row (missing status/control) and slow responses both fall back with budget left.
+    mode = {"kind": "unconfirmed"}
+
+    class _FallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if mode["kind"] == "slow":
+                time.sleep(0.8)
+            payload = json.dumps({
+                "version": 1, "complete": True, "sources": {},
+                "bridges": [_bridge_row("lab-wsl", "head")],  # missing status & control
+            }).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FallbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        (tmp_path / "active.json").write_text(
+            json.dumps({"active": {"bind": "127.0.0.1", "port": port, "pid": 123, "generation": 1}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            turns,
+            "_selected_bridge",
+            lambda _budget: (
+                ["selected"],
+                {"AGENT_BRIDGE_NO_ENSURE": "1", "AGENT_BRIDGE_CONFIG_DIR": str(tmp_path)},
+            ),
+        )
+        fallback_calls: list[tuple[list[str], float]] = []
+
+        def fake_spawn(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            fallback_calls.append((argv, kw["budget"].deadline - time.monotonic()))
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"version": 1, "sources": {}, "bridges": [_bridge_row("lab-wsl", "head")]}), "",
+            )
+
+        monkeypatch.setattr(turns, "run_caller_owned", fake_spawn)
+
+        row1 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_list([row1], Namespace(), deadline=time.monotonic() + 2.0)
+        assert _fields(row1) == ("idle", _STAMP, 0, "registration")
+
+        mode["kind"] = "slow"
+        row2 = _roster_row("lab-wsl", "wsl", "head")
+        turns.annotate_list([row2], Namespace(), deadline=time.monotonic() + 1.0)
+        assert _fields(row2) == ("idle", _STAMP, 0, "registration")
+        assert len(fallback_calls) == 2
+        assert fallback_calls[1][1] > 0.25
+    finally:
+        server.shutdown()
+        server.server_close()

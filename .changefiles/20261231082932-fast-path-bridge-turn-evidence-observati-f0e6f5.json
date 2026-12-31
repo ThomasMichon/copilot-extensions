@@ -1,0 +1,9 @@
+{
+  "comment": "Fast-path Bridge turn-evidence observation over local loopback HTTP to consume warm fleet reflection without spawning a CLI subprocess",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}

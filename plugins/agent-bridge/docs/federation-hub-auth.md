@@ -67,3 +67,108 @@ publication, a bounded same-epoch set of observed removals is replayed on
 reconnect or queue overflow. The spoke resumes replay in batches as queue
 space becomes available rather than restarting it. A complete legacy snapshot reconciles any
 remaining removals.
+
+## Hub-to-spoke fleet reflection enrollment and rollback
+
+Hub-to-spoke fleet reflection (`fleet_bridge_reflection: 1`) lets enrolled spokes
+serve `GET /api/v1/bridges?fleet=true`, `agent-bridge list --fleet`, and
+`agent-worktrees fleet --json` turn-evidence lookups from a warm local mirror
+with zero SSH fan-out.
+
+### 1. Authorize reflection on the hub (fail-closed)
+
+Configure the hub launcher with dedicated per-spoke credentials (`spoke_tokens`
+in the `--credentials-stdin` record) and pass repeatable `--reflection-spoke`
+flags (or a comma-separated `AGENT_BRIDGE_HUB_REFLECTION_SPOKES` environment
+variable):
+
+```bash
+agent-bridge hub \
+  --credentials-stdin \
+  --reflection-spoke spoke-alpha-windows \
+  --reflection-spoke spoke-beta-linux
+```
+
+Security invariants:
+- `--reflection-spoke` / `AGENT_BRIDGE_HUB_REFLECTION_SPOKES` requires dedicated
+  per-spoke `spoke_tokens`. A shared `spoke_token` is never accepted for named
+  reflection authorization unless `--reflection-allow-all-spokes` (or
+  `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL_SPOKES=1`) is explicitly set.
+- Reflection is negotiated only on authenticated WebSocket connections; it is
+  omitted on HTTP/SSE fallback.
+- A spoke that does not request `reflect_fleet_bridges: true` receives zero
+  reflection traffic.
+
+### 2. Enroll a spoke (preview, apply, restart)
+
+Write a reviewed `spoke.yaml` containing the spoke stanza (not the root
+`federation:` key), including `reflect_fleet_bridges: true`:
+
+```yaml
+endpoint: wss://gateway.example.internal/federation
+spoke_id: spoke-alpha-windows
+machine: alpha
+environment: windows
+reflect_fleet_bridges: true
+token_command:
+  - credential-helper
+  - get
+  - federation-spoke-alpha
+```
+
+Preview and apply through the configuration owner, then restart the Bridge
+service through its normal lifecycle:
+
+```bash
+agent-bridge config federation --file spoke.yaml --dry-run
+agent-bridge config federation --file spoke.yaml --apply
+# Restart the local agent-bridge service via its normal service lifecycle.
+```
+
+### 3. Verify reflection health (read-only)
+
+Confirm the spoke negotiated `fleet_bridge_reflection` and serves zero-SSH fleet
+discovery from its local mirror (checking `federation_feed.state == "ready"` and
+`federation_feed.ssh_probes == 0` in the JSON output, or `GET
+/api/v1/federation/status` on the local daemon):
+
+```bash
+agent-bridge list --fleet --transport federation --json
+agent-worktrees fleet --json
+```
+
+When the local reflection mirror is unavailable or disconnected, `--transport
+federation` and reflection-enabled `auto` fail closed rather than silently
+falling back to SSH. Pass `--transport ssh` explicitly if emergency SSH
+fallback is required.
+
+### 4. Roll back cleanly
+
+- **Disable reflection on one spoke while keeping upward push:** because
+  `agent-bridge config federation` refuses to overwrite a different enrollment
+  in place, first remove the existing enrollment with the **original matching**
+  `spoke.yaml`, then apply a replacement `spoke-push-only.yaml` with
+  `reflect_fleet_bridges: false`, and restart the spoke service:
+
+  ```bash
+  agent-bridge config federation --file spoke.yaml --remove --dry-run
+  agent-bridge config federation --file spoke.yaml --remove --apply
+  agent-bridge config federation --file spoke-push-only.yaml --dry-run
+  agent-bridge config federation --file spoke-push-only.yaml --apply
+  ```
+
+- **Unenroll a spoke completely:** preview and apply removal with the original
+  matching enrollment file, then restart the spoke service:
+
+  ```bash
+  agent-bridge config federation --file spoke.yaml --remove --dry-run
+  agent-bridge config federation --file spoke.yaml --remove --apply
+  ```
+
+- **Revoke hub authorization:** remove the spoke ID from `--reflection-spoke` /
+  `AGENT_BRIDGE_HUB_REFLECTION_SPOKES` (ensuring `--reflection-allow-all-spokes`
+  / `AGENT_BRIDGE_HUB_REFLECTION_ALLOW_ALL_SPOKES` is not set, as allow-all
+  takes precedence over the named allowlist), or remove its dedicated entry from
+  `spoke_tokens` in the launcher's `--credentials-stdin` record, then restart
+  the hub through its supported lifecycle.
+
