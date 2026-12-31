@@ -1219,6 +1219,7 @@ def test_pending_passive_process_exists_distinguishes_unknown_from_absent(
     """Missing/denied cmdline on a potentially relevant same-owner worker returns None (unknown)
     and blocks clearance of an aged breadcrumb with new_pid=None, while unrelated inaccessible
     processes (foreign users, OS-protected PPL, non-Python/bridge apps) are not blockers."""
+    import os
     import psutil
 
     # Restore the real scanner (overriding the module autouse fixture).
@@ -1255,8 +1256,8 @@ def test_pending_passive_process_exists_distinguishes_unknown_from_absent(
             return "alice"
 
     monkeypatch.setattr(psutil, "Process", lambda _pid=None: _SelfProc())
-    if hasattr(writer_reconcile.os, "geteuid"):
-        monkeypatch.setattr(writer_reconcile.os, "geteuid", lambda: 1000)
+    if hasattr(os, "geteuid"):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000)
 
     class _Uids:
         def __init__(self, uid: int) -> None:

@@ -179,11 +179,10 @@ def _pending_passive_process_exists(new_port: int, *, active_pid: int | None) ->
                 continue
 
             raw_name = info.get("name")
-            has_name = isinstance(raw_name, str) and bool(raw_name)
-            relevant_name = _is_potentially_relevant_worker_name(raw_name) if has_name else False
-            if has_name and not relevant_name:
-                continue
-            if not has_name and same_owner is None:
+            if isinstance(raw_name, str) and raw_name:
+                if not _is_potentially_relevant_worker_name(raw_name):
+                    continue
+            elif same_owner is None:
                 # OS-protected/foreign process where name, owner, and cmdline are all hidden.
                 continue
 
