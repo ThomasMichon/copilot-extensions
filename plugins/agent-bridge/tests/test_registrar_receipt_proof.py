@@ -230,6 +230,7 @@ def _fixture(
 def _qualify(
     path: Path, issuer: PeerIdentity, correlation: bytes, observe_near: Callable[[], _NearObservation],
     *, reply_prefix: Callable[[], None] | None = None, timeout: float = 2,
+    on_refusal: Callable[[Refusal], None] | None = None,
 ) -> _Verdict:
     before = observe_near()
     budget = Deadline(timeout)
@@ -248,6 +249,8 @@ def _qualify(
             budget.remaining()
             return verdict
     except PrivateIPCError as exc:
+        if on_refusal is not None:
+            on_refusal(exc.reason)
         return (
             _Verdict.REFUSED
             if exc.reason in (Refusal.IDENTITY, Refusal.PRINCIPAL, Refusal.PROTOCOL) else _Verdict.UNKNOWN
@@ -392,13 +395,15 @@ def test_unterminated_reply_prefix_is_unknown_even_if_it_claims_a_match() -> Non
     grant = _sample_grant()
     incumbent = _NearObservation(object(), object(), 17)
     prefix_received = threading.Event()
+    refusals: list[Refusal] = []
     with _fixture(grant, grant.expected, trailing_reply=True) as endpoint:
         try:
             assert _qualify(
                 endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent,
-                reply_prefix=prefix_received.set, timeout=1,
+                reply_prefix=prefix_received.set, timeout=1, on_refusal=refusals.append,
             ) is _Verdict.UNKNOWN
-            assert prefix_received.is_set()
+            assert prefix_received.is_set() and refusals == [Refusal.DEADLINE]
+            assert not endpoint.signals.release_reply_trailer.is_set() and not endpoint.report.poll(0)
         finally:
             endpoint.signals.release_reply_trailer.set()
         assert endpoint.report.poll(2) and endpoint.report.recv() == 1
