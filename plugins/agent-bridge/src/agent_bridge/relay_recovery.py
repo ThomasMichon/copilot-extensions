@@ -120,28 +120,27 @@ def _record_failure(
     app.state._relay_needs_probe = retry
 
 
-async def _stop_failed_listener(relay: CredentialRelayServer) -> None:
+async def _safe_stop_failed_listener(app: FastAPI, relay: CredentialRelayServer) -> bool:
     # Cancellation must not release the routing lock before the listener closes.
     cleanup = asyncio.create_task(relay.stop())
-    cancellation = None
+    cancellation: asyncio.CancelledError | None = None
     while not cleanup.done():
         try:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError as exc:
             cancellation = exc
-    cleanup.result()
-    if cancellation is not None:
-        raise cancellation
-
-
-async def _safe_stop_failed_listener(app: FastAPI, relay: CredentialRelayServer) -> bool:
+        except Exception:
+            break
+    failed = False
     try:
-        await _stop_failed_listener(relay)
-        return True
+        cleanup.result()
     except Exception as exc:
+        failed = True
         app.state._relay_activation_blocked = True
         _record_failure(app, "cleanup_failed", relay.port, exc, retry=False)
-        return False
+    if cancellation is not None:
+        raise cancellation
+    return not failed
 
 
 def record_lease_failure(app: FastAPI, exc: Exception) -> None:
@@ -170,15 +169,18 @@ async def activate_relay(
                     if not await _safe_stop_failed_listener(app, relay):
                         return None
                     bind_error = exc
+                except Exception as exc:
+                    if await _safe_stop_failed_listener(app, relay):
+                        _record_failure(app, "bind_failed", relay.port, exc, retry=False)
+                    return None
                 except BaseException:
-                    await _stop_failed_listener(relay)
+                    await _safe_stop_failed_listener(app, relay)
                     raise
                 else:
                     try:
                         _verify(app, ownership)
                     except BaseException:
-                        if not await _safe_stop_failed_listener(app, relay):
-                            return None
+                        await _safe_stop_failed_listener(app, relay)
                         raise
                     try:
                         set_live_relay_port(relay.port, strict=True)

@@ -672,3 +672,63 @@ async def test_background_readiness_records_terminal_relay_failure_without_retry
             assert bind_calls == 1
 
 
+@pytest.mark.asyncio
+async def test_cancellation_with_cleanup_failure_preserves_cancellation_and_blocks_adoption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: FastAPI,
+) -> None:
+    started = asyncio.Event()
+    release_stop = asyncio.Event()
+    held = False
+    builds = 0
+    original_lock = routing.routing_lock
+
+    @contextmanager
+    def observe_lock(root: Path, *, deadline: float) -> Iterator[None]:
+        nonlocal held
+        with original_lock(root, deadline=deadline):
+            held = True
+            try:
+                yield
+            finally:
+                held = False
+
+    class Relay:
+        port = PORT
+
+        async def start(self, *, reclaim: bool) -> None:
+            assert held and not reclaim
+            started.set()
+            await asyncio.Future()
+
+        async def stop(self) -> None:
+            assert held
+            await release_stop.wait()
+            assert held
+            raise OSError(errno.EIO, "stop failed during cancellation")
+
+    def build() -> Relay:
+        nonlocal builds
+        builds += 1
+        return Relay()
+
+    monkeypatch.setattr(routing, "routing_lock", observe_lock)
+    builder = SimpleNamespace(empty=False, build=build)
+    task = asyncio.create_task(start_credential_relay(owner, prepared_builder=builder))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    assert held and not task.done()
+    release_stop.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not held
+    assert owner.state.credential_relay_ready is False
+    assert owner.state.credential_relay_error == f"cleanup_failed:port={PORT}:errno={errno.EIO}"
+    assert owner.state._relay_needs_probe is False
+    assert owner.state._relay_activation_blocked is True
+    assert builds == 1
+    assert await start_credential_relay(owner, prepared_builder=builder) is None
+    assert builds == 1
+
+
+
