@@ -144,14 +144,14 @@ def _require_message_end(
 
 def _registrar(
     path: Path, grant: _Grant, observed: FrontendReceipt | None, exchanges: int, report: _HarnessSignal,
-    wrong_echo: bool, trailing_reply: bool, signals: _FixtureSignals,
+    wrong_echo: bool, trailing_reply: bool, signals: _FixtureSignals, receive_seconds: float,
 ) -> None:
     looked_up = 0
     used = False
     with closing(report), closing(UnixListener(path)) as listener:
         report.send("ready")
         for _ in range(exchanges):
-            budget = Deadline(5)
+            budget = Deadline(receive_seconds)
             try:
                 with closing(listener.accept(budget, expected=grant.near)) as channel:
                     if channel.read_exact(len(_REQUEST_SIZE), budget) != _REQUEST_SIZE:
@@ -196,7 +196,7 @@ class _Endpoint:
 @contextmanager
 def _fixture(
     grant: _Grant, observed: FrontendReceipt | None, exchanges: int = 1, *,
-    wrong_echo: bool = False, trailing_reply: bool = False,
+    wrong_echo: bool = False, trailing_reply: bool = False, receive_seconds: float = 5,
 ) -> Iterator[_Endpoint]:
     context = multiprocessing.get_context("spawn")
     with tempfile.TemporaryDirectory(prefix="receipt-proof-", dir="/tmp") as directory:
@@ -205,7 +205,7 @@ def _fixture(
         signals = _FixtureSignals(context.Event(), context.Event(), context.Event())
         signals.placement_live.set()
         process = context.Process(
-            target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo, trailing_reply, signals),
+            target=_registrar, args=(path, grant, observed, exchanges, child, wrong_echo, trailing_reply, signals, receive_seconds),
         )
         process.start()
         child.close()
@@ -229,10 +229,10 @@ def _fixture(
 
 def _qualify(
     path: Path, issuer: PeerIdentity, correlation: bytes, observe_near: Callable[[], _NearObservation],
-    *, reply_prefix: Callable[[], None] | None = None,
+    *, reply_prefix: Callable[[], None] | None = None, timeout: float = 2,
 ) -> _Verdict:
     before = observe_near()
-    budget = Deadline(2)
+    budget = Deadline(timeout)
     try:
         with closing(connect(path, issuer, budget)) as channel:
             channel.write_all(_REQUEST_SIZE + correlation, budget)
@@ -359,7 +359,8 @@ def test_trailing_reply_refuses_even_if_prefix_is_already_waiting() -> None:
 
 def test_placement_lost_during_authenticated_exchange_never_matches() -> None:
     grant = _sample_grant()
-    with _fixture(grant, grant.expected) as endpoint:
+    incumbent = _NearObservation(object(), object(), 17)
+    with _fixture(grant, grant.expected, exchanges=2) as endpoint:
         budget = Deadline(3)
         with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
             channel.write_all(_REQUEST_SIZE + grant.correlation, budget)
@@ -369,6 +370,37 @@ def test_placement_lost_during_authenticated_exchange_never_matches() -> None:
             reply = channel.read_exact(_CORRELATION_SIZE + 1, budget)
             _require_message_end(channel, budget)
             assert reply == grant.correlation + _Verdict.UNKNOWN.value
+        endpoint.signals.placement_live.set()
+        assert _qualify(endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent) is _Verdict.REFUSED
+        assert endpoint.report.poll(2) and endpoint.report.recv() == 1
+
+
+def test_unterminated_request_prefix_is_not_a_proof_request() -> None:
+    grant = _sample_grant()
+    with _fixture(grant, grant.expected, receive_seconds=1) as endpoint:
+        budget = Deadline(3)
+        with closing(connect(endpoint.path, endpoint.peer, budget)) as channel:
+            channel.write_all(_REQUEST_SIZE + grant.correlation, budget)
+            assert endpoint.signals.request_prefix.wait(1)
+            with pytest.raises(PrivateIPCError) as refused:
+                channel.read_exact(1, budget)
+            assert refused.value.reason in (Refusal.CLOSED, Refusal.IO)
+            assert endpoint.report.poll(1) and endpoint.report.recv() == 0
+
+
+def test_unterminated_reply_prefix_is_unknown_even_if_it_claims_a_match() -> None:
+    grant = _sample_grant()
+    incumbent = _NearObservation(object(), object(), 17)
+    prefix_received = threading.Event()
+    with _fixture(grant, grant.expected, trailing_reply=True) as endpoint:
+        try:
+            assert _qualify(
+                endpoint.path, endpoint.peer, grant.correlation, lambda: incumbent,
+                reply_prefix=prefix_received.set, timeout=1,
+            ) is _Verdict.UNKNOWN
+            assert prefix_received.is_set()
+        finally:
+            endpoint.signals.release_reply_trailer.set()
         assert endpoint.report.poll(2) and endpoint.report.recv() == 1
 
 
