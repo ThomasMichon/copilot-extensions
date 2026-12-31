@@ -8,8 +8,8 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1135,6 +1135,64 @@ async def test_failed_background_reattach_retries_only_through_readmission(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wait_at", ["census", "lease"])
+async def test_heartbeat_waiting_for_admission_cannot_reattach_after_detach(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wait_at: str,
+) -> None:
+    from agent_bridge.core_v2 import end_startup
+    from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    sid = "detach-during-heartbeat-admission"
+    entered, resume = asyncio.Event(), asyncio.Event()
+    original_lease = end_startup.retirement_safe_reattach
+
+    async def census(*_args: Any, **_kwargs: Any) -> set[str]:
+        if wait_at == "census":
+            entered.set()
+            await resume.wait()
+        return set()
+
+    @asynccontextmanager
+    async def lease(*args: Any, **kwargs: Any) -> AsyncIterator[bool]:
+        async with original_lease(*args, **kwargs) as allowed:
+            assert allowed
+            entered.set()
+            await resume.wait()
+            yield allowed
+
+    task: asyncio.Task[list[str]] | None = None
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        facade._reattach_pending.add(sid)
+        actor = facade.engine.get_actor(sid)
+        assert actor is not None
+        retry = AsyncMock(wraps=actor.try_reattach)
+        monkeypatch.setattr(actor, "try_reattach", retry)
+        monkeypatch.setattr(end_startup, "startup_end_candidates", census)
+        if wait_at == "lease":
+            monkeypatch.setattr(end_startup, "retirement_safe_reattach", lease)
+        task = asyncio.create_task(inspect_adopted_hosts_due(facade, budget_seconds=2))
+        await asyncio.wait_for(entered.wait(), 1)
+        await facade.stop_session(sid, force=True, reap_host=False, allow_background_recovery=False)
+        assert actor.driver is None and sid not in facade._reattach_pending
+        assert facade._require_record(sid).launch_id == transport.registrations[sid].launch_id
+        retry.reset_mock()
+        resume.set()
+        assert await task == []
+        retry.assert_not_awaited()
+        assert actor.driver is None and transport.stop_calls == 0
+    finally:
+        resume.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("during_adoption", [False, True])
 @pytest.mark.parametrize("managed", [False, True])
 async def test_gated_reattach_stream_loss_returns_to_shared_admission(
@@ -1220,10 +1278,47 @@ async def test_gated_reattach_stream_loss_returns_to_shared_admission(
 
 
 @pytest.mark.asyncio
-async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
-    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]], tmp_path: Path,
+@pytest.mark.parametrize("cancel_ensure", [False, True])
+async def test_awaited_launch_origin_cannot_dispatch_after_detach_or_cancellation(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]], cancel_ensure: bool,
 ) -> None:
-    from agent_bridge.core_v2.session_lineage import retained_launch_birth
+    entered, release = asyncio.Event(), asyncio.Event()
+    transport = _FakeTransport()
+    facade, db = reopen_facade(transport)
+    actor = facade.engine.register_session(session_id="sess-origin-wait", transport=transport, secret_hex="00")
+
+    async def record_origin(_launch_id: str) -> bool:
+        entered.set()
+        await release.wait()
+        return True
+
+    actor._record_launch_origin = record_origin
+    ensure = asyncio.create_task(actor.ensure())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if cancel_ensure:
+            ensure.cancel()
+            await asyncio.sleep(0)
+            assert actor._ensure_lock.locked()
+        else:
+            await actor.detach()
+        release.set()
+        with pytest.raises(asyncio.CancelledError if cancel_ensure else SessionStoppedError):
+            await ensure
+        assert transport.launch_calls == 0
+    finally:
+        release.set()
+        await asyncio.gather(ensure, return_exceptions=True)
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import session_lineage
 
     class LostLaunchReply(_FakeTransport):
         async def launch(self, **kwargs: Any) -> HostRegistration:
@@ -1239,35 +1334,75 @@ async def test_owned_launch_origin_is_durable_before_an_unacknowledged_dispatch(
     sid = "new-owned-host-with-lost-launch-reply"
     before, db = reopen_facade(transport)
     statements: list[str] = []
+    writer_threads: list[int] = []
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    open_custody_db = session_lineage._open_custody_db
 
-    def assert_full_write(table: str, restored: int) -> None:
-        write = next(i for i, stmt in enumerate(statements) if stmt.startswith("INSERT") and table in stmt)
-        assert statements[write - 1] == "PRAGMA synchronous=FULL"
-        assert statements[write + 1] == f"PRAGMA synchronous={restored}"
+    def trace(statement: str) -> None:
+        statements.append(statement)
+        if statement.startswith("INSERT"):
+            writer_threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(entered.set)
+            release.wait(2)
 
+    def open_observed(uri: str) -> sqlite3.Connection:
+        conn = open_custody_db(uri)
+        conn.set_trace_callback(trace)
+        return conn
+
+    async def verify_pending_write(
+        task: asyncio.Task[Any], registry: SessionRegistryStore, sync: int, table: str,
+    ) -> None:
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            assert len(writer_threads) == 1 and writer_threads[0] != threading.get_ident()
+            assert not task.done() and registry.get("unrelated-session") is None
+            assert registry._conn.execute("PRAGMA synchronous").fetchone()[0] == sync
+            write = next(i for i, stmt in enumerate(statements) if stmt.startswith("INSERT") and table in stmt)
+            assert statements[write - 1] == "PRAGMA synchronous=FULL"
+        finally:
+            release.set()
+
+    monkeypatch.setattr(session_lineage, "_open_custody_db", open_observed)
+
+    launch: asyncio.Task[Any] | None = None
     try:
         sync = before._registry._conn.execute("PRAGMA synchronous").fetchone()[0]
-        before._registry._conn.set_trace_callback(statements.append)
+        launch = asyncio.create_task(before.start_session(session_id=sid, cwd=str(tmp_path)))
+        await verify_pending_write(launch, before._registry, sync, "v2_owned_launch_origins")
+        assert transport.launch_calls == 0
         with pytest.raises(TransportUnavailableError, match="launched Host reply was lost"):
-            await before.start_session(session_id=sid, cwd=str(tmp_path))
-        assert_full_write("v2_owned_launch_origins", sync)
+            await launch
         original = transport.registrations[sid]
-        assert retained_launch_birth(before._registry, before._require_record(sid), original.launch_id) is None
+        assert session_lineage.retained_launch_birth(
+            before._registry, before._require_record(sid), original.launch_id,
+        ) is None
     finally:
+        if launch is not None:
+            await asyncio.gather(launch, return_exceptions=True)
         await before.shutdown_core_v2()
         db.close()
     after, db = reopen_facade(transport)
+    resume: asyncio.Task[Any] | None = None
     try:
         statements.clear()
+        writer_threads.clear()
+        entered.clear()
+        release.clear()
         sync = after._registry._conn.execute("PRAGMA synchronous").fetchone()[0]
-        after._registry._conn.set_trace_callback(statements.append)
-        await after.resume_session(sid)
+        resume = asyncio.create_task(after.resume_session(sid))
+        await verify_pending_write(resume, after._registry, sync, "v2_verified_launch_births")
+        actor = after.engine.get_actor(sid)
+        assert actor is not None and actor.driver is None
+        await resume
         record = after._require_record(sid)
-        birth = retained_launch_birth(after._registry, record, original.launch_id)
+        birth = session_lineage.retained_launch_birth(after._registry, record, original.launch_id)
         assert birth == replace(original, remote_port=0)
-        assert_full_write("v2_verified_launch_births", sync)
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
+        if resume is not None:
+            await asyncio.gather(resume, return_exceptions=True)
         await after.shutdown_core_v2()
         db.close()
 
@@ -1310,7 +1445,7 @@ async def test_first_successful_reattach_retains_birth_only_for_an_owned_new_lau
             assert birth.host_start_ticks == original.host_start_ticks and birth.pidns == original.pidns
             actor = after.engine.get_actor(sid)
             assert actor is not None and actor._remember_launch_birth is not None
-            actor._remember_launch_birth(replace(original, host_pid=original.host_pid + 1))
+            assert await actor._remember_launch_birth(replace(original, host_pid=original.host_pid + 1)) == birth
             assert actor._verified_launch_birth == birth
         else:
             assert birth is None

@@ -332,14 +332,24 @@ async def inspect_adopted_hosts_due(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + eff_budget
 
-    async def _reattach_with_admission(sid: str, rec: Any) -> tuple[bool | None, Any, Any]:
+    def retry_is_current(sid: str, stop_seq: int) -> bool:
+        return (
+            not facade._closed and sid in facade._reattach_pending
+            and facade._stop_seqs().get(sid, 0) == stop_seq
+            and not facade._is_stopping(sid) and not facade._is_starting(sid)
+        )
+
+    async def _reattach_with_admission(
+        sid: str, rec: CoreV2SessionRecord, retry_stop_seq: int,
+    ) -> tuple[bool | None, Any, Any]:
         from agent_bridge.placement_resume import v2_resume_placement_guard
 
         try:
             if await asyncio.to_thread(facade._end_assignment_held, sid):
                 return None, None, None
             eff_actor = await facade._ensure_actor_for_record(rec)
-            retry_stop_seq = facade._stop_seqs().get(sid, 0)
+            if not retry_is_current(sid, retry_stop_seq):
+                return None, None, None
             with v2_resume_placement_guard(facade, rec, actor=eff_actor):
                 snap = await eff_actor.try_reattach(passive=True, background_retry=False)
                 if snap is not None:
@@ -377,12 +387,12 @@ async def inspect_adopted_hosts_due(
         return None, None, None
 
     async def _retry_reattach_pending(
-        rec: CoreV2SessionRecord, census: asyncio.Task[set[str] | None],
+        rec: CoreV2SessionRecord, census: asyncio.Task[set[str] | None], stop_seq: int,
     ) -> tuple[bool | None, Any, Any]:
         preparations = await asyncio.shield(census)
-        if preparations is None:
-            return None, None, None
         sid = rec.session_id
+        if preparations is None or not retry_is_current(sid, stop_seq):
+            return None, None, None
         async with retirement_safe_reattach(
             facade, rec, prepare=sid in preparations, timeout=deadline - loop.time(),
         ) as allowed:
@@ -394,9 +404,9 @@ async def inspect_adopted_hosts_due(
                 if (
                     fresh is not None and fresh.created_at == rec.created_at
                     and fresh.launch_id == rec.launch_id and fresh.venue_id == rec.venue_id
-                    and not facade._is_stopping(sid) and not facade._is_starting(sid)
+                    and retry_is_current(sid, stop_seq)
                 ):
-                    return await _reattach_with_admission(sid, fresh)
+                    return await _reattach_with_admission(sid, fresh, stop_seq)
         return None, None, None
 
     async def _probe_existing(sid: str, eff_actor: SessionActor, eff_driver: Any) -> tuple[bool | None, Any, Any]:
@@ -455,7 +465,7 @@ async def inspect_adopted_hosts_due(
         ))
         tasks.add(census)
         for rec, tag in reattach_due:
-            retry = asyncio.create_task(_retry_reattach_pending(rec, census))
+            retry = asyncio.create_task(_retry_reattach_pending(rec, census, tag[5]))
             probes[retry] = tag
             tasks.add(retry)
     if not tasks:
