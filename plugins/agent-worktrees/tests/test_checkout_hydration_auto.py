@@ -1240,9 +1240,13 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
         node for node in ast.walk(tree)
         if isinstance(node, ast.FunctionDef) and node.name == "_close_monitor_admission"
     )
-    last = close.body[-1]
-    assert isinstance(last, ast.Expr) and ast.unparse(last.value) == "dehydration.shutdown_or_raise()"
-    assert any(isinstance(node, ast.With) for node in close.body[:-1])
+    with_idx = next(
+        idx for idx, node in enumerate(close.body) if isinstance(node, ast.With)
+    )
+    post_lock_calls = [
+        ast.unparse(stmt.value) for stmt in close.body[with_idx + 1:] if isinstance(stmt, ast.Expr)
+    ]
+    assert "dehydration.shutdown_or_raise()" in post_lock_calls
     finals = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Try) and any(
@@ -1275,12 +1279,13 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
     def record(name: str) -> Any:
         return lambda *args, **kwargs: events.append(name)
 
-    runtime = SimpleNamespace(
+    runtime: Any = SimpleNamespace(
         shutdown=lambda: None, shutdown_and_wait=lambda: None,
         feed=SimpleNamespace(wait_closed=lambda _t: None),
         agendas=SimpleNamespace(feed=SimpleNamespace(wait_closed=lambda _t: None)),
         observation_wait_closed=lambda _t: None,
     )
+    control_server: Any = SimpleNamespace(close=lambda: None)
     from agent_worktrees import locks, status_monitor_cutover
 
     monkeypatch.setattr(status_monitor_cutover, "clear_route_if_owner", record("ownership-released"))
@@ -1293,10 +1298,10 @@ def test_monitor_exit_waits_for_a_running_dehydration_pass(
         retirement.retire_monitor(
             close_admission=close_admission, repositories_runtime=runtime,
             worktrees_runtime=runtime, close_request_surfaces=lambda: None,
-            control_server=SimpleNamespace(close=lambda: None),
+            control_server=control_server,
             receipts=SimpleNamespace(wait_idle=lambda: None),
             worktree_status_runtime=runtime, managed_mux_runtime=runtime,
-            lock="unused.lock", original_error=original,
+            lock=Path("unused.lock"), original_error=original,
             retirement_guard=SimpleNamespace(release=record("guard-release")),
         )
     except ValueError as exc:

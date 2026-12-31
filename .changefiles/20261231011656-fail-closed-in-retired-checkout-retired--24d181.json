@@ -1,0 +1,9 @@
+{
+  "comment": "Fail closed in retired_checkout.retired_matches when a dehydrated catalog entry exists beside the checkout, update monitor shutdown AST assertion, and record native Windows + WSL2 Linux qualification for worktree dehydration (#13785)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

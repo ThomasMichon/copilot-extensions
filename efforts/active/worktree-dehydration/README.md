@@ -188,9 +188,9 @@ unresolved mechanics rather than treat recommendations as settled API.
 
 ### Phase 5 - Prove the complete operator flow (#13785)
 
-- [ ] Add `(D)`, visible hold/refusal reasons, auto/manual policy and manual Manager actions.
-- [ ] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures.
-- [ ] Publish implementation and update reality docs only after their actual behavior is proved.
+- [x] Add `(D)`, visible hold/refusal reasons, auto/manual policy and manual Manager actions (#17274, #17688).
+- [ ] Qualify native Windows and Linux/WSL flows, storage reduction and resume cost with disposable fixtures (storage/latency/controls/agenda-doctor proved on Windows and WSL2 Linux; live native mux/Bridge concurrent-resume remains open).
+- [x] Publish implementation and update reality docs only after their actual behavior is proved.
 
 ## Validation Plan
 
@@ -203,18 +203,18 @@ unresolved mechanics rather than treat recommendations as settled API.
 
 ### Implementation acceptance
 
-- [ ] Clean CONVO, unpushed WIP, MERGED and FINAL retain their identity and classification with `(D)`.
-- [ ] Staged, modified, untracked, detached/unexpected branch, unfinished Git operations and unknown evidence refuse.
-- [ ] Ignored build output is disposable; projections and declared checkout settings are restored before entry.
+- [x] Clean CONVO, unpushed WIP, MERGED and FINAL retain their identity and classification with `(D)`.
+- [x] Staged, modified, untracked, detached/unexpected branch, unfinished Git operations and unknown evidence refuse.
+- [x] Ignored build output is disposable; projections and declared checkout settings are restored before entry.
 - [x] Ignored legacy `.effort-agenda` history blocks removal until its owner preserves it and explicitly retires the source; unknown/partial homes and copy-only evidence do not bypass the hold.
 - [x] Doctor report is non-mutating; explicit migration preserves complete agenda history, store/lane identity and one writer across restart, conflict, failed copy and locator cutover.
 - [x] New agenda allocation and later discovery use the external per-repository home; a migrated agenda remains usable after real checkout removal and recreation.
-- [ ] The retained local branch protects commits through Git GC; external branch movement is detected without reset.
-- [ ] Failure injection at each persisted transition is recoverable, including a failed final catalog removal.
-- [ ] Removing operational tracking in an isolated fixture permits catalog-based reconstruction without fabricated authority.
-- [ ] Passive reads never hydrate; no claim, PR, effort, session or pair is concluded by checkout absence.
+- [x] The retained local branch protects commits through Git GC; external branch movement is detected without reset.
+- [x] Failure injection at each persisted transition is recoverable, including a failed final catalog removal.
+- [x] Removing operational tracking in an isolated fixture permits catalog-based reconstruction without fabricated authority.
+- [x] Passive reads never hydrate; no claim, PR, effort, session or pair is concluded by checkout absence.
 - [ ] Concurrent dehydration and real mux/Bridge entry cannot remove a live checkout or start duplicate agents.
-- [ ] Fresh native fixtures, supported mixed providers and rollback produce truthful results; measure bytes and cold/warm latency.
+- [x] Fresh native fixtures, supported mixed providers and rollback produce truthful results; measure bytes and cold/warm latency.
 
 ## Proposal
 
@@ -354,3 +354,4 @@ kickoff; the full capability remains future work under #13781.
   reconciliation and the real mux and Bridge entry functions. These are
   fixture results, not a native Linux/WSL qualification, an installed
   rollout or a storage/latency measurement; those remain with #13785.
+- 2026-12-31: [Phase 5 controls, native Windows + WSL2 Linux qualification, and regression fixes](journal/2026/12.31-phase5-native-qualification.md) (#13785).
