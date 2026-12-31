@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 
-from . import finalize as fin, finalize_local, git_ops, output, prune, reap_cli, sessions, tracking
+from . import cleanup_reap, finalize as fin, finalize_local, git_ops, output, prune, reap_cli, sessions, tracking
 from . import session_lease
 from . import claimant as claimant_mod
 from . import config as cfg
@@ -448,10 +448,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     print(f"{'Worktree ID':<50} {'State':<12} {'Age':<12} Path")
     print(f"{'─' * 48:<50} {'─' * 10:<12} {'─' * 10:<12} {'─' * 30}")
 
-    # Fetch once for accurate classification (skip gracefully if there is no
-    # remote -- a local-only repo must not crash cleanup).
-    if git_ops.has_remote(repo.remote, cwd=repo.anchor):
-        git_ops.fetch(repo.remote, cwd=repo.anchor)
+    # Fetch default branch once for classification (skip gracefully on local-only repos).
+    if fetch_err := cleanup_reap.fetch_cleanup_target(config, repo):
+        output.err(fetch_err)
+        return 1
     upstream = f"{repo.remote}/{repo.default_branch}"
 
     # Scan for live Copilot sessions and mux sessions (reuse one snapshot across batch).
@@ -815,7 +815,7 @@ def cmd_gc(args: argparse.Namespace) -> int:
     # 2. Tracked reap -- reuse the cleanup verdict machinery (one fetch, full
     #    safety). Skipped in --json mode (its output is text) and --orphans-only.
     if not json_mode and not orphans_only:
-        cmd_cleanup(
+        if rc := cmd_cleanup(
             argparse.Namespace(
                 clean=not dry,
                 worktree_id=None,
@@ -826,7 +826,8 @@ def cmd_gc(args: argparse.Namespace) -> int:
                 reconcile_prs=getattr(args, "reconcile_prs", False),
                 max_age_days=getattr(args, "max_age_days", 7),
             )
-        )
+        ):
+            return rc
 
     # 3. Managed (system/bridge) leak sweep -- the daemon-owned kinds cleanup
     #    skips. Only provably-dead ones are reaped (#1069).
