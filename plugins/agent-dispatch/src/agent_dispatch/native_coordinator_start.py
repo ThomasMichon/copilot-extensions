@@ -7,7 +7,7 @@ import os
 import socket
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -59,6 +59,7 @@ class ActivatedCoordinatorSocket:
     endpoint: routing.Endpoint
     writer_stores: CoordinatorWriterStores
     database_identities: tuple[tuple[int, int], ...]
+    recovery_listener: UnixListener | None = field(default=None, repr=False)
     binding: NativeCoordinatorBinding = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -140,8 +141,14 @@ class NativeCoordinatorStart:
             process_start_time=birth,
         )
         unit = self.activation.bind(old, candidate)
-        with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as bound:
+        with ExitStack() as stack:
+            bound = stack.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
             bound.bind((_HOST, candidate.port))
+            recovery = None
+            if self.recovery_root is not None:
+                from .native_recovery_service import bind_recovery_listener
+
+                recovery = stack.enter_context(closing(bind_recovery_listener(self.recovery_root, candidate)))
             with closing(UnixListener(self.control_socket)) as listener:
                 # The same pidfd-authenticated owner must prepare and release the candidate.
                 with closing(listener.accept(deadline, expected=self.owner)) as channel:
@@ -191,7 +198,7 @@ class NativeCoordinatorStart:
                         self._verify_selection()
                         channel.check_peer(deadline)
                         write_frame(channel, {"activation": "admitted"}, deadline)
-            yield ActivatedCoordinatorSocket(bound, selected.routing_root, active, writers, identities)
+            yield ActivatedCoordinatorSocket(bound, selected.routing_root, active, writers, identities, recovery)
 
 
 def _request(operation: str, endpoint: routing.Endpoint) -> dict[str, object]:

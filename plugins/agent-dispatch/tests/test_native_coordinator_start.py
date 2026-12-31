@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from argparse import Namespace
@@ -27,10 +28,10 @@ from zdd.native_activation import NativeActivation, NativeContinuity
 from zdd.native_passive import Preparation, SelectedService
 from zdd.native_passive_unit import NativePreparationError, NativeUnit, linux_uid
 from zdd.private_protocol import Deadline, PeerIdentity, PrivateIPCError, Refusal, read_frame, write_frame
-from zdd.private_unix import UnixListener, connect
+from zdd.private_unix import UnixChannel, UnixListener, connect
 
 from agent_dispatch import (
-    __version__, config, coordinator_cli, native_coordinator_start, native_serving_launch,
+    __version__, config, coordinator_cli, native_coordinator_start, native_passive_start, native_serving_launch,
     queue_writer_epoch, server,
 )
 from agent_dispatch.config import Config
@@ -38,6 +39,7 @@ from agent_dispatch.coordinator_worktree_status import register_worktree_status_
 from agent_dispatch.coordinator_worktree_steering import register_worktree_steering_routes
 from agent_dispatch.coordinator_writer_stores import CoordinatorWriterStores
 from agent_dispatch.epoch_task_queue import EpochTaskQueue
+from agent_dispatch.native_coordinator_observation import answer_owner_observation, observe_owner
 from agent_dispatch.events import EventBus
 from agent_dispatch.native_coordinator_transfer import BoundCoordinatorTransfer, NativeCoordinatorWriterTransfer
 from agent_dispatch.native_recovery_service import recovery_address
@@ -84,17 +86,53 @@ def test_native_owner_refuses_async_callable_before_opening_control(
     assert error.value.reason is Refusal.AUTHORITY
 
 
+def test_native_observation_budget_starts_after_receiving_the_query(tmp_path: Path) -> None:
+    owner = _peer(os.getpid())
+    old = routing.Endpoint("127.0.0.1", 9100, owner.pid, "old", generation=1, process_start_time=owner.start_time)
+    candidate = routing.Endpoint("127.0.0.1", 9101, owner.pid, __version__, process_start_time=owner.start_time)
+    selected = SelectedService(tmp_path, tmp_path, "agent-dispatch.service", __version__)
+    prepared = Preparation("b" * 32, old, candidate.port, owner, selected.unit, "a" * 32, 1, selected)
+    expected = NativeContinuity(old, candidate, (owner,), True)
+    activation = NativeActivation(
+        selected, prepared, lambda *_: pytest.fail("no manager request expected"), lambda *_: expected,
+        timeout=0.1,
+    )
+    ready = Event()
+    deadline = Deadline(3)
+    first, second = socket.socketpair()
+    with (
+        closing(UnixChannel(first, deadline, expected=owner)) as owner_channel,
+        closing(UnixChannel(second, deadline, expected=owner)) as receiver_channel,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        def respond() -> None:
+            ready.set()
+            answer_owner_observation(owner_channel, deadline, activation, candidate, writer=old)
+
+        pending = pool.submit(respond)
+        assert ready.wait(1)
+        time.sleep(0.2)
+        assert observe_owner(receiver_channel, deadline, old, candidate, 1) == expected
+        pending.result(timeout=2)
+
+
 @pytest.mark.parametrize(
     "case", [
         "activate", "disconnect", "before-flip", "untransferred", "partial", "unenrolled",
         "wrong-generation", "other-writer", "busy", "changed-attempt", "changed-before-capture",
-        "packaged", "packaged-unenrolled",
+        "packaged", "packaged-unenrolled", "packaged-recovery-too-long",
     ],
 )
 def test_native_start_needs_private_release_before_opening_the_real_app(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    root = tmp_path_factory.mktemp("r") if case == "packaged" else tmp_path
+    packaged = case in {"packaged", "packaged-recovery-too-long"}
+    root = tmp_path_factory.mktemp("r") if packaged else tmp_path
+    if case == "packaged-recovery-too-long":
+        extra = 107 - len(os.fsencode(root / ".native-serve" / "control.sock")) - 1
+        assert extra > 0
+        root /= "x" * extra
+        root.mkdir(mode=0o700)
     expected_serving = case in {"activate", "packaged"}
     database = root / "tasks.db"
     cfg = Config(db_path=str(database), sweep_interval=0)
@@ -151,7 +189,7 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     writer = incumbent
     managed_transfer = case in {
         "activate", "before-flip", "busy", "changed-attempt", "changed-before-capture", "wrong-generation",
-        "packaged", "packaged-unenrolled",
+        "packaged", "packaged-unenrolled", "packaged-recovery-too-long",
     }
     successor_writers = CoordinatorWriterStores(QueueWriterEpoch(database, 2))
     identities = successor_writers.identities()
@@ -206,7 +244,7 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
     monkeypatch.setattr(uvicorn.Server, "run", run)
     control = root / "c"
     control.mkdir(mode=0o700)
-    listener = root / ".native-serve" / "control.sock" if case == "packaged" else control / "s"
+    listener = root / ".native-serve" / "control.sock" if packaged else control / "s"
     recovery = recovery_address(root, candidate)
     listening = Event()
 
@@ -238,9 +276,9 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
             assert (routing.read_table(root) or {})["active"] == old.to_dict()
             return
         launch = None
-        if case == "packaged":
+        if packaged:
             assert transfer is not None
-            monkeypatch.setattr(native_serving_launch, "install_dir", lambda: root)
+            monkeypatch.setattr(native_passive_start, "install_dir", lambda: root)
             monkeypatch.setattr(native_serving_launch, "_selected_target", lambda: (root, selected.unit))
             monkeypatch.setattr(NativeActivation, "verify_prepared", lambda *_: None)
             monkeypatch.setattr(server, "_default_config", lambda: cfg)
@@ -250,6 +288,15 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
             launch = native_serving_launch.arm_native_serving(transfer, cfg, timeout=10)
             assert launch.control_socket == listener
             job = pool.submit(unwrap(coordinator_cli._cmd_serve), Namespace())
+            if case == "packaged-recovery-too-long":
+                assert len(os.fsencode(listener)) <= 107 < len(os.fsencode(recovery))
+                with pytest.raises(SystemExit) as result:
+                    job.result(timeout=5)
+                assert result.value.code == 78 and not listener.exists()
+                assert (routing.read_table(root) or {})["active"] == old.to_dict()
+                with CoordinatorWriterStores(QueueWriterEpoch(database, 1)).checkout(identities):
+                    assert not servers
+                return
         else:
             job = pool.submit(unwrap(server.serve), cfg, native_start=start)
         if not listening.wait(4):
@@ -293,7 +340,7 @@ def test_native_start_needs_private_release_before_opening_the_real_app(
         try:
             with prepare as (proof, release):
                 assert proof.prepared and proof.pid == owner.pid
-                assert not recovery.exists()
+                assert recovery.exists() == packaged
                 with socket.socket() as probe:
                     probe.settimeout(0.1)
                     assert probe.connect_ex(("127.0.0.1", port)) != 0
@@ -393,7 +440,7 @@ def test_packaged_serve_refuses_a_malformed_native_intent_without_falling_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / ".native-serve").mkdir(mode=0o700)
-    monkeypatch.setattr(native_serving_launch, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
     monkeypatch.setattr(native_serving_launch, "_selected_target", lambda: (tmp_path, "agent-dispatch.service"))
     monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
     db = tmp_path / "tasks.db"

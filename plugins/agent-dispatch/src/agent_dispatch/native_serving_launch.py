@@ -28,19 +28,15 @@ from zdd.private_protocol import PeerIdentity, PrivateIPCError
 
 from . import __version__, config
 from .coordinator_writer_stores import CoordinatorWriterStores
-from .install_paths import install_dir
 from .native_coordinator_start import (
     NativeCoordinatorRelease, NativeCoordinatorStart, prepare_native_coordinator, runtime_identity,
 )
 from .native_coordinator_transfer import NativeCoordinatorWriterTransfer
-from .native_passive_start import _selected_target
+from .native_passive_start import NATIVE_SERVE_STAGE, _selected_target
 from .queue_writer_epoch import QueueWriterEpoch, WriterEpochRefused
 
 if TYPE_CHECKING:
     from .config import Config
-
-_STAGE = ".native-serve"
-
 
 def _boot_id() -> str:
     boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
@@ -51,7 +47,7 @@ def _boot_id() -> str:
 
 def serving_launch_pending(root: Path) -> bool:
     try:
-        (root / _STAGE).lstat()
+        (root / NATIVE_SERVE_STAGE).lstat()
     except FileNotFoundError:
         return False
     return True
@@ -83,7 +79,7 @@ class NativeServingLaunch:
 
     @property
     def stage(self) -> Path:
-        return self.selected.root / _STAGE
+        return self.selected.root / NATIVE_SERVE_STAGE
 
     @property
     def control_socket(self) -> Path:
@@ -179,7 +175,7 @@ class NativeServingLaunch:
 
     @classmethod
     def read(cls, selected: SelectedService) -> NativeServingLaunch:
-        stage = selected.root / _STAGE
+        stage = selected.root / NATIVE_SERVE_STAGE
         _private_directory(selected.root, private=False)
         _private_directory(stage, private=True)
         data = _read_private(stage / "intent.json")
@@ -272,12 +268,9 @@ def serve_native_request(cfg: Config) -> None:
     ))
 
 
-def run_if_serving_requested(*, conflicting_options: bool) -> bool:
+def run_requested_serving(root: Path, *, conflicting_options: bool) -> bool:
     """The ordinary service entrypoint may run an owned launch, never downgrade it."""
-    root = install_dir()
     try:
-        if not serving_launch_pending(root):
-            return False
         if conflicting_options or preparation_pending(root):
             raise NativePreparationError("native serving launch conflicts with ordinary or finite startup")
         from .server import _default_config

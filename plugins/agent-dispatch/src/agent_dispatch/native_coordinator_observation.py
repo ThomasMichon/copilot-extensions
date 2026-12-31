@@ -32,10 +32,10 @@ def answer_owner_observation(
     channel: UnixChannel, deadline: Deadline, activation: NativeActivation, candidate: Endpoint, *, writer: Endpoint,
 ) -> None:
     old = activation.prepared.predecessor
-    observation = Deadline(min(activation.timeout, deadline.remaining()))
     request = _query(old, candidate)
-    if read_frame(channel, observation) != request:
+    if read_frame(channel, deadline) != request:
         raise PrivateIPCError(Refusal.PROTOCOL)
+    observation = Deadline(min(activation.timeout, deadline.remaining()))
     observed = activation.observe(old, candidate, observation.remaining())
     if (
         type(observed) is not NativeContinuity or observed.predecessor != old or observed.successor != candidate
