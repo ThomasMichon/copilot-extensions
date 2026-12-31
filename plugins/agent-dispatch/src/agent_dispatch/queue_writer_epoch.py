@@ -7,6 +7,8 @@ import re
 import stat
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -128,6 +130,26 @@ def advance_writer_epoch(database: Path, *, previous: int | None, successor: int
             os.fsync(fd)
     except OSError:
         raise WriterEpochRefused("queue writer epoch publication is unconfirmed") from None
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def hold_queue_replacement(database: Path, *, expected_epoch: int) -> Iterator[None]:
+    """Serialize a separately authorized namespace change against queue checkout."""
+    if sys.platform != "linux" or type(expected_epoch) is not int or expected_epoch <= 0:
+        raise WriterEpochRefused("queue replacement requires an exact writer epoch")
+    lock = _lock_file(database)
+    fd = _open_lock(lock, shared=False)
+    try:
+        try:
+            if os.pread(fd, 2, 0) != b"A" or _read(lock.with_suffix("")) != (
+                expected_epoch, _database_identity(database),
+            ):
+                raise WriterEpochRefused("queue replacement writer epoch changed")
+        except OSError:
+            raise WriterEpochRefused("queue replacement custody is unavailable") from None
+        yield
     finally:
         os.close(fd)
 

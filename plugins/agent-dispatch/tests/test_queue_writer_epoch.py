@@ -16,7 +16,9 @@ from agent_dispatch.epoch_task_queue import EpochTaskQueue
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.queue_records import Status
-from agent_dispatch.queue_writer_epoch import QueueWriterEpoch, QueueWriterLease, WriterEpochRefused, advance_writer_epoch
+from agent_dispatch.queue_writer_epoch import (
+    QueueWriterEpoch, QueueWriterLease, WriterEpochRefused, advance_writer_epoch, hold_queue_replacement,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux queue writer epoch custody")
 
@@ -106,8 +108,17 @@ def test_epoch_cannot_authorize_a_replacement_database(tmp_path: Path) -> None:
     database = tmp_path / "tasks.db"
     TaskQueue(database).close()
     advance_writer_epoch(database, previous=None, successor=1)
-    database.rename(tmp_path / "prior.db")
-    TaskQueue(database).close()
+    queue = EpochTaskQueue(QueueWriterEpoch(database, 1))
+    try:
+        with queue._connect():
+            with pytest.raises(WriterEpochRefused, match="custody"):
+                with hold_queue_replacement(database, expected_epoch=1):
+                    pytest.fail("replacement admitted during a queue operation")
+        with hold_queue_replacement(database, expected_epoch=1):
+            database.rename(tmp_path / "prior.db")
+            TaskQueue(database).close()
+    finally:
+        queue.close()
     with pytest.raises(WriterEpochRefused, match="stale"):
         EpochTaskQueue(QueueWriterEpoch(database, 1))
     with pytest.raises(WriterEpochRefused, match="changed"):

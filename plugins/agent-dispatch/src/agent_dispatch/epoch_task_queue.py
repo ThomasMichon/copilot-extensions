@@ -27,7 +27,7 @@ class _EpochConnection(sqlite3.Connection):
         lease.verify_database()
         kwargs["cached_statements"] = 0
         kwargs["uri"] = True
-        super().__init__(f"file:/proc/self/fd/{lease.database_fd}?mode=rw", *args, **kwargs)
+        super().__init__(lease.database.as_uri() + "?mode=rw", *args, **kwargs)
         try:
             main = super().execute("PRAGMA database_list").fetchone()
             if main is None or main[1] != "main" or Path(main[2]) != lease.database:
