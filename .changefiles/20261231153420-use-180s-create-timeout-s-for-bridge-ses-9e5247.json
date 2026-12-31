@@ -1,0 +1,9 @@
+{
+  "comment": "Use 180s create_timeout_s for Bridge session creation and resume in HttpKeyedBridgeClient",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
