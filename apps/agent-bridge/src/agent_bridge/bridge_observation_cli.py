@@ -48,8 +48,23 @@ def _resolve(client: Any, args: argparse.Namespace) -> _Target:
     from .client import BridgeClientError
 
     host = getattr(args, "host", None)
-    location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
-    row = client.resolve_bridge(args.session_id, **location, **_scope(args))["bridge"]
+    scope = _scope(args)
+    if callable(getattr(client, "resolve_projectless_managed_bridge", None)):
+        from . import __main__ as core
+        from .bridge_cli_resolution import project_is_explicit, resolve_cli_bridge
+
+        row = resolve_cli_bridge(
+            client,
+            args.session_id,
+            scope=scope,
+            hosts=[host] if host else None,
+            local_only=not host,
+            project_inferred=not scope.get("all_projects")
+            and not project_is_explicit(args, core),
+        )["bridge"]
+    else:
+        location: dict[str, Any] = {"hosts": [host]} if host else {"local_only": True}
+        row = client.resolve_bridge(args.session_id, **location, **scope)["bridge"]
     if host and (row.get("route") or {}).get("host") != host:
         raise BridgeClientError(409, "bridge_observation_host_changed")
     native = row.get("session_id")
