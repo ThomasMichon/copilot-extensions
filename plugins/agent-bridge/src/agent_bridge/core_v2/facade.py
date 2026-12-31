@@ -844,9 +844,15 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
 
-    def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
+    async def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
         from agent_bridge.session_status import SessionStatus
+        from .driver_transport import DriverRemoteVenueTransport
+        from .mesh_profile import retire_venue_readbacks
+
+        transport = self._transports.get(sid)
+        if type(transport) is DriverRemoteVenueTransport:
+            await retire_venue_readbacks(transport)
 
         self._cancel_queued_resume(sid)
         self._flush_meta_patches_sync()
@@ -908,7 +914,7 @@ class CoreV2SessionFacade(
                 if actor_after is not None
                 else SessionSnapshot(sid, record.venue_id, SessionState.STOPPED, None, 0, 0, None)
             )
-            return self._retire_ended_session(sid, snap)
+            return await self._retire_ended_session(sid, snap)
 
     async def end_session_if_idle(
         self,
@@ -978,7 +984,7 @@ class CoreV2SessionFacade(
                         or (extra_busy_check is not None and extra_busy_check())
                     ),
                 )
-                return self._retire_ended_session(sid, snap)
+                return await self._retire_ended_session(sid, snap)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._legacy, name)

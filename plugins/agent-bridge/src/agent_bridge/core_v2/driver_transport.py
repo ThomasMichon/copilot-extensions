@@ -424,6 +424,7 @@ class DriverRemoteVenueTransport:
         self._admitted_generated_forwards: dict[int, tuple[object, TunnelHandle, HostRegistration]] = {}
         self._readback_cleanup = DeferredCleanup()
         self._readback_export_lock = asyncio.Lock()
+        self._readback_probe_lock = asyncio.Lock()
         self._retained_readback_tunnels: dict[int, tuple[str, TunnelHandle]] = {}
         self._unclosed_tunnels: dict[str, list[TunnelHandle]] = {}
         self._closing = False

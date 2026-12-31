@@ -46,27 +46,29 @@ async def close_venue_transport(owner: DriverRemoteVenueTransport) -> None:
         await close()
         await transport.aclose()
 
-    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT, retain_cleanup
+    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
 
-    async def settle_readbacks() -> None:
+    owner._closing = True
+    task = owner._close_task
+    if task is None or task.done():
+        task = owner._close_task = retain_cleanup(asyncio.create_task(settle()))
+    results = await asyncio.gather(asyncio.shield(task), retire_venue_readbacks(owner), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+
+async def retire_venue_readbacks(owner: DriverRemoteVenueTransport) -> None:
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
+
+    async def settle() -> None:
         for sid in {sid for sid, _ in owner._retained_readback_tunnels.values()}:
             await retry_readback_forwards(owner, sid)
         if owner._retained_readback_tunnels:
             raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
 
-    async def retire() -> None:
-        try:
-            await owner._readback_cleanup.retire(settle_readbacks, None)
-        finally:
-            await settle()
-
-    owner._closing = True
-    task = owner._close_task
-    if task is None or task.done():
-        task = owner._close_task = retain_cleanup(asyncio.create_task(retire()))
-    done, _ = await asyncio.wait({task}, timeout=CLOSE_TIMEOUT)
-    if done:
-        task.result()
+    if not await owner._readback_cleanup.retire(settle, CLOSE_TIMEOUT):
+        raise TransportUnavailableError("hosted-forward-cleanup-pending")
 
 
 class GeneratedForwardUnavailable(TransportUnavailableError):

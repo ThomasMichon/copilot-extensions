@@ -73,7 +73,7 @@ _PROFILE = (
     "changed-waiter", "slow-establishment", "slow-cleanup", "slow-export", "cleanup-retry",
     "cancelled-budget", "expired-budget", "unix-same", "unix-refusal", "queued-export", "slow-final-export",
     "no-attachment-epoch", "detached-frontend", "replaced-frontend", "same-forward-object", "retire-queued-export",
-    "retire-slow-tcp-probe", "retire-active-probe",
+    "retire-slow-tcp-probe", "retire-active-probe", "end-session-residue",
 ])
 async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: _Runner, case: str,
@@ -133,7 +133,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
     budget_cancel = threading.Event()
     pool_release = threading.Event()
     pool_busy: asyncio.Future[bool] | None = None
-    fail_close = case in ("cleanup-retry", "retire-slow-tcp-probe")
+    fail_close = case in ("cleanup-retry", "retire-slow-tcp-probe", "end-session-residue")
     close_calls = 0
     generation = server._inspection_generation
     original_front = None
@@ -301,14 +301,15 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
             await asyncio.wait_for(cleanup_started.wait(), 1)
             monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
-            await asyncio.wait_for(venue.aclose(), 1)
-            assert venue._cleanup_locks[registration.session_id][0].locked()
+            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                await asyncio.wait_for(venue.aclose(), 1)
+            assert venue._readback_probe_lock.locked() and registration.session_id not in venue._cleanup_locks
             assert not cleanup_done.is_set() and close_calls == 1
-            assert venue._close_task is not None and not venue._close_task.done()
+            assert venue._close_task is not None and venue._close_task.done()
             finish_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
                 await probing
-            await asyncio.wait_for(asyncio.shield(venue._close_task), 1)
+            await asyncio.wait_for(venue.aclose(), 1)
             assert cleanup_done.is_set() and close_calls == 1
         elif case == "retire-queued-export":
             probing = asyncio.create_task(readback.readback_hosted_connection(venue, driver, Deadline(3)))
@@ -334,12 +335,17 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                 await asyncio.wait_for(readback.readback_hosted_connection(selected_venue, driver, deadline), 1.5)
         if case in ("slow-establishment", "slow-cleanup"):
             await asyncio.wait_for(cleanup_started.wait(), 2)
-            remaining_lock = venue._cleanup_locks[registration.session_id][0]
-            assert remaining_lock.locked()
+            assert venue._readback_probe_lock.locked()
+            ordinary = venue._borrow_cleanup_lock(registration.session_id)
+            try:
+                await asyncio.wait_for(ordinary.acquire(), .1)
+                ordinary.release()
+            finally:
+                venue._release_cleanup_lock(registration.session_id)
             assert not cleanup_done.is_set() and venue._readback_cleanup.pending == 1
             finish_cleanup.set()
             await asyncio.wait_for(cleanup_done.wait(), 2)
-            async with remaining_lock:
+            async with venue._readback_probe_lock:
                 pass
         if case in ("slow-export", "slow-final-export"):
             assert export_started.is_set() and registration.session_id not in venue._cleanup_locks
@@ -363,15 +369,50 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
         if case == "retire-slow-tcp-probe":
             assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
             monkeypatch.setattr(deferred_cleanup, "CLOSE_TIMEOUT", .04)
-            await asyncio.wait_for(venue.aclose(), 1)
+            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                await asyncio.wait_for(venue.aclose(), 1)
             assert cleanup_started.is_set() and not cleanup_done.is_set() and close_calls == 2
-            await asyncio.wait_for(venue.aclose(), 1)
+            with pytest.raises(TransportUnavailableError, match="hosted-forward-cleanup-pending"):
+                await asyncio.wait_for(venue.aclose(), 1)
             assert close_calls == 2
             finish_cleanup.set()
             await asyncio.wait_for(cleanup_done.wait(), 1)
             assert venue._readback_cleanup._retirement is not None
             await asyncio.wait_for(asyncio.shield(venue._readback_cleanup._retirement), 1)
             assert close_calls == 2 and not venue._retained_readback_tunnels
+        if case == "end-session-residue":
+            from types import SimpleNamespace
+
+            from agent_bridge.core_v2.facade import CoreV2SessionFacade
+
+            assert close_calls == 1 and len(venue._retained_readback_tunnels) == 1
+            sid = registration.session_id
+            facade = object.__new__(CoreV2SessionFacade)
+            object.__setattr__(facade, "_legacy", SimpleNamespace())
+            facade._transports = {sid: venue}
+            monkeypatch.setattr(facade, "_resolve_v2_record", lambda _: SimpleNamespace(session_id=sid), raising=False)
+            monkeypatch.setattr(facade, "_turn_lock_for", lambda _: asyncio.Lock(), raising=False)
+            monkeypatch.setattr(facade, "_registry", SimpleNamespace(clear_pending_prompts=lambda _: 0), raising=False)
+            monkeypatch.setattr(facade, "_clear_legacy_managed_queue", lambda _: 0, raising=False)
+            monkeypatch.setattr(facade, "_engine", SimpleNamespace(
+                get_actor=lambda _: SimpleNamespace(snapshot=lambda: None),
+            ), raising=False)
+
+            async def stop(*args: object, **kwargs: object) -> None:
+                assert close_calls == 1
+
+            class RemovalReached(Exception):
+                pass
+
+            def at_removal(ending_sid: str) -> None:
+                assert ending_sid == sid and facade._transports[sid] is venue
+                assert close_calls == 2 and not venue._retained_readback_tunnels
+                raise RemovalReached
+
+            monkeypatch.setattr(facade, "stop_session", stop, raising=False)
+            monkeypatch.setattr(facade, "_cancel_queued_resume", at_removal, raising=False)
+            with pytest.raises(RemovalReached):
+                await facade.end_session(sid, force=True)
         if case == "cleanup-retry":
             assert not venue._unclosed_tunnels and len(venue._retained_readback_tunnels) == 1 and closed == 0
 

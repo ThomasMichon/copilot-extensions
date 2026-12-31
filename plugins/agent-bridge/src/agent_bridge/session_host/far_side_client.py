@@ -52,7 +52,7 @@ _T = TypeVar("_T")
 
 def parse_pong(
     payload: bytes, auth: host_auth.HostAuth, expected: host_auth.HostIdentity,
-    generation: str,
+    generation: str, *, include_attachment: bool = False,
 ) -> dict[str, Any]:
     """A v2 inspection snapshot bound to the authenticated Host."""
     _require(len(payload) <= inspection.MAX_BYTES)
@@ -61,7 +61,8 @@ def parse_pong(
     except StrictJsonError:
         raise FarSideError("bad-reply") from None
     epoch = value.get(inspection.ATTACHMENT_EPOCH)
-    _require(set(value) in (_PONG_KEYS, _PONG_KEYS | {inspection.ATTACHMENT_EPOCH})
+    keys = _PONG_KEYS | {inspection.ATTACHMENT_EPOCH} if include_attachment else _PONG_KEYS
+    _require(set(value) == keys
              and (epoch is None or _int_in(epoch, 1, (1 << 64) - 1)))
     age = value["last_child_frame_age_s"]
     _require(
@@ -205,7 +206,7 @@ async def inspect(
         if reply is None:
             raise FarSideError("unavailable")
         _require(reply[0] is proto.MsgType.PONG, "invalid")
-        return generation, parse_pong(reply[1], auth, expected, generation)
+        return generation, parse_pong(reply[1], auth, expected, generation, include_attachment=include_attachment)
 
     try:
         generation, snapshot = await _exchange(

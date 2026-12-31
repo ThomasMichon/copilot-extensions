@@ -182,23 +182,19 @@ async def readback_hosted_connection(
             await mesh.verify_generated_resolution(profile, timeout=deadline.remaining())
         except (SshDestinationError, SshTransportError):
             raise TransportUnavailableError("hosted-forward-resolution-changed") from None
-        lock = transport._borrow_cleanup_lock(registration.session_id)
-        try:
-            async with lock:
-                require_owner()
-                if not await retry_readback_forwards(transport, registration.session_id):
-                    raise TransportUnavailableError("hosted-forward-unqualified")
-                require_owner()
-                candidate = await establish_owned_forward(transport, registration, readback=probe)
-                closed, interrupted = await run_held(
-                    lambda: close_readback_forward(transport, registration.session_id, candidate), "hosted-readback",
-                )
-                if interrupted:
-                    raise asyncio.CancelledError
-                if not closed:
-                    raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
-        finally:
-            transport._release_cleanup_lock(registration.session_id)
+        async with transport._readback_probe_lock:
+            require_owner()
+            if not await retry_readback_forwards(transport, registration.session_id):
+                raise TransportUnavailableError("hosted-forward-unqualified")
+            require_owner()
+            candidate = await establish_owned_forward(transport, registration, readback=probe)
+            closed, interrupted = await run_held(
+                lambda: close_readback_forward(transport, registration.session_id, candidate), "hosted-readback",
+            )
+            if interrupted:
+                raise asyncio.CancelledError
+            if not closed:
+                raise TransportUnavailableError("hosted-forward-cleanup-unconfirmed")
         if await _export_resolution(transport, mesh, deadline) != profile:
             raise TransportUnavailableError("hosted-forward-resolution-changed")
         require_owner()

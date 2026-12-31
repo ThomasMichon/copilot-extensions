@@ -179,7 +179,7 @@ class _FacadeNativeCompatMixin:
                     db.delete_session(sid)
                 except Exception as exc:
                     raise RuntimeError("native_end_unconfirmed") from exc
-            facade._retire_ended_session(sid, snap)
+            await facade._retire_ended_session(sid, snap)
         finally:
             if acquired:
                 lock.release()

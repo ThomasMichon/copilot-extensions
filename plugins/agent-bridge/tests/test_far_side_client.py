@@ -238,6 +238,17 @@ def test_optional_hello_epoch_preserves_receipt_and_prefix() -> None:
     assert (hello.max_seq, hello.child_pid, hello.preference_receipt, epoch) == (3, 4242, receipt, None)
 
 
+def test_pong_attachment_field_must_match_requested_mode() -> None:
+    with pytest.raises(fs.FarSideError, match="bad-reply"):
+        client.parse_pong(_pong(attachment_epoch=1), _auth(), _pong_expected(), "d" * 32)
+    with pytest.raises(fs.FarSideError, match="bad-reply"):
+        client.parse_pong(_pong(), _auth(), _pong_expected(), "d" * 32, include_attachment=True)
+    observed = client.parse_pong(
+        _pong(attachment_epoch=None), _auth(), _pong_expected(), "d" * 32, include_attachment=True,
+    )
+    assert observed["attachment_epoch"] is None
+
+
 def _pong_expected() -> host_auth.HostIdentity:
     return fs.expected_identity(
         port=40000, host_pid=4000, host_start_ticks=77,
