@@ -457,7 +457,7 @@ class _FacadeOpsMixin:
         facade._handoffs_in_progress.add(sid)
         try:
             async with facade._turn_lock_for(sid):
-                fresh = facade._require_record(sid)
+                fresh = facade._require_handoff_predecessor(sid)
                 meta = dict(fresh.metadata)
                 target = deserialize_spawn_target(meta.get("target"), fresh.cwd)
                 from agent_bridge.session_manager import _workspace_key
@@ -507,12 +507,7 @@ class _FacadeOpsMixin:
             )
             succ_id = str(successor.session_id)
             facade._registry.merge_metadata(sid, {"successor_session_id": succ_id})
-            db = facade._legacy_db()
-            if db is not None and callable(getattr(db, "link_succession", None)):
-                facade._ensure_db_session_row(db, facade._registry.get(sid), sid)
-                facade._ensure_db_session_row(db, facade._registry.get(succ_id), succ_id)
-                with contextlib.suppress(Exception):
-                    db.link_succession(sid, succ_id, time.time())
+            facade._link_retirement_safe_succession(sid, succ_id)
             handoff_data = {
                 "predecessor_session_id": sid,
                 "predecessor_id": sid,

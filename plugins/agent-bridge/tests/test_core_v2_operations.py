@@ -98,6 +98,47 @@ def test_end_binding_and_ordinary_stop_reservation_exclude_each_other(tmp_path: 
         assert store.get(scope=binding_scope, dedup_key="stop-first") is None
 
 
+@pytest.mark.asyncio
+async def test_exact_preparation_and_dispatch_have_one_durable_owner(tmp_path: Path) -> None:
+    path = tmp_path / "ops.db"
+    public, internal = "session:exact", "unkeyed-end:exact"
+    with OperationStore(path) as first, OperationStore(path) as second:
+        for store, scope in ((first, public), (second, internal)):
+            store.acquire(scope=scope, dedup_key="key", kind="end-stop", payload={"launch_id": "same"})
+        first_won, second_won = await asyncio.gather(
+            asyncio.to_thread(
+                first.reserve_end_preparation,
+                scope=public, alternate=internal, dedup_key="key", owner="first",
+            ),
+            asyncio.to_thread(
+                second.reserve_end_preparation,
+                scope=internal, alternate=public, dedup_key="key", owner="second",
+            ),
+        )
+        assert int(first_won) + int(second_won) == 1
+        scope, owner = (public, "first") if first_won else (internal, "second")
+        other = "second" if first_won else "first"
+        assert first.retain_end_forward(scope=scope, dedup_key="key", owner=owner, forward=None)
+        assert not second.transfer_unsent_end_preparation(
+            scope=scope, dedup_key="key", owner=owner, replacement=other,
+            expected={"preparing": owner},
+        )
+        registration = {"launch_id": "same"}
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            second.set_end_stop_attempted(
+                scope=scope, dedup_key="key", registration=registration, owner=other,
+            )
+        first.set_end_stop_attempted(
+            scope=scope, dedup_key="key", registration=registration, owner=owner,
+        )
+        with pytest.raises(RuntimeError, match="receipt changed"):
+            second.set_end_stop_attempted(scope=scope, dedup_key="key", registration=None, owner=other)
+        assert not second.clear_end_preparation(scope=scope, dedup_key="key", owner=owner)
+        receipt = first.get(scope=scope, dedup_key="key")
+        assert receipt is not None and receipt.result is not None
+        assert receipt.result["attempted"] == registration
+
+
 def test_bulk_end_scan_excludes_other_stops_and_nonmatching_keys(tmp_path: Path) -> None:
     with OperationStore(tmp_path / "ops.db") as store:
         for scope, kind in (("ready", "end-stop"), ("wrong-kind", "stop"), ("pending", "end-stop"), ("wrong-key", "end-stop")):

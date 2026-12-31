@@ -588,6 +588,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             int(process_start_ticks(os.getpid())), boot_id(),
         )
         incumbent = await mesh_profile.establish_owned_forward(venue, registration)
+        incumbent_custody = tuple(mesh._forwards)
         host, local_port = tunnel_dial(incumbent)
         attachment = await far_side_client.open_attach(
             host, local_port, auth, _expected(port), last_acked=0, include_attachment=case != "no-attachment-epoch",
@@ -868,6 +869,7 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
             facade._transports = {sid: venue}
             facade._closed = False
             facade._drain_tasks = set()
+            facade._handoffs_in_progress = set()
             operations = OperationStore(tmp_path / "end-operations.db")
             store = operations
             coordinator = AsyncOperationCoordinator(store)
@@ -975,6 +977,9 @@ async def test_readback_refuses_drift_and_returns_to_the_same_original_waiter(
                     payload={"launch_id": registration.launch_id},
                 )
                 store.complete(scope=f"session:{sid}", dedup_key="end-request", result={"state": "stopped"})
+                # The mock stops the facade only; the original observation fixture still owns its stream.
+                for close in incumbent_custody:
+                    mesh._forwards.discard(close)
                 snapshot = stopped
                 actor._confirmed_stopped = True
                 actor._launch_id = None

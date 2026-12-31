@@ -66,6 +66,13 @@ def retirement_held(
 
 
 def retain_assignment(conn: sqlite3.Connection, session_id: str, *, revision: int | None = None) -> int:
+    if conn.execute(
+        "SELECT 1 FROM sessions WHERE status IN ('created', 'starting', 'running', 'idle', 'disconnected') "
+        "AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(config_json) "
+        "THEN json_extract(config_json, '$.placement_replaces') END) WHERE value=?)",
+        (session_id,),
+    ).fetchone() is not None:
+        raise RuntimeError("Handoff successor already owns a pending placement reservation")
     _ensure_rollback_guards(conn)
     conn.execute(
         "INSERT OR IGNORE INTO exact_end_legacy_guard (session_id) VALUES (?)", (session_id,),

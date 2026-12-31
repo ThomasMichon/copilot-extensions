@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -457,7 +458,7 @@ class _FacadeResumeMixin:
         from zdd.private_protocol import Deadline, PrivateIPCError
         from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
         from .driver_transport import DriverRemoteVenueTransport
-        from .mesh_profile import drain_venue_readbacks, start_readback_retirement
+        from .mesh_profile import drain_venue_mesh_commands, drain_venue_readbacks, start_readback_retirement
         from .transports import TransportUnavailableError
 
         facade = cast("CoreV2SessionFacade", self)
@@ -495,12 +496,19 @@ class _FacadeResumeMixin:
                     if actor is None:
                         raise TransportUnavailableError("session-end-target-unconfirmed")
                     await asyncio.wait_for(actor._verify_unbound_end_absence(remember=False), cleanup_budget())
-                    require_stopped_launch()
-                    cleanup_budget()
-                    result = facade._remove_ended_session(sid, snap, native=native)
-                    if commit is not None:
-                        commit()
-                    return result
+                    mesh_drain = (
+                        drain_venue_mesh_commands(transport, timeout=cleanup_budget())
+                        if type(transport) is DriverRemoteVenueTransport else contextlib.nullcontext()
+                    )
+                    async with mesh_drain as commit_mesh:
+                        require_stopped_launch()
+                        cleanup_budget()
+                        result = facade._remove_ended_session(sid, snap, native=native)
+                        if commit is not None:
+                            commit()
+                        if commit_mesh is not None:
+                            commit_mesh()
+                        return result
             except BaseException as exc:
                 if type(transport) is DriverRemoteVenueTransport and facade._transports.get(sid) is not transport:
                     start_readback_retirement(transport)
@@ -604,6 +612,8 @@ class _FacadeResumeMixin:
                 raise SessionBusyError(sid, ["starting"])
             if facade._is_draining():
                 raise SessionBusyError(sid, ["draining"])
+            if sid in facade._handoffs_in_progress:
+                raise SessionBusyError(sid, ["handoff_in_progress"])
             if attempted_launch is not None:
                 # The actor reaches admission for an attempted key only after
                 # read-only proof that the original launch is absent.
@@ -635,12 +645,34 @@ class _FacadeResumeMixin:
         facade = cast("CoreV2SessionFacade", self)
         if facade._is_draining():
             raise TransportUnavailableError("session-end-draining")
+        if sid in facade._handoffs_in_progress:
+            raise TransportUnavailableError("session-end-handoff-in-progress")
         try:
             if (actor := facade._engine.get_actor(sid)) is not None:
                 await actor.pause_reconnect_for_end()
             return await asyncio.to_thread(facade._retain_end_worktree, sid, receipt=receipt)
         finally:
             self._sync_actor_end_hold(sid)
+
+    def _require_handoff_predecessor(self, sid: str) -> CoreV2SessionRecord:
+        from agent_bridge.session_manager import SessionBusyError
+
+        facade = cast("CoreV2SessionFacade", self)
+        if facade._end_assignment_held(sid):
+            raise SessionBusyError(sid, ["exact_end_retirement"])
+        return facade._require_record(sid)
+
+    def _link_retirement_safe_succession(self, sid: str, successor: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        db = facade._legacy_db()
+        if db is not None and callable(getattr(db, "link_succession", None)):
+            facade._ensure_db_session_row(db, facade._registry.get(sid), sid)
+            facade._ensure_db_session_row(db, facade._registry.get(successor), successor)
+            try:
+                db.link_succession(sid, successor, time.time())
+            except Exception:
+                if facade._end_assignment_held(sid):
+                    raise
 
     def _sync_actor_end_hold(self, sid: str) -> None:
         facade = cast("CoreV2SessionFacade", self)

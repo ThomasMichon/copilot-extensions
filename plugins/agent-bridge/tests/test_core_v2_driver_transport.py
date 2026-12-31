@@ -669,6 +669,61 @@ async def test_exact_discovery_refuses_an_unpinned_ssh_alias_before_using_remote
 
 
 @pytest.mark.asyncio
+async def test_mesh_end_drain_joins_unwinding_command_and_can_roll_back() -> None:
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.mesh_profile import drain_venue_mesh_commands
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64,
+        b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    unwinding, finish = asyncio.Event(), asyncio.Event()
+    filename = mesh.ssh_config().config_file
+    assert filename is not None
+    path = Path(filename)
+
+    async def command() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            unwinding.set()
+            await finish.wait()
+            raise
+
+    async def wait_for_profile_close() -> None:
+        while path.exists():
+            await asyncio.sleep(.005)
+
+    try:
+        with pytest.raises(TimeoutError):
+            await mesh._cleanup.within(command(), .02)
+        await asyncio.wait_for(unwinding.wait(), 1)
+        with pytest.raises(TransportUnavailableError, match="hosted-ssh-cleanup-pending"):
+            async with drain_venue_mesh_commands(venue, timeout=.02):
+                pytest.fail("placement release must not run while SSH cleanup is pending")
+        assert path.is_file()
+        finish.set()
+
+        with pytest.raises(RuntimeError, match="fixture deletion failed"):
+            async with drain_venue_mesh_commands(venue, timeout=1):
+                raise RuntimeError("fixture deletion failed")
+        assert path.is_file()
+        assert await mesh._cleanup.within(asyncio.sleep(0, result=True), 1)
+
+        async with drain_venue_mesh_commands(venue, timeout=1) as commit:
+            assert commit is not None
+            commit()
+        await asyncio.wait_for(wait_for_profile_close(), 1)
+    finally:
+        finish.set()
+        await venue.aclose()
+
+
+@pytest.mark.asyncio
 async def test_windows_builder_keeps_unpinned_retained_mesh_rows_read_only_for_exact_end(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

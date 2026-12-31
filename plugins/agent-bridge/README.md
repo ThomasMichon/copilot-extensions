@@ -757,6 +757,11 @@ end recheck strict registration absence after retained-forward cleanup, then
 fence the V2 record durably before releasing the assignment in the legacy
 deletion transaction. If that commit succeeds but V2 removal does not, restart
 completes the V2 retirement without reattaching or stopping a Host.
+One durable preparation owner can record or withdraw a stop witness. SSH
+forward custody is recorded separately before stop dispatch; an unsent
+receipt does not release placement while the forward may still exist.
+Final retirement joins outstanding mesh commands before deletion, and a
+failed deletion leaves the original proof path available to a retry.
 While retirement is unresolved, the current writer refuses cutover, and a
 previous reader cannot rebuild the held venue or move its worktree assignment.
 The drain contract does not authenticate a successor's ability to preserve

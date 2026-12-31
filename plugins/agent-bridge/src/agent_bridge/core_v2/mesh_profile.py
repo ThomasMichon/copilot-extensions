@@ -97,6 +97,46 @@ async def drain_venue_readbacks(
         yield commit
 
 
+async def settle_unsent_mesh_commands(owner: DriverRemoteVenueTransport) -> bool:
+    from agent_bridge.session_host.deferred_cleanup import CLOSE_TIMEOUT
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    transport = owner._transport
+    if not isinstance(transport, MeshSshTransport):
+        return True
+    await transport._cleanup.aclose(CLOSE_TIMEOUT)
+    return transport._cleanup.pending == 0
+
+
+@contextlib.asynccontextmanager
+async def drain_venue_mesh_commands(
+    owner: DriverRemoteVenueTransport, *, timeout: float,
+) -> AsyncIterator[Callable[[], None] | None]:
+    from agent_bridge.session_host.deferred_cleanup import retain_cleanup
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+
+    transport = owner._transport
+    if not isinstance(transport, MeshSshTransport):
+        yield None
+        return
+
+    async def settle() -> None:
+        for close in tuple(transport._forwards):
+            await close()
+
+    with transport._cleanup.draining(settle) as (task, commit):
+        if not (await asyncio.wait({task}, timeout=timeout))[0]:
+            raise TransportUnavailableError("hosted-ssh-cleanup-pending")
+        task.result()
+
+        def finish() -> None:
+            commit()
+            if transport._generated is not None:
+                retain_cleanup(asyncio.create_task(asyncio.to_thread(transport._generated.close)))
+
+        yield finish
+
+
 class GeneratedForwardUnavailable(TransportUnavailableError):
     """The forward could not see a Host; guarded rediscovery may prove absence."""
 

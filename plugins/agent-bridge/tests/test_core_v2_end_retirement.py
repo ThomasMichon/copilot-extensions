@@ -168,11 +168,12 @@ async def test_uncleared_stop_witness_keeps_rollback_and_resume_fenced(
 
         def persist_or_refuse_withdrawal(
             *, scope: str, dedup_key: str, registration: dict[str, object] | None,
+            owner: str | None = None,
         ) -> None:
             nonlocal draining
             if registration is None:
                 raise OSError("fixture: witness write failed")
-            persist(scope=scope, dedup_key=dedup_key, registration=registration)
+            persist(scope=scope, dedup_key=dedup_key, registration=registration, owner=owner)
             draining = True
 
         monkeypatch.setattr(store, "set_end_stop_attempted", persist_or_refuse_withdrawal)
@@ -546,6 +547,87 @@ async def test_restart_clears_only_the_unattempted_fence_and_its_matching_hold(
         assert after._require_record(sid).exact_end_phase is None
         assert not db.exact_end_worktree_held(sid)
         assert db.get_worktree_ownership("retained") is not None
+        assert transport.launch_calls == 1 and transport.stop_calls == 0
+    finally:
+        await after.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff_first", [False, True])
+async def test_legacy_placement_serializes_exact_hold_and_pending_successor(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, handoff_first: bool,
+) -> None:
+    facade, db = reopen_facade(_FakeTransport())
+    sid, successor = "predecessor", "successor"
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+
+        def reserve_successor() -> None:
+            db.create_session(
+                successor, successor, None, str(tmp_path), "local", "starting", time.time(),
+                placement_explicit_dir=str(tmp_path), exclude_session_ids=(sid,),
+            )
+
+        if handoff_first:
+            reserve_successor()
+            with pytest.raises(RuntimeError, match="pending placement reservation"):
+                await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
+            assert db.get_session(successor) is not None
+            assert not db.exact_end_worktree_held(sid)
+            assert facade._require_record(sid).exact_end_phase is None
+        else:
+            assert await facade._hold_end_assignment(sid, (f"session:{sid}", "key"))
+            with pytest.raises(PlacementAdmissionError, match="Finish the exact end"):
+                reserve_successor()
+            assert db.get_session(successor) is None and db.exact_end_worktree_held(sid)
+    finally:
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_restart_keeps_an_unsent_remote_hold_until_its_forward_is_absent(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.core_v2 import stop_forward_custody
+
+    transport = _FakeTransport("ssh:fixture")
+    before, db = reopen_facade(transport)
+    sid, key, owner = "remote-preparation", "key", "prior"
+    scope, alternate = f"session:{sid}", f"unkeyed-end:{sid}"
+    witness: dict[str, object] = {"scope": "fixture-forward"}
+    try:
+        await before.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        store = before.engine._store
+        store.acquire(
+            scope=scope, dedup_key=key, kind="end-stop",
+            payload={"launch_id": before._require_record(sid).launch_id},
+        )
+        assert store.reserve_end_preparation(scope=scope, alternate=alternate, dedup_key=key, owner=owner)
+        assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=None)
+        assert before._retain_end_worktree(sid, receipt=(scope, key))
+    finally:
+        await before.shutdown_core_v2()
+        db.close()
+    after, db = reopen_facade(transport)
+    gone = False
+    try:
+        assert await after.reattach_session_hosts() == 0
+        assert db.exact_end_worktree_held(sid)
+        store = after.engine._store
+        assert store.retain_end_forward(scope=scope, dedup_key=key, owner=owner, forward=witness)
+        monkeypatch.setattr(stop_forward_custody, "stop_forward_absent", lambda item: item == witness and gone)
+        assert await after.reattach_session_hosts() == 0
+        assert db.exact_end_worktree_held(sid)
+        gone = True
+        assert await after.reattach_session_hosts() == 1
+        assert not db.exact_end_worktree_held(sid)
+        receipt = store.get(scope=scope, dedup_key=key)
+        assert receipt is not None and receipt.status.value == "pending" and receipt.result is None
         assert transport.launch_calls == 1 and transport.stop_calls == 0
     finally:
         await after.shutdown_core_v2()

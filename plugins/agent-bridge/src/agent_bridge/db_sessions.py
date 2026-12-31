@@ -194,6 +194,14 @@ class _SessionsMixin:
                     full_sync=runtime_admission is not None or _on_create is not None,
                     membership=True,
                 ) as conn:
+                    if replaces:
+                        from .db_end_retirement import retirement_held
+                        from .placement_admission import PlacementAdmissionError
+
+                        if any(retirement_held(conn, session_id=sid) for sid in replaces):
+                            raise PlacementAdmissionError(
+                                "exact_end_retirement", "Finish the exact end before replacing its assignment",
+                            )
                     assert_placement_free_in_tx(
                         conn,
                         worktree_id=placement_worktree_id,

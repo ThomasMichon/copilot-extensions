@@ -18,7 +18,7 @@ import secrets
 import shlex
 import stat
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -881,8 +881,16 @@ class DriverRemoteVenueTransport:
             protocol_version=2,
         )
 
-    async def stop_exact_host(self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch) -> bool:
-        return await self.stop_host(reg, before_dispatch=before_dispatch)
+    async def stop_exact_host(
+        self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch,
+        forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
+    ) -> bool:
+        return await self.stop_host(reg, before_dispatch=before_dispatch, forward_custody=forward_custody)
+
+    async def settle_unsent_exact_stop(self, session_id: str) -> bool:
+        from .mesh_profile import settle_unsent_mesh_commands
+
+        return await self._settle_unclosed_tunnels(session_id) and await settle_unsent_mesh_commands(self)
 
     def stop_forward_witness(self, session_id: str) -> dict[str, object] | None:
         return self._stop_forward_witnesses.get(session_id)
@@ -903,6 +911,7 @@ class DriverRemoteVenueTransport:
 
     async def stop_host(
         self, reg: HostRegistration, *, before_dispatch: far_side_client.StopDispatch | None = None,
+        forward_custody: Callable[[dict[str, object] | None], Awaitable[None]] | None = None,
     ) -> bool:
         require_identity = before_dispatch is not None
         if not await self._settle_unclosed_tunnels(reg.session_id):
@@ -927,9 +936,13 @@ class DriverRemoteVenueTransport:
             unavailable = False
             complete = False
             try:
+                if forward_custody is not None:
+                    await forward_custody(None)
                 tunnel = await self._open_forward(reg, caller_owned=True) if caller_owned else await self._open_forward(reg)
                 if caller_owned:
-                    self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
+                    witness = self._stop_forward_witnesses[reg.session_id] = capture_stop_forward(tunnel)
+                    if forward_custody is not None:
+                        await forward_custody(witness)
                 connect_host, connect_port = tunnel_dial(tunnel)
                 complete = await _terminate_via_protocol(
                     connect_host,

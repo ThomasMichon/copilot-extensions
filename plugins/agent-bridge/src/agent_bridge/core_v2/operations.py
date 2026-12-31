@@ -326,27 +326,89 @@ class OperationStore:
             ts=ts,
         )
 
-    def set_end_stop_attempted(
-        self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None,
-        forward: dict[str, object] | None = None,
-    ) -> None:
-        """Durably distinguish an exact stop that may have acted from pre-admission deferral."""
+    def _write_end_result(self, sql: str, args: tuple[Any, ...]) -> bool:
         with self._lock:
             previous_sync = int(self._conn.execute("PRAGMA synchronous").fetchone()[0])
             self._conn.execute("PRAGMA synchronous=FULL")
             try:
-                witness = {"attempted": registration} if registration is not None else None
-                if witness is not None and forward is not None:
-                    witness["forward"] = forward
-                cursor = self._conn.execute(
-                    "UPDATE v2_operations SET result_json = ?, updated_at = ? "
-                    "WHERE scope = ? AND dedup_key = ? AND kind = 'end-stop' AND status = 'pending'",
-                    (json.dumps(witness) if witness is not None else None, time.time(), scope, dedup_key),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("End stop receipt changed before dispatch")
+                return self._conn.execute(sql, args).rowcount == 1
             finally:
                 self._conn.execute(f"PRAGMA synchronous={previous_sync:d}")
+
+    def reserve_end_preparation(
+        self, *, scope: str, alternate: str, dedup_key: str, owner: str,
+    ) -> bool:
+        """One process and key own exact-stop preparation for a session."""
+        return self._write_end_result(
+            "UPDATE v2_operations AS op SET result_json=?, updated_at=? "
+            "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
+            "AND result_json IS NULL AND NOT EXISTS (SELECT 1 FROM v2_operations AS competing "
+            "WHERE competing.scope IN (?, ?) AND competing.kind='end-stop' "
+            "AND competing.result_json IS NOT NULL AND "
+            "(competing.status='pending' OR "
+            "(competing.status='succeeded' AND competing.payload_hash=op.payload_hash)))",
+            (json.dumps({"preparing": owner}), time.time(), scope, dedup_key, scope, alternate),
+        )
+
+    def retain_end_forward(
+        self, *, scope: str, dedup_key: str, owner: str, forward: dict[str, object] | None,
+    ) -> bool:
+        return self._write_end_result(
+            "UPDATE v2_operations SET result_json=json_set(result_json, "
+            "'$.forward_pending',json('true'),'$.forward',json(?)), updated_at=? "
+            "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
+            "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL",
+            (json.dumps(forward), time.time(), scope, dedup_key, owner),
+        )
+
+    def transfer_unsent_end_preparation(
+        self, *, scope: str, dedup_key: str, owner: str, replacement: str, expected: dict[str, Any],
+    ) -> bool:
+        return self._write_end_result(
+            "UPDATE v2_operations SET result_json=json_set(result_json,'$.preparing',?), updated_at=? "
+            "WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending' "
+            "AND json_extract(result_json,'$.preparing')=? AND json_type(result_json,'$.attempted') IS NULL "
+            "AND json(result_json)=json(?)",
+            (replacement, time.time(), scope, dedup_key, owner, json.dumps(expected)),
+        )
+
+    def clear_end_preparation(self, *, scope: str, dedup_key: str, owner: str) -> bool:
+        return self._write_end_result(
+            "UPDATE v2_operations SET result_json=NULL, updated_at=? WHERE scope=? AND dedup_key=? "
+            "AND kind='end-stop' AND status='pending' AND json_extract(result_json,'$.preparing')=? "
+            "AND json_type(result_json,'$.attempted') IS NULL",
+            (time.time(), scope, dedup_key, owner),
+        )
+
+    def set_end_stop_attempted(
+        self, *, scope: str, dedup_key: str, registration: dict[str, Any] | None,
+        forward: dict[str, object] | None = None, owner: str | None = None,
+    ) -> None:
+        """Durably distinguish an exact stop that may have acted from pre-admission deferral."""
+        witness: dict[str, Any] = {"attempted": registration}
+        if forward is not None:
+            witness["forward"] = forward
+        where = " WHERE scope=? AND dedup_key=? AND kind='end-stop' AND status='pending'"
+        if owner is None:
+            changed = self._write_end_result(
+                "UPDATE v2_operations SET result_json=?, updated_at=?" + where + " AND result_json IS NULL",
+                (json.dumps(witness) if registration is not None else None, time.time(), scope, dedup_key),
+            )
+        elif registration is None:
+            changed = self._write_end_result(
+                "UPDATE v2_operations SET result_json=json_remove(result_json,'$.attempted'), updated_at=?"
+                + where + " AND json_extract(result_json,'$.preparing')=?",
+                (time.time(), scope, dedup_key, owner),
+            )
+        else:
+            changed = self._write_end_result(
+                "UPDATE v2_operations SET result_json=json_patch(result_json,json(?)), updated_at=?"
+                + where + " AND json_extract(result_json,'$.preparing')=? "
+                "AND json_type(result_json,'$.attempted') IS NULL",
+                (json.dumps(witness), time.time(), scope, dedup_key, owner),
+            )
+        if not changed:
+            raise RuntimeError("End stop receipt changed before dispatch")
 
     def recoverable_end_keys(self, keyed_scopes: dict[str, str]) -> set[str]:
         with self._lock:
