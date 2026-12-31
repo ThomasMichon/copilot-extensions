@@ -622,7 +622,10 @@ def prepare_suite(
         profiles, prepared_extras = _profiles_and_extras(inventory, prepared_names)
         apps_parent = default_root().absolute().parent
         effective_env = environment if environment is not None else os.environ
-        if effective_env.get("WORKTREE_MANAGER_ROOT"):
+        if (
+            effective_env.get("WORKTREE_MANAGER_ROOT")
+            or effective_env.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+        ):
             reuse_allowed = False
         if forced_components and not (forced_components <= set(prepared_names)):
             reuse_allowed = False

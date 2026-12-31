@@ -30,6 +30,12 @@ _DEV_SLOT_RE = re.compile(r"dev(?:-(?:[0-9a-f]{32}|[0-9a-f]{64}))?")
 _DIST_SEP_RE = re.compile(r"[-_.]+")
 _SHARED_CHANGE_PREFIXES = ("libs/", "tools/")
 _SHARED_CHANGE_FILES = frozenset({"pyproject.toml"})
+# Non-project source directories embedded into standalone distributions by
+# standalone_build.py / tools/standalone_consumers.py outside libs/ and tools/.
+_COMPONENT_EXTRA_PREFIXES: Mapping[str, tuple[str, ...]] = {
+    "worktree-manager": ("fleet-manager/src/fleet_manager/",),
+    "pr-service": ("plugins/ai-attribution/scripts/",),
+}
 _MAX_JSON_BYTES = 4 << 20
 # Bridge is explicitly excluded from current-version skips in update_runtime_plan.py
 # so its __source-start callback always reconciles serving state.
@@ -263,10 +269,13 @@ def _component_unchanged_across_commits(
     )
     affected_prefixes: list[str] = list(_SHARED_CHANGE_PREFIXES)
     norm_comp = _normalize_dist(component)
+    affected_prefixes.extend(_COMPONENT_EXTRA_PREFIXES.get(norm_comp, ()))
     if component == "worktree-manager":
         affected_prefixes.append("worktree-manager/")
     elif norm_comp in pdirs:
         affected_prefixes.append(f"{pdirs[norm_comp]}/")
+        if pdirs[norm_comp] == "services/pr":
+            affected_prefixes.append("plugins/ai-attribution/scripts/")
     else:
         # Only cross-commit-reuse ordinary plugins/<component> packages; non-standard
         # standalone layouts conservatively require exact commit equality.

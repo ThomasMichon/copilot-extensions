@@ -197,14 +197,28 @@ def test_exact_and_cross_commit_reuse_and_invalidation_boundaries(tmp_path: Path
         apps, "agent-vault", commit=c_mv, tree=t_mv,
         distributions={"agent-vault": {"version": "1.0.0"}, "fleet-manager": {"version": "1.0.0"}},
     )
-    (repo / "fleet-manager" / "src" / "fleet_manager" / "__init__.py").write_text("F = 2\n", encoding="utf-8")
+    # 4b. Manager embeds fleet-manager/src/fleet_manager policy modules even when fleet-manager
+    #     is absent from Manager's distributions receipt: changing target_policy.py must invalidate Manager.
+    _stamp_installed_app(apps, "worktree-manager", commit=c1, tree=t1)
+    assert reuse.installed_slot_if_reusable(
+        apps / "worktree-manager", "worktree-manager",
+        resolved=resolved_c2, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) == "1.0.0+source.deadbeef"
+
+    (repo / "fleet-manager" / "src" / "fleet_manager" / "target_policy.py").write_text("POLICY = 2\n", encoding="utf-8")
     _git(repo, "add", ".")
-    _git(repo, "commit", "--quiet", "-m", "change standalone fleet-manager")
+    _git(repo, "commit", "--quiet", "-m", "change standalone fleet-manager target policy")
     c_fm = _git(repo, "rev-parse", "HEAD")
     t_fm = _git(repo, "rev-parse", "HEAD^{tree}")
     resolved_fm = ResolvedSource(RuntimeSource("main", repo=str(repo)), repo, c_fm, t_fm, c_fm, main_head=c_fm)
     assert reuse.installed_slot_if_reusable(
         apps / "agent-vault", "agent-vault",
+        resolved=resolved_fm, deadline=deadline,
+        is_complete_fn=always_complete, publication_current_fn=always_pub,
+    ) is None
+    assert reuse.installed_slot_if_reusable(
+        apps / "worktree-manager", "worktree-manager",
         resolved=resolved_fm, deadline=deadline,
         is_complete_fn=always_complete, publication_current_fn=always_pub,
     ) is None
@@ -633,13 +647,18 @@ def test_prepare_suite_skips_unchanged_apps_on_incremental_and_noop_updates(
         assert suite_bad.all_runtimes_current is False
         assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
 
-    # 5. With WORKTREE_MANAGER_ROOT override in environment: disables sibling-root reuse.
-    prepared_calls.clear()
-    suite_override = runtime_source_update.prepare_suite(
-        None, ["--auto"],
-        environment={"WORKTREE_MANAGER_ROOT": str(wm_root)},
-        runtime_source=resolved_c1,
-    )
-    assert suite_override.all_runtimes_current is False
-    assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
+    # 5. With WORKTREE_MANAGER_ROOT or explicit COPILOT_EXTENSIONS_CONTEXT in supplied
+    #    environment mapping (even when absent from os.environ): disables shared-slot reuse.
+    for env_override in (
+        {"WORKTREE_MANAGER_ROOT": str(wm_root)},
+        {"COPILOT_EXTENSIONS_CONTEXT": "isolated-cell"},
+    ):
+        prepared_calls.clear()
+        suite_override = runtime_source_update.prepare_suite(
+            None, ["--auto"],
+            environment=env_override,
+            runtime_source=resolved_c1,
+        )
+        assert suite_override.all_runtimes_current is False
+        assert prepared_calls == [("agent-bridge", "agent-vault", "agent-worktrees")]
 
