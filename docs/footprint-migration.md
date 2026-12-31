@@ -235,6 +235,25 @@ roles. An Index host requires `server` and `store`; a client-only Index needs
 neither. Preparation requests these extras and rejects a staged artifact that
 lacks them.
 
+### Windows logon registrations after switching to `new`
+
+On Windows with `install-footprint=new`, legacy scheduled tasks naming
+`~/.<app>` (such as `\Agent Bridge` pointing to
+`~/.agent-bridge/start-agent-bridge.ps1`) are intentionally kept disabled
+rather than deleted so rollback remains reversible. A disabled legacy task is
+not evidence that relaunch selects the new footprint. The authoritative Windows
+registered launcher for `install-footprint=new` is the current-user
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\copilot-extensions-<app>`
+entry invoking `~/.copilot-extensions/apps/<app>/logon.ps1`, which resolves
+`current-version` and invokes `-m <module> __source-start`.
+
+Verify Windows registered-launcher selection read-only (independently of live
+daemon serving state) with:
+
+```shell
+worktree-manager footprint convergence --inspect-windows-autostart --json
+```
+
 ### Recover an orphaned write fence
 
 When writers report an unreadable or invalid fence, inspect it without

@@ -667,6 +667,7 @@ def plan(
     plan_retirement: bool = False,
     inspect_late_writes: bool = False,
     inspect_posix_autostart: bool = False,
+    inspect_windows_autostart: bool = False,
 ) -> dict[str, Any]:
     root = suite_root(home)
     cache = copilot / "installed-plugins" / MARKETPLACE
@@ -711,6 +712,14 @@ def plan(
             autostart = footprint_posix_autostart.inspect(
                 home, read_unit=_read_file, qualified_frontdoors=qualified, vault_bootstrap=_vault_bootstrap(home),
             )
+    windows_autostart = {}
+    if inspect_windows_autostart:
+        from . import footprint_windows_autostart
+
+        if sys.platform != "win32":
+            windows_autostart = {"state": "unavailable", "reason": "requires-windows-new-footprint"}
+        else:
+            windows_autostart = footprint_windows_autostart.inspect(home)
     return {
         "schema": SCHEMA,
         "version": 1,
@@ -728,6 +737,7 @@ def plan(
         "process_observations": process_observations,
         "retirement": retirement,
         **({"posix_autostart": autostart} if inspect_posix_autostart else {}),
+        **({"windows_autostart": windows_autostart} if inspect_windows_autostart else {}),
         **({"late_legacy_writes": _late_legacy_writes(home) if selector.get("value") == "new" else
             {"state": "unavailable", "reason": "not-selected-new"}} if inspect_late_writes else {}),
     }
@@ -739,14 +749,20 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--plan-retirement", action="store_true", help="list exact runtime slots for owner review")
     parser.add_argument("--inspect-late-writes", action="store_true", help="compare bounded, previously journaled worktree files")
     parser.add_argument("--inspect-posix-autostart", action="store_true", help="verify selected primary user-systemd registrations")
+    parser.add_argument("--inspect-windows-autostart", action="store_true", help="verify selected Windows new-footprint logon registrations")
 
 
 def render(args: argparse.Namespace) -> int:
     checkout = args.checkout
     if checkout is not None:
         checkout = checkout.absolute()
-    report = plan(Path.home(), copilot_home(), checkout, plan_retirement=args.plan_retirement,
-                  inspect_late_writes=args.inspect_late_writes, inspect_posix_autostart=args.inspect_posix_autostart)
+    report = plan(
+        Path.home(), copilot_home(), checkout,
+        plan_retirement=args.plan_retirement,
+        inspect_late_writes=args.inspect_late_writes,
+        inspect_posix_autostart=args.inspect_posix_autostart,
+        inspect_windows_autostart=args.inspect_windows_autostart,
+    )
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -778,6 +794,17 @@ def render(args: argparse.Namespace) -> int:
             for unit in autostart.get("units", ()):
                 print(f"    {unit['unit']}: {unit['state']}; enablement {unit['unit_file_state']}; "
                       f"legacy {unit['legacy_unit_state']}")
+        if args.inspect_windows_autostart:
+            win_auto = report["windows_autostart"]
+            print(f"  Windows new-footprint logon autostart: {win_auto.get('reason', win_auto['state'])}")
+            for item in win_auto.get("applications", ()):
+                legacy_states = ", ".join(
+                    f"{leg['name']}={leg['state']}" for leg in item.get("legacy_registrations", ())
+                ) or "none"
+                print(
+                    f"    {item['application']}: {item['relaunch_selection']}; "
+                    f"slot {item['slot']['state']}; legacy {legacy_states}"
+                )
         for item in live.get("legacy_references", ()):
             print(f"    PID {item['pid']}: {item['root']}")
         for item in live.get("application_slot_references", ()):
