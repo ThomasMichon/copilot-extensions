@@ -822,6 +822,106 @@ async def test_live_unsent_owner_retries_cleanup_before_releasing_placement(
 
 
 @pytest.mark.asyncio
+async def test_same_key_end_retries_retained_ssh_cleanup_before_strict_census(
+    reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager import manager as ssh_manager_module
+    from ssh_manager.generated_profile import GeneratedHostProfile
+
+    from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+    from agent_bridge.session_host.ssh_transport import MeshSshTransport
+    from test_core_v2_driver_transport import _list_json, _sample_hint
+
+    sid, key = "mesh-retry-before-census", "key"
+    original = _FakeTransport()
+    profile = GeneratedHostProfile(
+        "fixture", "a" * 64, b"Host fixture\n HostName test.invalid\n User fixture\n StrictHostKeyChecking yes\n",
+    )
+    mesh = MeshSshTransport("fixture", generated=profile, generated_identity=("/fixture", "a" * 32))
+    mesh._identity = ("/fixture", "a" * 32)
+    venue = DriverRemoteVenueTransport(mesh, venue_id="fixture", child_argv=["copilot"])
+    config = mesh.ssh_config().config_file
+    assert config is not None
+    path = Path(config)
+    child = SimpleNamespace(returncode=None)
+    attempts = 0
+    retry_censuses = 0
+    can_finish = False
+    real_list = venue.list_registrations
+    launched: HostRegistration | None = None
+
+    async def launch(*, before_dispatch: Callable[[], Awaitable[None]], **kwargs: Any) -> HostRegistration:
+        nonlocal launched
+        await before_dispatch()
+        launched = await original.launch(**kwargs)
+        return launched
+
+    async def registrations(session_id: str, *, require_complete: bool = False) -> list[HostRegistration]:
+        if require_complete:
+            return await real_list(session_id, require_complete=True)
+        return await original.list_registrations(session_id)
+
+    async def execute(_host: str, command: str, **_kwargs: Any) -> Any:
+        nonlocal retry_censuses
+        assert launched is not None
+        assert "--list-registrations" in command and "--require-complete" in command
+        assert mesh.ssh_config().config_file == config
+        if can_finish:
+            assert child.returncode is not None
+            retry_censuses += 1
+        reg = original.registrations.get(sid)
+        replies = [] if reg is None else [
+            _sample_hint(
+                session_id=sid, launch_id=reg.launch_id, port=reg.remote_port, host_pid=reg.host_pid,
+                host_start_ticks=reg.host_start_ticks or 0, boot_id=reg.boot_id or "",
+            ),
+        ]
+        payload = json.loads(_list_json(hints=replies, instance_boot_id=launched.boot_id))
+        payload["instance"]["pidns"] = launched.pidns
+        return ssh_manager_module.CommandResult(json.dumps(payload), "", 0)
+
+    async def stop_exact(reg: HostRegistration, *, before_dispatch: Any, forward_custody: Any) -> bool:
+        await before_dispatch()
+        owner = await mesh._manager.ensure_connected(mesh._key, mesh._source, [])
+        owner.child_processes.append(cast(Any, child))
+        return await original.stop_host(reg)
+
+    async def terminate(proc: Any, **_kwargs: Any) -> None:
+        nonlocal attempts
+        assert proc is child and path.is_file()
+        attempts += 1
+        if can_finish:
+            proc.returncode = 0
+
+    monkeypatch.setattr(venue, "launch", launch)
+    monkeypatch.setattr(venue, "open_tunnel", original.open_tunnel)
+    monkeypatch.setattr(venue, "_ensure_bundle", AsyncMock(return_value="/fixture/driver.pyz"))
+    monkeypatch.setattr(venue, "list_registrations", registrations)
+    monkeypatch.setattr(venue, "stop_exact_host", stop_exact)
+    monkeypatch.setattr(mesh._manager, "exec_command", execute)
+    monkeypatch.setattr(ssh_manager_module, "_terminate_process_tree", terminate)
+    facade, db = reopen_facade(cast(Any, venue))
+    try:
+        await facade.start_session(session_id=sid, cwd=str(tmp_path))
+        assert db.reserve_worktree_ownership("retained", sid, now=time.time())
+        with pytest.raises(TransportUnavailableError, match="ssh-profile-cleanup-unconfirmed"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert path.is_file() and attempts == 1 and db.exact_end_worktree_held(sid)
+        with pytest.raises(TransportUnavailableError, match="remote exec failed"):
+            await facade.end_session(sid, force=True, dedup_key=key)
+        assert path.is_file() and attempts == 2 and db.exact_end_worktree_held(sid)
+        can_finish = True
+        assert (await facade.end_session(sid, force=True, dedup_key=key)).status.value == "ended"
+        assert retry_censuses >= 2 and attempts == 3 and original.stop_calls == 1
+        assert not db.exact_end_worktree_held(sid) and not path.exists()
+    finally:
+        child.returncode = 0
+        await facade.shutdown_core_v2()
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="caller-owned private stop forward is Linux-only")
 async def test_failed_forward_before_witness_keeps_exact_end_hold(
     reopen_facade: Callable[[_FakeTransport], tuple[CoreV2SessionFacade, Database]],

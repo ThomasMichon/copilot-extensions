@@ -178,6 +178,7 @@ class ConnectionManager:
         *,
         preserve_existing_forwards: bool = False,
         confirm_session_remote_forwards: bool = False,
+        retry_retired_direct: bool = False,
         redact_diagnostics: Policy = False,
     ) -> ConnectionInfo:
         """Ensure a master connection exists for the given host.
@@ -188,13 +189,17 @@ class ConnectionManager:
         Multiplexed callers may require acknowledgement of session forwards
         separately from any profile forwarding. Direct connections do not
         provide this confirmation.
+        Set ``retry_retired_direct`` only when the caller owns the pending
+        disconnect and may retry its cleanup before reconnecting.
         ``redact_diagnostics``: see the class docstring.
         """
         redact = redact_diagnostics
         lock = await self._get_lock(host)
         async with lock:
             if host in self._direct_retirement.pending:
-                raise RuntimeError("SSH disconnect is pending")
+                if not retry_retired_direct:
+                    raise RuntimeError("SSH disconnect is pending")
+                await self._finish_direct_disconnect_unlocked(host, redact)
             existing = self._connections.get(host)
             forwards = (
                 list(existing.port_forwards)
@@ -907,12 +912,14 @@ class ConnectionManager:
         lock = await self._get_lock(host)
         async with lock:
             if require_exit or host in self._direct_retirement.pending:
-                await self._direct_retirement.disconnect(
-                    host, self._connections, self._carriers,
-                    functools.partial(_terminate_process_tree, redact=redact_diagnostics),
-                )
+                await self._finish_direct_disconnect_unlocked(host, redact_diagnostics)
             else:
                 await self._disconnect_unlocked(host, redact=redact_diagnostics)
+
+    async def _finish_direct_disconnect_unlocked(self, host: str, redact: Policy) -> None:
+        await self._direct_retirement.disconnect(
+            host, self._connections, self._carriers, functools.partial(_terminate_process_tree, redact=redact),
+        )
 
     async def _disconnect_unlocked(self, host: str, *, redact: Policy = False) -> None:
         """Disconnect without acquiring the lock (caller holds it)."""

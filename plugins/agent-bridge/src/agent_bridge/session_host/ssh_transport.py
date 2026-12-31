@@ -307,8 +307,9 @@ class MeshSshTransport:
         # long-lived recovery transport keeps working across master loss. The
         # shared manager's own logs, launches and errors for this key stay
         # value-free (its ``redact_diagnostics`` policy, sticky for the key).
+        cleanup = {"retry_retired_direct": True} if self._generated is not None else {}
         await self._manager.ensure_connected(
-            self._key, self._source, [], redact_diagnostics=True,
+            self._key, self._source, [], redact_diagnostics=True, **cleanup,
         )
         result = await self._manager.exec_command(
             self._key, command, timeout=_remaining(deadline), input_bytes=input_bytes,
