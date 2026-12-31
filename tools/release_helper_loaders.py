@@ -13,7 +13,7 @@ from promotion_unit_contract import UnitEvidenceError, relative_file
 from release_native_paths import (
     COMPLETE_PROVIDERS, COMPOSED_IMPORTS, CONTEXT, CONTEXT_BASE, NATIVE_CACHE_INITS, ORIGINS,
     PATH_PARAMETERS, READ_GLOBALS, REGIONS, RETAINED_PROVIDER_GLOBALS, RUNTIME, SLOT_OWNERSHIP,
-    indirect_component_reference, match_native_region, native_binding_allowed, native_initial_bindings,
+    indirect_component_reference, is_native_fragment, match_native_region, native_binding_allowed, native_initial_bindings,
     native_namespace_allowed, provider_signature_matches,
     ordinary_type_query, plain_type_reference,
 )
@@ -429,10 +429,7 @@ class _Discovery:
             if len(declarations) != 1 or not isinstance(declarations[0], ast.Tuple):
                 self.fail(scope, "native fragment origins are not a static tuple")
             fragments = [self.literal_path(node) for node in declarations[0].elts]
-            if not fragments or any(
-                not file.startswith("_installation_context_") or "/" in file or not file.endswith(".py")
-                for file in fragments
-            ):
+            if not fragments or not all(is_native_fragment(CONTEXT + file) for file in fragments):
                 self.fail(scope, "unsupported native fragment origin")
             files = tuple(CONTEXT + file for file in fragments)
         if scope.name in {"native_path", "_native_fragment", "_fragment_directory"}:
@@ -707,10 +704,7 @@ class _Discovery:
         is_context = self.relative == CONTEXT + "installation_context.py"
         is_slot = self.relative == SLOT_OWNERSHIP
         is_runtime = self.relative.startswith(RUNTIME)
-        is_fragment = (
-            self.relative.startswith(CONTEXT + "_installation_context_")
-            and not self.relative.endswith("_worker.py")
-        )
+        is_fragment = is_native_fragment(self.relative)
         owned_native = is_runtime or is_context or is_fragment or self.relative == CONTEXT + "_installation_slot_binding.py"
         native = self.native_loads(scope, writes, aliases)
         dynamic_origins = self.dynamic_modules(
@@ -739,6 +733,8 @@ class _Discovery:
                     self.fail(scope, "composed native context import is rebound")
             if any(writes[name] for name in ("_fragment_directory", "_native_fragment", "_FRAGMENT_FILES")):
                 self.fail(scope, "composed native context origin helper is rebound")
+        if (is_context or is_fragment) and not is_slot and writes["_short_slot_reader"]:
+            self.fail(scope, "composed native slot reader is rebound")
         if owned_native:
             if "*" in imports:
                 self.fail(scope, "wildcard import is unsupported in an owned native source")

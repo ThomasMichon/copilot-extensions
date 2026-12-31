@@ -278,10 +278,16 @@ _PROTECTED_REFLECTIVE_NAMES = _SHARED_NAMESPACE_MEMBERS | _PATH_CLASS_NAMES | _N
 _TYPE_CHECKS = {"isinstance": "builtins.isinstance", "issubclass": "builtins.issubclass"}
 
 
+def is_native_fragment(path: str) -> bool:
+    name = path.removeprefix(CONTEXT)
+    return (
+        path.startswith(CONTEXT) and "/" not in name and name.startswith("_installation_context_")
+        and name.endswith(".py") and not name.endswith("_worker.py")
+    )
+
+
 def native_initial_bindings(path: str) -> dict[str, str]:
-    if path.startswith(CONTEXT + "_installation_context_") and path not in (
-        CONTEXT_BASE, CONTEXT + "_installation_context_worker.py",
-    ):
+    if path != CONTEXT_BASE and is_native_fragment(path):
         return {**_TYPE_CHECKS, **COMPOSED_IMPORTS}
     return dict(_TYPE_CHECKS)
 
@@ -644,7 +650,7 @@ def native_namespace_allowed(
     bases: set[str] = set()
     if isinstance(root, ast.Name):
         bases.update({origins.get(root.id, ""), *imports.get(root.id, ())})
-        if path.startswith(CONTEXT + "_installation_context_") and root.id in COMPOSED_IMPORTS:
+        if root.id in COMPOSED_IMPORTS and is_native_fragment(path):
             bases.add(COMPOSED_IMPORTS[root.id])
     targets = set()
     for base in bases:
