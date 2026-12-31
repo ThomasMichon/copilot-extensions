@@ -53,6 +53,7 @@ class RuntimeControls:
         ):
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._app, self._listener, self._origins = app, listener, origins
+        self._database = app.state.db
         self._pending = pending
         self._predecessor = predecessor
         self._server = getattr(app.state, "uvicorn_server", None)
@@ -160,7 +161,7 @@ class RuntimeControls:
         )
 
     def continuity_root(self) -> Path:
-        if self._pending is not None:
+        if self._pending is not None or self._app.state.db is not self._database:
             raise PrivateIPCError(Refusal.AUTHORITY)
         self._check()
         return self._origins.config_root

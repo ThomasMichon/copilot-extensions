@@ -102,8 +102,12 @@ def observe_owner(
         raise PrivateIPCError(Refusal.AUTHORITY)
     check_route()
     result = _session_witness(app, read, deadline)
-    database = Path(app.state.db.db_path).absolute()
-    identity = _database_identity(database)
+    original = app.state.db.owner_database_identity
+    if original is None:
+        raise PrivateIPCError(Refusal.AUTHORITY)
+    database, identity = original
+    if _database_identity(database) != identity:
+        raise PrivateIPCError(Refusal.AUTHORITY)
     check_route()
     return ContinuitySample(database, identity, {**result, "receiver": expected})
 
@@ -152,6 +156,8 @@ async def serve_continuity_read(
     """One exact peer and read per owned Unix socket, with no wire registration."""
     if sys.platform != "linux" or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 5:
         raise PrivateIPCError(Refusal.UNAVAILABLE)
+    if type(peer) is not PeerIdentity or peer.principal != str(os.getuid()):
+        raise PrivateIPCError(Refusal.AUTHORITY)
     from zdd.private_unix import UnixListener
 
     root = controls.continuity_root()

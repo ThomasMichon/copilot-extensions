@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -13,6 +14,7 @@ from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from zdd import diagnostics, routing
@@ -50,7 +52,7 @@ with closing(connect(path, PeerIdentity(int(sys.argv[2]), sys.argv[3], sys.argv[
 
 @pytest.mark.parametrize("case", [
     "match", "other-peer", "wire-target", "stale-route", "foreign-receipt", "remote", "cancel",
-    "delayed-receipt", "route-during-receipt", "rejected-receipt",
+    "delayed-receipt", "route-during-receipt", "rejected-receipt", "missing-peer", "replaced-database",
 ])
 def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks(
     captured: CapturedFixture, monkeypatch: pytest.MonkeyPatch, case: str,
@@ -103,6 +105,7 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                 return read_frame(channel, deadline)
 
         child: asyncio.subprocess.Process | None = None
+        moved: tuple[Path, Path, Path] | None = None
         receipt_started, allow_receipt = threading.Event(), threading.Event()
         if case in ("delayed-receipt", "route-during-receipt"):
             query = continuity._read_receipt
@@ -120,6 +123,25 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                 route = replace(active, generation=2) if case == "stale-route" else active
                 publish(origins.config_root, route)
                 monkeypatch.setattr(controls, "identity", lambda: pytest.fail("must not capture credentials"))
+                if case == "replaced-database":
+                    database = Path(app.state.db.db_path)
+                    original = root / "original.db"
+                    replacement = root / "copy.db"
+                    with closing(sqlite3.connect(replacement)) as copied:
+                        app.state.db._get_conn().backup(copied)
+                        copied.execute("UPDATE live_messages SET consumed_at=123 WHERE id=?", (message,))
+                        copied.commit()
+                    database.rename(original)
+                    replacement.rename(database)
+                    moved = (database, original, replacement)
+                if case == "missing-peer":
+                    with pytest.raises(PrivateIPCError, match="authority"):
+                        await serve_continuity_read(
+                            controls, address, peer=cast(PeerIdentity, None), read=ContinuityRead(active, selection, message),
+                            timeout=3,
+                        )
+                    assert not os.path.lexists(address) and not callback.done()
+                    return
                 if case == "match":
                     child = await asyncio.create_subprocess_exec(
                         sys.executable, "-c", _CLIENT, str(address),
@@ -156,6 +178,10 @@ def test_native_continuity_binder_uses_exact_owner_and_never_completes_callbacks
                             route = replace(active, generation=2)
                             publish(origins.config_root, route)
                     finally:
+                        if moved is not None:
+                            database, original, replacement = moved
+                            database.rename(replacement)
+                            original.rename(database)
                         allow_receipt.set()
                     with pytest.raises(PrivateIPCError):
                         await reader
