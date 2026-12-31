@@ -509,11 +509,12 @@ def test_exact_stop_exact_end_and_native_bound_send_on_core_v2(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_end", [False, True])
 async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_end: bool,
 ) -> None:
     from agent_bridge.db import Database
-    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_manager import SessionBusyError, SessionManager
 
     _stub_v2_platform(monkeypatch)
     monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
@@ -552,6 +553,27 @@ async def test_keyed_idle_end_queues_resume_during_receipt_acquire(
         ending = asyncio.create_task(facade.end_session_if_idle(sid, dedup_key="keyed-idle-end"))
         tasks.append(ending)
         await asyncio.wait_for(receipt_entered.wait(), 2)
+        if cancel_end:
+            acquisition = next(task for task in engine._coordinator._registrations if not task.done())
+            ending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ending
+            resuming = asyncio.create_task(facade.resume_session(sid, drain=False))
+            tasks.append(resuming)
+            await asyncio.wait_for(policy_entered.wait(), 2)
+            receipt_release.set()
+            _, keyed_stop, _ = await asyncio.wait_for(asyncio.shield(acquisition), 2)
+            tasks.append(keyed_stop)
+            with pytest.raises(SessionBusyError, match="starting"):
+                await asyncio.wait_for(keyed_stop, 2)
+            receipt = engine._store.get(scope=f"session:{sid}", dedup_key="keyed-idle-end")
+            assert receipt is not None and receipt.status.value == "pending"
+            policy_release.set()
+            resumed = await asyncio.wait_for(resuming, 2)
+            original = registry.get(sid)
+            assert original is not None and original.launch_id == transport.registrations[sid].launch_id
+            assert not resumed.resume_queued and transport.launch_calls == 1 and not transport.stop_calls
+            return
         resuming = asyncio.create_task(facade.resume_session(sid, drain=False))
         entered_policy = asyncio.create_task(policy_entered.wait())
         tasks.extend([resuming, entered_policy])

@@ -519,6 +519,9 @@ class AsyncOperationCoordinator:
                     def _cleanup(done: asyncio.Task[OperationRecord], k: tuple[str, str] = key) -> None:
                         if self._in_flight.get(k) is done:
                             self._in_flight.pop(k, None)
+                        # A shielded operation can report a deferred refusal after all callers leave.
+                        if not done.cancelled():
+                            done.exception()
 
                     self._in_flight[key] = task
                     task.add_done_callback(_cleanup)

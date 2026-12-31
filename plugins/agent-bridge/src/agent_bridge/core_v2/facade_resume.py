@@ -368,6 +368,8 @@ class _FacadeResumeMixin:
                 or current.launch_id != launch_id or self._stop_seqs().get(sid, 0) != sequence
             ):
                 raise TransportUnavailableError("session-end-launch-changed")
+            if sequence in (self._starting_entries().get(sid) or ()):
+                raise SessionBusyError(sid, ["starting"])
             if check_idle is not None:
                 check_idle()
             else:
