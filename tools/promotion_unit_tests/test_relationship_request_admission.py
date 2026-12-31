@@ -233,6 +233,7 @@ def test_actual_serve_command_preserves_admission_selection(boundary: SimpleName
     calls: list[tuple[Any, dict[str, Any]]] = []
     stubs: dict[str, dict[str, Any]] = {
         "logging_setup": {"configure_coordinator_logging": lambda: None},
+        "native_passive_start": {"run_if_pending": lambda: False},
         "server": {
             "CoordinatorAlreadyLiveError": RuntimeError,
             "serve": lambda cfg, **kwargs: calls.append((cfg, kwargs)),
@@ -243,7 +244,7 @@ def test_actual_serve_command_preserves_admission_selection(boundary: SimpleName
         stub.__dict__.update(attributes)
         b.monkeypatch.setitem(sys.modules, stub.__name__, stub)
     scope: dict[str, Any] = {
-        "argparse": argparse,
+        "argparse": argparse, "sys": sys,
         "__name__": f"{PACKAGE}.coordinator_cli", "__package__": PACKAGE,
         "_config": SimpleNamespace(
             load_config=lambda: configured,
