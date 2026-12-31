@@ -1,0 +1,157 @@
+"""Typed coverage for standalone app-slot direct invocation of claim providers."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_worktrees import app_footprint, claim_providers as cp, peer_launch_adapter
+
+
+def _stage_standalone_app(
+    tmp_path: Path,
+    plugin_id: str,
+    command_name: str,
+    *,
+    root_env: str,
+) -> tuple[Path, Path, Path, Path, Path, Path]:
+    suite = tmp_path / ".copilot-extensions"
+    worktrees_root = suite / "apps" / "agent-worktrees"
+    worktrees_root.mkdir(parents=True)
+    app_root = suite / "apps" / plugin_id
+    version = "0.30.9-dev1"
+    slot = app_root / "versions" / version
+    venv = slot / ".venv"
+    py_sub = venv / ("Scripts" if os.name == "nt" else "bin")
+    py_sub.mkdir(parents=True)
+    (app_root / "current-version").write_text(f"{version}\n", encoding="utf-8")
+    (slot / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (venv / "pyvenv.cfg").write_text("home = /fake\n", encoding="utf-8")
+    python = py_sub / ("python.exe" if os.name == "nt" else "python")
+    python.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        python.chmod(0o755)
+    entry = slot / f"{command_name}.py"
+    entry.write_text("print('{}')\n", encoding="utf-8")
+    (slot / "application.json").write_text(
+        json.dumps(
+            {
+                "name": plugin_id,
+                "commands": [command_name],
+                "root_environment": root_env,
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload_root = suite / "main-marketplace" / "plugins" / plugin_id
+    payload_root.mkdir(parents=True)
+    return suite, worktrees_root, app_root, python, entry, payload_root
+
+
+def test_resolve_claim_status_uses_standalone_app_slot_directly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _suite, worktrees_root, app_root, python, entry, payload_root = _stage_standalone_app(
+        tmp_path,
+        "agent-dispatch",
+        "agent-dispatch",
+        root_env="AGENT_DISPATCH_INSTALL_DIR",
+    )
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setenv("GH_TOKEN", "secret-token")
+    monkeypatch.setenv("PYTHONPATH", "/ambient/bad")
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(worktrees_root))
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"exists": False, "detail": "no such task"}), "",
+        )
+
+    def fake_discover(
+        _plugins_root: str | os.PathLike[str] | None = None,
+    ) -> tuple[dict[str, cp.ClaimProviderManifest], tuple[Any, ...]]:
+        shim = payload_root / "bin" / ("agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch")
+        provider = cp.ClaimProviderManifest(
+            namespace="dispatch-task",
+            plugin="agent-dispatch@copilot-extensions",
+            plugin_root=str(payload_root),
+            status_command=(str(shim),),
+            no_self_provision_env="AGENT_DISPATCH_NO_SELFPROVISION",
+        )
+        return {"dispatch-task": provider}, ()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cp, "discover_claim_providers", fake_discover)
+
+    result = cp.resolve_claim_status("dispatch-task:task-42")
+    assert result == {"available": True, "exists": False, "detail": "no such task"}
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert cmd[0] == str(python)
+    assert "-I" in cmd
+    assert str(entry) in cmd
+    assert cmd[-2:] == ["claim-status", "task-42"]
+    assert env["AGENT_DISPATCH_INSTALL_DIR"] == str(app_root)
+    assert env["AGENT_DISPATCH_NO_SELFPROVISION"] == "1"
+    assert "GH_TOKEN" not in env
+    assert "PYTHONPATH" not in env
+
+
+def test_resolve_claim_status_app_slot_falls_back_on_root_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _suite, worktrees_root, _app_root, _python, _entry, payload_root = _stage_standalone_app(
+        tmp_path,
+        "agent-dispatch",
+        "agent-dispatch",
+        root_env="AGENT_DISPATCH_INSTALL_DIR",
+    )
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "custom-dispatch-root"))
+    monkeypatch.setattr(peer_launch_adapter, "explicit_context", lambda: False)
+    monkeypatch.setattr(app_footprint, "current", lambda: app_footprint.Layout(worktrees_root))
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"exists": True, "state": "running"}), "",
+        )
+
+    shim = payload_root / "bin" / ("agent-dispatch.cmd" if os.name == "nt" else "agent-dispatch")
+
+    def fake_discover(
+        _plugins_root: str | os.PathLike[str] | None = None,
+    ) -> tuple[dict[str, cp.ClaimProviderManifest], tuple[Any, ...]]:
+        provider = cp.ClaimProviderManifest(
+            namespace="dispatch-task",
+            plugin="agent-dispatch@copilot-extensions",
+            plugin_root=str(payload_root),
+            status_command=(str(shim),),
+        )
+        return {"dispatch-task": provider}, ()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(cp, "discover_claim_providers", fake_discover)
+
+    result = cp.resolve_claim_status("dispatch-task:task-99")
+    assert result == {"available": True, "exists": True, "state": "running"}
+    assert str(shim) in captured["cmd"]
