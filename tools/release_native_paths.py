@@ -628,11 +628,15 @@ def _cli_path_argument(call: ast.Call, parents: dict[ast.AST, ast.AST], path: st
     )
 
 
+def _identity_comparison(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Compare) and all(isinstance(op, (ast.Is, ast.IsNot)) for op in node.ops)
+
+
 def plain_type_reference(node: ast.Name | ast.Attribute, parents: dict[ast.AST, ast.AST]) -> bool:
     if not isinstance(node, ast.Name) or node.id != "type":
         return False
     parent = parents.get(node)
-    if isinstance(parent, ast.Compare):
+    if _identity_comparison(parent):
         return True
     if not isinstance(parent, ast.Subscript) or parent.value is not node:
         return False
@@ -646,7 +650,7 @@ def plain_type_reference(node: ast.Name | ast.Attribute, parents: dict[ast.AST, 
 
 def ordinary_type_query(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
     parent = parents.get(call)
-    return isinstance(parent, ast.Compare) or (
+    return _identity_comparison(parent) or (
         isinstance(parent, ast.Attribute) and parent.attr == "__name__" and isinstance(parent.ctx, ast.Load)
     )
 

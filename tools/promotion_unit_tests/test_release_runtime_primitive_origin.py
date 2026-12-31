@@ -267,6 +267,8 @@ def test_native_loader_rejects_aliased_path_namespace_mutation(body: str) -> Non
     "native_instance = Path()\npath_class = type(native_instance)",
     "from builtins import type as reflection\nnative_instance = Path()\npath_class = reflection(native_instance)",
     "factory = type[int]\npath_class = factory(Path())",
+    "native_instance = Path()\nmatches = type(native_instance) == fixture_type",
+    "matches = type == fixture_type",
 ])
 def test_native_loader_rejects_class_recovery_from_stored_paths(body: str) -> None:
     relative = RUNTIME + "versioned_runtime_construction.py"
