@@ -166,31 +166,49 @@ def _canonical_sibling_path_valid(
     return False
 
 
-def discharge_retired_receipt(sibling_path: Path) -> None:
-    """Remove a durably retired sibling's reciprocal ``.terminal-pair.json``
-    receipt while preserving its archived YAML and retained artifact ledger."""
-    path = receipt_path(sibling_path)
+def discharge_retired_receipt(record_path: Path) -> None:
+    """Remove a durably retired record's ``.terminal-pair.json`` receipt while
+    preserving its archived YAML and retained artifact ledger.
+
+    Primary-role receipts are discharged only after both durable primary
+    retirement and verified sibling completion.
+    """
+    path = receipt_path(record_path)
     try:
         path.lstat()
+        record_path.lstat()
     except OSError:
         return
-    if path.is_symlink():
+    if path.is_symlink() or record_path.is_symlink():
         return
     try:
         receipt = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(receipt, dict) or "receipt_role" in receipt:
+        if not isinstance(receipt, dict):
             return
-        document = _document(sibling_path)
+        document = _document(record_path)
         if any(name in document for name in _PAIR_FIELDS):
             return
-        retired = tracking.load_record(sibling_path)
-        if (
+        retired = tracking.load_record(record_path)
+        if _document(record_path) != document:
+            return
+        if not (
             retired.status == "archived"
             and bool(retired.reaped_at)
             and retired.kind in tracking.MANAGED_KINDS
             and retired.resolved_origin == "delegate"
         ):
+            return
+        if "receipt_role" not in receipt:
             path.unlink(missing_ok=True)
+            return
+        if receipt.get("receipt_role") == "primary":
+            reason, _target = _inspect_primary_receipt(
+                record_path,
+                receipt,
+                allow_retired=True,
+            )
+            if reason is None:
+                path.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return
 
@@ -231,6 +249,8 @@ def _sibling_is_retired(other_path: Path, receipt: dict[str, Any]) -> bool:
 def _inspect_primary_receipt(
     primary_path: Path,
     receipt: dict[str, Any],
+    *,
+    allow_retired: bool = False,
 ) -> tuple[str | None, tuple[str, str, Path, dict[str, Any]] | None]:
     expected = receipt["primary"]
     document = _document(primary_path)
@@ -240,11 +260,14 @@ def _inspect_primary_receipt(
     identity = primary_identity(current)
     identity["pair"] = expected["pair"]
     other_name = receipt["sibling_record_path"]
+    status_ok = current.status in {"complete", "finalized"} or (
+        allow_retired and current.status == "archived" and bool(current.reaped_at)
+    )
     if (receipt["version"] != 1 or not _supported_pair(expected["pair"])
             or not reciprocal_identity_valid(expected, receipt["sibling"])
             or not identity_matches(identity, expected) or _document(primary_path) != document
             or current.kind not in tracking.MANAGED_KINDS
-            or current.status not in {"complete", "finalized"}
+            or not status_ok
             or current.resolved_origin != "delegate"
             or not current.owner or current.owner != receipt["owner"]
             or not isinstance(other_name, str) or not other_name.strip()):
@@ -431,7 +454,11 @@ def gc_preservation_reason(sibling_path: Path) -> str | None:
         receipt = json.loads(path.read_text(encoding="utf-8"))
         expected = receipt["primary"]
         if receipt.get("receipt_role") == "primary":
-            reason, _target = _inspect_primary_receipt(sibling_path, receipt)
+            reason, _target = _inspect_primary_receipt(
+                sibling_path,
+                receipt,
+                allow_retired=True,
+            )
             return reason
         if "receipt_role" in receipt:
             return "terminal-pair-receipt-unverified"

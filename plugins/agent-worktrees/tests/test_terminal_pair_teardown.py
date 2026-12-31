@@ -204,6 +204,7 @@ def _setup_two_project_pair(
     return {
         "harness_id": harness_id,
         "sibling_id": sibling_id,
+        "h_ref": h_ref,
         "k_ref": k_ref,
         "h_yaml": h_yaml,
         "k_yaml": k_yaml,
@@ -785,3 +786,265 @@ def test_crash_between_sibling_receipt_unlink_and_yaml_unlink_recovers_on_retry(
     assert not env["k_yaml"].exists()
     assert not env["h_yaml"].exists()
     assert not tpp.receipt_path(env["h_yaml"]).exists()
+
+
+def test_conclude_disposable_remove_handles_primary_retained_artifact_and_subsequent_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """When the harness primary retains an artifact, retirement discharges its
+    verified primary-role receipt once the sibling completes so a later managed
+    sweep removes the primary YAML cleanly after the last artifact closes."""
+    env = _setup_two_project_pair(tmp_path, monkeypatch)
+
+    def _call_producer(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return apply_resource_producer(
+            {
+                "schema": producer.SCHEMA,
+                "version": 1,
+                "yaml_path": str(env["h_yaml"]),
+                "owner_ref": env["h_ref"],
+                "operation": operation,
+                "input": payload,
+            }
+        )
+
+    reserved = _call_producer(
+        "reserve",
+        {
+            "kind": "artifact",
+            "namespace": "scratch",
+            "lifetime": producer.ARTIFACT_LIFETIME,
+            "recovery": {"allocation": "opaque"},
+        },
+    )
+    assert reserved.get("ok"), reserved
+    assert _call_producer("begin", {"token": reserved["token"]}).get("ok")
+    artifact_identity = {"immutable_id": "primary-retained-1856", "daemon": "opaque"}
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": True,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "identity": copy.deepcopy(artifact_identity),
+                "allocation_finished": True,
+                "work_settled": True,
+                "retention": {
+                    "class": "disposable-scratch",
+                    "cleanup": "explicit-owner-pass",
+                },
+            },
+        },
+    )
+    bound = _call_producer(
+        "bind",
+        {"token": reserved["token"], "identity": artifact_identity},
+    )
+    assert bound.get("ok"), bound
+    retained = _call_producer("retain", {"token": bound["token"]})
+    assert retained.get("ok") and retained["phase"] == "retained", retained
+
+    monkeypatch.setattr(cli, "sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)
+    args = argparse.Namespace(
+        worktree_id=env["harness_id"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+        creation_nonce=None,
+        remove=True,
+    )
+    assert cli.cmd_conclude_disposable(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["action"] == "removed", payload
+    assert not env["k_wt_path"].exists()
+    assert not env["k_yaml"].exists()
+    assert not tpp.receipt_path(env["k_yaml"]).exists()
+    assert not env["h_wt_path"].exists()
+    assert env["h_yaml"].exists()
+    assert not tpp.receipt_path(env["h_yaml"]).exists()
+    archived = tracking.load_record(env["h_yaml"])
+    assert archived.status == "archived"
+    assert archived.reaped_at
+    assert tpp.gc_preservation_reason(env["h_yaml"]) is None
+
+    # Close the primary's last retained artifact, then run a subsequent managed
+    # sweep: the archived primary YAML must now be collected cleanly instead of
+    # stranding with terminal-pair-primary-changed.
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": False,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "absent": True,
+            },
+        },
+    )
+    closed = _call_producer("close", {"token": bound["token"]})
+    assert closed.get("ok") and closed["phase"] == "closed", closed
+    followup = reap_cli.sweep_managed_worktrees(
+        min_idle_secs=0,
+        config=env["h_config"],
+        tracking_path=env["h_yaml"].parent,
+        worktree_ids={env["harness_id"]},
+    )
+    assert followup["skipped"] == [], followup
+    assert any(entry.get("id") == env["harness_id"] for entry in followup["removed"]), followup
+    assert not env["h_yaml"].exists()
+    assert not tpp.receipt_path(env["h_yaml"]).exists()
+
+
+def test_crash_between_primary_retirement_and_receipt_discharge_recovers_on_sweep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """If teardown crashes after tracking.retire_record() archives a primary
+    with retained artifacts but before discharge_retired_receipt() unlinks the
+    primary receipt, subsequent managed sweeps still recover both before and
+    after the last artifact closes (while refusing discharge if sibling is not
+    completed)."""
+    env = _setup_two_project_pair(tmp_path, monkeypatch)
+
+    def _call_producer(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return apply_resource_producer(
+            {
+                "schema": producer.SCHEMA,
+                "version": 1,
+                "yaml_path": str(env["h_yaml"]),
+                "owner_ref": env["h_ref"],
+                "operation": operation,
+                "input": payload,
+            }
+        )
+
+    reserved = _call_producer(
+        "reserve",
+        {
+            "kind": "artifact",
+            "namespace": "scratch",
+            "lifetime": producer.ARTIFACT_LIFETIME,
+            "recovery": {"allocation": "opaque"},
+        },
+    )
+    assert reserved.get("ok"), reserved
+    assert _call_producer("begin", {"token": reserved["token"]}).get("ok")
+    artifact_identity = {"immutable_id": "primary-crash-1856", "daemon": "opaque"}
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": True,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "identity": copy.deepcopy(artifact_identity),
+                "allocation_finished": True,
+                "work_settled": True,
+                "retention": {
+                    "class": "disposable-scratch",
+                    "cleanup": "explicit-owner-pass",
+                },
+            },
+        },
+    )
+    bound = _call_producer(
+        "bind",
+        {"token": reserved["token"], "identity": artifact_identity},
+    )
+    assert bound.get("ok"), bound
+    assert _call_producer("retain", {"token": bound["token"]}).get("ok")
+
+    real_discharge = tpp.discharge_retired_receipt
+    injected = {"fired": False}
+
+    def fail_primary_discharge(path: Path) -> None:
+        if not injected["fired"] and path == env["h_yaml"]:
+            injected["fired"] = True
+            raise RuntimeError("injected crash before primary receipt discharge")
+        real_discharge(path)
+
+    monkeypatch.setattr(tpp, "discharge_retired_receipt", fail_primary_discharge)
+    monkeypatch.setattr(cli, "sweep_managed_worktrees", reap_cli.sweep_managed_worktrees)
+    args = argparse.Namespace(
+        worktree_id=env["harness_id"],
+        session_id=None,
+        owner="agent-dispatch",
+        policy=tc.DISPATCH_ATTEMPT_POLICY,
+        reservation_key="res-1856",
+        creation_nonce=None,
+        remove=True,
+    )
+    assert cli.cmd_conclude_disposable(args) == 1
+    assert "injected crash before primary receipt discharge" in json.loads(
+        capfd.readouterr().out
+    )["error"]
+    assert not env["k_yaml"].exists()
+    assert env["h_yaml"].exists()
+    assert tracking.load_record(env["h_yaml"]).status == "archived"
+    primary_receipt = tpp.receipt_path(env["h_yaml"])
+    assert primary_receipt.exists()
+    saved_primary_receipt = primary_receipt.read_bytes()
+
+    # Fail-closed check: if a sibling receipt still existed, discharge must
+    # refuse to unlink the primary receipt and GC must stay blocked.
+    sibling_receipt = tpp.receipt_path(env["k_yaml"])
+    sibling_receipt.write_text("{}", encoding="utf-8")
+    real_discharge(env["h_yaml"])
+    assert primary_receipt.exists()
+    assert tpp.gc_preservation_reason(env["h_yaml"]) == "terminal-pair-sibling-gc-pending"
+    sibling_receipt.unlink()
+
+    # Recovery path 1: managed sweep while artifact is still retained discharges
+    # the leftover primary receipt while keeping the archived primary YAML.
+    assert tpp.gc_preservation_reason(env["h_yaml"]) is None
+    sweep_retained = reap_cli.sweep_managed_worktrees(
+        min_idle_secs=0,
+        config=env["h_config"],
+        tracking_path=env["h_yaml"].parent,
+        worktree_ids={env["harness_id"]},
+    )
+    assert sweep_retained["skipped"] == [], sweep_retained
+    assert env["h_yaml"].exists()
+    assert not primary_receipt.exists()
+
+    # Recovery path 2: even if the leftover primary receipt is still present
+    # when the last artifact closes, a subsequent managed sweep removes both
+    # the leftover primary receipt and the archived primary YAML cleanly.
+    primary_receipt.write_bytes(saved_primary_receipt)
+    monkeypatch.setattr(
+        claim_providers,
+        "resolve_claim_status",
+        lambda ref: {
+            "available": True,
+            "exists": False,
+            "producer_verification": {
+                "version": 1,
+                "subject": ref,
+                "absent": True,
+            },
+        },
+    )
+    closed = _call_producer("close", {"token": bound["token"]})
+    assert closed.get("ok") and closed["phase"] == "closed", closed
+    sweep_closed = reap_cli.sweep_managed_worktrees(
+        min_idle_secs=0,
+        config=env["h_config"],
+        tracking_path=env["h_yaml"].parent,
+        worktree_ids={env["harness_id"]},
+    )
+    assert sweep_closed["skipped"] == [], sweep_closed
+    assert any(entry.get("id") == env["harness_id"] for entry in sweep_closed["removed"]), sweep_closed
+    assert not env["h_yaml"].exists()
+    assert not primary_receipt.exists()
+
