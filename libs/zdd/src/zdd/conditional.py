@@ -13,14 +13,17 @@ import os
 import socket
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, NoReturn, ParamSpec, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, NoReturn, ParamSpec, TypeVar
 
 from . import breadcrumb, diagnostics, publication_history, routing
 from .cutover import CutoverError
+from .native_activation import NativeActivation
 from .routing import Endpoint
 
 if TYPE_CHECKING:
     from .cutover import CutoverOrchestrator, CutoverResult, _Client, _Handle
+    from .native_passive_unit import NativeUnit
 
 log = logging.getLogger("zdd")
 _P = ParamSpec("_P")
@@ -82,17 +85,22 @@ class RuntimeSnapshot:
     make_client: Callable[[str], _Client] = field(repr=False)
     retire: Callable[[Endpoint, Endpoint], None] = field(repr=False)
     confirm_retired: Callable[[Endpoint, float], bool] = field(repr=False)
-    drain_predecessor: Callable[[Endpoint, Endpoint, float], dict] = field(repr=False)
+    drain_predecessor: Callable[[Endpoint, Endpoint, float], dict[str, Any]] = field(repr=False)
     undrain_predecessor: Callable[[Endpoint], None] = field(repr=False)
-    adopt_successor: Callable[[Endpoint], dict] = field(repr=False)
+    adopt_successor: Callable[[Endpoint], dict[str, Any]] = field(repr=False)
     attest_prepared: Callable[[Endpoint], RuntimePreparation] | None = field(
         default=None, repr=False,
     )
     activate_successor: Callable[[Endpoint], None] | None = field(default=None, repr=False)
+    native_activation: NativeActivation | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (self.attest_prepared is None) != (self.activate_successor is None):
             raise ValueError("passive preparation and active activation must be paired")
+        if self.native_activation is not None and (
+            type(self.native_activation) is not NativeActivation or self.activate_successor is None
+        ):
+            raise ValueError("native activation requires the two-phase owner callbacks")
         if self.attest_prepared is not None and (
             not callable(self.attest_prepared) or not callable(self.activate_successor)
             or any(
@@ -175,6 +183,13 @@ class PreparedCutover:
             raise CutoverError("authoritative effective runtime snapshot unavailable")
         self.snapshot = snapshot
         self._activated = False
+        self._native_candidate: NativeUnit | None = None
+        native = snapshot.native_activation
+        if native is not None and (
+            native.selected.routing_root != orch.config_dir or native.prepared.predecessor != self.old
+            or native.selected.generation != orch.version or orch.bind != "127.0.0.1"
+        ):
+            raise CutoverError("native preparation does not bind this serving owner and selection")
         if not self.matches(self.old):
             raise CutoverError("serving runtime configuration attestation mismatch")
         routing.validate_active(
@@ -188,7 +203,7 @@ class PreparedCutover:
         """Bound one routing acquisition, independently of capture/health/drain."""
         return time.monotonic() + self.request.routing_lock_timeout
 
-    def refuse_current(self, raw: dict | None) -> str | None:
+    def refuse_current(self, raw: dict[str, Any] | None) -> str | None:
         if self.orch.refuse_old:
             reason = self.orch.refuse_old(raw)
             if reason:
@@ -213,6 +228,9 @@ class PreparedCutover:
         )
 
     def spawn(self, port: int) -> _Handle:
+        native = self.snapshot.native_activation
+        if native is not None:
+            _captured_call("native preparation verification", native.verify_prepared, self.old, port, self.orch.version)
         self.publication_witness = routing.publication_witness(
             self.orch.config_dir, deadline=self.routing_deadline(),
         )
@@ -244,13 +262,31 @@ class PreparedCutover:
         )
         if type(attested) is not RuntimePreparation:
             raise CutoverError("captured runtime preparation has an invalid shape")
-        return (
+        ready = (
             attested.prepared is True
             and type(attested.pid) is int and attested.pid == self.new.pid
             and attested.process_start_time == self.new.process_start_time
             and attested.version == self.new.version
             and attested.config_identity == self.snapshot.identity
             and diagnostics.process_start_time(self.new.pid) == self.new.process_start_time
+        )
+        native = self.snapshot.native_activation
+        if ready and native is not None:
+            candidate = _captured_call("native bind", native.bind, self.old, self.new)
+            if self._native_candidate is not None and candidate != self._native_candidate:
+                raise CutoverError("selected native successor changed before publication")
+            self._native_candidate = candidate
+            self._verify_native_writer(self.old)
+        return ready
+
+    def _verify_native_writer(self, writer: Endpoint) -> None:
+        native = self.snapshot.native_activation
+        if native is None:
+            return
+        if self._native_candidate is None or self.new is None:
+            raise CutoverError("native successor custody is unavailable")
+        _captured_call(
+            "native writer verification", native.verify, self.old, self.new, self._native_candidate, writer=writer,
         )
 
     def activate_successor(self) -> None:
@@ -268,8 +304,10 @@ class PreparedCutover:
         routing.validate_active(
             self.orch.config_dir, self.new, lock_deadline=self.routing_deadline(),
         )
+        self._verify_native_writer(self.old)
         if _captured_call("activation", callback, self.new) is not None:
             raise CutoverError("captured runtime activation has an invalid shape")
+        self._verify_native_writer(self.new)
         if not self.matches(self.new):
             raise CutoverError("activated successor readiness attestation mismatch")
         routing.validate_active(
@@ -288,6 +326,7 @@ class PreparedCutover:
             refuse_current=self.refuse_current,
             lock_deadline=self.routing_deadline(),
         )
+        self._verify_native_writer(self.new)
 
     def retire_predecessor(self) -> None:
         """The adopter must condition shutdown on identity at the receiver."""
@@ -296,7 +335,7 @@ class PreparedCutover:
             raise CutoverError("successor identity unavailable before predecessor retirement")
         self.snapshot.retire(self.old, self.new)
 
-    def drain_predecessor(self, timeout: float) -> dict:
+    def drain_predecessor(self, timeout: float) -> dict[str, Any]:
         """The receiver must atomically validate both identities before drain."""
         self.verify_before_retire()
         if self.new is None:
@@ -328,12 +367,13 @@ class PreparedCutover:
         if self.snapshot.confirm_retired(self.old, self.request.retirement_timeout) is not True:
             raise CutoverError("predecessor exit unconfirmed; owner-led recovery required")
 
-    def adopt_successor(self) -> dict:
+    def adopt_successor(self) -> dict[str, Any]:
         if self.new is None or not self.matches(self.new):
             raise CutoverError("successor identity unavailable before relay adoption")
         routing.validate_active(
             self.orch.config_dir, self.new, lock_deadline=self.routing_deadline()
         )
+        self._verify_native_writer(self.new)
         response = _captured_call("adopt", self.snapshot.adopt_successor, self.new)
         if self.snapshot.activate_successor is not None and (
             type(response) is not dict or response.get("adopted") is not True
@@ -343,6 +383,8 @@ class PreparedCutover:
 
     def complete(self, result: CutoverResult) -> None:
         """Publish success and clear recovery only for the verified routed owner."""
+        if self.new is not None:
+            self._verify_native_writer(self.new)
         with routing.routing_lock(self.orch.config_dir, deadline=self.routing_deadline()):
             attested = self.new is not None and self.matches(self.new)
             table = routing.read_table(self.orch.config_dir, strict=True) or {}
@@ -372,6 +414,13 @@ class PreparedCutover:
         restored = None
         if flipped:
             try:
+                native = self.snapshot.native_activation
+                if native is not None:
+                    if self.new is None:
+                        raise CutoverError("native successor custody is unavailable")
+                    _captured_call(
+                        "native restoration verification", native.verify_writers, self.old, self.new, writer=self.old,
+                    )
                 if not self.matches(self.old, require_ready=False):
                     raise CutoverError("predecessor configuration/identity no longer verified")
                 restored, _ = routing.publish_active_with_previous_guarded(
@@ -476,7 +525,7 @@ def run_conditional_cutover(
     health_timeout: float = 60.0,
     drain_timeout: float = 300.0,
     lock_timeout: float | None = None,
-    refuse_old: Callable[[dict | None], str | None] | None = None,
+    refuse_old: Callable[[dict[str, Any] | None], str | None] | None = None,
 ) -> CutoverResult:
     """Supported adopter operation; it never derives context from caller env.
 
@@ -501,7 +550,7 @@ def run_conditional_cutover(
             return int(sock.getsockname()[1])
 
     orch = CutoverOrchestrator(
-        config_dir,
+        Path(config_dir),
         bind=request.expected_active.bind,
         version=version,
         spawn_passive=unavailable,

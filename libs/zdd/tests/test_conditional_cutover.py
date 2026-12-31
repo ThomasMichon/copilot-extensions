@@ -19,6 +19,10 @@ from zdd.conditional import (
 )
 from zdd.cutover import CutoverOrchestrator, _Handle
 from zdd.cutover_lock import CutoverLock
+from zdd.native_activation import NativeActivation, NativeContinuity
+from zdd.native_passive import Preparation, SelectedService
+from zdd.native_passive_unit import NativeUnit
+from zdd.private_protocol import PeerIdentity
 from zdd.routing import Endpoint
 
 
@@ -225,6 +229,84 @@ def two_phase(
 
         object.__setattr__(two_stage, "activate_successor", malformed_activation)
     return replace(request, capture_runtime=lambda _: two_stage), orch
+
+
+@pytest.mark.parametrize("condition", [
+    "ready", "stage-open", "old-invocation", "old-process-not-exited", "wrong-port",
+    "refused-transfer", "dual-writer", "lost-continuity", "changed-before-retire",
+])
+def test_native_activation_binds_fresh_invocation_and_fences_writers(
+    case: Case, monkeypatch: pytest.MonkeyPatch, condition: str,
+) -> None:
+    if sys.platform != "linux":
+        pytest.skip("native unit evidence is Linux-only")
+    root, old, events, handle, _, _, _ = case
+    request, orch = two_phase(case)
+    inherited = present(request.capture_runtime(old))
+    activate = present(inherited.activate_successor)
+    name = "agent-dispatch.service"
+    predecessor = PeerIdentity(101, "1010", "1000")
+    candidate = PeerIdentity(202, "2020", "1000")
+    staged = PeerIdentity(303, "3030", "1000")
+    selected = SelectedService(root, root, name, "2.0.0")
+    preparation = Preparation(
+        "finite", old, 61003 if condition == "wrong-port" else 61002, staged, name, "1" * 32, 800,
+    )
+    manager = NativeUnit(
+        name, "active", "running", candidate.pid, "/" + name,
+        "1" * 32 if condition == "old-invocation" else "2" * 32, root / name, root,
+    )
+    writers: tuple[PeerIdentity, ...] = (predecessor,)
+    continuity = True
+    if condition == "stage-open":
+        selected.stage.mkdir(mode=0o700)
+
+    monkeypatch.setattr(NativeUnit, "peer", lambda _self: candidate)
+    monkeypatch.setattr(
+        "zdd.native_activation.process_exit.observe_original_exit",
+        lambda pid, birth: (pid, birth) == (staged.pid, staged.start_time) and condition != "old-process-not-exited",
+    )
+
+    def observe(incumbent: Endpoint, successor: Endpoint, timeout: float) -> NativeContinuity:
+        assert incumbent == old and successor.pid == candidate.pid and 0 < timeout <= 3
+        return NativeContinuity(incumbent, successor, writers, continuity)
+
+    def transfer(endpoint: Endpoint) -> None:
+        nonlocal writers, continuity
+        if condition == "refused-transfer":
+            events.append("transfer-refused")
+            raise RuntimeError("native writer transfer refused")
+        activate(endpoint)
+        writers = (candidate, predecessor) if condition == "dual-writer" else (candidate,)
+        continuity = condition != "lost-continuity"
+
+    def drain(incumbent: Endpoint, successor: Endpoint, timeout: float) -> dict[str, object]:
+        nonlocal manager
+        result = inherited.drain_predecessor(incumbent, successor, timeout)
+        if condition == "changed-before-retire":
+            manager = replace(manager, invocation="3" * 32)
+        return result
+
+    snapshot = replace(
+        inherited, activate_successor=transfer, drain_predecessor=drain,
+        native_activation=NativeActivation(selected, preparation, lambda *_: manager, observe),
+    )
+    result = orch.run(conditional=replace(request, capture_runtime=lambda _: snapshot))
+    active = present(routing.read_active_endpoint(root, verify_listener=False))
+    if condition == "ready":
+        assert result.ok and result.retirement_confirmed and active.pid == candidate.pid
+        assert events == ["spawn", "prepare", "activate", "drain", "shutdown", "relay"]
+    else:
+        assert not result.ok and "shutdown" not in events
+        if condition in ("dual-writer", "lost-continuity", "changed-before-retire"):
+            assert active.pid == candidate.pid and "undrain" not in events and not handle.exited
+            assert breadcrumb.read_breadcrumb(root) is not None
+        else:
+            assert active.pid == predecessor.pid and "activate" not in events
+        if condition in ("stage-open", "old-process-not-exited", "wrong-port"):
+            assert "spawn" not in events
+        if condition == "refused-transfer":
+            assert events[-2:] == ["transfer-refused", "undrain"]
 
 
 def test_two_phase_preparation_is_not_readiness_before_publication(case: Case) -> None:
