@@ -432,12 +432,22 @@ def _parser_bindings(
     nodes = list(ast.walk(scope))
     expected = _PARSER_CONSTRUCTORS[key]
     parser_nodes = {*expected, "subparsers"}
-    if any(
-        isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in parser_nodes
-        and not _parser_reference(node, parents, key)
-        for node in nodes
-    ):
+    allowed_parameter = (
+        scope.args.args[0] if key == (_SOURCE, "add_runtime_cli_commands")
+        and len(scope.args.args) == 1 and not scope.args.defaults and scope.args.args[0].arg == "subparsers"
+        else None
+    )
+    if key == (_SOURCE, "add_runtime_cli_commands") and allowed_parameter is None:
         return False
+    for node in nodes:
+        if isinstance(node, ast.Name) and node.id in parser_nodes:
+            if isinstance(node.ctx, ast.Load):
+                if not _parser_reference(node, parents, key):
+                    return False
+            elif node.id == "subparsers":
+                return False
+        if _additional_parser_binding(node, allowed_parameter) in parser_nodes:
+            return False
     for name, constructor in expected.items():
         writes = [
             node for node in nodes if isinstance(node, ast.Name) and node.id == name
@@ -451,6 +461,18 @@ def _parser_bindings(
         ):
             return False
     return True
+
+
+def _additional_parser_binding(node: ast.AST, allowed_parameter: ast.arg | None) -> str | None:
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.split(".")[0]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    if isinstance(node, ast.arg) and node is not allowed_parameter:
+        return node.arg
+    return None
 
 
 def _parser_constructor_options(call: ast.Call, key: tuple[str, str], binding: str) -> bool:

@@ -541,7 +541,7 @@ class _Discovery:
             return {}
         operations = _DYNAMIC_OPERATIONS if native is None else _DYNAMIC_OPERATIONS | {
             "builtins.compile", "builtins.globals", "builtins.locals", "builtins.vars",
-            "builtins.type", "builtins.getattr", "builtins.setattr", "builtins.delattr",
+            "builtins.type", "builtins.getattr", "builtins.hasattr", "builtins.setattr", "builtins.delattr",
         }
         origins = {
             name: set(targets) for name, targets in (
@@ -553,7 +553,7 @@ class _Discovery:
             ).items()
         }
         if native is not None:
-            for name in ("compile", "type", "getattr", "setattr", "delattr"):
+            for name in ("compile", "type", "getattr", "hasattr", "setattr", "delattr"):
                 origins.setdefault(name, {f"builtins.{name}"})
         for name, targets in imports.items():
             relevant = targets.intersection(_DYNAMIC_NAMESPACES | operations | _DYNAMIC_NAMESPACE_ESCAPES)
@@ -605,7 +605,7 @@ class _Discovery:
                 ):
                     continue
                 if (
-                    native is not None and node.id in {"type", "getattr", "setattr", "delattr"}
+                    native is not None and node.id in {"type", "getattr", "hasattr", "setattr", "delattr"}
                     and targets == {f"builtins.{node.id}"} and not writes[node.id]
                     and (node.id != "type" or ordinary_type_query(parent, self.parents))
                 ):
@@ -742,7 +742,7 @@ class _Discovery:
         if owned_native:
             if "*" in imports:
                 self.fail(scope, "wildcard import is unsupported in an owned native source")
-            if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "str")):
+            if any(writes[name] for name in ("compile", "exec", "getattr", "globals", "hasattr", "str")):
                 self.fail(scope, "native loader builtin is rebound")
             if any(writes[name] for name in RETAINED_PROVIDER_GLOBALS):
                 self.fail(scope, "native retained provider is rebound")
