@@ -460,6 +460,46 @@ def test_registry_duplicate_indeterminate_or_wrong_publisher_fails_closed(
     )
     assert res3.status == "failed"
 
+    # 4. Source-scoped indeterminate finding for agent-dispatch fails closed
+    # even if another marketplace provides dispatch providers.
+    dispatch_indeterminate = Finding(
+        registry="claim-providers",
+        entry="agent-dispatch@other-marketplace",
+        status="indeterminate",
+        reason="entry-indeterminate",
+        target="agent-dispatch@other-marketplace",
+        owner="agent-dispatch@other-marketplace",
+    )
+    monkeypatch.setattr(
+        claim_providers,
+        "discover_claim_providers",
+        lambda *_a, **_kw: (good, (dispatch_indeterminate,)),
+    )
+    res4 = cleanup_task.reclaim_task(
+        f"{TASK_A}:1", config, apply=True, source_worktree="wt-src", project="sample",
+    )
+    assert res4.status == "failed"
+
+    # 5. Source-scoped indeterminate finding for an unrelated plugin does NOT
+    # block verified agent-dispatch providers.
+    unrelated_indeterminate = Finding(
+        registry="claim-providers",
+        entry="efforts@copilot-extensions",
+        status="indeterminate",
+        reason="entry-indeterminate",
+        target="efforts@copilot-extensions",
+        owner="efforts@copilot-extensions",
+    )
+    monkeypatch.setattr(
+        claim_providers,
+        "discover_claim_providers",
+        lambda *_a, **_kw: (good, (unrelated_indeterminate,)),
+    )
+    verified, err = cleanup_task._verified_dispatch_providers()
+    assert err is None
+    assert verified is not None
+    assert set(verified) == {"dispatch-local-task", "dispatch-central-task"}
+
 
 def test_plain_terminal_dispatch_task_reconciles_and_live_preserved(
     tmp_path: Path,
