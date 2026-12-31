@@ -410,6 +410,8 @@ def test_reconcile_writer_refuses_predrain_undrain_and_preflights_extra_workers_
     monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
     monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
     monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 600.0)
     monkeypatch.setattr(
         process_exit,
         "open_process",
@@ -516,6 +518,8 @@ def test_reconcile_writer_handles_pid_reuse_clear_failure_and_cli_credential_err
     monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
     monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
     monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 600.0)
     monkeypatch.setattr(
         process_exit,
         "open_process",
@@ -547,6 +551,189 @@ def test_reconcile_writer_handles_pid_reuse_clear_failure_and_cli_credential_err
     res = writer_reconcile.reconcile_writer(tmp_path)
     assert res["ok"] is True and res["breadcrumb_cleared"] is True
     assert not (tmp_path / "cutover.json").exists()
+
+
+def test_reconcile_writer_handles_pending_launch_delayed_receipt_and_route_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuses clearance when a detached successor may still be starting, when a delayed
+    serving-launch receipt appears during cleanup, or when active.json changes during the
+    final health probe."""
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(diagnostics, "process_start_time", lambda _pid: "134431568397396069")
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: False)
+
+    # 1. Pre-receipt pending launch: unknown new_pid with fresh breadcrumb refuses!
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, new_pid=None)
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active) if port == 53971 else None
+    )
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 15.0)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="too fresh"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+
+    # Even if aged, a live detached passive worker process for new_port refuses!
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 600.0)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: True)
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="still starting"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+
+    # 2. Delayed receipt published during the final health probe is caught under routing_lock!
+    delayed_receipt = tmp_path / "serving-launch-dddddddddddddddddddddddddddddddd.json"
+    calls = [0]
+
+    def _health_publishes_delayed_receipt(port: int, **_k: Any) -> dict[str, Any] | None:
+        if port != 53971:
+            return None
+        calls[0] += 1
+        if calls[0] == 2:
+            delayed_receipt.write_text(
+                json.dumps({"launch_id": "d" * 32, "pid": 6006, "process_start_time": "134431599999999999"}),
+                encoding="utf-8",
+            )
+        return _active_health(active)
+
+    core._service_health_on_port.side_effect = _health_publishes_delayed_receipt
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="another live serving-launch worker"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+    delayed_receipt.unlink()
+
+    # 3. Direct service start changing active.json during the final health probe is caught!
+    calls[0] = 0
+
+    def _health_mutates_route(port: int, **_k: Any) -> dict[str, Any] | None:
+        if port != 53971:
+            return None
+        calls[0] += 1
+        if calls[0] == 2:
+            _write_table(tmp_path, _active_row(pid=9999, port=53972, generation=35, start="134431600000000000"))
+        return _active_health(active)
+
+    core._service_health_on_port.side_effect = _health_mutates_route
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="active routing changed"):
+        writer_reconcile.reconcile_writer(tmp_path)
+    assert (tmp_path / "cutover.json").exists()
+
+
+def test_reconcile_writer_rejects_malformed_drain_marker_legacy_old_and_wraps_undrain_and_shutdown_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Rejects non-boolean predecessor_drain_requested and birthless old rows, wraps
+    BridgeClientError from undrain into JSON output, and checks native passive exit even
+    when the shutdown HTTP request raises."""
+    from agent_bridge.client import BridgeClientError
+
+    active = _active_row()
+    _write_table(tmp_path, active)
+    (tmp_path / "auth.yaml").write_text("token: test-bridge-token\n", encoding="utf-8")
+
+    core = Mock()
+    core._pid_is_agent_bridge.return_value = True
+    core._json_out.side_effect = lambda payload: print(json.dumps(payload))
+    monkeypatch.setattr(writer_reconcile, "_core", lambda: core)
+    monkeypatch.setattr(writer_reconcile, "config_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _rec: True)
+    monkeypatch.setattr(
+        diagnostics, "process_start_time", lambda pid: "134431568397396069" if pid == 1001 else "134430942830221941",
+    )
+    monkeypatch.setattr(writer_reconcile, "_port_is_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(writer_reconcile, "_pending_passive_process_exists", lambda *_a, **_k: False)
+    monkeypatch.setattr(breadcrumb, "_record_age_seconds", lambda _rec: 600.0)
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda *_a, **_k: False)
+
+    # 1. Non-boolean predecessor_drain_requested ("false") refuses before any undrain.
+    rec = _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+    rec["predecessor_drain_requested"] = "false"
+    (tmp_path / "cutover.json").write_text(json.dumps(rec), encoding="utf-8")
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=True) if port == 53971 else None
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(pid, start, exited_ref=[False]),
+    )
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="malformed"):
+        writer_reconcile.reconcile_writer(tmp_path)
+
+    # 2. Legacy old row without process_start_time refuses undrain.
+    legacy_old = {k: v for k, v in active.items() if k != "process_start_time"}
+    _write_cutover(tmp_path, old=legacy_old, new_port=63248, state="draining")
+    with pytest.raises(writer_reconcile.WriterReconcileError, match="does not match this cutover"):
+        writer_reconcile.reconcile_writer(tmp_path)
+
+    # 3. Rejected undrain (HTTP 401 -> BridgeClientError) returns structured JSON via CLI.
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="draining")
+
+    class _UnauthorizedClient:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def undrain(self) -> dict[str, Any]:
+            raise BridgeClientError(401, "Unauthorized")
+
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _UnauthorizedClient)
+    with pytest.raises(SystemExit) as exc_info:
+        writer_reconcile.reconcile_writer_cli(argparse.Namespace(json=True))
+    assert exc_info.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and "401" in out["error"]
+
+    # 4. Shutdown HTTP error after passive already exited confirms exit via passive_ref without terminate!
+    _write_cutover(tmp_path, old=active.copy(), new_port=63248, state="started")
+    active_exited = [False]
+    passive_exited = [False]
+    core._service_health_on_port.side_effect = (
+        lambda port, **_k: _active_health(active, draining=False)
+        if port == 53971
+        else (_passive_health(active, pid=2002) if port == 63248 and not passive_exited[0] else None)
+    )
+    monkeypatch.setattr(
+        process_exit,
+        "open_process",
+        lambda pid, start, **_kw: _make_ref(
+            pid, start, exited_ref=active_exited if pid == 1001 else passive_exited,
+        ),
+    )
+
+    class _DropOnShutdownClient:
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def shutdown(self) -> dict[str, Any]:
+            passive_exited[0] = True
+            raise ConnectionResetError("connection closed while exiting")
+
+    term_spy = Mock()
+    monkeypatch.setattr(writer_reconcile, "BridgeClient", _DropOnShutdownClient)
+    monkeypatch.setattr(diagnostics, "terminate_pid_if_identity", term_spy)
+    res = writer_reconcile.reconcile_writer(tmp_path)
+    assert res["ok"] is True
+    assert res["retired_passive"] == {
+        "pid": 2002,
+        "port": 63248,
+        "method": "shutdown",
+        "exit_confirmed": True,
+    }
+    term_spy.assert_not_called()
 
 
 def test_deploy_cli_rejects_incompatible_reconcile_writer_flag_combinations() -> None:

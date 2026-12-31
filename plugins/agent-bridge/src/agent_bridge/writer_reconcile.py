@@ -32,6 +32,7 @@ import errno
 import json
 import socket
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -39,7 +40,7 @@ from typing import Any
 from zdd import breadcrumb, diagnostics, process_exit, publication_history, routing
 from zdd.cutover_lock import CutoverLock, CutoverLockedError
 
-from .client import BridgeClient
+from .client import BridgeClient, BridgeClientError, BridgeConnectionError
 from .config import config_dir
 from .routing_state import active_route_is_forward
 from .serving_reconcile import ServingReconcileError, existing_auth_token
@@ -82,11 +83,13 @@ def _read_auth_token(root: Path) -> str:
 
 def _cutover_requested_drain(record: dict[str, Any]) -> bool:
     """True only when the retained breadcrumb proves this cutover requested predecessor drain."""
-    req = record.get("predecessor_drain_requested")
-    if req is False:
-        return False
-    if req is True:
-        return True
+    if "predecessor_drain_requested" in record:
+        req = record["predecessor_drain_requested"]
+        if type(req) is not bool:
+            raise WriterReconcileError(
+                "predecessor_drain_requested marker is malformed; refusing to mutate admission"
+            )
+        return req
     return record.get("state") in {"draining", "flipped"}
 
 
@@ -103,15 +106,45 @@ def _port_is_listening(host: str, port: int, *, timeout: float = 1.0) -> bool:
         return True
 
 
+def _pending_passive_process_exists(new_port: int, *, active_pid: int | None) -> bool:
+    """Return True if any live agent-bridge process is starting passively for ``new_port``."""
+    from .service_process_identity import bridge_daemon_argv
+
+    try:
+        import psutil
+    except ImportError:
+        return False
+    port_str = str(new_port)
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            pid = proc.info.get("pid")
+            cmdline = proc.info.get("cmdline")
+            if (
+                type(pid) is not int
+                or pid <= 0
+                or pid == active_pid
+                or not isinstance(cmdline, list)
+                or not bridge_daemon_argv(cmdline)
+                or "--passive" not in cmdline
+            ):
+                continue
+            for idx, arg in enumerate(cmdline):
+                if arg == "--port" and idx + 1 < len(cmdline) and cmdline[idx + 1] == port_str:
+                    return True
+                if arg == f"--port={port_str}":
+                    return True
+        except (psutil.Error, OSError, ValueError):
+            continue
+    return False
+
+
 def _endpoint_matches_old(active: routing.Endpoint, old: object) -> bool:
     if not isinstance(old, dict):
         return False
     if old.get("pid") != active.pid or old.get("port") != active.port:
         return False
     old_start = old.get("process_start_time")
-    if old_start is not None and old_start != active.process_start_time:
-        return False
-    return True
+    return isinstance(old_start, str) and bool(old_start) and old_start == active.process_start_time
 
 
 def _parse_launch_receipts(root: Path) -> list[tuple[Path, int, str]]:
@@ -225,7 +258,10 @@ def _undrain_active_survivor(
         raise WriterReconcileError("active routing changed before undraining stranded survivor")
     token = _read_auth_token(root)
     client = BridgeClient(active_ep.base_url, token, timeout=10, connect_grace=0)
-    resp = client.undrain()
+    try:
+        resp = client.undrain()
+    except (BridgeClientError, BridgeConnectionError, OSError) as exc:
+        raise WriterReconcileError(f"failed to undrain stranded active survivor: {exc}") from exc
     if not isinstance(resp, dict) or resp.get("draining") is not False:
         raise WriterReconcileError("stranded active survivor did not acknowledge undrain")
     health_after = core._service_health_on_port(active_ep.port, host=active_ep.client_host)
@@ -264,6 +300,18 @@ def _probe_passive_candidate(
                 raise WriterReconcileError(
                     f"port {new_port} is still occupied by an unresponsive or foreign listener"
                 )
+            if new_pid_rec is None:
+                if _pending_passive_process_exists(new_port, active_pid=active_ep.pid):
+                    raise WriterReconcileError(
+                        f"detached passive worker for port {new_port} is still starting; "
+                        "refusing premature breadcrumb clearance"
+                    )
+                age = breadcrumb._record_age_seconds(record)
+                if age is None or age < breadcrumb.DEFAULT_ABANDONED_PASSIVE_GRACE_S:
+                    raise WriterReconcileError(
+                        f"cutover breadcrumb with unknown new_pid is too fresh or unaged "
+                        f"(age={age}); a detached successor may still be starting"
+                    )
         else:
             slot = body.get("slot") if isinstance(body, dict) else None
             passive_pid = slot.get("pid") if isinstance(slot, dict) else None
@@ -371,8 +419,10 @@ def _retire_verified_passive(
         try:
             BridgeClient(passive_url, token, timeout=5, connect_grace=0).shutdown()
         except Exception:
-            method = "terminate"
-        exited = passive_ref.wait(shutdown_timeout) if method == "shutdown" else False
+            # A shutting-down daemon may close the connection before finishing the response;
+            # still wait on the retained native handle before considering termination.
+            pass
+        exited = passive_ref.wait(shutdown_timeout)
         if not exited:
             method = "terminate"
             term = diagnostics.terminate_pid_if_identity(
@@ -461,6 +511,10 @@ def reconcile_writer(
             )
         if state not in _SUPPORTED_STATES:
             raise WriterReconcileError(f"unsupported cutover breadcrumb state: {state!r}")
+        if "predecessor_drain_requested" in record and type(record["predecessor_drain_requested"]) is not bool:
+            raise WriterReconcileError(
+                "predecessor_drain_requested marker in cutover breadcrumb is malformed"
+            )
         if breadcrumb.owner_exited(record) is not True:
             raise WriterReconcileError(
                 "cutover orchestrator is still alive or its exit could not be verified"
@@ -493,17 +547,7 @@ def reconcile_writer(
                 _undrain_active_survivor(root, table, active_ep, core)
                 undrained = True
 
-            cleaned_receipts = _reconcile_launch_receipts(receipts, active_ep)
-
-            # Re-verify single-writer custody & breadcrumb identity immediately before clearing.
-            if routing.read_table(root, strict=True) != table:
-                raise WriterReconcileError(
-                    "active routing changed during writer reconciliation; breadcrumb retained"
-                )
-            if active_ref.wait(0):
-                raise WriterReconcileError(
-                    "active daemon exited before breadcrumb clearance; breadcrumb retained"
-                )
+            # HTTP health probe runs OUTSIDE the routing lock so slow I/O never stalls routing.
             final_health = core._service_health_on_port(active_ep.port, host=active_ep.client_host)
             final_slot = final_health.get("slot") if isinstance(final_health, dict) else None
             if (
@@ -520,15 +564,35 @@ def reconcile_writer(
                 raise WriterReconcileError(
                     "active daemon failed final health verification; breadcrumb retained"
                 )
-            if breadcrumb.read_breadcrumb(root) != record:
+
+            # Hold the short, deadline-bounded routing lock across final route verification,
+            # refreshed receipt inventory check, and atomic breadcrumb clearance so a concurrent
+            # direct service start or delayed serving-launch receipt cannot race clearance.
+            try:
+                with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+                    if routing.read_table(root, strict=True) != table:
+                        raise WriterReconcileError(
+                            "active routing changed during writer reconciliation; breadcrumb retained"
+                        )
+                    if active_ref.wait(0):
+                        raise WriterReconcileError(
+                            "active daemon exited before breadcrumb clearance; breadcrumb retained"
+                        )
+                    if breadcrumb.read_breadcrumb(root) != record:
+                        raise WriterReconcileError(
+                            "cutover breadcrumb changed during reconciliation; clearance refused"
+                        )
+                    fresh_receipts = _parse_launch_receipts(root)
+                    cleaned_receipts = _reconcile_launch_receipts(fresh_receipts, active_ep)
+                    if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
+                        raise WriterReconcileError(
+                            "failed to clear retained cutover breadcrumb; file remains on disk"
+                        )
+                    cleared = True
+            except routing.RoutingLockTimeout as exc:
                 raise WriterReconcileError(
-                    "cutover breadcrumb changed during reconciliation; clearance refused"
-                )
-            if not breadcrumb.clear_breadcrumb(root) or breadcrumb.breadcrumb_path(root).exists():
-                raise WriterReconcileError(
-                    "failed to clear retained cutover breadcrumb; file remains on disk"
-                )
-            cleared = True
+                    "routing lock unavailable during final breadcrumb clearance; breadcrumb retained"
+                ) from exc
         finally:
             active_ref.close()
 

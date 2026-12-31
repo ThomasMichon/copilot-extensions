@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -32,10 +33,11 @@ def record_worker(root: Path, launch_id: str) -> None:
     start = diagnostics.process_start_time(pid)
     if not start:
         raise ServingReconcileError("successor native birth is unavailable")
-    with receipt_path(root, launch_id).open("x", encoding="utf-8") as stream:
-        json.dump({"launch_id": launch_id, "pid": pid, "process_start_time": start}, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
+    with routing.routing_lock(root, deadline=time.monotonic() + 5.0):
+        with receipt_path(root, launch_id).open("x", encoding="utf-8") as stream:
+            json.dump({"launch_id": launch_id, "pid": pid, "process_start_time": start}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 class ServingCandidate:
