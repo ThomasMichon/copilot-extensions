@@ -70,6 +70,10 @@ def turn_activity(*rows: dict[str, Any] | None) -> dict[str, Any]:
         stamp = activity_instant(row.get("last_activity_at"))
         rank = {"registry": 0, "mux": 1, "managed": 2}[source]
         turns.append((stamp if stamp is not None else float("-inf"), rank, state, source, stamp))
+    # Registry idle can be an ingest-time turn-end, not settlement of exact mux input.
+    if any(source == "mux" and state == "input_required" and stamp is not None
+           for _, _, state, source, stamp in turns):
+        turns = [entry for entry in turns if entry[2:4] != ("idle", "registry")]
     best = max(((stamp, rank) for stamp, rank, *_ in turns), default=None)
     if best is None:
         return dict(

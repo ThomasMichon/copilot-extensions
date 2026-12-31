@@ -171,7 +171,9 @@ def show(args: argparse.Namespace) -> None:
     scope = _scope(args)
     if getattr(args, "hosts", None):
         scope["hosts"] = args.hosts
-    result = core._get_client(ensure=resolve_ensure(args, default=False)).resolve_bridge(args.target, **scope)
+    result = core._get_client(ensure=resolve_ensure(args, default=False)).resolve_bridge(
+        args.target, observe_activity=True, **scope,
+    )
     if args.json:
         core._json_out(result)
         return

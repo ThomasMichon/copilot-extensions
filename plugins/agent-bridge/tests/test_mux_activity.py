@@ -84,6 +84,32 @@ def test_input_resolution_and_idle_boundaries_use_parsed_root_utc_evidence() -> 
     assert fold_mux_turn([*pending, idle, done], started=started) == ("idle", started + 5)
 
 
+@pytest.mark.parametrize(("opened", "unrelated"), [
+    ("user_input", "elicitation"), ("elicitation", "user_input"),
+])
+def test_mux_input_settlement_cannot_cross_request_families(opened: str, unrelated: str) -> None:
+    pending = [
+        _event("assistant.turn_start", 2),
+        _event(f"{opened}.requested", 3, requestId="shared"),
+        _event(f"{unrelated}.completed", 4, requestId="shared"),
+    ]
+    assert fold_mux_turn(pending, started=1) == ("input_required", 3)
+    closed = _event(f"{opened}.completed", 5, requestId="shared")
+    assert fold_mux_turn([*pending, closed], started=1) == ("busy", 5)
+
+
+def test_registry_idle_ingestion_cannot_clear_exact_pending_mux_input() -> None:
+    registry = {"turn_state": "idle", "turn_state_source": "registry", "last_activity_at": 25}
+    pending = {"turn_state": "input_required", "turn_state_source": "mux", "last_activity_at": 20}
+    assert turn_activity(registry, pending) == {
+        "turn_state": "input_required", "turn_state_source": "mux",
+        "last_activity_at": "1970-01-01T00:00:20Z", "waiting": None,
+    }
+    managed = {**registry, "turn_state_source": "managed", "last_activity_at": 30}
+    assert turn_activity(registry, pending, managed)["turn_state_source"] == "managed"
+    assert turn_activity(registry, {**pending, "last_activity_at": None})["turn_state"] == "idle"
+
+
 def test_unknown_turn_remains_unknown_when_only_process_liveness_is_positive() -> None:
     observed_only = {"live": True, "active": True, "liveness": "active", "updated_at": 2_000_000_000}
     assert fold_mux_turn([_event("assistant.turn_end", 2)], started=1) is None
@@ -498,7 +524,9 @@ def test_cold_exact_show_probes_selected_conversation_even_past_batch_cap(monkey
         last = next(row for row in roster["bridges"] if row["worktree_id"] == "tree-24")
         assert last["turn_state"] is None and len(calls[0]) == 24
         app.state.mux_activity_observer = _observer(read)  # Cold exact reader.
-        shown = client.resolve_bridge("tree-24", project="demo", local_only=True)["bridge"]
+        shown = client.resolve_bridge(
+            "tree-24", project="demo", local_only=True, observe_activity=True,
+        )["bridge"]
         assert (shown["session_id"], shown["turn_state"]) == ("native-24", "idle")
         assert calls[1:] == [["native-24"]]
 
@@ -545,10 +573,27 @@ def test_board_handles_registry_and_mux_activity_without_inferring_unknown(tmp_p
       const numeric = {now - 15};
       const iso = new Date(numeric * 1000).toISOString();
       const registry = {{...base, turn_state: "running", last_activity_at: numeric}};
-      const mux = {{...base, turn_state: "busy", last_activity_at: iso, liveness: null}};
+      const mux = {{...base, turn_state: "busy", turn_state_source: "mux", last_activity_at: iso, liveness: null}};
       const muxNoRecentTime = {{...mux, last_activity_at: null, latest_progress: null}};
       const unknown = {{...mux, turn_state: null, last_activity_at: "unavailable", latest_progress: null}};
       return [registry, mux, muxNoRecentTime, unknown].map(
         (s) => [m.sessionBucket(s, {now}), m.milestoneStale(s, {now})]);
     """)
     assert out == [["working", True], ["working", True], ["working", False], ["idle", False]]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_board_exact_mux_state_precedes_recency_and_input_needs_operator(tmp_path: Path) -> None:
+    now = 1_790_400_000
+    result = run_board_model(tmp_path, f"""
+      const base = {{status: "live", turn_state_source: "mux", liveness: "active",
+        last_activity_at: new Date(({now} - 10) * 1000).toISOString()}};
+      const pending = {{...base, turn_state: "input_required", latest_progress: {{phase: "done"}}}};
+      const ended = ["idle", "error", "autopilot_stopped"].map(turn_state => ({{...base, turn_state}}));
+      const coarse = {{...base, turn_state: "idle", turn_state_source: "registry", liveness: null}};
+      return [
+        m.sessionBucket(pending, {now}), m.sessionBucket(pending, {now} + 300),
+        ...ended.map(s => m.sessionBucket(s, {now})), m.sessionBucket(coarse, {now}),
+      ];
+    """)
+    assert result == ["needs", "needs", "idle", "idle", "idle", "working"]

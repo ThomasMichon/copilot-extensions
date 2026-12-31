@@ -178,6 +178,9 @@ or `idle`). `mux` reads only a verified local conversation's bounded transcript
 suffix and can also report `input_required`, `autopilot_stopped`, or `error`.
 Managed and mux timestamps are UTC ISO-8601. When observations describe the
 same native identity, ordering uses parsed instants rather than text order.
+A registry idle stamped when a turn-end was ingested does not settle a pending
+input request observed by the exact mux reader. On the board, mux input
+requests appear under “Needs you” rather than using the working grace period.
 An idle/reattachment placeholder, warm pane, or incomplete owner read does not
 establish a turn. `liveness`, `registered_at`, and `updated_at` remain registry
 metadata, not merge clocks or turn proof.

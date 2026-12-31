@@ -49,6 +49,7 @@ class InventoryClientMixin:
         self: InventoryClient, handle: str, *, project: str | None = None, machine: str | None = None,
         namespace: str | None = None, all_projects: bool = False,
         hosts: list[str] | None = None, local_only: bool = False,
+        observe_activity: bool = False,
     ) -> dict[str, Any]:
         """Resolve exact aliases through the negotiated inventory without execution."""
         from .bridge_inventory import BridgeSelectionError, select_bridge
@@ -61,7 +62,7 @@ class InventoryClientMixin:
                     self, project=project, machine=machine, namespace=namespace,
                     all_projects=all_projects, hosts=hosts, local_only=local_only,
                     identity_version=3 if retained else 2, include_retained_managed=retained,
-                    activity_focus=handle,
+                    activity_focus=handle if observe_activity else None,
                 )
             except BridgeClientError as error:
                 if (

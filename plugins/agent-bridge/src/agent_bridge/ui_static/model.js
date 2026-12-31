@@ -382,6 +382,10 @@ export function monitoringPr(p) {
 }
 
 export function isWorking(s, now = Date.now() / 1000) {
+  if (s.turn_state_source === "mux") {
+    if (s.turn_state === "busy") return true;
+    if (["idle", "input_required", "autopilot_stopped", "error"].includes(s.turn_state)) return false;
+  }
   const activity = parseStamp(s.last_activity_at);
   return s.turn_state === "running" || s.turn_state === "busy" ||
     s.liveness === "active" || s.liveness === "stalled" ||
@@ -403,6 +407,7 @@ export function sessionBucket(s, now = Date.now() / 1000) {
   const p = s.latest_progress || {};
   if (s.status === "expired") return "gone";
   if (s.status === "wedged") return "needs";
+  if (s.turn_state_source === "mux" && s.turn_state === "input_required") return "needs";
   if (!milestoneStale(s, now)) {
     if (monitoringPr(p)) return "monitoring";
     if (p.phase === "blocked" || p.blocker) return "needs";

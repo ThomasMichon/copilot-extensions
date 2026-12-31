@@ -64,7 +64,7 @@ def fold_mux_turn(events: list[Any], *, started: float) -> tuple[str, float] | N
             token = request or call
             if not isinstance(token, str) or not token:
                 return None
-            family = "permission" if kind.startswith("permission.") else "input"
+            family = kind.partition(".")[0]
             if kind in _INPUT_START:
                 input_calls.add((family, token))
             elif (family, token) in input_calls:
