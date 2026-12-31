@@ -225,7 +225,7 @@ def native_binding_allowed(
         isinstance(node, ast.Constant) and node.value == "__class__"
     ):
         return False
-    if node not in region and not _read_helper_access_allowed(node, path):
+    if node not in region and not _read_helper_access_allowed(node, parents, path):
         return False
     if not isinstance(node, ast.Name) or node.id not in {"globals", "locals", "vars", "__builtins__"}:
         return True
@@ -247,7 +247,13 @@ def _read_helper(node: ast.AST) -> bool:
     )
 
 
-def _read_helper_access_allowed(node: ast.AST, path: str) -> bool:
+def _read_helper_access_allowed(node: ast.AST, parents: dict[ast.AST, ast.AST], path: str) -> bool:
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and _read_helper(node):
+        parent = parents.get(node)
+        if isinstance(parent, (ast.Tuple, ast.List, ast.Set, ast.Dict)):
+            return False
+        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.Return)):
+            return False
     if isinstance(node, ast.Attribute) and _read_helper(node.value):
         return isinstance(node.ctx, ast.Load) and not node.attr.startswith("__")
     if (

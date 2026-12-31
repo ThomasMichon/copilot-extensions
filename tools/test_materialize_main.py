@@ -183,7 +183,11 @@ def _invocation_preparation_source(tmp_path: Path) -> Path:
 @pytest.mark.parametrize("bundle", [
     "scripts/runtime-source-tools", "scripts/runtime-input-provider/tools",
 ])
-def test_packaged_manager_preparer_imports_in_isolated_python(tmp_path: Path, bundle: str) -> None:
+def test_packaged_manager_preparer_imports_in_isolated_python(
+    tmp_path: Path, bundle: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from promotion_source_archive import git_environment
+
     repo = Path(__file__).resolve().parents[1]
     source, payload = _invocation_preparation_source(tmp_path), tmp_path / "payload"
     consumer = source / "worktree-manager"
@@ -217,6 +221,10 @@ def test_packaged_manager_preparer_imports_in_isolated_python(tmp_path: Path, bu
     before = {path.relative_to(source): path.read_bytes()
               for path in source.rglob("*") if path.is_file()}
     composition = tmp_path / "composition"
+    unselected_git = tmp_path / "unselected.git"
+    monkeypatch.setenv("GIT_DIR", str(unselected_git))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "unselected"))
+    environment = git_environment()
     if bundle == "scripts/runtime-source-tools":
         marketplace = composition / ".github" / "plugin" / "marketplace.json"
         marketplace.parent.mkdir(parents=True)
@@ -228,7 +236,7 @@ def test_packaged_manager_preparer_imports_in_isolated_python(tmp_path: Path, bu
             subprocess.run(
                 ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                  "-c", f"core.hooksPath={composition / 'no-hooks'}", *args],
-                cwd=composition, capture_output=True, check=True, timeout=10,
+                cwd=composition, env=environment, capture_output=True, check=True, timeout=10,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
     script = """
@@ -298,11 +306,12 @@ print("copied-manager-generation-ok")
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", script, str(payload), str(source),
          str(tmp_path / "prepared"), bundle, str(composition)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30, check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "copied-manager-generation-ok"
+    assert not unselected_git.exists()
     assert before == {path.relative_to(source): path.read_bytes()
                       for path in source.rglob("*") if path.is_file()}
 
