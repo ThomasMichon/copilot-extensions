@@ -18,6 +18,7 @@ from zdd.native_passive_runtime import emit_contract, probe_runtime
 from zdd.native_passive_unit import NativePreparationError, PreparationReason
 
 from agent_dispatch import __version__, config, coordinator_cli, native_passive_start, source_start
+from agent_dispatch.install_paths import native_systemd_suffix
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux selected-unit entry")
 
@@ -32,7 +33,10 @@ def test_staged_dispatch_unit_never_constructs_ordinary_queue(
     monkeypatch.delenv("INVOCATION_ID", raising=False)
     monkeypatch.setattr(native_passive_start, "install_dir", lambda: root)
     monkeypatch.setattr(config, "routing_dir", lambda: root)
-    monkeypatch.setattr(native_passive_start, "require_selected_preparation", lambda: root)
+    monkeypatch.setattr(
+        native_passive_start, "_retained_target",
+        lambda candidate: (candidate, f"agent-dispatch-{native_systemd_suffix(candidate)}.service"),
+    )
     prepare = Mock(
         return_value=(
             RetryReadback("fixture", "exact-route-and-process-retained", "released", True)
@@ -110,12 +114,12 @@ def test_complete_released_selection_matches_probe_and_start(
     assert report["root"] == str(root) and report["generation"] == release
 
     (root / ".native-passive").mkdir(mode=0o700)
+    (root / "current-version").write_text("1.2.1\n", encoding="ascii")
     prepare = Mock(return_value=True)
     monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
     assert native_passive_start.run_if_pending()
     prepare.assert_called_once_with(SelectedService(root, root, report["unit"], release))
 
-    (slot / "complete.fixture").unlink()
     with pytest.raises(SystemExit) as result:
         emit_contract("agent-dispatch", release, native_passive_start._selected_target)
     assert result.value.code == 2 and capsys.readouterr().out == ""

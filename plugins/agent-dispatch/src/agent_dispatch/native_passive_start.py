@@ -35,12 +35,22 @@ def _selected_target() -> tuple[Path, str]:
     return selected, name
 
 
+def _retained_target(root: Path) -> tuple[Path, str]:
+    from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+    layout = runtime_slot_paths(Path(sys.prefix).resolve())
+    if layout is None or layout[0] != __version__ or Path(layout[2]) != root:
+        raise NativePreparationError("retained preparation does not match the Dispatch installation")
+    suffix = native_systemd_suffix(root)
+    return root, f"agent-dispatch-{suffix}.service" if suffix else "agent-dispatch.service"
+
+
 def run_if_pending() -> bool:
     root = install_dir()
     try:
         if not preparation_pending(root):
             return False
-        selected, name = _selected_target()
+        selected, name = _retained_target(root.resolve(strict=True))
         result = serve_requested_preparation(SelectedService(
             selected, config.routing_dir().resolve(strict=True), name, __version__,
         ))

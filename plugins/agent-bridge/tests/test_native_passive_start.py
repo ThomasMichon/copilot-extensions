@@ -29,7 +29,7 @@ def test_staged_bridge_unit_never_constructs_ordinary_app(
     monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
     monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path)
     monkeypatch.setattr(
-        native_passive_start, "_selected_launcher", lambda _home: (tmp_path, tmp_path / "bridge"),
+        native_passive_start, "_retained_target", lambda root: (root, systemd_unit_name(root)),
     )
     prepare = Mock(
         return_value=(
@@ -71,6 +71,25 @@ def test_no_staging_does_not_read_selected_native_definition(
     monkeypatch.setattr(native_passive_start, "_selected_launcher", read)
     assert native_passive_start.run_if_pending() is False
     read.assert_not_called()
+
+
+def test_retained_bridge_restart_uses_its_physical_slot_after_selection_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install = tmp_path / "versions" / __version__ / ".venv"
+    install.mkdir(parents=True)
+    (tmp_path / "current-version").write_text("0.0.1\n", encoding="ascii")
+    (tmp_path / ".native-passive").mkdir(mode=0o700)
+    monkeypatch.setattr(sys, "prefix", str(install))
+    monkeypatch.setattr(native_passive_start, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(native_passive_start, "effective_config_dir", lambda: tmp_path)
+    current = Mock(side_effect=ValueError("not the current generation"))
+    monkeypatch.setattr(native_passive_start, "_selected_launcher", current)
+    prepare = Mock(return_value=True)
+    monkeypatch.setattr(native_passive_start, "serve_requested_preparation", prepare)
+    assert native_passive_start.run_if_pending()
+    current.assert_not_called()
+    prepare.assert_called_once_with(SelectedService(tmp_path, tmp_path, systemd_unit_name(tmp_path), __version__))
 
 
 def test_capability_report_is_bound_to_the_same_selected_bridge_definition(
