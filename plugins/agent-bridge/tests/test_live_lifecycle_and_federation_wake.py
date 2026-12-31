@@ -439,7 +439,7 @@ def test_federation_spoke_runtime_wakes_events_and_bridge_inventory_on_shutdown(
     runtime._sync_wake.clear()
     runtime._bi_wake.clear()
     runtime.client._connected_event.set()
-    runtime.client.enqueue_frame = lambda _frame: True  # type: ignore[method-assign]
+    runtime.client.enqueue_frame = lambda frame: True  # type: ignore[method-assign]
     runtime.notify_live_session_ended("ended-sid", worktree_id="wt-ended")
     assert runtime._sync_wake.is_set()
     assert runtime._bi_wake.is_set()
